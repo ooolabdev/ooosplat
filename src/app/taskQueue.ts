@@ -1,11 +1,12 @@
 import type { TaskDraft } from "./taskWorkspace";
-import { resolvedProjection } from './generationPreflight';
+import { insufficientImageGeneration, resolvedProjection } from './generationPreflight';
 
 export type DraftDisplayStatus = "standby" | "preparing" | "queued" | "running";
 
 export function draftIsRunnable(draft: TaskDraft): boolean {
   if (draft.running || draft.inputChecking || draft.inputRejection || draft.error || !draft.inputPath) return false;
   if (!draftProjectionReady(draft)) return false;
+  if (insufficientImageGeneration(draft)) return false;
   if (draft.kind === "generation") return Boolean(draft.plan);
   return Boolean(draft.sourceProjectId && draft.reshootSource?.eligible && draft.reshootPlan?.compatible);
 }
@@ -21,7 +22,7 @@ export function draftProjectionReady(draft: TaskDraft): boolean {
   return projection !== 'auto' || !draft.projectionDetection?.requiresChoice;
 }
 
-export function firstQueueInputIssue(drafts: TaskDraft[]): { draft: TaskDraft; reason: 'checking' | 'analysis' | 'projection' | 'imageOrder' | 'colmap' } | null {
+export function firstQueueInputIssue(drafts: TaskDraft[]): { draft: TaskDraft; reason: 'checking' | 'analysis' | 'projection' | 'imageOrder' | 'colmap' | 'insufficientImages' } | null {
   for (const draft of drafts) {
     if (draft.running || !draft.inputPath) continue;
     if(draft.inputRejection)return {draft,reason:draft.inputRejection==='colmap_disabled'?'colmap':'analysis'};
@@ -30,6 +31,7 @@ export function firstQueueInputIssue(drafts: TaskDraft[]): { draft: TaskDraft; r
     if (draft.inputError || draft.error || (draft.kind === 'reshoot' ? !draft.reshootPlan?.compatible : !draft.plan)) return { draft, reason: 'analysis' };
     if(draft.inputs?.mode==='materials'&&draft.inputs.items.some(item=>(draft.inputAnalyses?.[item.id]?.imageSequence?.imageCount??0)>100&&!item.confirmedImageOrder))return {draft,reason:'imageOrder'};
     if (!draftProjectionReady(draft)) return { draft, reason: 'projection' };
+    if (insufficientImageGeneration(draft)) return { draft, reason: 'insufficientImages' };
   }
   return null;
 }

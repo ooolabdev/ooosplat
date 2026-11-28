@@ -700,6 +700,7 @@ impl PipelineRunner {
             quality,
             self.policy().unwrap_or_default(),
             self.camera_grouping_policy_version(),
+            source_id.is_some(),
         )
         .await?;
         inputs.authorized_paths()?;
@@ -2972,7 +2973,7 @@ impl PipelineRunner {
                     }
                 }
             }
-            if sequential && quality.loop_detection_enabled(true) {
+            if a.names.len() > 1 && sequential && quality.loop_detection_enabled(true) {
                 let matches = colmap::retrieve_source_loop_pairs(
                     &self.engines.colmap,
                     &db,

@@ -49,6 +49,16 @@ describe("unsupported input dialog", () => {
     expect(buttons().at(-1)?.textContent).toBe("Close");
   });
 
+  it.each([
+    ["zh-CN", "图片数量不足", "至少需要2张有重叠的图片才能生成模型，请继续添加图片。"],
+    ["en", "Not enough images", "At least two overlapping images are needed to generate a model. Add more images to continue."],
+  ])("distinguishes a valid single image from an unsupported format (%s)", async (locale, title, message) => {
+    localStorage.setItem("ooo-splat-language", locale);
+    await render("insufficient_images");
+    expect(container.querySelector('[role="alertdialog"]')?.textContent).toContain(title);
+    expect(container.textContent).toContain(message);
+  });
+
   it("traps Tab in both directions, closes on Escape, and restores the originating focus", async () => {
     await render();
     const [first, last] = buttons();

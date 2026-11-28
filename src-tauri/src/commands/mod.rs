@@ -585,8 +585,14 @@ pub async fn start_gui_inputs(
         ));
     }
     let engines = paths_for_app(&app);
-    crate::pipeline::inputs::validate(&engines, &inputs, quality, generation_policy.validate()?)
-        .await?;
+    crate::pipeline::inputs::validate_for_task(
+        &engines,
+        &inputs,
+        quality,
+        generation_policy.validate()?,
+        source_project_id.is_some(),
+    )
+    .await?;
     if let Some(id) = source_project_id {
         if matches!(
             inputs,
@@ -628,6 +634,10 @@ pub async fn start_gui_inputs(
         .await
 }
 
+fn is_still_image_input(input: &Path) -> bool {
+    input.is_dir() || (input.is_file() && crate::video::image_sequence::is_image_file(input))
+}
+
 pub(crate) async fn analyze_media(
     engine_paths: &EnginePaths,
     input: &Path,
@@ -641,12 +651,18 @@ pub(crate) async fn analyze_media(
     if let Some((_, value)) = cache.iter().find(|(key, _)| key == &identity) {
         return Ok(value.clone());
     }
-    let value = if input.is_dir() {
+    let value = if is_still_image_input(input) {
         let path = input.to_path_buf();
-        let analysis =
-            tokio::task::spawn_blocking(move || crate::video::image_projection::analyze(&path))
-                .await
-                .map_err(|e| SplatError::Process(e.to_string()))??;
+        let analysis_identity = identity.clone();
+        let analysis = tokio::task::spawn_blocking(move || {
+            if path.is_dir() {
+                crate::video::image_projection::analyze(&path)
+            } else {
+                crate::video::image_projection::analyze_files(&[path], analysis_identity, false)
+            }
+        })
+        .await
+        .map_err(|e| SplatError::Process(e.to_string()))??;
         InputAnalysis {
             input_type: ProjectInputType::Images,
             video: None,
@@ -693,7 +709,7 @@ pub async fn analyze_input(app: tauri::AppHandle, path: String) -> Result<InputA
     let engines = paths_for_app(&app);
     let input = Path::new(&path);
     let result = analyze_media(&engines, input).await;
-    if input.is_dir() {
+    if is_still_image_input(input) {
         result
     } else {
         video_preflight_diagnostics(&app, &engines.ffprobe, input, result).await
@@ -748,10 +764,15 @@ async fn input_analysis_for_plan(
     if let Some(previous) = previous {
         let shape_matches = match previous.input_type {
             ProjectInputType::Images => {
-                input.is_dir() && previous.image_sequence.is_some() && previous.video.is_none()
+                is_still_image_input(input)
+                    && previous.image_sequence.is_some()
+                    && previous.video.is_none()
             }
             ProjectInputType::Video => {
-                input.is_file() && previous.video.is_some() && previous.image_sequence.is_none()
+                input.is_file()
+                    && !is_still_image_input(input)
+                    && previous.video.is_some()
+                    && previous.image_sequence.is_none()
             }
         };
         if shape_matches
@@ -846,7 +867,7 @@ pub(crate) async fn plan_input(
     let samples = catalog::runtime_samples().await;
     let policy = generation_policy.unwrap_or_default().validate()?;
     let planner_enabled = true;
-    if input.is_dir() {
+    if is_still_image_input(&input) {
         let analysis = input_analysis_for_plan(engine_paths, &input, input_analysis).await?;
         let image_sequence = analysis
             .image_sequence
@@ -3849,7 +3870,7 @@ pub async fn start_gui_reshoot(
             planner_enabled,
             "gui",
             None,
-            Some(serde_json::json!({"reshootOptions":request.reshoot_options, "generationPolicy":policy, "gpuSelection":request.gpu_selection})),
+            Some(serde_json::json!({"source_project_id":source, "reshootOptions":request.reshoot_options, "generationPolicy":policy, "gpuSelection":request.gpu_selection})),
         )
         .await?;
     state.mark_reshoot(task.task_id, source).await?;

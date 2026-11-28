@@ -231,9 +231,9 @@ pub fn analyze_files(
     identity: String,
     mixed_sizes: bool,
 ) -> Result<ImageFolderAnalysis> {
-    if files.len() < 2 {
+    if files.is_empty() {
         return Err(SplatError::InvalidVideo(
-            "图片序列文件夹中至少需要 2 张 JPG、JPEG 或 PNG 图片".into(),
+            "图片序列文件夹中没有 JPG、JPEG 或 PNG 图片".into(),
         ));
     }
     // Four bounded header readers; preserve natural order regardless of completion order.

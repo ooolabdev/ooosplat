@@ -37,7 +37,7 @@ it('Esc cancels without submitting any partial answer and traps keyboard focus',
 it('does not include the image-order question in the generation dialog', async () => {
   localStorage.setItem('ooo-splat-language', 'en');
   await render();
-  expect(container.querySelector('h2')?.textContent).toBe('Not enough images');
+  expect(container.querySelector('h2')?.textContent).toBe('Few input images');
   expect(container.textContent).not.toContain('Confirm image order');
 });
 

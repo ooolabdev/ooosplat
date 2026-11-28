@@ -113,9 +113,9 @@ pub fn scan_image_sequence_with_boundary(
             .map_err(|error| SplatError::Process(error.to_string()))?;
     }
     let files = list_images(dir)?;
-    if files.len() < 2 {
+    if files.is_empty() {
         return Err(SplatError::InvalidVideo(
-            "图片序列文件夹中至少需要 2 张 JPG、JPEG 或 PNG 图片".into(),
+            "图片序列文件夹中没有 JPG、JPEG 或 PNG 图片".into(),
         ));
     }
 
@@ -150,7 +150,7 @@ pub fn scan_image_sequence_with_boundary(
         });
     }
 
-    let (width, height) = dimensions.expect("two image headers provide dimensions");
+    let (width, height) = dimensions.expect("a nonempty image sequence provides dimensions");
     let image_count = images.len() as u64;
     Ok(ImageSequenceScan {
         info: ImageSequenceInfo {

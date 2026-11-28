@@ -71,7 +71,7 @@ pub(super) fn output(name: &str) -> Value {
     // MCP output schemas describe structured errors and pending questions too.
     let failure = json!({"type":"object","required":["error"],"properties":{
         "error":{"type":"object","required":["code","message"],"properties":{
-            "code":{"type":"string"},"message":{"type":"string"},"reason":{"type":"string","enum":["colmap_disabled","unsupported_input"]},"details":{"type":["object","null"]}
+            "code":{"type":"string"},"message":{"type":"string"},"reason":{"type":"string","enum":["colmap_disabled","unsupported_input","insufficient_images"]},"details":{"type":["object","null"]}
         }}
     }});
     json!({"type":"object","anyOf":[success,failure]})

@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest';
 import { createGenerationDraft, createReshootDraft, draftGenerationPolicy, loadTaskWorkspace, saveTaskWorkspace, TASK_WORKSPACE_STORAGE_KEY } from './taskWorkspace';
-import { collectPreflightQuestions, confirmedInputs, preflightSnapshot } from './generationPreflight';
-import { draftProjectionReady, firstQueueInputIssue, queuedDraftIds } from './taskQueue';
+import { collectPreflightQuestions, confirmedInputs, preflightSnapshot, insufficientImageGeneration } from './generationPreflight';
+import { draftIsRunnable, draftProjectionReady, firstQueueInputIssue, queuedDraftIds } from './taskQueue';
 import type { MaterialAnalysis } from '../types/inputs';
 const ready = () => {
     const draft = createGenerationDraft(1);
@@ -15,20 +15,55 @@ const ready = () => {
 };
 afterEach(() => localStorage.clear());
 describe('multi-input admission and restoration', () => {
-    it('keeps image order inline while retaining the remaining source-bound warning', () => {
+    it('keeps image order inline without a per-source warning when the total is sufficient', () => {
         const draft = ready();
         const questions = collectPreflightQuestions([draft]);
-        expect(questions.map(q => [q.sourceId, q.kind])).toEqual([['erp', 'smallImages']]);
-        expect(questions[0].draft.inputPath).toBe('E:/erp');
-        const answered = confirmedInputs(draft, { [questions[0].id]: 'accepted' });
+        expect(questions).toEqual([]);
+        const answered = confirmedInputs(draft, {});
         if (answered.mode !== 'materials')
             throw Error();
         expect(answered.items[0].imageMatchingStrategy).toBe('sequential');
-        expect(answered.items[1].confirmedSmallImages).toBe(true);
         const before = preflightSnapshot(draft);
         if (draft.inputs?.mode === 'materials')
             draft.inputs.items[0].identity = 'changed';
         expect(preflightSnapshot(draft)).not.toBe(before);
+    });
+    it.each([[15, 15], [20, 20], [14, 15], [1, 1]])('asks once for the aggregate of %i and %i images', (left, right) => {
+        const draft = ready();
+        draft.inputAnalyses!.ordinary.imageSequence!.imageCount = left;
+        draft.inputAnalyses!.erp.imageSequence!.imageCount = right;
+        const questions = collectPreflightQuestions([draft]);
+        if (left + right >= 30) expect(questions).toEqual([]);
+        else {
+            expect(questions).toHaveLength(1);
+            expect(questions[0]).toMatchObject({kind:'smallImages',imageCount:left+right});
+            expect(questions[0].sourceId).toBeUndefined();
+            const accepted = confirmedInputs(draft, { [questions[0].id]: 'accepted' });
+            if (accepted.mode !== 'materials') throw new Error('materials expected');
+            expect(accepted.items.every(item => item.confirmedSmallImages)).toBe(true);
+        }
+    });
+    it('accepts a singleton as material but blocks its queued generation until more input is added', () => {
+        const draft = ready();
+        if (draft.inputs?.mode !== 'materials') throw new Error('materials expected');
+        draft.inputs.items.splice(1);
+        draft.inputAnalyses!.ordinary.imageSequence!.imageCount = 1;
+        expect(draftProjectionReady(draft)).toBe(true);
+        expect(insufficientImageGeneration(draft)).toBe(true);
+        expect(collectPreflightQuestions([draft])).toEqual([]);
+        expect(draftIsRunnable(draft)).toBe(false);
+        expect(firstQueueInputIssue([draft, ready()])?.reason).toBe('insufficientImages');
+        expect(insufficientImageGeneration({...draft,kind:'reshoot'})).toBe(false);
+    });
+    it('does not warn about still-image count in a mixed video task', () => {
+        const draft = ready();
+        if (draft.inputs?.mode !== 'materials') throw new Error('materials expected');
+        draft.inputAnalyses!.ordinary.imageSequence!.imageCount = 1;
+        draft.inputs.items[1].source = {kind:'video',path:'E:/clip.mp4'};
+        draft.inputAnalyses!.erp.imageSequence = null;
+        draft.inputAnalyses!.erp.video = {} as MaterialAnalysis['video'];
+        expect(collectPreflightQuestions([draft])).toEqual([]);
+        expect(insufficientImageGeneration(draft)).toBe(false);
     });
     it('asks model condition once and camera relation for each ordinary reshoot source only', () => {
         const draft = { ...ready(), ...createReshootDraft(1, 'project', 'source', 'high'), inputs: ready().inputs, inputAnalyses: ready().inputAnalyses, inputPath: 'E:/photos' };

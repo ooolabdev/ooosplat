@@ -332,6 +332,18 @@ pub enum InputSource {
     Images { paths: Vec<PathBuf> },
 }
 impl InputSource {
+    /// Adapt the legacy single-path transport after its format admission.
+    /// A loose still image is not a video or a directory.
+    pub fn from_supported_path(path: PathBuf) -> Self {
+        if path.is_dir() {
+            Self::ImageFolder { path }
+        } else if crate::video::image_sequence::is_image_file(&path) {
+            Self::Images { paths: vec![path] }
+        } else {
+            Self::Video { path }
+        }
+    }
+
     pub fn path(&self) -> &Path {
         match self {
             Self::Video { path } | Self::ImageFolder { path } => path,
@@ -432,6 +444,48 @@ pub struct MaterialInput {
     pub frame_removal_fps: Option<f64>,
 }
 
+/// Count original still images, never estimated video frames or derived ERP
+/// faces. A one-image source is a valid material; the minimum is a property
+/// of the entire new generation, not of each camera/source group.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GenerationInputCount {
+    pub images: u64,
+    pub has_video: bool,
+}
+
+impl GenerationInputCount {
+    pub fn observe(&mut self, analysis: &MaterialAnalysis) {
+        self.has_video |= analysis.video.is_some();
+        if let Some(images) = &analysis.image_sequence {
+            self.images = self.images.saturating_add(images.image_count);
+        }
+    }
+
+    pub fn from_analyses(analyses: &[MaterialAnalysis]) -> Self {
+        let mut count = Self::default();
+        for analysis in analyses {
+            count.observe(analysis);
+        }
+        count
+    }
+
+    pub fn require_minimum(self, reshoot: bool) -> Result<()> {
+        if !self.has_video && self.images == 0 {
+            return Err(super::input_admission::unsupported_input());
+        }
+        if !reshoot && !self.has_video && self.images == 1 {
+            return Err(SplatError::InputAdmission(
+                crate::error::InputAdmissionReason::InsufficientImages,
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn needs_small_warning(self, reshoot: bool) -> bool {
+        !reshoot && !self.has_video && (2..30).contains(&self.images)
+    }
+}
+
 /// Admission is shared by GUI, MCP and CLI; transports cannot silently choose missing answers.
 pub async fn validate(
     engines: &EnginePaths,
@@ -439,12 +493,23 @@ pub async fn validate(
     quality: Quality,
     policy: GenerationPolicy,
 ) -> Result<()> {
+    validate_for_task(engines, inputs, quality, policy, false).await
+}
+
+pub async fn validate_for_task(
+    engines: &EnginePaths,
+    inputs: &GenerationInputs,
+    quality: Quality,
+    policy: GenerationPolicy,
+    reshoot: bool,
+) -> Result<()> {
     validate_for_camera_policy(
         engines,
         inputs,
         quality,
         policy,
         Some(CAMERA_GROUPING_POLICY_VERSION),
+        reshoot,
     )
     .await
 }
@@ -455,6 +520,7 @@ pub async fn validate_for_camera_policy(
     quality: Quality,
     policy: GenerationPolicy,
     camera_policy: Option<u32>,
+    reshoot: bool,
 ) -> Result<()> {
     validate_camera_policy_version(camera_policy)?;
     if policy.frame_sampling_ratio.is_some()
@@ -466,6 +532,7 @@ pub async fn validate_for_camera_policy(
     }
     inputs.check_identities()?;
     if let GenerationInputs::Materials { items } = inputs {
+        let mut analyses = Vec::with_capacity(items.len());
         for item in items {
             if item.frame_removal_fps.is_some()
                 && !matches!(&item.source, InputSource::Video { .. })
@@ -476,11 +543,19 @@ pub async fn validate_for_camera_policy(
             }
             let a = inspect_material(engines, item, quality, policy).await?;
             validate_camera_grouping_analysis(item, &a, camera_policy)?;
-            projection(item, &a)?;
-            if let Some(images) = a.image_sequence {
-                if (images.image_count < 30 && !item.confirmed_small_images)
-                    || (images.image_count > 100 && !item.confirmed_image_order)
-                {
+            analyses.push(a);
+        }
+        let count = GenerationInputCount::from_analyses(&analyses);
+        count.require_minimum(reshoot)?;
+        if count.needs_small_warning(reshoot)
+            && items.iter().any(|item| !item.confirmed_small_images)
+        {
+            return Err(SplatError::Process("CONFIRMATION_REQUIRED".into()));
+        }
+        for (item, a) in items.iter().zip(&analyses) {
+            projection(item, a)?;
+            if let Some(images) = &a.image_sequence {
+                if images.image_count > 100 && !item.confirmed_image_order {
                     return Err(SplatError::Process("CONFIRMATION_REQUIRED".into()));
                 }
             }
@@ -749,11 +824,11 @@ pub async fn inspect_material(
                     .iter()
                     .any(|p| !crate::video::image_sequence::is_image_file(p))
                 {
-                    return Err(SplatError::Process("每个图片集至少需要2张图片。".into()));
+                    return Err(super::input_admission::unsupported_input());
                 }
                 let a = crate::presets::spawn_pipeline_blocking(move || {
-                    if files.len() < 2 {
-                        return Err(SplatError::Process("每个图片集至少需要2张图片。".into()));
+                    if files.is_empty() {
+                        return Err(super::input_admission::unsupported_input());
                     }
                     crate::video::image_projection::analyze_files(&files, key, true)
                 })
@@ -779,10 +854,14 @@ pub async fn inspect_material(
                 MaterialAnalysis {
                     id: item.id.clone(),
                     identity: identity.clone(),
-                    legacy_identity: if let InputSource::ImageFolder { path } = &item.source {
-                        Some(crate::video::image_projection::source_identity(path)?)
-                    } else {
-                        None
+                    legacy_identity: match &item.source {
+                        InputSource::ImageFolder { path } => {
+                            Some(crate::video::image_projection::source_identity(path)?)
+                        }
+                        InputSource::Images { paths } if paths.len() == 1 => {
+                            Some(crate::video::panorama::source_identity(&paths[0])?)
+                        }
+                        _ => None,
                     },
                     video: None,
                     image_sequence: Some(a.info),
@@ -885,20 +964,22 @@ pub async fn validate_camera_grouping_inputs(
     quality: Quality,
     policy: GenerationPolicy,
     camera_policy: Option<u32>,
+    reshoot: bool,
 ) -> Result<()> {
     validate_camera_policy_version(camera_policy)?;
-    if camera_policy != Some(CAMERA_GROUPING_POLICY_VERSION) {
-        return Ok(());
-    }
     if let GenerationInputs::Materials { items } = inputs {
         let engines = crate::pipeline::runner::default_engine_paths(None);
+        let mut count = GenerationInputCount::default();
         for item in items {
             if matches!(&item.source, InputSource::Video { .. }) {
+                count.has_video = true;
                 continue;
             }
             let analysis = inspect_material(&engines, item, quality, policy).await?;
             validate_camera_grouping_analysis(item, &analysis, camera_policy)?;
+            count.observe(&analysis);
         }
+        count.require_minimum(reshoot)?;
     }
     Ok(())
 }
@@ -1078,6 +1159,93 @@ mod tests {
                 .unwrap();
         }
     }
+
+    #[tokio::test]
+    async fn still_image_admission_counts_all_sources_and_accepts_singleton_materials() {
+        let root = tempfile::tempdir().unwrap();
+        let engines = EnginePaths::from_root(root.path());
+        let policy = GenerationPolicy::default();
+        for (left, right) in [(15, 15), (20, 20), (14, 15), (1, 1)] {
+            let a = root.path().join(format!("a-{left}-{right}"));
+            let b = root.path().join(format!("b-{left}-{right}"));
+            images(&a, left);
+            images(&b, right);
+            let mut first = item(&a);
+            let mut second = item(&b);
+            first.projection = VideoProjection::Perspective;
+            second.id = "second".into();
+            second.projection = VideoProjection::Perspective;
+            let mut inputs = GenerationInputs::Materials {
+                items: vec![first, second],
+            };
+            let result = validate_for_task(&engines, &inputs, Quality::Fast, policy, false).await;
+            if left + right >= 30 {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(SplatError::Process(ref message)) if message == "CONFIRMATION_REQUIRED")
+                );
+                let GenerationInputs::Materials { items } = &mut inputs else {
+                    unreachable!()
+                };
+                for item in items {
+                    item.confirmed_small_images = true;
+                }
+                validate_for_task(&engines, &inputs, Quality::Fast, policy, false)
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let path = root.path().join("singleton");
+        images(&path, 1);
+        let mut input = item(&path);
+        input.projection = VideoProjection::Perspective;
+        for source in [
+            input.source.clone(),
+            InputSource::Images {
+                paths: vec![path.join("image0.png")],
+            },
+        ] {
+            input.source = source;
+            let analysis = inspect_material(&engines, &input, Quality::Fast, policy)
+                .await
+                .unwrap();
+            assert_eq!(analysis.image_sequence.unwrap().image_count, 1);
+            let inputs = GenerationInputs::Materials {
+                items: vec![input.clone()],
+            };
+            assert!(matches!(
+                validate_for_task(&engines, &inputs, Quality::Fast, policy, false).await,
+                Err(SplatError::InputAdmission(
+                    crate::error::InputAdmissionReason::InsufficientImages
+                ))
+            ));
+            validate_for_task(&engines, &inputs, Quality::Fast, policy, true)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn any_video_exempts_the_task_from_still_image_count_confirmation() {
+        for images in [0, 1, 29, 30] {
+            let count = GenerationInputCount {
+                images,
+                has_video: true,
+            };
+            count.require_minimum(false).unwrap();
+            assert!(!count.needs_small_warning(false));
+        }
+        for images in [1, 2, 29, 30] {
+            let count = GenerationInputCount {
+                images,
+                has_video: false,
+            };
+            count.require_minimum(true).unwrap();
+            assert!(!count.needs_small_warning(true));
+        }
+    }
     #[test]
     fn version_five_inspection_range_keeps_legacy_limits() {
         let policy = GenerationPolicy {
@@ -1175,6 +1343,7 @@ mod tests {
             Quality::High,
             GenerationPolicy::default(),
             None,
+            false,
         )
         .await
         .unwrap();

@@ -1649,7 +1649,7 @@ impl PipelineRunner {
             .ok_or_else(|| SplatError::UnsupportedEngine("无法确定 COLMAP 自动加速状态".into()))?;
         let (acceleration, hardware) = if let Some(selection) = self.gpu_selection.as_ref() {
             let (hardware, acceleration) =
-                crate::engines::gpu_selection::resolve(&self.engines, selection).await?;
+                crate::engines::gpu_selection::resolve(&self.engines, selection, automatic).await?;
             (acceleration, Some(hardware))
         } else {
             (automatic, None)
@@ -2140,6 +2140,18 @@ impl PipelineRunner {
         if let Some(inputs) = &self.inputs {
             return Box::pin(self.generate_inputs(project_manager, inputs.clone(), quality, None))
                 .await;
+        }
+        // The old scalar entry point is still callable. A singleton can be
+        // inspected, but it must never create a new single-photo project.
+        if input.is_dir() || (input.is_file() && crate::video::image_sequence::is_image_file(input))
+        {
+            let source =
+                crate::pipeline::inputs::InputSource::from_supported_path(input.to_owned());
+            crate::pipeline::inputs::GenerationInputCount {
+                images: source.members()?.len() as u64,
+                has_video: false,
+            }
+            .require_minimum(false)?;
         }
         let project_manager = project_manager.with_input_boundary(self.input_boundary.clone());
         let acceleration = self.verify_pipeline_engines().await?;

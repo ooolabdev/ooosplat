@@ -11,6 +11,17 @@ pub enum InputAdmissionReason {
     ColmapDisabled,
     #[error("不支持所选文件或文件夹，请选择当前入口支持的文件类型。")]
     UnsupportedInput,
+    #[error("至少需要2张有重叠的图片才能生成模型，请继续添加图片。")]
+    InsufficientImages,
+}
+
+impl InputAdmissionReason {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::InsufficientImages => "INSUFFICIENT_IMAGES",
+            Self::ColmapDisabled | Self::UnsupportedInput => "UNSUPPORTED_INPUT",
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -112,7 +123,7 @@ impl serde::Serialize for SplatError {
         if let Self::InputAdmission(reason) = self {
             use serde::ser::SerializeStruct;
             let mut value = serializer.serialize_struct("InputAdmissionError", 3)?;
-            value.serialize_field("code", "UNSUPPORTED_INPUT")?;
+            value.serialize_field("code", reason.code())?;
             value.serialize_field("reason", reason)?;
             value.serialize_field("message", &reason.to_string())?;
             value.end()
@@ -143,6 +154,12 @@ mod tests {
         assert_eq!(
             serde_json::to_value(ordinary).unwrap()["reason"],
             "unsupported_input"
+        );
+        let insufficient = SplatError::InputAdmission(InputAdmissionReason::InsufficientImages);
+        assert_eq!(
+            serde_json::to_value(insufficient).unwrap(),
+            serde_json::json!({"code":"INSUFFICIENT_IMAGES","reason":"insufficient_images",
+                "message":"至少需要2张有重叠的图片才能生成模型，请继续添加图片。"})
         );
     }
 

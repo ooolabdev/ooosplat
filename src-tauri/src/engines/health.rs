@@ -2,7 +2,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use serde::{Deserialize, Serialize};
@@ -148,12 +148,52 @@ const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCELERATION_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const ACCELERATION_DIAGNOSTIC_LIMIT: u64 = 512 * 1024;
 const ACCELERATION_OUTPUT_LIMIT: usize = 4 * 1024;
+const ACCELERATION_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProbePolicy {
     Cached,
     Refresh,
     Task,
+}
+
+#[derive(Clone, Copy)]
+enum ProbeDiagnosticKind {
+    DeviceQuery,
+    Outcome,
+}
+
+#[derive(Default)]
+struct ProbeDiagnosticHistory {
+    device_query: Option<(Instant, String)>,
+    outcome: Option<(Instant, String)>,
+}
+
+impl ProbeDiagnosticHistory {
+    fn should_log(
+        &mut self,
+        kind: ProbeDiagnosticKind,
+        message: &str,
+        now: Instant,
+        transient: bool,
+        force: bool,
+    ) -> bool {
+        let slot = match kind {
+            ProbeDiagnosticKind::DeviceQuery => &mut self.device_query,
+            ProbeDiagnosticKind::Outcome => &mut self.outcome,
+        };
+        if !force
+            && slot.as_ref().is_some_and(|(at, previous)| {
+                previous == message
+                    && (!transient
+                        || now.saturating_duration_since(*at) < ACCELERATION_ERROR_LOG_INTERVAL)
+            })
+        {
+            return false;
+        }
+        *slot = Some((now, message.to_owned()));
+        true
+    }
 }
 
 #[derive(Clone, Default)]
@@ -170,6 +210,66 @@ struct AccelerationProbeState {
 fn acceleration_probe_service() -> &'static AccelerationProbeService {
     static SERVICE: OnceLock<AccelerationProbeService> = OnceLock::new();
     SERVICE.get_or_init(AccelerationProbeService::default)
+}
+
+/// A planning hint, not an execution authorization. Invalidate on ordinary
+/// executable/runtime replacement and on manifest changes. Actual task
+/// admission still runs the complete engine and GPU checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FileProbeStamp {
+    path: PathBuf,
+    size: u64,
+    modified: SystemTime,
+}
+
+pub(super) fn file_probe_stamp(path: &Path) -> Option<FileProbeStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(FileProbeStamp {
+        path: path.canonicalize().ok()?,
+        size: metadata.len(),
+        modified: metadata.modified().ok()?,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ColmapHealthKey {
+    path: PathBuf,
+    root: PathBuf,
+    executable: Option<FileProbeStamp>,
+    manifest: Option<FileProbeStamp>,
+    runtime: Option<FileProbeStamp>,
+}
+
+pub(super) fn colmap_health_key(path: &Path, root: &Path) -> ColmapHealthKey {
+    ColmapHealthKey {
+        path: path.to_owned(),
+        root: root.to_owned(),
+        executable: file_probe_stamp(path),
+        manifest: file_probe_stamp(&requirements_manifest_path(root)),
+        runtime: path.parent().and_then(file_probe_stamp),
+    }
+}
+
+#[derive(Default)]
+struct ColmapHealthCache {
+    latest: std::sync::Mutex<Option<(Instant, ColmapHealthKey, EngineStatus)>>,
+    gate: tokio::sync::Mutex<()>,
+}
+
+impl ColmapHealthCache {
+    fn fresh_status(&self, key: &ColmapHealthKey) -> Option<EngineStatus> {
+        self.latest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .filter(|(at, saved, _)| saved == key && at.elapsed() <= ACCELERATION_CACHE_TTL)
+            .map(|(_, _, status)| status.clone())
+    }
+}
+
+fn colmap_health_cache() -> &'static ColmapHealthCache {
+    static CACHE: OnceLock<ColmapHealthCache> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
 }
 
 #[derive(Debug, Clone)]
@@ -477,6 +577,62 @@ async fn check_brush(path: &Path) -> EngineStatus {
 }
 
 async fn check_colmap(path: &Path, engines_root: &Path, probe_policy: ProbePolicy) -> EngineStatus {
+    check_colmap_with_cache(path, engines_root, probe_policy, false)
+        .await
+        .expect("waiting engine check always returns a status")
+}
+
+async fn check_colmap_with_cache(
+    path: &Path,
+    engines_root: &Path,
+    probe_policy: ProbePolicy,
+    nonblocking: bool,
+) -> Option<EngineStatus> {
+    let cache = colmap_health_cache();
+    let key = colmap_health_key(path, engines_root);
+    if probe_policy == ProbePolicy::Cached {
+        if let Some(status) = cache.fresh_status(&key) {
+            return Some(status);
+        }
+    }
+    let _guard = if nonblocking {
+        cache.gate.try_lock().ok()?
+    } else {
+        cache.gate.lock().await
+    };
+    let key = colmap_health_key(path, engines_root);
+    if probe_policy == ProbePolicy::Cached {
+        if let Some(status) = cache.fresh_status(&key) {
+            return Some(status);
+        }
+    }
+    let status = check_colmap_uncached(path, engines_root, probe_policy).await;
+    if let Some(acceleration) = status.acceleration.as_ref() {
+        append_acceleration_diagnostic(
+            ProbeDiagnosticKind::Outcome,
+            &format!(
+                "outcome={:?} backend={:?} devices={} reason={}",
+                acceleration.detection_state,
+                acceleration.backend,
+                acceleration.detected_nvidia_device_count,
+                bounded_diagnostic(&acceleration.reason)
+            ),
+            acceleration.detection_state == GpuDetectionState::TemporarilyUnavailable,
+            probe_policy == ProbePolicy::Task,
+        );
+    }
+    if key == colmap_health_key(path, engines_root) {
+        *cache.latest.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((Instant::now(), key, status.clone()));
+    }
+    Some(status)
+}
+
+async fn check_colmap_uncached(
+    path: &Path,
+    engines_root: &Path,
+    probe_policy: ProbePolicy,
+) -> EngineStatus {
     if !path.is_file() {
         let mut status = missing(EngineKind::Colmap, path);
         status.acceleration = Some(cpu_status(
@@ -718,17 +874,23 @@ pub async fn check_colmap_acceleration_cached(paths: &EnginePaths) -> ColmapAcce
     if crate::testing::enabled() {
         return crate::testing::acceleration().expect("E2E initialization");
     }
-    check_colmap(&paths.colmap, &paths.root, ProbePolicy::Cached)
-        .await
-        .acceleration
-        .unwrap_or_else(|| {
-            cpu_status(
-                AccelerationReasonCode::ColmapUnavailable,
-                "无法读取 COLMAP 加速状态，已使用 CPU".into(),
-                None,
-                requirements_or_default(&paths.root),
-            )
-        })
+    let Some(status) =
+        check_colmap_with_cache(&paths.colmap, &paths.root, ProbePolicy::Cached, true).await
+    else {
+        return transient_probe_status(
+            ProbeError::Failed,
+            requirements_or_default(&paths.root),
+            None,
+        );
+    };
+    status.acceleration.unwrap_or_else(|| {
+        cpu_status(
+            AccelerationReasonCode::ColmapUnavailable,
+            "无法读取 COLMAP 加速状态，已使用 CPU".into(),
+            None,
+            requirements_or_default(&paths.root),
+        )
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -783,12 +945,16 @@ fn requirements_or_default(engines_root: &Path) -> AccelerationRequirements {
     load_requirements(engines_root).unwrap_or_else(|_| default_requirements())
 }
 
-fn load_requirements(engines_root: &Path) -> std::result::Result<AccelerationRequirements, String> {
-    let path = engines_root.join(if cfg!(target_os = "linux") {
+fn requirements_manifest_path(engines_root: &Path) -> PathBuf {
+    engines_root.join(if cfg!(target_os = "linux") {
         "manifest.linux.json"
     } else {
         "manifest.json"
-    });
+    })
+}
+
+fn load_requirements(engines_root: &Path) -> std::result::Result<AccelerationRequirements, String> {
+    let path = requirements_manifest_path(engines_root);
     let bytes =
         std::fs::read(&path).map_err(|error| format!("无法读取 {}：{error}", path.display()))?;
     let manifest: EngineManifest = serde_json::from_slice(&bytes)
@@ -851,7 +1017,7 @@ impl AccelerationProbeService {
         policy: ProbePolicy,
     ) -> ColmapAccelerationStatus {
         if policy == ProbePolicy::Cached {
-            if let Some(status) = self.fresh_status().await {
+            if let Some(status) = self.fresh_status(&requirements).await {
                 return status;
             }
         }
@@ -868,7 +1034,7 @@ impl AccelerationProbeService {
             self.run_lock.lock().await
         };
         if policy == ProbePolicy::Cached {
-            if let Some(status) = self.fresh_status().await {
+            if let Some(status) = self.fresh_status(&requirements).await {
                 return status;
             }
         }
@@ -880,21 +1046,12 @@ impl AccelerationProbeService {
                 Ok(devices) => {
                     let status = choose_acceleration(devices, requirements.clone());
                     self.state.lock().await.last_good = Some((Instant::now(), status.clone()));
-                    append_acceleration_diagnostic(&format!(
-                        "attempt={} outcome=success backend={:?} devices={}",
-                        attempt + 1,
-                        status.backend,
-                        status.detected_nvidia_device_count
-                    ));
                     return status;
                 }
                 Err(error) => {
                     last_error = error;
-                    append_acceleration_diagnostic(&format!(
-                        "attempt={} outcome={error:?}",
-                        attempt + 1
-                    ));
                     if !error.is_transient() {
+                        self.state.lock().await.last_good = None;
                         return probe_error_status(error, requirements);
                     }
                     if attempt + 1 < attempts {
@@ -907,18 +1064,23 @@ impl AccelerationProbeService {
         let cached = if policy == ProbePolicy::Task {
             None
         } else {
-            self.fresh_status().await
+            self.fresh_status(&requirements).await
         };
         transient_probe_status(last_error, requirements, cached)
     }
 
-    async fn fresh_status(&self) -> Option<ColmapAccelerationStatus> {
+    async fn fresh_status(
+        &self,
+        requirements: &AccelerationRequirements,
+    ) -> Option<ColmapAccelerationStatus> {
         self.state
             .lock()
             .await
             .last_good
             .as_ref()
-            .filter(|(recorded, _)| recorded.elapsed() <= ACCELERATION_CACHE_TTL)
+            .filter(|(recorded, status)| {
+                recorded.elapsed() <= ACCELERATION_CACHE_TTL && &status.requirements == requirements
+            })
             .map(|(_, status)| status.clone())
     }
 }
@@ -1155,7 +1317,12 @@ async fn probe_gpu_devices() -> std::result::Result<Vec<GpuDeviceInfo>, ProbeErr
         .into_iter()
         .find(|candidate| candidate.is_file());
     let Some(candidate) = candidate else {
-        append_acceleration_diagnostic("outcome=NotFound path=nvidia-smi");
+        append_acceleration_diagnostic(
+            ProbeDiagnosticKind::DeviceQuery,
+            "outcome=NotFound path=nvidia-smi",
+            false,
+            false,
+        );
         return Err(ProbeError::NotFound);
     };
     let manager = ProcessManager::new();
@@ -1173,35 +1340,55 @@ async fn probe_gpu_devices() -> std::result::Result<Vec<GpuDeviceInfo>, ProbeErr
     let result = match tokio::time::timeout(NVIDIA_SMI_TIMEOUT, &mut run).await {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => {
-            append_acceleration_diagnostic(&format!(
-                "path={} process_error={}",
-                candidate.display(),
-                bounded_diagnostic(&error.to_string())
-            ));
+            append_acceleration_diagnostic(
+                ProbeDiagnosticKind::DeviceQuery,
+                &format!(
+                    "path={} process_error={}",
+                    candidate.display(),
+                    bounded_diagnostic(&error.to_string())
+                ),
+                true,
+                false,
+            );
             return Err(ProbeError::Failed);
         }
         Err(_) => {
             manager.cancel();
             let _ = run.await;
-            append_acceleration_diagnostic(&format!(
-                "path={} timeout_ms={}",
-                candidate.display(),
-                NVIDIA_SMI_TIMEOUT.as_millis()
-            ));
+            append_acceleration_diagnostic(
+                ProbeDiagnosticKind::DeviceQuery,
+                &format!(
+                    "path={} timeout_ms={}",
+                    candidate.display(),
+                    NVIDIA_SMI_TIMEOUT.as_millis()
+                ),
+                true,
+                false,
+            );
             return Err(ProbeError::Timeout);
         }
     };
-    append_acceleration_diagnostic(&format!(
-        "path={} exit={:?} stdout={} stderr={}",
-        candidate.display(),
-        result.exit_code,
-        bounded_diagnostic(&result.stdout),
-        bounded_diagnostic(&result.stderr)
-    ));
-    if !result.success {
-        return Err(ProbeError::Failed);
-    }
-    parse_nvidia_smi_csv(&result.stdout)
+    let parsed = if result.success {
+        parse_nvidia_smi_csv(&result.stdout)
+    } else {
+        Err(ProbeError::Failed)
+    };
+    append_acceleration_diagnostic(
+        ProbeDiagnosticKind::DeviceQuery,
+        &format!(
+            "path={} exit={:?} stdout={} stderr={}",
+            candidate.display(),
+            result.exit_code,
+            bounded_diagnostic(&result.stdout),
+            bounded_diagnostic(&result.stderr)
+        ),
+        parsed
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.is_transient()),
+        false,
+    );
+    parsed
 }
 
 fn bounded_diagnostic(value: &str) -> String {
@@ -1234,9 +1421,22 @@ fn acceleration_diagnostic_path() -> Option<PathBuf> {
     root.map(|root| root.join("SplatStudio").join("engine-health.log"))
 }
 
-fn append_acceleration_diagnostic(message: &str) {
+fn append_acceleration_diagnostic(
+    kind: ProbeDiagnosticKind,
+    message: &str,
+    transient: bool,
+    force: bool,
+) {
     use std::io::Write;
 
+    static HISTORY: OnceLock<std::sync::Mutex<ProbeDiagnosticHistory>> = OnceLock::new();
+    let mut history = HISTORY
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if !history.should_log(kind, message, Instant::now(), transient, force) {
+        return;
+    }
     let Some(path) = acceleration_diagnostic_path() else {
         return;
     };
@@ -1554,6 +1754,58 @@ mod tests {
             status.detection_state,
             GpuDetectionState::TemporarilyUnavailable
         );
+    }
+
+    #[test]
+    fn repeated_probe_logs_are_bounded_without_hiding_changes_or_task_checks() {
+        let mut history = ProbeDiagnosticHistory::default();
+        let now = Instant::now();
+        let kind = ProbeDiagnosticKind::Outcome;
+        assert!(history.should_log(kind, "ready", now, false, false));
+        assert!(!history.should_log(kind, "ready", now + Duration::from_secs(900), false, false));
+        assert!(history.should_log(kind, "timeout", now, true, false));
+        assert!(!history.should_log(kind, "timeout", now + Duration::from_secs(299), true, false));
+        assert!(history.should_log(
+            kind,
+            "timeout",
+            now + ACCELERATION_ERROR_LOG_INTERVAL,
+            true,
+            false
+        ));
+        assert!(history.should_log(kind, "ready", now + Duration::from_secs(301), false, false));
+        assert!(history.should_log(kind, "ready", now + Duration::from_secs(302), false, true));
+        assert!(history.should_log(ProbeDiagnosticKind::DeviceQuery, "ready", now, false, false));
+    }
+
+    #[tokio::test]
+    async fn planning_probe_does_not_reuse_a_different_requirement_set() {
+        let service = AccelerationProbeService::default();
+        let original = requirements();
+        service.state.lock().await.last_good = Some((
+            Instant::now(),
+            choose_acceleration(vec![device(0, "580.00", "8.6")], original.clone()),
+        ));
+        assert!(service.fresh_status(&original).await.is_some());
+        let changed = AccelerationRequirements {
+            minimum_compute_capability: "9.0".into(),
+            ..original
+        };
+        assert!(service.fresh_status(&changed).await.is_none());
+    }
+
+    #[test]
+    fn planning_health_key_tracks_executable_and_manifest_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("colmap");
+        let before = colmap_health_key(&executable, root.path());
+        std::fs::write(&executable, b"binary").unwrap();
+        let installed = colmap_health_key(&executable, root.path());
+        assert_ne!(before, installed);
+        std::fs::write(requirements_manifest_path(root.path()), b"manifest").unwrap();
+        let configured = colmap_health_key(&executable, root.path());
+        assert_ne!(installed, configured);
+        std::fs::write(&executable, b"different executable").unwrap();
+        assert_ne!(configured, colmap_health_key(&executable, root.path()));
     }
 
     #[test]

@@ -290,7 +290,7 @@ impl std::error::Error for ServiceError {}
 impl From<crate::error::SplatError> for ServiceError {
     fn from(e: crate::error::SplatError) -> Self {
         if let crate::error::SplatError::InputAdmission(reason) = &e {
-            let mut error = Self::new("UNSUPPORTED_INPUT", e.to_string());
+            let mut error = Self::new(reason.code(), e.to_string());
             error.reason = Some(*reason);
             return error;
         }
@@ -1086,24 +1086,35 @@ impl TaskService {
             .map(serde_json::from_value)
             .transpose()?
             .unwrap_or_default();
+        // Count admission must know the actual task role, not a small-image
+        // consent flag. Keep the existing atomic reshoot identity admission.
+        let source_project_id = parameters
+            .as_ref()
+            .filter(|p| p.get("reshootOptions").is_some())
+            .and_then(|p| p.get("source_project_id"))
+            .filter(|v| !v.is_null())
+            .cloned()
+            .map(serde_json::from_value::<Uuid>)
+            .transpose()?;
         if let Some(inputs) = &inputs {
             crate::pipeline::inputs::validate_camera_grouping_inputs(
                 inputs,
                 quality,
                 policy,
                 camera_policy,
+                source_project_id.is_some(),
             )
             .await?;
-        } else if input.is_dir() {
+        } else if input.is_dir() || crate::video::image_sequence::is_image_file(&input) {
             // Legacy single-directory new requests still enter the current
             // shared-source policy. This only inspects cached image headers,
             // not video metadata or generation engines.
             let inputs = crate::pipeline::inputs::GenerationInputs::Materials {
                 items: vec![crate::pipeline::inputs::MaterialInput {
                     id: "input".into(),
-                    source: crate::pipeline::inputs::InputSource::ImageFolder {
-                        path: input.clone(),
-                    },
+                    source: crate::pipeline::inputs::InputSource::from_supported_path(
+                        input.clone(),
+                    ),
                     identity: None,
                     projection: Default::default(),
                     image_matching_strategy: Default::default(),
@@ -1118,6 +1129,7 @@ impl TaskService {
                 quality,
                 policy,
                 camera_policy,
+                source_project_id.is_some(),
             )
             .await?;
         }
@@ -1143,15 +1155,6 @@ impl TaskService {
                 "项目根目录必须为绝对路径",
             ));
         }
-        // Admit a supplemental task atomically with its frozen source identity.
-        // A concurrent repeated MCP request must never observe it as generation.
-        let source_project_id = parameters
-            .as_ref()
-            .filter(|p| p.get("reshootOptions").is_some())
-            .and_then(|p| p.get("source_project_id"))
-            .cloned()
-            .map(serde_json::from_value::<Uuid>)
-            .transpose()?;
         let now = Utc::now();
         let task = TaskRecord {
             ordinary_image_preparation_version:
@@ -1838,6 +1841,7 @@ impl TaskService {
                     task.quality,
                     policy,
                     task.camera_grouping_policy_version,
+                    task.source_project_id.is_some(),
                 )
                 .await?;
             }

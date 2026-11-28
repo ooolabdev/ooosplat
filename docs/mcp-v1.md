@@ -89,17 +89,21 @@ Call `inspect_generation_input` first. It shares GUI header-only analysis, proje
 
 `gpu.devices` 会列出可供 Brush 使用的具体硬件适配器，并标记推荐项；不存在“自动选择”选项。多显卡且没有可用默认值时，Agent 必须询问用户，并把明确的 `gpu_selection` 传给创建、启动或继续工具。缺少选择会返回 `CONFIRMATION_REQUIRED`，不会启动任务。设备 ID 仅为本机不透明标识，PCI 地址和 GPU UUID 不会返回；继续生成及 OOM 自动重试沿用任务保存的设备。
 
+Planning reuses recent engine capabilities for the same executable/runtime identity; task execution still performs fresh checks. The desktop does not poll healthy GPU detection periodically. Temporary failures use bounded backoff (30/60/120/300 seconds), suspended while hidden or generating.
+
 先预检，再由 Agent 向用户询问返回的 `questions`，不弹桌面确认框。每题包含稳定的 `key`、`options[].value` 及 `zh-CN`／`en` 文案；没有预选答案。用户已明确给出的答案可复用，缺失答案不能由 Agent 猜测。创建时带回同一 `preflight_id`、`input_source_identity`、配置和答案。
 
 | Answer key | Stable values | Required when |
 | --- | --- | --- |
 | `input_projection` | `perspective`, `equirectangular` | Projection is ambiguous; unsupported ERP cannot be forced through |
-| `small_images` | `true` (acknowledge warning) | New image task has fewer than 30 images, not reshoot |
+| `small_images` | `true` (acknowledge warning) | New image-only task has a combined total of 2–29 images, not reshoot |
 | `model_condition` | `good`, `appearance`, `geometry`, `unsure` | Reshoot |
 | `camera_relation` | `same`, `different`, `unsure` | Ordinary reshoot, not ERP |
 | `image_order` | `sequential`, `exhaustive` | More than 100 images, ordinary or panorama, including reshoot |
 
 100 images or fewer retain exhaustive matching. Metadata-confirmed ERP is automatic. Unsupported spherical input may use ordinary processing only where the GUI allows it. Reshoot questions follow the existing model condition → ordinary camera settings → image order flow, without a second scheme confirmation. Retry authorization comes from `generation_policy.autoRetryEnabled`, not a second MCP switch.
+
+A single image or an image directory containing one image is valid for inspection. Creating a new image-only task with exactly one image returns `INSUFFICIENT_IMAGES` (reason `insufficient_images`) without creating a task. For a combined total of 2–29 images, the preflight returns one task-level question (empty `source_id`), answered using `answers.small_images: true`. Legacy per-source answers remain accepted when all image sources were explicitly acknowledged. Video-containing tasks and reshoots do not require this answer. Image-order answers remain source-specific.
 
 Missing answers return `{ "error": { "code": "CONFIRMATION_REQUIRED", "message": "…", "details": { "preflight_id": "…", "input_source_identity": "…", "questions": [] } } }` with the unanswered questions, **without creating a task**. Stale/expired preflight, changed input or changed source/configuration returns `INPUT_CHANGED`; inspect again and ask any affected questions. Creation and start both check input identity. Old calls without a preflight still perform admission checks; no-question inputs remain compatible, but ambiguous inputs are not silently treated as ordinary.
 
@@ -114,7 +118,7 @@ Missing answers return `{ "error": { "code": "CONFIRMATION_REQUIRED", "message":
 {"name":"create_generation_task","arguments":{"quality":"balanced","client_request_id":"multi-01","preflight_id":"PREFLIGHT_UUID","input_source_identity":"RETURNED_IDENTITY","generation_policy":{"version":6},"inputs":{"mode":"materials","items":[{"id":"clip","source":{"kind":"video","path":"E:/Inputs/orbit.mov"}},{"id":"photos","source":{"kind":"imageFolder","path":"E:/Inputs/photos"}}]},"answers":{"inputs":{"photos":{"input_projection":"equirectangular","image_order":"sequential"}}}}}
 ```
 
-以上仅示意用户明确确认了疑似全景、且该图片集超过100张并已排序的情况。逐项使用返回的 `questions[].source_id` 绑定 `answers.inputs[id]`；小图集用 `small_images:true`，普通补拍来源用 `camera_relation`。原模型情况仍在 `answers.model_condition`。先询问用户，不凭示例填答案；ERP来源无需拍摄设置答案。旧单路径请求仍使用其兼容的扁平答案结构。
+以上仅示意用户明确确认了疑似全景、且该图片集超过100张并已排序的情况。逐项使用返回的 `questions[].source_id` 绑定 `answers.inputs[id]`；普通补拍来源用 `camera_relation`。首次生成纯图片任务合计1张时返回 `INSUFFICIENT_IMAGES`，合计2–29张时只询问一次，使用顶层 `answers.small_images:true`。含视频任务及补拍不询问数量；旧版逐来源确认仍兼容。原模型情况仍在 `answers.model_condition`。先询问用户，不凭示例填答案；ERP来源无需拍摄设置答案。旧单路径请求仍使用其兼容的扁平答案结构。
 
 Ask only applicable questions and bind answers to source IDs. Projection, image order, small-image warning acceptance and reshoot camera relation are per-source; model condition is task-wide. Existing single-path clients retain their flat answer shape. Missing answers do not create a backend task. No desktop confirmation dialog or MCP-specific queue is added.
 
@@ -136,7 +140,7 @@ GPS is a non-blocking summary (`pending`, `checked`, `unavailable`; nullable `de
 {"name":"start_task","arguments":{"task_id":"TASK_UUID"}}
 ```
 
-上述答案仅示意用户已明确选择完整全景、超过100张且按顺序排列的情况；按实际问题回答。少于30张的新任务还需确认 `small_images: true`。
+上述答案仅示意用户已明确选择完整全景、超过100张且按顺序排列的情况；按实际问题回答。合计2–29张的首次纯图片任务还需确认 `small_images: true`。
 
 ### English example: reshoot and continuation
 

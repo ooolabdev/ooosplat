@@ -5,6 +5,10 @@ describe("input admission failures", () => {
   it.each(["colmap_disabled", "unsupported_input"] as const)("recognizes the typed %s rejection", reason => {
     expect(inputAdmissionReason({ code: "UNSUPPORTED_INPUT", reason, message: "localized detail" })).toBe(reason);
   });
+  it("recognizes a task-level insufficient image count", () => {
+    expect(inputAdmissionReason({ code: "INSUFFICIENT_IMAGES", reason: "insufficient_images" })).toBe("insufficient_images");
+    expect(inputAdmissionReason({ code: "UNSUPPORTED_INPUT", reason: "insufficient_images" })).toBeNull();
+  });
 
   it.each([
     null, undefined, "COLMAP data cannot be imported", new Error("COLMAP failed"),

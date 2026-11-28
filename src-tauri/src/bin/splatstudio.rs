@@ -301,6 +301,10 @@ async fn execute(cli: Cli) -> Result<()> {
                     analyses.push(a);
                 }
             }
+            if !inspect {
+                validate_for_task(&engines, &inputs, quality, policy, source_project.is_some())
+                    .await?;
+            }
             let mut settings = ooo_splat::project::catalog::load_settings().await?;
             let gpu_inventory =
                 ooo_splat::engines::gpu_selection::inventory(&engines, true).await?;
@@ -374,7 +378,6 @@ async fn execute(cli: Cli) -> Result<()> {
                     "CONFIRMATION_REQUIRED: multiple GPUs are available; pass --gpu <device-id>. Options: {options}"
                 ))
             })?;
-            validate(&engines, &inputs, quality, policy).await?;
             if source_project.is_some() {
                 let GenerationInputs::Materials { items } = &inputs else {
                     return Err(SplatError::Process(

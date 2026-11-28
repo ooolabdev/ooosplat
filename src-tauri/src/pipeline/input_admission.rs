@@ -133,7 +133,6 @@ pub fn path_contains_colmap_input(path: &Path) -> Result<bool> {
 /// state is changed before every selected path is accepted.
 pub fn ensure_new_paths_supported(paths: &[PathBuf]) -> Result<()> {
     let mut colmap_paths = vec![];
-    let mut loose_images = 0;
     for path in paths {
         if path_contains_colmap_input(path)? {
             ensure_colmap_import_enabled()?;
@@ -148,19 +147,17 @@ pub fn ensure_new_paths_supported(paths: &[PathBuf]) -> Result<()> {
         if metadata.is_dir() {
             // Preserve access/read-directory failures instead of quietly
             // treating an unreadable folder as an empty image set.
-            let mut image_count = 0;
+            let mut has_image = false;
             for entry in std::fs::read_dir(path)? {
                 let entry = entry?;
                 if crate::video::image_sequence::is_image_file(&entry.path())
                     && entry.metadata()?.is_file()
                 {
-                    image_count += 1;
-                    if image_count >= 2 {
-                        break;
-                    }
+                    has_image = true;
+                    break;
                 }
             }
-            if image_count < 2 {
+            if !has_image {
                 return Err(unsupported_input());
             }
         } else if !metadata.is_file()
@@ -172,12 +169,6 @@ pub fn ensure_new_paths_supported(paths: &[PathBuf]) -> Result<()> {
         {
             return Err(unsupported_input());
         }
-        if metadata.is_file() && crate::video::image_sequence::is_image_file(path) {
-            loose_images += 1;
-        }
-    }
-    if loose_images == 1 {
-        return Err(unsupported_input());
     }
     Ok(())
 }
@@ -191,7 +182,7 @@ pub fn ensure_new_inputs_supported(inputs: &GenerationInputs) -> Result<()> {
                 return Err(unsupported_input());
             }
             if items.iter().any(
-                |item| matches!(&item.source, InputSource::Images { paths } if paths.len() < 2),
+                |item| matches!(&item.source, InputSource::Images { paths } if paths.is_empty()),
             ) {
                 return Err(unsupported_input());
             }
@@ -297,17 +288,12 @@ mod tests {
     }
 
     #[test]
-    fn new_image_sets_need_two_images_for_folders_and_loose_files() {
+    fn single_image_folders_and_loose_files_are_valid_materials() {
         let root = tempfile::tempdir().unwrap();
         let first = root.path().join("first.jpg");
         std::fs::write(&first, []).unwrap();
         for paths in [vec![first.clone()], vec![root.path().to_path_buf()]] {
-            assert!(matches!(
-                ensure_new_paths_supported(&paths),
-                Err(SplatError::InputAdmission(
-                    InputAdmissionReason::UnsupportedInput
-                ))
-            ));
+            ensure_new_paths_supported(&paths).unwrap();
         }
         let item = super::super::inputs::MaterialInput {
             id: "one-image".into(),
@@ -322,12 +308,7 @@ mod tests {
             confirmed_image_order: false,
             frame_removal_fps: None,
         };
-        assert!(matches!(
-            ensure_new_inputs_supported(&GenerationInputs::Materials { items: vec![item] }),
-            Err(SplatError::InputAdmission(
-                InputAdmissionReason::UnsupportedInput
-            ))
-        ));
+        ensure_new_inputs_supported(&GenerationInputs::Materials { items: vec![item] }).unwrap();
         let second = root.path().join("second.png");
         std::fs::write(&second, []).unwrap();
         ensure_new_paths_supported(&[first, second]).unwrap();

@@ -77,7 +77,7 @@ function restoredInputs(value: unknown, policyVersion?: 4 | 5 | 6 | 7): import('
     if(!item||typeof item.id!=='string'||!item.id||ids.has(item.id)||!item.source||!['auto','perspective','equirectangular'].includes(item.projection)||!['sequential','exhaustive'].includes(item.imageMatchingStrategy))return undefined;
     ids.add(item.id);
     const source=item.source;
-    if(source.kind==='images'){if(!Array.isArray(source.paths)||!source.paths.every(p=>typeof p==='string'&&p.length>0))return undefined;}
+    if(source.kind==='images'){if(!Array.isArray(source.paths)||!source.paths.length||!source.paths.every(p=>typeof p==='string'&&p.length>0))return undefined;}
     else if(!['video','imageFolder'].includes(source.kind)||typeof source.path!=='string')return undefined;
     if(item.frameRemovalFps!=null&&(!Number.isFinite(item.frameRemovalFps)||item.frameRemovalFps<((policyVersion??4)>=6?0:.1)))return undefined;
   }

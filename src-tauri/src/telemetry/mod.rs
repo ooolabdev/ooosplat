@@ -557,6 +557,7 @@ mod tests {
         for reason in [
             crate::error::InputAdmissionReason::ColmapDisabled,
             crate::error::InputAdmissionReason::UnsupportedInput,
+            crate::error::InputAdmissionReason::InsufficientImages,
         ] {
             let session = PipelineTelemetrySession::new_with_planner_evaluation(
                 service.clone(),

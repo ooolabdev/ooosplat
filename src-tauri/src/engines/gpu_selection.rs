@@ -15,8 +15,9 @@ use crate::error::{Result, SplatError};
 
 use super::{
     health::{
-        check_colmap_acceleration, diagnostic_gpu_devices, diagnostic_gpu_identities,
-        LocalGpuIdentity,
+        check_colmap_acceleration, check_colmap_acceleration_cached, colmap_health_key,
+        diagnostic_gpu_devices, diagnostic_gpu_identities, file_probe_stamp, ColmapHealthKey,
+        FileProbeStamp, LocalGpuIdentity,
     },
     AccelerationReasonCode, ColmapAccelerationStatus, ColmapBackend, EnginePaths,
     GpuDetectionState, GpuDeviceInfo,
@@ -140,9 +141,33 @@ struct AdapterRecord {
     driver: Option<String>,
 }
 
-static INVENTORY_CACHE: OnceLock<Mutex<Option<(Instant, PathBuf, GpuInventory)>>> = OnceLock::new();
+#[derive(PartialEq, Eq)]
+struct InventoryKey {
+    brush: PathBuf,
+    brush_stamp: Option<FileProbeStamp>,
+    colmap: ColmapHealthKey,
+}
+
+fn inventory_key(paths: &EnginePaths) -> InventoryKey {
+    InventoryKey {
+        brush: paths.brush.clone(),
+        brush_stamp: file_probe_stamp(&paths.brush),
+        colmap: colmap_health_key(&paths.colmap, &paths.root),
+    }
+}
+
+static INVENTORY_CACHE: OnceLock<Mutex<Option<(Instant, InventoryKey, GpuInventory)>>> =
+    OnceLock::new();
 
 pub async fn inventory(paths: &EnginePaths, refresh: bool) -> Result<GpuInventory> {
+    inventory_with_verified_acceleration(paths, refresh, None).await
+}
+
+async fn inventory_with_verified_acceleration(
+    paths: &EnginePaths,
+    refresh: bool,
+    verified: Option<&ColmapAccelerationStatus>,
+) -> Result<GpuInventory> {
     #[cfg(feature = "e2e")]
     if crate::testing::enabled() {
         return crate::testing::inventory();
@@ -156,9 +181,10 @@ pub async fn inventory(paths: &EnginePaths, refresh: bool) -> Result<GpuInventor
     }
     let cache = INVENTORY_CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = cache.lock().await;
+    let key = inventory_key(paths);
     if !refresh {
-        if let Some((recorded, executable, value)) = guard.as_ref() {
-            if executable == &paths.brush && recorded.elapsed() <= INVENTORY_TTL {
+        if let Some((recorded, saved_key, value)) = guard.as_ref() {
+            if saved_key == &key && recorded.elapsed() <= INVENTORY_TTL {
                 return Ok(value.clone());
             }
         }
@@ -166,9 +192,15 @@ pub async fn inventory(paths: &EnginePaths, refresh: bool) -> Result<GpuInventor
     let adapters = probe_brush_adapters(&paths.brush).await?;
     let (nvidia, nvidia_identities) =
         tokio::join!(diagnostic_gpu_devices(), diagnostic_gpu_identities());
-    let automatic = check_colmap_acceleration(paths).await;
+    let automatic = match verified {
+        Some(status) => status.clone(),
+        None if refresh => check_colmap_acceleration(paths).await,
+        None => check_colmap_acceleration_cached(paths).await,
+    };
     let value = build_inventory(adapters, nvidia, nvidia_identities, &automatic);
-    *guard = Some((Instant::now(), paths.brush.clone(), value.clone()));
+    if key == inventory_key(paths) {
+        *guard = Some((Instant::now(), key, value.clone()));
+    }
     Ok(value)
 }
 
@@ -198,8 +230,11 @@ fn test_inventory() -> GpuInventory {
 pub async fn resolve(
     paths: &EnginePaths,
     selection: &GpuSelection,
+    automatic: ColmapAccelerationStatus,
 ) -> Result<(ResolvedHardwarePlan, ColmapAccelerationStatus)> {
-    let inventory = inventory(paths, true).await?;
+    // Task admission already performed a fresh COLMAP capability and device
+    // check. Do not run all six help commands again to resolve this selection.
+    let inventory = inventory_with_verified_acceleration(paths, true, Some(&automatic)).await?;
     let selected = inventory
         .devices
         .iter()
@@ -208,7 +243,6 @@ pub async fn resolve(
     if selected.device_kind != selection.device_kind {
         return Err(SplatError::Process("GPU_SELECTION_CHANGED".into()));
     }
-    let automatic = check_colmap_acceleration(paths).await;
     let colmap_backend = if selected.colmap_compatible {
         ColmapBackend::Gpu
     } else {

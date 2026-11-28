@@ -38,8 +38,8 @@ export function GenerationPreflightDialog({ session, onFinish }: { session: Pref
     <section ref={root} tabIndex={-1} className="preflight-dialog" role="dialog" aria-modal="true" aria-labelledby="preflight-title" aria-describedby="preflight-description">
       <header><div><small>{t('preflight.step', { current: index + 1, total: session.questions.length })}</small><h2 id="preflight-title">{t(titleKey)}</h2></div><button type="button" aria-label={t('common.close')} onClick={() => finish(null)}><X size={18} /></button></header>
       <div className="preflight-body" key={question.id}>
-        <strong className="preflight-source">{question.draft.inputPath?.split(/[\\/]/).at(-1)}</strong>
-          <p id="preflight-description">{condition ? t('reshoot.conditionTitle') : camera ? t('reshoot.cameraDescription') : t('dialog.smallSequence', { count: question.draft.imageSequence?.imageCount ?? 0 })}</p>
+          {(question.kind !== 'smallImages' || question.draft.inputs?.mode !== 'materials' || question.draft.inputs.items.length === 1) && <strong className="preflight-source">{question.draft.inputPath?.split(/[\\/]/).at(-1)}</strong>}
+          <p id="preflight-description">{condition ? t('reshoot.conditionTitle') : camera ? t('reshoot.cameraDescription') : t('dialog.smallSequence', { count: question.imageCount ?? question.draft.imageSequence?.imageCount ?? 0 })}</p>
           {camera && <div className="preflight-choices" role="radiogroup" aria-labelledby="preflight-title">{(['same','different','unsure'] as const).map(value => <label key={value} className="preflight-accept"><input type="radio" name={question.id} value={value} checked={answers[question.id] === value} onChange={() => setAnswers(current => ({...current,[question.id]:value}))} />{t(`reshoot.camera.${value}`)}</label>)}</div>}
           {condition && <div className="preflight-choices" role="radiogroup" aria-labelledby="preflight-title">{RESHOOT_CONDITION_ORDER.map(value => {
             const duration = value === 'appearance' ? 'fastest' : value === 'good' ? 'slowest' : null;

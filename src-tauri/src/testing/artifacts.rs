@@ -22,7 +22,7 @@ pub(super) fn prepare_inputs(h: &Harness) -> Result<()> {
         b"E2E vocabulary fixture",
     )?;
     for i in &h.scenario.inputs {
-        if i.count < 2
+        if i.count < 1
             || i.count > 200
             || i.width < 8
             || i.height < 8

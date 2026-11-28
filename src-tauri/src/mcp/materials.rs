@@ -41,7 +41,7 @@ fn cache() -> &'static Mutex<VecDeque<Preflight>> {
 }
 pub(super) fn schema() -> Value {
     let path = json!({"type":"string","minLength":1});
-    let source = json!({"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","path"],"properties":{"kind":{"enum":["video","imageFolder"]},"path":path}},{"type":"object","additionalProperties":false,"required":["kind","paths"],"properties":{"kind":{"const":"images"},"paths":{"type":"array","minItems":2,"items":path}}}]});
+    let source = json!({"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","path"],"properties":{"kind":{"enum":["video","imageFolder"]},"path":path}},{"type":"object","additionalProperties":false,"required":["kind","paths"],"properties":{"kind":{"const":"images"},"paths":{"type":"array","minItems":1,"items":path}}}]});
     let mut schema = json!({"oneOf":[{"type":"object","additionalProperties":false,"required":["mode","items"],"properties":{"mode":{"const":"materials"},"items":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["id","source"],"properties":{"id":{"type":"string","minLength":1},"source":source,"identity":{"type":["string","null"]},"projection":{"enum":["auto","perspective","equirectangular"],"default":"auto"},"imageMatchingStrategy":{"enum":["sequential","exhaustive"]},"cameraRelation":{"enum":["same","different","unsure"]},"confirmedSmallImages":{"type":"boolean"},"confirmedImageOrder":{"type":"boolean"},"frameRemovalFps":{"type":["number","null"],"minimum":0.0}}}}}},{"type":"object","additionalProperties":false,"required":["mode","input"],"properties":{"mode":{"const":"colmap"},"input":{"type":"object","additionalProperties":false,"required":["model","images"],"properties":{"model":path,"images":path,"database":{"type":["string","null"]},"identity":{"type":["string","null"]}}}}}]});
     if !crate::pipeline::input_admission::COLMAP_IMPORT_ENABLED {
         schema["oneOf"].as_array_mut().unwrap().retain(|branch| {
@@ -212,11 +212,7 @@ pub(super) async fn inspect_single(
     MaterialAnalysis,
     Option<crate::pipeline::runner::ReshootSourceInfo>,
 )> {
-    let source = if path.is_dir() {
-        InputSource::ImageFolder { path }
-    } else {
-        InputSource::Video { path }
-    };
+    let source = InputSource::from_supported_path(path);
     let p = preflight(
         tools,
         Request {
@@ -254,11 +250,7 @@ pub(super) async fn inspect_reshoot_single(
     quality: Quality,
     source_project_id: Uuid,
 ) -> Result<Value> {
-    let source = if path.is_dir() {
-        InputSource::ImageFolder { path }
-    } else {
-        InputSource::Video { path }
-    };
+    let source = InputSource::from_supported_path(path);
     let p = preflight(
         tools,
         Request {
@@ -307,17 +299,10 @@ pub(super) fn single_questions(
     inspection: &generation::Inspection,
     answers: Option<&generation::Answers>,
 ) -> Vec<Value> {
-    let source = if inspection.analysis.input_type == crate::project::ProjectInputType::Images {
-        InputSource::ImageFolder {
-            path: inspection.path.clone(),
-        }
-    } else {
-        InputSource::Video {
-            path: inspection.path.clone(),
-        }
-    };
+    let source = inspection.material_source();
     let mapped = answers.map(|a| Answers {
         model_condition: a.model_condition,
+        small_images: a.small_images,
         inputs: BTreeMap::from([(
             "input".into(),
             SourceAnswers {
@@ -379,6 +364,22 @@ fn question(
 ) -> Value {
     json!({"source_id":id,"key":key,"title":generation::text(title,count),"description":description.map(|s|generation::text(s,count)),"options":options.iter().map(|(value,label)|json!({"value":if key=="small_images"{json!(true)}else{json!(value)},"label":generation::text(label,count)})).collect::<Vec<_>>()})
 }
+/// New clients answer once for the task. Old clients can still acknowledge
+/// every image source explicitly; a partial source answer is not task consent.
+fn small_images_confirmed(items: &[MaterialInput], answers: Option<&Answers>) -> bool {
+    if let Some(accepted) = answers.and_then(|a| a.small_images) {
+        return accepted;
+    }
+    items.iter().all(|item| {
+        matches!(&item.source, InputSource::Video { .. })
+            || item.confirmed_small_images
+            || answers
+                .and_then(|a| a.inputs.get(&item.id))
+                .and_then(|a| a.small_images)
+                == Some(true)
+    })
+}
+
 fn questions(p: &Preflight, answers: Option<&Answers>) -> Vec<Value> {
     let mut questions = vec![];
     if p.source.is_some() && answers.is_none_or(|a| a.model_condition.is_none()) {
@@ -481,21 +482,6 @@ fn questions(p: &Preflight, answers: Option<&Answers>) -> Vec<Value> {
                 ));
             }
             if images
-                && count < 30
-                && p.source.is_none()
-                && !item.confirmed_small_images
-                && answer.and_then(|a| a.small_images) != Some(true)
-            {
-                questions.push(question(
-                    &item.id,
-                    "small_images",
-                    "dialog.smallSequenceTitle",
-                    Some("dialog.smallSequence"),
-                    &[("accepted", "preflight.acceptWarning")],
-                    count,
-                ));
-            }
-            if images
                 && count > 100
                 && !item.confirmed_image_order
                 && answer.and_then(|a| a.image_order).is_none()
@@ -512,6 +498,18 @@ fn questions(p: &Preflight, answers: Option<&Answers>) -> Vec<Value> {
                     count,
                 ));
             }
+        }
+        let count = GenerationInputCount::from_analyses(&p.materials);
+        if count.needs_small_warning(p.source.is_some()) && !small_images_confirmed(items, answers)
+        {
+            questions.push(question(
+                "",
+                "small_images",
+                "dialog.smallSequenceTitle",
+                Some("dialog.smallSequence"),
+                &[("accepted", "preflight.acceptWarning")],
+                count.images,
+            ));
         }
     }
     questions
@@ -549,6 +547,7 @@ struct SourceAnswers {
 #[serde(deny_unknown_fields)]
 struct Answers {
     model_condition: Option<ModelCondition>,
+    small_images: Option<bool>,
     #[serde(default)]
     inputs: BTreeMap<String, SourceAnswers>,
 }
@@ -597,7 +596,6 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
             "client_request_id already identifies different parameters",
         ));
     }
-    let gpu_selection = resolve_gpu_selection(tools, request.gpu_selection.clone(), None).await?;
     let p = preflight(
         tools,
         Request {
@@ -620,6 +618,9 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
             "Input or configuration changed; inspect and confirm again",
         ));
     }
+    if matches!(&p.inputs, GenerationInputs::Materials { .. }) {
+        GenerationInputCount::from_analyses(&p.materials).require_minimum(p.source.is_some())?;
+    }
     let mut inputs = p.inputs.clone();
     if let GenerationInputs::Materials { items } = &mut inputs {
         for (item, a) in items.iter_mut().zip(&p.materials) {
@@ -636,6 +637,7 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
                 },
             );
             item.confirmed_small_images = p.source.is_some()
+                || request.answers.small_images == Some(true)
                 || answer.and_then(|a| a.small_images) == Some(true)
                 || item.confirmed_small_images;
             item.confirmed_image_order =
@@ -668,7 +670,15 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
         );
         return Err(error);
     }
-    crate::pipeline::inputs::validate(&tools.engines, &inputs, p.quality, p.policy).await?;
+    crate::pipeline::inputs::validate_for_task(
+        &tools.engines,
+        &inputs,
+        p.quality,
+        p.policy,
+        p.source.is_some(),
+    )
+    .await?;
+    let gpu_selection = resolve_gpu_selection(tools, request.gpu_selection.clone(), None).await?;
     let options = p.source.as_ref().map(|source| ReshootOptions {
         condition: request.answers.model_condition.unwrap(),
         camera_relation: None,
@@ -747,6 +757,93 @@ mod tests {
         .unwrap_err();
         assert_eq!(created.code, "UNSUPPORTED_INPUT");
         assert_eq!(created.reason, inspected.reason);
+        assert!(tools.tasks.all().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn multiple_image_sources_share_one_count_confirmation() {
+        let root = tempfile::tempdir().unwrap();
+        let tools = tools(root.path());
+        for (left, right) in [(15, 15), (14, 15), (1, 1)] {
+            let a = root.path().join(format!("a-{left}-{right}"));
+            let b = root.path().join(format!("b-{left}-{right}"));
+            folder(&a, left);
+            folder(&b, right);
+            let inputs = json!({"mode":"materials","items":[{"id":"left","source":{"kind":"imageFolder","path":a}},{"id":"right","source":{"kind":"imageFolder","path":b}}]});
+            let request = json!({"inputs":inputs,"quality":"fast"});
+            let p = inspect(&tools, request.clone()).await.unwrap();
+            let mut create_request = request;
+            create_request["client_request_id"] = json!(format!("count-{left}-{right}"));
+            if left + right >= 30 {
+                assert!(p["questions"].as_array().unwrap().is_empty());
+            } else {
+                assert_eq!(p["questions"].as_array().unwrap().len(), 1);
+                assert_eq!(p["questions"][0]["key"], "small_images");
+                assert_eq!(p["questions"][0]["source_id"], "");
+                assert!(p["questions"][0]["description"]["en"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&(left + right).to_string()));
+                create_request["answers"] = json!({"inputs":{"left":{"small_images":true}}});
+                assert_eq!(
+                    create(&tools, create_request.clone())
+                        .await
+                        .unwrap_err()
+                        .code,
+                    "CONFIRMATION_REQUIRED"
+                );
+                create_request["answers"] = json!({"small_images":false,"inputs":{"left":{"small_images":true},"right":{"small_images":true}}});
+                assert_eq!(
+                    create(&tools, create_request.clone())
+                        .await
+                        .unwrap_err()
+                        .code,
+                    "CONFIRMATION_REQUIRED"
+                );
+                // Check both the new task-wide answer and old source answers.
+                create_request["answers"] = if left == 1 {
+                    json!({"inputs":{"left":{"small_images":true},"right":{"small_images":true}}})
+                } else {
+                    json!({"small_images":true})
+                };
+            }
+            let created = create(&tools, create_request.clone()).await.unwrap();
+            assert_eq!(created["status"], "created");
+            assert_eq!(
+                create(&tools, create_request).await.unwrap()["task_id"],
+                created["task_id"]
+            );
+        }
+        assert_eq!(tools.tasks.all().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn singleton_material_is_inspectable_but_new_task_creation_is_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let tools = tools(root.path());
+        let a = root.path().join("single");
+        folder(&a, 1);
+        for source in [
+            json!({"kind":"imageFolder","path":a}),
+            json!({"kind":"images","paths":[a.join("0.png")]}),
+        ] {
+            let request = json!({"inputs":{"mode":"materials","items":[{"id":"one","source":source}]},"quality":"fast"});
+            let inspected = inspect(&tools, request.clone()).await.unwrap();
+            assert_eq!(
+                inspected["input"]["materials"][0]["image_sequence"]["image_count"],
+                1
+            );
+            assert!(inspected["questions"].as_array().unwrap().is_empty());
+            let mut create_request = request;
+            create_request["client_request_id"] = json!("single");
+            create_request["answers"] = json!({"small_images":true});
+            let error = create(&tools, create_request).await.unwrap_err();
+            assert_eq!(error.code, "INSUFFICIENT_IMAGES");
+            assert_eq!(
+                error.reason,
+                Some(crate::error::InputAdmissionReason::InsufficientImages)
+            );
+        }
         assert!(tools.tasks.all().await.unwrap().is_empty());
     }
     #[tokio::test]

@@ -69,6 +69,8 @@ The engine adapter must follow actual arguments (including export filename, sele
 
 Native scenarios cover ordinary images/videos and ERP at three qualities, mixed ERP recipes, exact frame mapping, manual per-video Bridge budgets, 29.97/VFR/nonzero PTS, short/all-frame inputs, opaque/transparent Alpha, JPEG, orientation groups, incompatible dimensions, 100/101-image questions, selected CUDA/non-CUDA GPUs, four reshoot answers, Warm/Cold fallback and export failures, zero new registration, OOM authorization, cancellation/restart, candidate/Commit recovery, plus representative real MCP/CLI calls.
 
+The image-count admission scenarios verify valid singleton input, task-wide 30-image boundaries across folders, a single acknowledgment below 30, singleton plus video, and a single added photo in a reshoot. They assert that blocked generation creates no task or training invocation. GPU retry timing and diagnostic deduplication are covered by fake-clock frontend tests and Rust unit tests, not real hardware polling.
+
 Additional scenarios cover saved concrete-GPU preferences, durable partial reshoot adoption and geometric versus operational initial-Mapper failures. There are 44 scenarios including one assertion negative-control test.
 
 生命周期扩展保留上述 44 例，总计 268 例。展开清单、公共停点及定向组合见 [LIFECYCLE_MATRIX.md](LIFECYCLE_MATRIX.md)，真实缺陷与复现证据见 [ISSUES.md](ISSUES.md)。新增覆盖取消／重启／强杀继续、真实部分成果、连续补拍、逐来源预算与 PTS、队列及旧运行隔离。

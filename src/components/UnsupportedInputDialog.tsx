@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, type KeyboardEvent } from "react";
 import { X } from "lucide-react";
 import { useI18n } from "../i18n";
-import type { InputAdmissionReason } from "../lib/inputAdmission";
+import { inputAdmissionMessageKey, type InputAdmissionReason } from "../lib/inputAdmission";
 
 interface Props {
   reason: InputAdmissionReason;
@@ -49,10 +49,10 @@ export function UnsupportedInputDialog({ reason, onClose }: Props) {
   return <div className="preflight-backdrop unsupported-input-backdrop" role="presentation">
     <section ref={dialog} tabIndex={-1} className="preflight-dialog unsupported-input-dialog" role="alertdialog"
       aria-modal="true" aria-labelledby={`${id}-title`} aria-describedby={`${id}-description`} onKeyDown={onKeyDown}>
-      <header><h2 id={`${id}-title`}>{t("input.unsupportedTitle")}</h2>
+      <header><h2 id={`${id}-title`}>{t(reason === "insufficient_images" ? "input.insufficientImagesTitle" : "input.unsupportedTitle")}</h2>
         <button type="button" aria-label={t("common.close")} onClick={onClose}><X size={18} aria-hidden="true" /></button>
       </header>
-      <div className="preflight-body"><p id={`${id}-description`}>{t(reason === "colmap_disabled" ? "input.colmapDisabled" : "input.unsupportedSelection")}</p></div>
+      <div className="preflight-body"><p id={`${id}-description`}>{t(inputAdmissionMessageKey(reason))}</p></div>
       <footer><div><button ref={close} type="button" className="secondary-action" onClick={onClose}>{t("common.close")}</button></div></footer>
     </section>
   </div>;

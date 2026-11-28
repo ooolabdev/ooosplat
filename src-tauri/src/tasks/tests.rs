@@ -22,6 +22,47 @@ async fn new_colmap_tasks_are_rejected_without_registering_an_execution() {
 }
 
 #[tokio::test]
+async fn create_rejects_one_image_only_at_new_task_admission() {
+    let root = tempfile::tempdir().unwrap();
+    let images = root.path().join("images");
+    std::fs::create_dir(&images).unwrap();
+    let photo = images.join("one.png");
+    image::RgbImage::new(32, 24).save(&photo).unwrap();
+    let service = TaskService::at(root.path().join("registry"));
+    for (path, parameters) in [
+        (images.clone(), None),
+        (photo.clone(), None),
+        (
+            photo.clone(),
+            Some(
+                serde_json::json!({"inputs":{"mode":"materials","items":[{"id":"one","source":{"kind":"images","paths":[photo]},"projection":"perspective"}]}}),
+            ),
+        ),
+    ] {
+        let error = service
+            .create(
+                None,
+                path,
+                Quality::Fast,
+                root.path().join("projects"),
+                true,
+                "gui",
+                None,
+                parameters,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "INSUFFICIENT_IMAGES");
+        assert_eq!(
+            error.reason,
+            Some(crate::error::InputAdmissionReason::InsufficientImages)
+        );
+    }
+    assert!(service.all().await.unwrap().is_empty());
+    assert!(!root.path().join("projects").exists());
+}
+
+#[tokio::test]
 async fn colmap_import_disable_does_not_block_saved_preproject_continuation_or_idempotency() {
     let (root, service, task) = fixture().await;
     let model = root.path().join("saved-model");

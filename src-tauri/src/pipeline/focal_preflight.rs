@@ -244,7 +244,7 @@ fn shared_source_groups(
     }
     if expected.is_none() {
         return Err(SplatError::InvalidVideo(
-            "图片序列文件夹中至少需要 2 张 JPG、JPEG 或 PNG 图片".into(),
+            "图片序列文件夹中没有 JPG、JPEG 或 PNG 图片".into(),
         ));
     }
     Ok(groups.into_values().collect())

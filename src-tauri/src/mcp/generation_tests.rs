@@ -44,6 +44,36 @@ fn tools(root: &Path) -> McpTools {
 }
 
 #[tokio::test]
+async fn legacy_loose_photo_preflight_uses_still_planning_and_preserves_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let tools = tools(root.path());
+    let path = root.path().join("one.png");
+    image::RgbImage::new(32, 24).save(&path).unwrap();
+    let request = InspectRequest {
+        input_path: path.to_string_lossy().into_owned(),
+        quality: Quality::Fast,
+        generation_policy: None,
+        source_project_id: None,
+    };
+    let inspection = inspect(&tools, request).await.unwrap();
+    assert_eq!(
+        inspection.analysis.input_type,
+        crate::project::ProjectInputType::Images
+    );
+    assert_eq!(
+        inspection.analysis.projection_detection.source_identity,
+        inspection.identity
+    );
+    let response = public_inspection(&tools, inspection).await.unwrap();
+    assert_eq!(response["input"]["image_sequence"]["image_count"], 1);
+    assert_eq!(response["plan"]["input_type"], "images");
+    assert!(response["questions"].as_array().unwrap().is_empty());
+    let error = create(&tools, json!({"input_path":path,"quality":"fast","client_request_id":"one","answers":{"small_images":true}})).await.unwrap_err();
+    assert_eq!(error.code, "INSUFFICIENT_IMAGES");
+    assert!(tools.tasks.all().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn legacy_single_path_colmap_rejections_are_typed_before_identity_or_video_validation() {
     let root = tempfile::tempdir().unwrap();
     let tools = tools(root.path());

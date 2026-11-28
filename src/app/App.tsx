@@ -19,6 +19,7 @@ import { useSharedTasks } from "./useSharedTasks";
 import { useProgressMessage } from "./useProgressMessage";
 import { useTaskActivityLog } from './useTaskActivityLog';
 import { useGpsDetection } from './useGpsDetection';
+import { useAccelerationRetry } from './useAccelerationRetry';
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import {
   BellDot, ChevronDown, ChevronRight, CircleAlert, CircleHelp, Clapperboard, Cpu,
@@ -37,7 +38,7 @@ import { failureCopy, failureGuidanceKind } from "../lib/failureGuidance";
 import { taskFailureContext, type FailureContext } from "../lib/pipelineError";
 import { GaussianImportDialog } from "../components/GaussianImportDialog";
 import { UnsupportedInputDialog } from "../components/UnsupportedInputDialog";
-import { inputAdmissionReason, type InputAdmissionReason } from "../lib/inputAdmission";
+import { inputAdmissionMessageKey, inputAdmissionReason, type InputAdmissionReason } from "../lib/inputAdmission";
 import { isTaskAdmissionConflict } from '../lib/taskAdmission';
 import { ImportedProjectDetails } from "../components/ImportedProjectDetails";
 import {
@@ -63,7 +64,7 @@ import { displayStatusForDraft, draftIsRunnable, draftProjectionReady, firstQueu
 import { loadUiPreferences, saveUiPreferences } from "./uiPreferences";
 import { GenerationPreflightDialog, type PreflightSession } from '../components/GenerationPreflightDialog';
 import { GpuSelectionDialog, type GpuSelectionResult } from '../components/GpuSelectionDialog';
-import { answerIsValid, collectPreflightQuestions,confirmedInputs, imageMatchingStrategy, preflightSnapshot, projectionIdentity, resolvedProjection, type PreflightAnswers, type PreflightQuestion } from './generationPreflight';
+import { answerIsValid, collectPreflightQuestions,confirmedInputs, imageMatchingStrategy, insufficientImageGeneration, preflightSnapshot, projectionIdentity, resolvedProjection, type PreflightAnswers, type PreflightQuestion } from './generationPreflight';
 
 const GaussianViewer = lazy(() => import("../components/GaussianViewer").then((module) => ({ default: module.GaussianViewer })));
 const CANCELLATION_OVERLAY_DELAY_MS = 300;
@@ -659,15 +660,18 @@ export function App() {
     session.resolve(result?.selection ?? null);
   }
 
-  function showQueueInputIssue(issue: NonNullable<ReturnType<typeof firstQueueInputIssue>>) {
+  function showQueueInputIssue(issue: NonNullable<ReturnType<typeof firstQueueInputIssue>>, starting = false) {
     setAutoQueueEnabled(false);
     queueIssueDraftIdRef.current = issue.draft.id;
     const unresolved=issue.draft.inputs?.mode==='materials'?issue.draft.inputs.items.find(item=>item.projection==='auto'||!issue.draft.inputAnalyses?.[item.id]||(issue.reason==='imageOrder'&&(issue.draft.inputAnalyses?.[item.id]?.imageSequence?.imageCount??0)>100&&!item.confirmedImageOrder)):undefined;
     const inputType=unresolved?(unresolved.source.kind==='video'?'video':'images'):issue.draft.inputType;
     const name=unresolved?basename(sourcePath(unresolved.source)):draftDisplayName(issue.draft,t('workspace.newTask'),t('project.reshoot'),t('inputs.mixed'));
     if (issue.draft.inputRejection) {
-      setQueueInputNotice(t(issue.draft.inputRejection === 'colmap_disabled' ? 'input.colmapDisabled' : 'input.unsupportedSelection'));
+      setQueueInputNotice(t(inputAdmissionMessageKey(issue.draft.inputRejection)));
       showUnsupportedInput(issue.draft.inputRejection);
+    } else if (issue.reason === 'insufficientImages') {
+      setQueueInputNotice(t('input.insufficientImages'));
+      if (starting) showUnsupportedInput('insufficient_images');
     } else setQueueInputNotice(t(issue.reason==='imageOrder'?'source.queueChooseImageOrder':issue.reason==='colmap'?'source.queueResolveColmap':issue.reason==='projection'?(inputType==='images'?'source.queueChooseImageType':'source.queueChooseType'):issue.reason==='checking'?'source.queueChecking':'source.queueAnalysisFailed',{name}));
     selectDraft(issue.draft.id);
   }
@@ -703,7 +707,7 @@ export function App() {
         else break;
       }
       const issue = firstQueueInputIssue(taskWorkspaceRef.current.drafts);
-      if (issue) showQueueInputIssue(issue);
+      if (issue) showQueueInputIssue(issue, !enable);
       else {
         queueIssueDraftIdRef.current = null;
         if (enable && revision === queueRevisionRef.current) setAutoQueueEnabled(true);
@@ -1031,10 +1035,11 @@ export function App() {
     return runtime;
   }, [clearCancellationFeedback, closeGaussian, viewMode]);
 
-  const refreshSystemAcceleration = useCallback(async () => {
+  const refreshSystemAcceleration = useCallback(async (isCurrent: () => boolean) => {
+    if (!isCurrent() || pipelineRunningRef.current || pipelineCommandPending.current) return;
     const revision = ++accelerationRequestRevision.current;
     const acceleration = await checkColmapAcceleration();
-    if (revision === accelerationRequestRevision.current && acceleration) {
+    if (isCurrent() && !pipelineRunningRef.current && !pipelineCommandPending.current && revision === accelerationRequestRevision.current && acceleration) {
       useAppStore.getState().setColmapAcceleration(acceleration);
     }
   }, []);
@@ -1080,27 +1085,16 @@ export function App() {
       .catch(() => undefined);
   }, [store.setEngines, store.setProjects, store.setProjectsRoot, store.setPlannerEnabled, store.setColmapAcceleration, store.setError]);
 
-  useEffect(() => {
-    const retry = () => {
-      if (document.visibilityState === "visible") void refreshSystemAcceleration().catch(() => undefined);
-    };
-    const interval = window.setInterval(retry, 15_000);
-    document.addEventListener("visibilitychange", retry);
-    return () => {
-      window.clearInterval(interval);
-      document.removeEventListener("visibilitychange", retry);
-    };
-  }, [refreshSystemAcceleration]);
+  useAccelerationRetry(systemDetectionTemporary, runBusy, refreshSystemAcceleration);
 
   useEffect(() => {
     if (viewMode === "tasks") void reconcileRuntimeState().catch(() => undefined);
     const onFocus = () => {
       void reconcileRuntimeState().catch(() => undefined);
-      void refreshSystemAcceleration().catch(() => undefined);
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [reconcileRuntimeState, refreshSystemAcceleration, viewMode]);
+  }, [reconcileRuntimeState, viewMode]);
 
   useEffect(() => {
     let disposed = false;
@@ -1259,7 +1253,7 @@ export function App() {
       inputChecking: false, inputPlanning: false, inputPlanningMaterialId: null,
       needsValidation: false, plan: null, reshootPlan: null, colmapInspection: null,
       inputRejection: reason, error: null,
-      inputError: t(reason === 'colmap_disabled' ? 'input.colmapDisabled' : 'input.unsupportedSelection'),
+      inputError: t(inputAdmissionMessageKey(reason)),
     });
   };
 
@@ -1687,16 +1681,20 @@ export function App() {
     }
   };
 
-  const generate = async (draftId = selectedDraft?.id, source: "manual" | "queue" = "manual") => {
+  const generate = async (draftId = selectedDraft?.id) => {
     const draft = taskWorkspaceRef.current.drafts.find((item) => item.id === draftId);
     if (!draft || (draft.kind !== "generation"&&!draft.inputs) || !draft.inputPath || !draft.plan || !store.projectsRoot) return;
     if (draft.inputChecking || draft.needsValidation || !draftProjectionReady(draft) || (draft.kind==='reshoot'&&!draft.reshootSource?.eligible)) return;
     if (preflightRef.current || queueCheckingRef.current) return;
+    if (insufficientImageGeneration(draft)) {
+      showUnsupportedInput('insufficient_images');
+      return;
+    }
     if (!claimRunGate()) return;
     let preflightAnswers: PreflightAnswers | null = null;
     try {
       const snapshot = preflightSnapshot(draft);
-      preflightAnswers = await confirmPreflight(collectPreflightQuestions([draft]).filter(question => !!draft.inputs || source === 'manual' || question.kind !== 'smallImages'), t('generate.start'));
+      preflightAnswers = await confirmPreflight(collectPreflightQuestions([draft]), t('generate.start'));
       const current = taskWorkspaceRef.current.drafts.find(item => item.id === draftId);
       if (!current || snapshot !== preflightSnapshot(current) || current.inputChecking || !current.inputPath || !current.plan) preflightAnswers = null;
     } catch (error) {
@@ -1767,7 +1765,8 @@ export function App() {
       }
       const admission = inputAdmissionReason(error);
       if (admission) {
-        rejectDraftInput(draft.id, admission);
+        if (admission === 'insufficient_images') showUnsupportedInput(admission);
+        else rejectDraftInput(draft.id, admission);
         store.setPhase('idle');
         return;
       }
@@ -2149,7 +2148,7 @@ export function App() {
         setAutoQueueEnabled(false);
         return;
       }
-      if (candidate.kind === "generation") await generate(candidate.id, "queue");
+      if (candidate.kind === "generation") await generate(candidate.id);
       else await runReshoot(candidate.id);
       return;
     }
