@@ -22,7 +22,7 @@ impl PreparationClock {
     }
 }
 
-pub(super) struct ApplicationActivity {
+pub(in crate::pipeline) struct ApplicationActivity {
     events: EventSink,
     stage: PipelineStage,
     label: &'static str,
@@ -64,6 +64,20 @@ impl ApplicationActivity {
         total: Option<u64>,
     ) -> Self {
         let value = Self::create(events.begin_application(stage), stage, cancel, label, true);
+        value.emit(EventKind::Stage, total.map(|n| (0, n)));
+        value
+    }
+
+    /// Application work with its own operation and real counts in the log,
+    /// but no counters in the training progress/iteration channel.
+    pub(in crate::pipeline) fn begin_logged(
+        events: &EventSink,
+        stage: PipelineStage,
+        cancel: &tokio_util::sync::CancellationToken,
+        label: &'static str,
+        total: Option<u64>,
+    ) -> Self {
+        let value = Self::create(events.begin_application(stage), stage, cancel, label, false);
         value.emit(EventKind::Stage, total.map(|n| (0, n)));
         value
     }
@@ -135,7 +149,7 @@ impl ApplicationActivity {
         );
     }
 
-    pub(super) fn update(&self, current: u64, total: u64) {
+    pub(in crate::pipeline) fn update(&self, current: u64, total: u64) {
         if total == 0 || current > total {
             return;
         }
@@ -169,14 +183,13 @@ impl ApplicationActivity {
         }
     }
 
-    pub(super) fn touch(&self) {
+    pub(in crate::pipeline) fn touch(&self) {
         let mut clock = self.clock.lock().unwrap_or_else(|p| p.into_inner());
         clock.activity = Instant::now();
         clock.notice = None;
     }
 
-    #[cfg(test)]
-    pub(super) fn log(&self, message: String) {
+    pub(in crate::pipeline) fn log(&self, message: String) {
         if !self.cancel.is_cancelled() {
             self.events.send(
                 self.stage,
@@ -193,7 +206,7 @@ impl ApplicationActivity {
         }
     }
 
-    pub(super) fn finish(&self) {
+    pub(in crate::pipeline) fn finish(&self) {
         self.timer.abort();
         let counts = *self.counts.lock().unwrap_or_else(|p| p.into_inner());
         // The final real count was already emitted; do not duplicate it.
@@ -365,5 +378,54 @@ mod tests {
                 .load(Ordering::Relaxed),
             before
         );
+    }
+
+    #[tokio::test]
+    async fn geometry_counts_are_log_only_and_late_activity_cannot_change_stage() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let output = captured.clone();
+        let runner = PipelineRunner::new(EnginePaths::from_root("not-used"), move |event| {
+            output.lock().unwrap().push(event)
+        });
+        let cancel = runner.process_manager.child_token();
+        runner.events.training_substage("trainingPreparation");
+        let geometry = ApplicationActivity::begin_logged(
+            &runner.events,
+            PipelineStage::TrainingSplats,
+            &cancel,
+            "正在生成深度图与法线图（CPU）",
+            Some(2),
+        );
+        geometry.clock.lock().unwrap().logged = Instant::now() - Duration::from_secs(2);
+        geometry.update(1, 2);
+        geometry.update(2, 2);
+        geometry.finish();
+        let next = ApplicationActivity::begin_logged(
+            &runner.events,
+            PipelineStage::TrainingSplats,
+            &cancel,
+            "正在校准深度尺度",
+            None,
+        );
+        let count = captured.lock().unwrap().len();
+        geometry.log("late geometry completion".into());
+        geometry.update(3, 3);
+        assert_eq!(captured.lock().unwrap().len(), count);
+        cancel.cancel();
+        next.log("late calibration completion".into());
+        let events = captured.lock().unwrap();
+        assert_eq!(events.len(), count);
+        assert!(events.iter().any(|e| e.message.ends_with("1/2")));
+        assert_eq!(
+            events.iter().filter(|e| e.message.ends_with("2/2")).count(),
+            1
+        );
+        assert!(events
+            .iter()
+            .all(|e| e.stage == PipelineStage::TrainingSplats
+                && e.substage.as_deref() == Some("trainingPreparation")
+                && e.stage_progress.is_none()
+                && e.current.is_none()
+                && e.total.is_none()));
     }
 }

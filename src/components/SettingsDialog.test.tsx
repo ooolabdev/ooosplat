@@ -4,6 +4,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LanguageProvider } from "../i18n";
+import { DEFAULT_APPEARANCE, loadAppearance, useAppearance, type Appearance } from "../app/appearance";
 import { SettingsDialog } from "./SettingsDialog";
 
 vi.mock("../lib/backend", async importOriginal => ({
@@ -20,6 +21,14 @@ vi.mock("../lib/backend", async importOriginal => ({
   setGpuSettings: vi.fn(),
 }));
 
+function TestSettings({ initial = DEFAULT_APPEARANCE }: { initial?: Appearance }) {
+  const appearance = useAppearance(initial);
+  return <SettingsDialog appearance={appearance} preferences={null} telemetryBusy={false} showRuntimePanel={false}
+    onTelemetryChange={() => undefined} onRuntimePanelChange={() => undefined} onClose={() => undefined} />;
+}
+
+const lightAppearance = { mode: "light", saving: false, failed: false, changeMode: async () => undefined } as const;
+
 describe("SettingsDialog", () => {
   const mounted: Array<{ root: ReturnType<typeof createRoot>; container: HTMLDivElement }> = [];
   beforeEach(() => {
@@ -32,6 +41,8 @@ describe("SettingsDialog", () => {
       item.container.remove();
     }
     window.localStorage.clear();
+    delete document.documentElement.dataset.theme;
+    vi.unstubAllGlobals();
   });
 
   it("opens on interface settings and toggles runtime monitoring", async () => {
@@ -41,6 +52,7 @@ describe("SettingsDialog", () => {
     mounted.push({ root, container });
     const onRuntimePanelChange = vi.fn();
     await act(async () => root.render(<LanguageProvider><SettingsDialog
+      appearance={lightAppearance}
       preferences={{ analyticsEnabled: true, consentDecided: true, deliveryStatus: "configured" }}
       telemetryBusy={false}
       showRuntimePanel={false}
@@ -63,6 +75,7 @@ describe("SettingsDialog", () => {
     mounted.push({ root, container });
     const onTelemetryChange = vi.fn();
     await act(async () => root.render(<LanguageProvider><SettingsDialog
+      appearance={lightAppearance}
       preferences={{ analyticsEnabled: true, consentDecided: true, deliveryStatus: "configured" }}
       telemetryBusy={false}
       showRuntimePanel={false}
@@ -98,6 +111,7 @@ describe("SettingsDialog", () => {
     const root = createRoot(container);
     mounted.push({ root, container });
     await act(async () => root.render(<LanguageProvider><SettingsDialog
+      appearance={lightAppearance}
       preferences={{ analyticsEnabled: false, consentDecided: true, deliveryStatus: "configured", settingsError: "damaged telemetry settings" }}
       telemetryBusy={false}
       showRuntimePanel={false}
@@ -109,5 +123,63 @@ describe("SettingsDialog", () => {
     await act(async () => container.querySelector<HTMLButtonElement>('#settings-tab-privacy')!.click());
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("damaged telemetry settings");
     expect(container.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("defaults to light for legacy preferences and follows changes only in system mode", async () => {
+    localStorage.setItem("ooo-splat-ui-preferences-v1", JSON.stringify({ showRuntimePanel: true }));
+    expect(await loadAppearance()).toEqual({ mode: "light" });
+
+    const media = Object.assign(new EventTarget(), { matches: true });
+    vi.stubGlobal("matchMedia", vi.fn(() => media));
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    mounted.push({ root, container });
+    await act(async () => root.render(<LanguageProvider><TestSettings /></LanguageProvider>));
+
+    const select = container.querySelector<HTMLSelectElement>("#settings-appearance")!;
+    expect(select.labels?.[0]?.textContent).toBe("外观");
+    expect(select.value).toBe("light");
+    const choose = (mode: string) => act(async () => {
+      select.value = mode;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await choose("system");
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(await loadAppearance()).toEqual({ mode: "system" });
+    await act(async () => { media.matches = false; media.dispatchEvent(new Event("change")); });
+    expect(document.documentElement.dataset.theme).toBe("light");
+    await choose("dark");
+    await act(async () => { media.dispatchEvent(new Event("change")); });
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(await loadAppearance()).toEqual({ mode: "dark" });
+    expect(localStorage.getItem("ooo-splat-ui-preferences-v1")).toBe('{"showRuntimePanel":true}');
+    localStorage.setItem("ooo-splat-appearance", "unknown");
+    expect(await loadAppearance()).toEqual({ mode: "light" });
+  });
+
+  it("retains the last saved theme and shows a localized error when a change cannot be saved", async () => {
+    localStorage.setItem("ooo-splat-appearance", "dark");
+    const initial = await loadAppearance();
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    mounted.push({ root, container });
+    await act(async () => root.render(<LanguageProvider><TestSettings initial={initial} /></LanguageProvider>));
+
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => { throw new Error("storage unavailable"); });
+    const select = container.querySelector<HTMLSelectElement>("#settings-appearance")!;
+    try {
+      await act(async () => {
+        select.value = "light";
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    } finally {
+      setItem.mockRestore();
+    }
+    expect(select.value).toBe("dark");
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("无法保存外观设置");
+    expect(await loadAppearance()).toEqual({ mode: "dark" });
   });
 });

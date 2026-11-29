@@ -6,16 +6,20 @@ it('mutes the entire saved material card like the readonly project and quality f
   const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)];
   const declarations = (selector: string) => rules.filter(([, selectors]) => selectors.split(',').some(value => value.trim() === selector))
     .map(([, , value]) => value).join(' ');
+  expect(declarations(':root')).toContain('--inset-surface: #f2f4f7');
+  expect(declarations(':root')).toContain('--text-readonly: #7f8999');
+  expect(css).toContain('--media-label: #7183a0');
+  expect(css).toContain('--line-faint: #dfe4ed');
   expect(declarations('.material-inputs.read-only')).toContain('border-color: var(--line)');
   for (const selector of ['.material-inputs.read-only', '.material-inputs.read-only .material-input-summary',
     '.material-inputs.read-only .material-row', '.material-inputs.read-only .material-inspector']) {
-    expect(declarations(selector)).toContain('background: #f2f4f7');
+    expect(declarations(selector)).toContain('background: var(--inset-surface)');
   }
   for (const selector of ['.material-input-summary strong', '.material-input-summary small', '.material-row-copy > strong',
     '.material-row-copy > small', '.material-row-main > svg', '.material-row-meta strong', '.material-row-type',
     '.material-members', '.colmap-path strong', '.colmap-path small', '.material-imported strong',
     '.material-imported small', '.colmap-inspector > .field-note']) {
-    expect(declarations(`.material-inputs.read-only ${selector}`)).toContain('color: #7f8999');
+    expect(declarations(`.material-inputs.read-only ${selector}`)).toContain('color: var(--text-readonly)');
   }
   expect(declarations('.material-input-summary strong')).toContain('color: var(--ink)');
   expect(declarations('.material-row-copy > strong')).toContain('color: var(--ink)');
@@ -60,24 +64,24 @@ it('lets every metadata tag share the same gray backdrop as editable and readonl
   const tag = css.match(/\.source-attribute-tag\s*\{[^}]+\}/)?.[0];
   expect(tag).toContain('background: transparent');
   expect(tag).not.toContain('background: var(--paper)');
-  expect(css.match(/\.material-inspector\s*\{[^}]+\}/)?.[0]).toContain('background: #f2f4f7');
-  expect(css.match(/\.material-inputs\.read-only \.material-inspector\s*\{[^}]+\}/)?.[0]).toContain('background: #f2f4f7');
+  expect(css.match(/\.material-inspector\s*\{[^}]+\}/)?.[0]).toContain('background: var(--inset-surface)');
+  expect(css.match(/\.material-inputs\.read-only \.material-inspector\s*\{[^}]+\}/)?.[0]).toContain('background: var(--inset-surface)');
 });
 
 it('keeps frame sampling on the same background as the quality and retry controls', () => {
   const css = readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
   expect(css.match(/\.frame-sampling-control\s*\{[^}]+\}/)?.[0]).toContain('background: inherit');
   expect(css.match(/\.frame-sampling-control\.disabled\s*\{[^}]+\}/)?.[0]).toBeUndefined();
-  expect(css.match(/\.locked-quality-settings\s*\{[^}]+\}/)?.[0]).toContain('background: #f2f4f7');
+  expect(css.match(/\.locked-quality-settings\s*\{[^}]+\}/)?.[0]).toContain('background: var(--inset-surface)');
   for (const selector of ['quality-option', 'planner-switch']) {
-    expect(css.match(new RegExp(`\\.locked-quality-settings \\.${selector}\\s*\\{[^}]+\\}`))?.[0]).toContain('background: #f2f4f7');
+    expect(css.match(new RegExp(`\\.locked-quality-settings \\.${selector}\\s*\\{[^}]+\\}`))?.[0]).toContain('background: var(--inset-surface)');
   }
 });
 
 it('keeps Alpha in material details, gray when readonly, without obsolete standalone metrics styling', () => {
   const css = readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
   expect(css).not.toContain('.source-metrics');
-  expect(css.match(/\.alpha-source-status\.readonly\s*\{[^}]+\}/)?.[0]).toContain('color: #7f8999');
+  expect(css.match(/\.alpha-source-status\.readonly\s*\{[^}]+\}/)?.[0]).toContain('color: var(--text-readonly)');
   expect(css.match(/\.source-attribute-tag\s*\{[^}]+\}/)?.[0]).not.toContain('border-bottom');
   expect(css.match(/\.alpha-source-status\s*\{[^}]+\}/)?.[0]).toBeUndefined();
   expect(css).toContain('.process-metrics small');
@@ -90,7 +94,7 @@ it('keeps the media type layout and places only compact metadata tags on its rig
   expect(shared).toContain('display: flex');
   expect(shared).toContain('align-items: center');
   expect(shared).toContain('gap: 8px');
-  expect(shared).toContain('color: #536078');
+  expect(shared).toContain('color: var(--text-secondary, #536078)');
   expect(css.match(/\.source-status-hint strong\s*\{[^}]+\}/)?.[0]).toContain('font-weight: 600');
   expect(shared).not.toMatch(/border|background/);
   const tags = css.match(/\.source-attribute-tags\s*\{[^}]+\}/)?.[0];
@@ -101,8 +105,8 @@ it('keeps the media type layout and places only compact metadata tags on its rig
   const tag = css.match(/\.source-attribute-tag\s*\{[^}]+\}/)?.[0];
   expect(tag).toContain('display: inline-flex');
   expect(tag).toContain('white-space: nowrap');
-  expect(tag).toContain('color: #7183a0');
-  expect(tag).toContain('border: 1px solid #dfe4ed');
+  expect(tag).toContain('color: var(--media-label)');
+  expect(tag).toContain('border: 1px solid var(--line-faint)');
   expect(css.match(/\.gps-source-hint\s*\{[^}]+\}/)?.[0]).toBeUndefined();
   expect(css.match(/\.material-row\.ready::after,[^}]+\}/)?.[0]).toContain('top: calc(50% - 3px)');
 });
@@ -145,8 +149,8 @@ it("keeps subdued new-task details distinct from readonly captions without chang
   const readonlyRule = css.match(/\.source-input-card\.readonly \.media-source-copy > strong,[^}]+\}/)?.[0];
   expect(readonlyRule).toContain(".source-input-card.readonly .media-source-copy > p");
   expect(readonlyRule).toContain(".source-input-card.readonly .media-source-type-icon");
-  expect(readonlyRule).toContain("color: #7f8999");
-  expect(css.match(/\.media-source-type-icon\s*\{[^}]+\}/)?.[0]).toContain("color: #7183a0");
+  expect(readonlyRule).toContain("color: var(--text-readonly)");
+  expect(css.match(/\.media-source-type-icon\s*\{[^}]+\}/)?.[0]).toContain("color: var(--media-label)");
   expect(css.match(/\.material-row-main > svg\s*\{[^}]+\}/)?.[0]).toContain("color: var(--blue)");
   expect(css.match(/\.source-status-hint\s*\{[^}]+\}/)?.[0]).toContain("align-items: center");
   expect(css.match(/\.path-picker\.media-path\s*\{[^}]+\}/)?.[0]).toContain("grid-template-columns: minmax(0, 1fr)");

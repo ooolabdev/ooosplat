@@ -632,6 +632,7 @@ async fn inherited_preparation_policies_are_bound_to_frozen_batches_and_remain_h
             camera_ids: vec![1],
             panorama_records: vec![],
             video: true,
+            alpha_channel: Some(true),
             ordinary_image_preparation_version: None,
         },
         FrozenReshootSourceBatch {
@@ -642,6 +643,7 @@ async fn inherited_preparation_policies_are_bound_to_frozen_batches_and_remain_h
             camera_ids: vec![2],
             panorama_records: vec![],
             video: false,
+            alpha_channel: Some(false),
             ordinary_image_preparation_version: Some(1),
         },
     ];
@@ -716,6 +718,14 @@ async fn inherited_preparation_policies_are_bound_to_frozen_batches_and_remain_h
     assert!(flattened.iter().all(|batch| batch.id != "__source"));
     assert_eq!(flattened[0].ordinary_image_preparation_version, None);
     assert_eq!(flattened[1].ordinary_image_preparation_version, Some(1));
+    assert_eq!(flattened[0].alpha_channel, Some(true));
+    assert_eq!(flattened[1].alpha_channel, Some(false));
+    assert!(collection_has_alpha_channel(
+        &paths,
+        &state,
+        &tokio_util::sync::CancellationToken::new()
+    )
+    .unwrap());
     // Policy selection authenticates metadata, but never decodes image pixels
     // during the cheap source preflight. Deep validation still rejects damage.
     let original = std::fs::read(paths.frames.join("new.png")).unwrap();
@@ -738,6 +748,47 @@ async fn inherited_preparation_policies_are_bound_to_frozen_batches_and_remain_h
     let mut changed = state;
     changed.inputs.as_mut().unwrap().sources[0].names.pop();
     assert!(ordinary_sfm_preparation_policies(&paths.project, &changed).is_err());
+}
+
+#[test]
+fn geometry_alpha_detection_uses_channel_presence_and_original_batch_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    let frames = root.path().join("frames");
+    let masks = root.path().join("masks");
+    std::fs::create_dir(&frames).unwrap();
+    std::fs::create_dir(&masks).unwrap();
+    image::RgbaImage::from_pixel(4, 3, image::Rgba([1, 2, 3, 255]))
+        .save(frames.join("opaque-alpha.png"))
+        .unwrap();
+    image::RgbImage::new(4, 3)
+        .save(frames.join("rgb.png"))
+        .unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut batch = FrozenReshootSourceBatch {
+        id: "original".into(),
+        identity: "source".into(),
+        names: vec!["opaque-alpha.png".into()],
+        projection: VideoProjection::Equirectangular,
+        camera_ids: vec![],
+        panorama_records: vec![],
+        video: false,
+        alpha_channel: None,
+        ordinary_image_preparation_version: None,
+    };
+    // All-opaque alpha still counts. A recorded RGB source is not reclassified
+    // just because its derived representation has four channels.
+    assert!(batch_alpha_channel(&batch, &frames, &masks, &cancel).unwrap());
+    batch.alpha_channel = Some(false);
+    assert!(!batch_alpha_channel(&batch, &frames, &masks, &cancel).unwrap());
+    batch.names = vec!["rgb.png".into()];
+    batch.alpha_channel = Some(true);
+    assert!(batch_alpha_channel(&batch, &frames, &masks, &cancel).unwrap());
+    batch.alpha_channel = None;
+    assert!(!batch_alpha_channel(&batch, &frames, &masks, &cancel).unwrap());
+    image::GrayImage::from_pixel(4, 3, image::Luma([255]))
+        .save(masks.join("rgb.png.png"))
+        .unwrap();
+    assert!(batch_alpha_channel(&batch, &frames, &masks, &cancel).unwrap());
 }
 
 #[tokio::test]

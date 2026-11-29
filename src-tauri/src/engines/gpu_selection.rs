@@ -76,6 +76,9 @@ pub struct GpuDeviceOption {
     pub recommended: bool,
     pub selection_confidence: SelectionConfidence,
     pub duplicate_model: bool,
+    // Native identity is used only between the task and isolated compute worker.
+    #[serde(skip)]
+    pub(crate) geometry_adapter: Option<ooo_splat_inference::geometry_job::AdapterBinding>,
 }
 
 impl GpuDeviceOption {
@@ -139,6 +142,7 @@ struct AdapterRecord {
     index: usize,
     pci_bus_id: Option<String>,
     driver: Option<String>,
+    backend: Option<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -220,6 +224,7 @@ fn test_inventory() -> GpuInventory {
         recommended: true,
         selection_confidence: SelectionConfidence::UniqueModel,
         duplicate_model: false,
+        geometry_adapter: None,
     };
     GpuInventory {
         recommended_device_id: Some(device.local_device_id.clone()),
@@ -381,6 +386,7 @@ fn parse_adapter_records(text: &str) -> Vec<AdapterRecord> {
             .filter(|value| !value.is_empty() && *value != "0000:00:00.0")
             .map(str::to_owned);
         let driver = quoted(body, "driver: \"").map(str::to_owned);
+        let backend = scalar(body, "backend: ").map(str::to_owned);
         let index = records.iter().filter(|record| record.kind == kind).count();
         records.push(AdapterRecord {
             name: name.to_owned(),
@@ -390,6 +396,7 @@ fn parse_adapter_records(text: &str) -> Vec<AdapterRecord> {
             index,
             pci_bus_id,
             driver,
+            backend,
         });
     }
     records
@@ -475,6 +482,25 @@ fn build_inventory(
             mapped_identity.and_then(|identity| identity.uuid.as_deref())
         };
         let local_device_id = local_device_id(&adapter, stable_uuid);
+        let geometry_adapter = adapter
+            .backend
+            .as_ref()
+            .filter(|b| {
+                matches!(b.as_str(), "Vulkan" | "Dx12" | "Metal")
+                    && adapter.vendor_id != 0
+                    && adapter.device_id != 0
+                    && (!duplicate_model || adapter.pci_bus_id.is_some())
+            })
+            .map(
+                |backend| ooo_splat_inference::geometry_job::AdapterBinding {
+                    name: adapter.name.clone(),
+                    vendor_id: adapter.vendor_id,
+                    device_id: adapter.device_id,
+                    kind: format!("{:?}", adapter.kind),
+                    backend: backend.clone(),
+                    pci_bus_id: adapter.pci_bus_id.clone(),
+                },
+            );
         devices.push(GpuDeviceOption {
             local_device_id,
             name: adapter.name,
@@ -496,6 +522,7 @@ fn build_inventory(
             recommended: false,
             selection_confidence: confidence,
             duplicate_model,
+            geometry_adapter,
         });
     }
     let recommended = automatic
@@ -520,6 +547,39 @@ fn build_inventory(
         devices,
         recommended_device_id: recommended,
     }
+}
+
+/// Do not launch another Brush probe between training and geometry phases.
+/// Admission has already populated this inventory for the actual hardware plan.
+/// Missing or changed identity means the compute worker cannot be used safely.
+pub(crate) async fn geometry_adapter(
+    paths: &EnginePaths,
+    plan: &ResolvedHardwarePlan,
+) -> Option<ooo_splat_inference::geometry_job::AdapterBinding> {
+    #[cfg(feature = "e2e")]
+    if crate::testing::enabled() {
+        return crate::testing::inventory()
+            .ok()?
+            .devices
+            .into_iter()
+            .find(|d| d.local_device_id == plan.selection.local_device_id)
+            .and_then(|d| d.geometry_adapter);
+    }
+    let cached = INVENTORY_CACHE.get()?.lock().await;
+    let (_, key, inventory) = cached.as_ref()?;
+    if *key != inventory_key(paths) {
+        return None;
+    }
+    inventory
+        .devices
+        .iter()
+        .find(|d| {
+            d.local_device_id == plan.selection.local_device_id
+                && d.name == plan.device_name
+                && d.cubecl_device() == plan.brush_device
+        })?
+        .geometry_adapter
+        .clone()
 }
 
 fn local_device_id(adapter: &AdapterRecord, stable_uuid: Option<&str>) -> String {
@@ -593,6 +653,7 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].index, 0);
         assert_eq!(parsed[1].kind, BrushDeviceKind::IntegratedGpu);
+        assert_eq!(parsed[0].backend.as_deref(), Some("Vulkan"));
     }
 
     #[test]
@@ -605,6 +666,7 @@ mod tests {
             index,
             pci_bus_id: Some(bus.into()),
             driver: None,
+            backend: Some("Vulkan".into()),
         };
         let automatic = ColmapAccelerationStatus {
             backend: ColmapBackend::Cpu,
@@ -636,6 +698,23 @@ mod tests {
             .devices
             .iter()
             .all(|device| device.selection_confidence == SelectionConfidence::Ordered));
+        // Even without a CUDA mapping, a known native PCI identity can bind
+        // geometry; without PCI, identical model ordinals cannot.
+        assert!(inventory
+            .devices
+            .iter()
+            .all(|d| d.geometry_adapter.is_some()));
+        let mut first = adapter("1", 0);
+        first.pci_bus_id = None;
+        let mut second = adapter("2", 1);
+        second.pci_bus_id = None;
+        let inventory = build_inventory(vec![first, second], vec![], vec![], &automatic);
+        assert!(inventory
+            .devices
+            .iter()
+            .all(|d| d.geometry_adapter.is_none()));
+        let serialized = serde_json::to_string(&inventory).unwrap();
+        assert!(!serialized.contains("geometryAdapter") && !serialized.contains("pciBusId"));
     }
 
     #[test]
@@ -648,6 +727,7 @@ mod tests {
             index,
             pci_bus_id: Some("0000:01:00.0".into()),
             driver: None,
+            backend: Some("Vulkan".into()),
         };
         assert_eq!(
             local_device_id(&adapter(0), None),
@@ -669,6 +749,7 @@ mod tests {
                 index,
                 pci_bus_id: Some(bus.into()),
                 driver: None,
+                backend: Some("Vulkan".into()),
             })
             .collect();
         let device = |index| GpuDeviceInfo {

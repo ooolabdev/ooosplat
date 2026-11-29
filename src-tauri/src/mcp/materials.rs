@@ -192,11 +192,7 @@ async fn preflight(tools: &McpTools, mut r: Request) -> Result<Preflight> {
 
 fn normalized_new_policy(policy: Option<GenerationPolicy>) -> Result<GenerationPolicy> {
     let policy = policy.unwrap_or_default().validate()?;
-    Ok(GenerationPolicy {
-        version: crate::pipeline::generation_policy::VERSION,
-        ..policy
-    }
-    .validate()?)
+    Ok(policy.for_new_task().validate()?)
 }
 
 /// Legacy transport facade: one stable material ID, the same canonicalization,
@@ -575,6 +571,9 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
     object.remove("client_request_id");
     let request: Create = parse(args)?;
     let legacy_intent = intent.clone();
+    let geometry_explicit = request
+        .generation_policy
+        .is_some_and(|policy| policy.geometry_assistance_enabled.is_some());
     let normalized_policy = normalized_new_policy(request.generation_policy)?;
     intent["generation_policy"] = serde_json::to_value(normalized_policy)?;
     if let Some(old) = tools
@@ -588,7 +587,15 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
             .request_parameters
             .as_ref()
             .and_then(|p| p.get("mcp_intent"));
-        if saved_intent == Some(&intent) || saved_intent == Some(&legacy_intent) {
+        if saved_intent.is_some_and(|saved| {
+            crate::pipeline::generation_policy::matches_creation_intent(
+                saved,
+                &intent,
+                "generation_policy",
+                geometry_explicit,
+            )
+        }) || saved_intent == Some(&legacy_intent)
+        {
             return public_task(old);
         }
         return Err(ServiceError::new(
@@ -698,7 +705,7 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
     public_task(
         tools
             .tasks
-            .create(
+            .create_with_engines(
                 None,
                 inputs.primary_path().to_path_buf(),
                 p.quality,
@@ -707,6 +714,7 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
                 "mcp",
                 Some(request.client_request_id),
                 Some(parameters),
+                tools.engines.clone(),
             )
             .await?,
     )
@@ -770,7 +778,7 @@ mod tests {
             folder(&a, left);
             folder(&b, right);
             let inputs = json!({"mode":"materials","items":[{"id":"left","source":{"kind":"imageFolder","path":a}},{"id":"right","source":{"kind":"imageFolder","path":b}}]});
-            let request = json!({"inputs":inputs,"quality":"fast"});
+            let request = json!({"inputs":inputs,"quality":"fast","generation_policy":{"geometryAssistanceEnabled":false}});
             let p = inspect(&tools, request.clone()).await.unwrap();
             let mut create_request = request;
             create_request["client_request_id"] = json!(format!("count-{left}-{right}"));
@@ -853,7 +861,7 @@ mod tests {
         folder(&root.path().join("left"), 101);
         folder(&root.path().join("right"), 101);
         let inputs = json!({"mode":"materials","items":[{"id":"left","source":{"kind":"imageFolder","path":root.path().join("left")}},{"id":"right","source":{"kind":"imageFolder","path":root.path().join("right")}}]});
-        let request = json!({"inputs":inputs,"quality":"fast","generation_policy":{"version":5}});
+        let request = json!({"inputs":inputs,"quality":"fast","generation_policy":{"version":5,"geometryAssistanceEnabled":false}});
         let p = inspect(&tools, request.clone()).await.unwrap();
         assert_eq!(
             p["generation_policy"]["version"],

@@ -8,6 +8,35 @@ use rusqlite::{params, Connection};
 use std::{collections::BTreeMap, io::Write};
 
 const POINTS: usize = 32;
+pub(super) fn geometry_compute(h: &Harness, args: &[String]) -> Result<String> {
+    use ooo_splat_inference::geometry_job as job;
+    let path = safe_path(
+        &h.root,
+        Path::new(super::engine::argument(args, "--geometry-request")?),
+    )?;
+    let request = job::Request::read(&path).map_err(invalid)?;
+    safe_path(&h.root, &request.project_root)?;
+    safe_path(&h.root, &request.directory().map_err(invalid)?)?;
+    if !h.scenario.geometry_compute {
+        return Err(invalid("undeclared geometry compute worker"));
+    }
+    let mut messages = String::new();
+    let mut stats = job::Stats::default();
+    let output=job::execute_reference_observed(&request,&tokio_util::sync::CancellationToken::new(),|a,b| {
+        messages.push_str(&format!("{}\n",json!({"version":job::VERSION,"event":"geometryProgress","jobId":request.job_id,"current":a,"total":b})));
+    }, &mut stats).map_err(invalid)?;
+    request
+        .seal(
+            request.device.name.clone(),
+            output,
+            job::Stats {
+                dispatches: 1,
+                ..stats
+            },
+        )
+        .map_err(invalid)?;
+    Ok(messages)
+}
 pub(super) fn prepare_inputs(h: &Harness) -> Result<()> {
     std::fs::create_dir_all(h.root.join("fixtures"))?;
     let paths = crate::engines::EnginePaths::from_root(h.root.join("engines"));
@@ -17,17 +46,84 @@ pub(super) fn prepare_inputs(h: &Harness) -> Result<()> {
             std::fs::write(path, b"E2E placeholder, never executable")?;
         }
     }
+    if h.scenario.geometry {
+        use ooo_splat_inference as inference;
+        // The native test process supplies external facts only. No ONNX DLL,
+        // executable or model weights are opened by any real engine in E2E.
+        let dir = h.root.join("engines/geometry");
+        std::fs::create_dir_all(&dir)?;
+        let placeholder = |name: &str| -> Result<inference::Asset> {
+            let path = dir.join(name);
+            if !path.exists() {
+                std::fs::write(&path, b"E2E simulated resource, never loaded")?;
+            }
+            Ok(inference::Asset {
+                sha256: inference::sha256(&path).map_err(invalid)?,
+                path,
+            })
+        };
+        let resources = inference::Resources {
+            version: inference::PROTOCOL_VERSION,
+            platform: std::env::consts::OS.into(),
+            architecture: std::env::consts::ARCH.into(),
+            worker: placeholder("ooo-splat-inference.exe")?,
+            runtime: placeholder("onnxruntime.dll")?,
+            runtime_version: if h.scenario.geometry_webgpu {
+                "1.24.4"
+            } else {
+                "1.24.fixture"
+            }
+            .into(),
+            brush_sha256: inference::sha256(&paths.brush).map_err(invalid)?,
+            models: BTreeMap::from([(
+                inference::MOGE2_MODEL_ID.into(),
+                inference::ModelResources {
+                    graphs: BTreeMap::from([(
+                        "geometry".into(),
+                        inference::Asset {
+                            path: dir.join("model.onnx"),
+                            sha256: inference::MOGE2_SHA256.into(),
+                        },
+                    )]),
+                    auxiliary: vec![],
+                },
+            )]),
+            runtime_libraries: vec![],
+            cuda: false,
+            webgpu: if h.scenario.geometry_webgpu {
+                Some(inference::WebGpuResources {
+                    plugin: placeholder("test-webgpu.dll")?,
+                    adapters: BTreeMap::from([(3, "E2E GPU 0".into())]),
+                })
+            } else {
+                None
+            },
+            directml: false,
+            geometry_compute_protocol: h
+                .scenario
+                .geometry_compute
+                .then_some(inference::geometry_job::STREAMING_CAPABILITY),
+        };
+        save_evidence(&dir.join("resources.json"), &resources)?;
+    }
     std::fs::write(
         h.root.join("engines/vocabulary.bin"),
         b"E2E vocabulary fixture",
     )?;
     for i in &h.scenario.inputs {
+        // A three-frame ERP fixture above 4096 pixels is needed to distinguish
+        // native Detailed faces from the historical 1024 cap. Do not lift the
+        // general small-fixture limit or allow this size for long videos.
+        let short_large_erp = i.erp
+            && i.kind == "video"
+            && i.width <= 4608
+            && i.height.checked_mul(2) == Some(i.width)
+            && i.duration * i.fps <= 3.;
         if i.count < 1
             || i.count > 200
             || i.width < 8
             || i.height < 8
-            || i.width > 2048
-            || i.height > 2048
+            || ((i.width > 2048 || i.height > 2048) && !short_large_erp)
             || !i.fps.is_finite()
             || i.fps <= 0.
             || !i.duration.is_finite()
@@ -131,7 +227,150 @@ fn schema(db: &Connection) -> Result<()> {
     Ok(())
 }
 fn xy(n: usize) -> (f64, f64) {
+    if host().is_ok_and(|h| h.scenario.geometry) {
+        // Two samples in every 4x4 coverage tile of the 256x256 fixture.
+        return (
+            16. + (n % 4) as f64 * 64. + (n / 16) as f64 * 12.,
+            16. + (n / 4 % 4) as f64 * 64.,
+        );
+    }
     (8. + (n % 8) as f64, 8. + (n / 8) as f64)
+}
+
+pub(super) fn undistort(args: &[String]) -> Result<String> {
+    let input = PathBuf::from(engine::argument(args, "--input_path")?);
+    let images = PathBuf::from(engine::argument(args, "--image_path")?);
+    let output = PathBuf::from(engine::argument(args, "--output_path")?);
+    let mut model = crate::reconstruction::direct_input::read_model(&input)?;
+    // The fixture's radial coefficient is zero: this exact pinhole conversion
+    // needs no resampling. Refuse to simulate nonzero distortion by relabeling.
+    for camera in &mut model.cameras {
+        if camera.model_id != 2 || camera.params.len() != 4 || camera.params[3] != 0.0 {
+            return Err(invalid("unexpected undistortion fixture"));
+        }
+        let [f, cx, cy, _] = camera.params.as_slice() else {
+            unreachable!()
+        };
+        camera.params = vec![*f, *f, *cx, *cy];
+        camera.model_id = 1;
+        camera.model = "PINHOLE".into();
+    }
+    for view in &model.images {
+        let dest = output.join("images").join(&view.pose.name);
+        std::fs::create_dir_all(dest.parent().unwrap())?;
+        std::fs::copy(images.join(&view.pose.name), dest)?;
+    }
+    model.write(&output.join("sparse"))?;
+    Ok("Undistortion fixture complete\n".into())
+}
+
+pub(super) fn geometry_maps(h: &Harness, args: &[String]) -> Result<String> {
+    use ooo_splat_inference as inference;
+    let request: inference::Request =
+        serde_json::from_reader(std::fs::File::open(engine::argument(args, "--request")?)?)?;
+    for path in [
+        &request.input_root,
+        &request.output_root,
+        &request.resource_manifest,
+    ] {
+        safe_path(&h.root, path)?;
+    }
+    if !h.scenario.geometry
+        || request.model_id != inference::MOGE2_MODEL_ID
+        || request.version != inference::PROTOCOL_VERSION
+        || !(request.device == inference::Device::Cpu
+            || (h.scenario.geometry_webgpu
+                && request.device == (inference::Device::WebGpu { index: 3 })))
+        || inference::sha256(&request.resource_manifest).map_err(invalid)?
+            != request.resource_sha256
+    {
+        return Err(invalid("invalid geometry request"));
+    }
+    let inference::ModelRequest::Moge2 { images, normals } = &request.model;
+    let model = crate::reconstruction::direct_input::read_model(
+        &request.input_root.parent().unwrap().join("sparse/0"),
+    )?;
+    if images.len() != model.images.len() {
+        return Err(invalid("inference was not scoped to registered views"));
+    }
+    for input in images {
+        let source = request
+            .input_root
+            .join(inference::relative_name(&input.name).map_err(invalid)?);
+        safe_path(&h.root, &source)?;
+        if inference::sha256(&source).map_err(invalid)? != input.sha256
+            || !input.camera.valid()
+            || image::image_dimensions(&source).map_err(invalid)?
+                != (input.camera.width, input.camera.height)
+        {
+            return Err(invalid("inference image identity mismatch"));
+        }
+        let dir = inference::receipt_dir(&request, input, *normals).map_err(invalid)?;
+        safe_path(&h.root, &dir)?;
+        if inference::read_receipt(&request, input, *normals)
+            .map_err(invalid)?
+            .is_some()
+        {
+            continue;
+        }
+        std::fs::create_dir_all(&dir)?;
+        // Real MoGe receipts are capped independently of Brush's raster.
+        // Keep the mock within that protocol for large-image scenarios;
+        // never derive the output from the expected training recipe.
+        let scale = (inference::MOGE2_MAX_EDGE as f64
+            / input.camera.width.max(input.camera.height) as f64)
+            .min(1.0);
+        let width = (input.camera.width as f64 * scale).round().max(1.0) as u32;
+        let height = (input.camera.height as f64 * scale).round().max(1.0) as u32;
+        let depth = dir.join("depth.png");
+        image::ImageBuffer::from_pixel(width, height, image::Luma([32767u16]))
+            .save(&depth)
+            .map_err(invalid)?;
+        let normal = if *normals {
+            let p = dir.join("normal.png");
+            image::RgbImage::from_pixel(width, height, image::Rgb([128, 128, 0]))
+                .save(&p)
+                .map_err(invalid)?;
+            Some(inference::MapFile {
+                sha256: inference::sha256(&p).map_err(invalid)?,
+                width,
+                height,
+            })
+        } else {
+            None
+        };
+        save_evidence(
+            &dir.join("receipt.json"),
+            &inference::ImageReceipt {
+                version: inference::PROTOCOL_VERSION,
+                input_identity: inference::image_identity(&request, input, *normals)
+                    .map_err(invalid)?,
+                depth: inference::MapFile {
+                    sha256: inference::sha256(&depth).map_err(invalid)?,
+                    width,
+                    height,
+                },
+                normal,
+            },
+        )?;
+    }
+    let backend = matches!(request.device, inference::Device::WebGpu{..}).then(||
+        format!("{}\n", serde_json::json!({"version":1,"jobId":request.job_id,"event":"backendVerified","provider":"WebGPU","gpuComputeNodes":1,"adapter":"E2E GPU 0"})));
+    Ok(backend
+        .into_iter()
+        .chain((1..=images.len()).map(|current| {
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "version": inference::PROTOCOL_VERSION,
+                    "event": "imageComplete",
+                    "jobId": request.job_id,
+                    "current": current,
+                    "total": images.len(),
+                })
+            )
+        }))
+        .collect())
 }
 pub(super) fn features(args: &[String]) -> Result<String> {
     let database = engine::argument(args, "--database_path")?;
@@ -503,18 +742,19 @@ pub(super) fn gaussian_tagged(path: &Path, count: usize, tag: u32) -> Result<()>
         writeln!(file, "property float {name}")?;
     }
     writeln!(file, "end_header")?;
+    let geometry = host().is_ok_and(|h| h.scenario.geometry);
     for n in 0..count {
         for v in [
-            n as f32 * 0.01 + tag as f32 * 0.00001,
+            n as f32 * if geometry { 0.005 } else { 0.01 } + tag as f32 * 0.00001,
             0.,
-            1.,
+            if geometry && n >= count / 2 { 3. } else { 1. },
             0.5,
             0.5,
             0.5,
             0.,
-            -2.,
-            -2.,
-            -2.,
+            if geometry { -4. } else { -2. },
+            if geometry { -4. } else { -2. },
+            if geometry { -4. } else { -2. },
             1.,
             0.,
             0.,

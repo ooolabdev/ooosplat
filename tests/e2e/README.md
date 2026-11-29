@@ -11,6 +11,7 @@ Windows + installed WebView2 + Node.js 22.12+ + the repository's pinned Rust too
 ```powershell
 npm run test:e2e
 npm run test:e2e -- --grep "ordinary images"
+npm run test:e2e -- appearance.spec.ts
 npm run test:e2e:debug -- --grep "cancel and restart"
 npm run test:e2e:report
 npx tsc -p tests/e2e/tsconfig.json
@@ -35,6 +36,8 @@ Playwright → real Tauri WebView2 UI → real IPC/MCP/CLI
 ```
 
 Only external process execution, engine capabilities, hardware facts, sampling and native dialog results are substituted. The frontend does **not** fabricate analysis, task or recipe responses. Real tiny PNG/JPEG fixtures exercise image headers, Alpha/Mask preparation and orientation grouping. Video metadata/PTS and engine output artifacts come from the scenario. The mock does not emulate visual geometry or Gaussian optimization.
+
+The experimental assistance switch defaults on for new drafts. Ordinary RGB recipe fixtures explicitly turn it off through the UI (or the corresponding MCP/CLI policy), so their existing recipe assertions remain meaningful. `geometry-assistance.spec.ts` exercises admission, explicit off, channel-driven normal-only training, inherited source metadata and continuation with the consumed OOM allowance. Geometry availability in the fixture only supplies simulated resources and capabilities; it is not itself the saved user choice.
 
 仅替换外部执行、运行库能力、硬件事实、资源采样和原生选择框。素材分析、任务创建、配方解析、候选校验与发布不 mock。图片为真实小型 PNG/JPEG；视频为身份夹具，元数据、PTS 和抽取图片由模拟器提供并通过原映射校验。模拟器不模拟视觉几何或训练效果。
 
@@ -87,6 +90,14 @@ node scripts/verify-e2e-lifecycle.mjs native-rounds
 模拟 Brush 每个任务／训练尝试输出不同且确定的合法 64 点 PLY；匹配使用真实 pair 文件，重建维持传入模型固定相机和位姿。未知操作或参数失败，不退回真实进程。`boundary-*.json`、`lifecycle.json` 和 `invocations.json` 连同最终任务／项目文件保留在隔离目录。详尽结果见 [VERIFICATION.md](VERIFICATION.md)；旧版 44 例三轮通过不能代表扩展套件通过。
 
 原有 Rust／前端测试仍负责大量数值边界、旧快照、队列和迟到事件组合。首版并未将所有历史项目、旧策略、队列竞态和多卡设置组合重复成原生窗口用例；继续扩展时添加独立场景，不用模拟测试宣称这些实机验收全部完成。
+
+训练分辨率回归：`training-resolution.spec.ts` 使用高于 1600／1920 上限的实际图片与视频成果，以及 4608×2304 ERP，独立断言三档实际 Brush 上限、有效像素预算、精细原尺寸、六面尺寸及自由空间 stride-four 网格。覆盖几何监督开关、Warm 补拍、推理前检查点、OOM 自动降点和重启继续；`entrypoints.spec.ts` 同时验证 MCP／CLI 的高分辨率输入走相同解析器。测试不改变旧 v1–7 策略，不用低分辨率夹具掩盖训练上限回归。
+
+The high-resolution regression suite checks actual Brush arguments, registered pixel budgets and free-space grids across all tiers, ordinary/panoramic/mixed data, warm reshoots and continuations. Representative MCP/CLI cases also verify the shared resolver. It does not claim hardware memory or quality certification.
+
+独立几何计算进程回归：`geometry-compute.spec.ts` 使用真实 CPU 参考成果模拟外部 WGPU 执行，验证推理、自由空间、Brush、空域投票的顺序、所选设备与预算、缩小批次、兼容回退、崩溃／取消／继续及 Alpha 限制。原生 GPU 与参考算法的精确成果比较另由 `src-tauri/inference-worker/tests/native_geometry.rs` 的显式硬件测试负责。模拟用例不代表实际 GPU 性能或显存验收。
+
+The geometry-compute E2E tests validate the independent worker protocol and control flow using real reference outputs. Explicit native tests separately compare CPU and GPU outputs on the chosen physical adapter; E2E does not certify native GPU throughput.
 
 ## Evidence, isolation and CI / 报告、隔离与 CI
 

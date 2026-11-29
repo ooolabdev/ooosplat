@@ -4,6 +4,7 @@ import { ProjectRow } from "../components/ProjectRow";
 import { ProjectResultStats } from "../components/ProjectResultStats";
 import { InputAdoptionWarning } from "../components/InputAdoptionWarning";
 import { TaskConfiguration } from "../components/TaskConfiguration";
+import { GeometryAssistanceSwitch } from "../components/GeometryAssistanceSwitch";
 import { FrameSamplingControl } from '../components/FrameSamplingControl';
 import { FrameFpsControl } from '../components/FrameFpsControl';
 import { MaterialInputs } from '../components/MaterialInputs';
@@ -54,7 +55,7 @@ import { useTaskElapsed } from "./useTaskElapsed";
 import { liveTrainingRemainingSeconds } from "../lib/runtimeEstimate";
 import { pipelineCommandError, pipelineErrorMessage, pipelineWasCancelled, type PipelineFailureKind } from "../lib/pipelineError";
 import { displayPath } from "../lib/displayPath";
-import { localizePipelineMessage, useI18n, type TranslationKey } from "../i18n";
+import { localizePipelineMessage, translate, useI18n, type TranslationKey } from "../i18n";
 import { useAppStore } from "../stores/appStore";
 import { useGaussianTransformStore } from "../stores/gaussianTransformStore";
 import type { EngineStatus, GpuInventory, GpuSelection, InputType, PipelineEvent, PipelineResult, ProjectStatus, ProjectSummary, ProjectTaskDetail, Quality } from "../types/pipeline";
@@ -62,6 +63,7 @@ import type { TelemetryPreferences as TelemetryPreferencesState } from "../types
 import { createGenerationDraft, createReshootDraft, draftDisplayName, draftGenerationPolicy, loadTaskWorkspace, nextGenerationOrdinal, saveTaskWorkspace, type TaskDraft, type TaskSelection } from "./taskWorkspace";
 import { displayStatusForDraft, draftIsRunnable, draftProjectionReady, firstQueueInputIssue, queuedDraftIds, reorderDrafts, type DraftDisplayStatus } from "./taskQueue";
 import { loadUiPreferences, saveUiPreferences } from "./uiPreferences";
+import { DEFAULT_APPEARANCE, useAppearance, type Appearance } from "./appearance";
 import { GenerationPreflightDialog, type PreflightSession } from '../components/GenerationPreflightDialog';
 import { GpuSelectionDialog, type GpuSelectionResult } from '../components/GpuSelectionDialog';
 import { answerIsValid, collectPreflightQuestions,confirmedInputs, imageMatchingStrategy, insufficientImageGeneration, preflightSnapshot, projectionIdentity, resolvedProjection, type PreflightAnswers, type PreflightQuestion } from './generationPreflight';
@@ -275,7 +277,8 @@ function DraftRow({ draft, selected, status, insertion, dragging, onSelect, onDe
 }
 
 
-export function App() {
+export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppearance?: Appearance }) {
+  const appearance = useAppearance(initialAppearance);
   const { locale, t, toggleLocale } = useI18n();
   const store = useAppStore();
   const { tasks: sharedTasks, syncError: taskSyncError, refreshTasks } = useSharedTasks();
@@ -330,6 +333,7 @@ export function App() {
   const [showZoomControls, setShowZoomControls] = useState(false);
   const [telemetryPreferences, setTelemetryPreferences] = useState<TelemetryPreferencesState | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const closeSettings = useCallback(() => setSettingsOpen(false), []);
   const updates = useUpdateNotice();
   const checkUpdatesManually = async () => {
     const result = await updates.check(true);
@@ -1654,6 +1658,24 @@ export function App() {
     updateDraft(selectedDraft.id, { autoRetryEnabled: enabled });
   };
 
+  const changeGeometryAssistance = (enabled: boolean) => {
+    if (!selectedDraft || selectedDraft.running) return;
+    queueRevisionRef.current += 1;
+    updateDraft(selectedDraft.id, draft => ({
+      geometryAssistanceEnabled: enabled,
+      ...(draft.error === translate('zh-CN', 'geometry.unavailable') || draft.error === translate('en', 'geometry.unavailable')
+        ? { error: null, errorContext: undefined } : {}),
+    }));
+  };
+
+  const handleGeometryAdmission = (error: unknown, draftId: string) => {
+    if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'GEOMETRY_UNAVAILABLE') return false;
+    updateDraft(draftId, { error: translate('zh-CN', 'geometry.unavailable'), errorContext: undefined });
+    store.setPhase('idle');
+    setAutoQueueEnabled(false);
+    return true;
+  };
+
   const changeFrameSampling = (ratio: number | null) => {
     if (!selectedDraft || selectedDraft.running) return;
     queueRevisionRef.current += 1;
@@ -1754,6 +1776,7 @@ export function App() {
       const queueIssueDraftId = queueIssueDraftIdRef.current;
       if (queueIssueDraftId && taskWorkspaceRef.current.drafts.some(item => item.id === queueIssueDraftId)) selectDraft(queueIssueDraftId);
     } catch (error) {
+      if (handleGeometryAdmission(error, draft.id)) return;
       if (isTaskAdmissionConflict(error)) {
         store.setError(messageOf(error));
         await refreshAfterTaskConflict();
@@ -2079,6 +2102,7 @@ export function App() {
       nextIndex = promotion.nextIndex;
       await refreshCompletedProject(promotion.project);
     } catch (error) {
+      if (handleGeometryAdmission(error, draft.id)) return;
       if (isTaskAdmissionConflict(error)) {
         store.setError(messageOf(error));
         await refreshAfterTaskConflict();
@@ -2382,6 +2406,7 @@ export function App() {
               <span><strong>{t("retry.label")}</strong><small>{t("retry.hint")}</small></span>
               <i aria-hidden="true"><span /></i>
             </button>
+            {typeof selectedDraft.geometryAssistanceEnabled === 'boolean' && <GeometryAssistanceSwitch enabled={selectedDraft.geometryAssistanceEnabled} disabled={selectedDraft.running} onChange={changeGeometryAssistance} />}
           </div>
         </div>
 
@@ -2427,6 +2452,7 @@ export function App() {
                 <span><strong>{t("retry.label")}</strong><small>{t("retry.hint")}</small></span>
                 <i aria-hidden="true"><span /></i>
               </button>
+              {typeof selectedDraft.geometryAssistanceEnabled === 'boolean' && <GeometryAssistanceSwitch enabled={selectedDraft.geometryAssistanceEnabled} disabled={selectedDraft.running} onChange={changeGeometryAssistance} />}
             </div>
           </div>
 
@@ -2541,7 +2567,7 @@ export function App() {
     </div>}
     {failureDialog && <FailureGuidanceDialog failure={failureDialog} action={failureDialogAction} canContinue={!runBusy} onClose={closeFailureDialog} onRetry={() => void retryFailedProject()} onOpenLogs={() => void openFailureLogs()} />}
     {telemetryPreferences && !telemetryPreferences.consentDecided && <TelemetryPreferences mode="consent" preferences={telemetryPreferences} busy={telemetryBusy} onChange={(enabled) => void changeTelemetryConsent(enabled)} />}
-    {settingsOpen && <SettingsDialog preferences={telemetryPreferences} telemetryBusy={telemetryBusy} showRuntimePanel={uiPreferences.showRuntimePanel} onTelemetryChange={(enabled) => void changeTelemetryConsent(enabled)} onRuntimePanelChange={changeRuntimePanelPreference} onClose={() => setSettingsOpen(false)} updatePanel={<UpdateSettingsRow result={updates.result} busy={updates.busy} failed={updates.failed} cooldownSeconds={updates.cooldownSeconds} onCheck={() => void checkUpdatesManually()} />} />}
+    {settingsOpen && <SettingsDialog appearance={appearance} preferences={telemetryPreferences} telemetryBusy={telemetryBusy} showRuntimePanel={uiPreferences.showRuntimePanel} onTelemetryChange={(enabled) => void changeTelemetryConsent(enabled)} onRuntimePanelChange={changeRuntimePanelPreference} onClose={closeSettings} updatePanel={<UpdateSettingsRow result={updates.result} busy={updates.busy} failed={updates.failed} cooldownSeconds={updates.cooldownSeconds} onCheck={() => void checkUpdatesManually()} />} />}
     {unsupportedInput && !settingsOpen && !failureDialog && !showCancellationOverlay && !gaussianImportSelectionId && !gpuDialog && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <UnsupportedInputDialog reason={unsupportedInput} onClose={() => setUnsupportedInput(null)} />}
     {preflight && !unsupportedInput && !settingsOpen && !failureDialog && !showCancellationOverlay && !gaussianImportSelectionId && !gpuDialog && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <GenerationPreflightDialog key={preflight.questions.map(item => item.snapshot).join('|')} session={preflight} onFinish={finishPreflight} />}
     {gpuDialog && !unsupportedInput && !settingsOpen && !failureDialog && !showCancellationOverlay && !gaussianImportSelectionId && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <GpuSelectionDialog inventory={gpuDialog.inventory} initialDeviceId={gpuDialog.initialDeviceId} onFinish={(result) => void finishGpuSelection(result)} />}

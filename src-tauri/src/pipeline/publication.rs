@@ -42,6 +42,9 @@ pub enum PublicationPhase {
 #[serde(rename_all = "camelCase")]
 pub struct PublicationIdentity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry:
+        Option<crate::reconstruction::splat_transform::geometry_culling::GeometryPublication>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<Uuid>,
     pub attempt_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,6 +79,35 @@ pub struct PublicationTransaction {
 pub struct PublicationOutcome {
     pub transaction: PublicationTransaction,
     pub output: ProjectOutput,
+}
+
+async fn verify_geometry_publication(
+    root: &Path,
+    geometry: &crate::reconstruction::splat_transform::geometry_culling::GeometryPublication,
+    count: u64,
+    sha: &str,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    if geometry.filtered_sha256 != sha {
+        return Err(SplatError::Process(
+            "Geometry publication filtered identity mismatch".into(),
+        ));
+    }
+    let root = root.to_owned();
+    let geometry = geometry.clone();
+    let cancel = cancel.clone();
+    crate::presets::spawn_pipeline_blocking(move || {
+        let mask = geometry.mask(&root, geometry.default_threshold, &cancel)?;
+        let removed = mask.iter().map(|b| b.count_ones() as u64).sum::<u64>();
+        if geometry.raw_count.checked_sub(removed) != Some(count) {
+            return Err(SplatError::Process(
+                "Geometry publication count mismatch".into(),
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| SplatError::Process(e.to_string()))?
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +196,16 @@ pub async fn publish_candidate(
     }
     let candidate_info = inspect_ply(candidate).await?;
     let candidate_sha256 = hash_file(candidate).await?;
+    if let Some(geometry) = &identity.geometry {
+        verify_geometry_publication(
+            project_root,
+            geometry,
+            candidate_info.splat_count,
+            &candidate_sha256,
+            cancel,
+        )
+        .await?;
+    }
     output.final_ply = resolve_project_path(project_root, &destination_relative_path)?;
     output.file_size = candidate_info.file_size;
     output.splat_count = candidate_info.splat_count;
@@ -263,6 +305,21 @@ pub async fn reconcile_publication(
     let Some(mut transaction) = load_transaction(project_root, transaction_path).await? else {
         return Ok(None);
     };
+    if matches!(
+        transaction.phase,
+        PublicationPhase::Prepared | PublicationPhase::OutputInstalled
+    ) {
+        if let Some(geometry) = &transaction.identity.geometry {
+            verify_geometry_publication(
+                project_root,
+                geometry,
+                transaction.output.splat_count,
+                &transaction.candidate_sha256,
+                cancel,
+            )
+            .await?;
+        }
+    }
     match transaction.phase {
         PublicationPhase::Prepared => {
             let candidate =
@@ -756,6 +813,7 @@ mod tests {
 
     fn identity() -> PublicationIdentity {
         PublicationIdentity {
+            geometry: None,
             run_id: Some(Uuid::new_v4()),
             attempt_id: "brush-0".into(),
             source_identity: Some("source".into()),

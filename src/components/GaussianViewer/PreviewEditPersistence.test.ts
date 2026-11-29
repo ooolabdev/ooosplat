@@ -45,6 +45,23 @@ describe("preview edit persistence", () => {
     expect(state().deletedMask).toEqual(new Uint8Array([4]));
   });
 
+  it("persists a culling threshold without ever baking automatic bits into the manual mask", async () => {
+    writer.destroy();
+    state().load({ ...state().descriptor!, culling: { token: "session", defaultThreshold: 2, maximumThreshold: 5 } });
+    state().setInitialDeletedMask(new Uint8Array([4]));
+    state().setInitialCulling("session", new Uint8Array([3]), new Uint8Array([3]));
+    writer = new PreviewEditPersistence("project");
+    vi.mocked(commitGaussianEditSave).mockResolvedValue({ crop: null, revision: 1, sourceSplatCount: 8, deletedCount: 1, cullingThreshold: 4 });
+    state().previewCulling("session", new Uint8Array([2]));
+    expect(beginGaussianEditSave).not.toHaveBeenCalled();
+    state().commitCulling("session", 4, new Uint8Array([2]));
+    await writer.flush();
+    expect(beginGaussianEditSave).toHaveBeenCalledWith("project", null, 0, 4);
+    expect(commitGaussianEditSave).toHaveBeenCalledWith("save", new Uint8Array([4]));
+    expect(state().editing.cullingThreshold).toBe(4);
+    expect(state().automaticMask).toEqual(new Uint8Array([2]));
+  });
+
   it("serializes revisions and does not let an old writer update another project", async () => {
     let finish!: () => void;
     vi.mocked(saveGaussianTransform).mockImplementationOnce(async (_id, transform) => { await new Promise<void>(resolve => { finish = resolve; }); return transform; });

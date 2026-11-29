@@ -1,5 +1,5 @@
 //! Token-scoped exports. Binary IPC exposes only edited views and owned outputs.
-use super::{preview_client_path, read_mask, PreviewController};
+use super::{preview_client_path, PreviewController};
 use crate::{
     error::{Result, SplatError},
     project::{catalog, manager::atomic_replace_file, GaussianTransform},
@@ -305,7 +305,7 @@ async fn reserve(
     if state.video_export.lock().await.is_some() || state.html_export.lock().await.is_some() {
         return Err(error("已有导出正在进行"));
     }
-    let (root, source, metadata) = catalog::registered_final_ply_for_project(project_id).await?;
+    let (root, source, metadata) = catalog::registered_editable_ply_for_project(project_id).await?;
     check_revision(edit_revision, metadata.editing.revision)?;
     if mcp && serde_json::to_value(metadata.transform)? != serde_json::to_value(transform)? {
         return Err(error("编辑状态已变化，请重新保存编辑并导出"));
@@ -352,7 +352,7 @@ pub async fn prepare_gaussian_model_export(
         return Err(error("模型导出已经准备完成"));
     }
     let _metadata = state.metadata_write.lock().await;
-    let (_, source, metadata) = catalog::registered_final_ply_for_project(s.project_id).await?;
+    let (_, source, metadata) = catalog::registered_editable_ply_for_project(s.project_id).await?;
     check_revision(s.revision, metadata.editing.revision)?;
     check_saved_transform(&s, &metadata.transform)?;
     if source != s.source {
@@ -363,7 +363,7 @@ pub async fn prepare_gaussian_model_export(
         let mut last_progress = std::time::Instant::now();
         let info = inspect_gaussian_ply(&job.source)?;
         let editing = metadata.editing.validate(info.splat_count)?;
-        let mask = read_mask(&job.root, editing)?;
+        let mask = catalog::effective_edit_mask(&job.root, editing)?;
         let view = EditedPlyView::open(
             &job.source,
             job.transform,
@@ -430,7 +430,7 @@ pub async fn start_gaussian_model_encoding(
     }
     // Consent may have taken arbitrarily long. Recheck before creating output.
     let _metadata = state.metadata_write.lock().await;
-    let (_, source, metadata) = catalog::registered_final_ply_for_project(s.project_id).await?;
+    let (_, source, metadata) = catalog::registered_editable_ply_for_project(s.project_id).await?;
     check_current_export(&s, &source, metadata.editing.revision)?;
     check_saved_transform(&s, &metadata.transform)?;
     let mut e = s.encoding.lock().await;
@@ -649,7 +649,7 @@ pub async fn complete_gaussian_model_export(
     let _op = s.operation.lock().await;
     running(&s)?;
     let _metadata = state.metadata_write.lock().await;
-    let (_, source, metadata) = catalog::registered_final_ply_for_project(s.project_id).await?;
+    let (_, source, metadata) = catalog::registered_editable_ply_for_project(s.project_id).await?;
     check_current_export(&s, &source, metadata.editing.revision)?;
     check_saved_transform(&s, &metadata.transform)?;
     s.publishing.store(true, Ordering::SeqCst);

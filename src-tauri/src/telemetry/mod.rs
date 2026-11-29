@@ -318,7 +318,12 @@ impl PipelineTelemetrySession {
         }
         // An unsupported new selection never started a generation attempt.
         // Do not turn its UI/MCP admission rejection into a failed-task event.
-        if matches!(error, SplatError::Cancelled | SplatError::InputAdmission(_)) {
+        if matches!(
+            error,
+            SplatError::Cancelled
+                | SplatError::InputAdmission(_)
+                | SplatError::GeometryUnavailable { .. }
+        ) {
             return;
         }
         let stage = self.current_stage();
@@ -454,6 +459,7 @@ fn safe_error_code(error: &SplatError, stage: Option<TelemetryStage>) -> Telemet
         SplatError::Diagnostic { source, .. } => safe_error_code(source, stage),
         SplatError::EngineMissing(_)
         | SplatError::EngineStart { .. }
+        | SplatError::GeometryUnavailable { .. }
         | SplatError::UnsupportedEngine(_) => TelemetryErrorCode::EngineUnavailable,
         SplatError::InputAdmission(_)
         | SplatError::InvalidVideo(_)

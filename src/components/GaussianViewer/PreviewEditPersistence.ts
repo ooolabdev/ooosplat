@@ -33,6 +33,7 @@ export class PreviewEditPersistence {
     const transform = { ...state.transform, position: [...state.transform.position] as [number, number, number], rotation: [...state.transform.rotation] as [number, number, number] };
     const serial = state.editChangeSerial;
     const crop = cloneCrop(state.editing.crop);
+    const cullingThreshold = state.editing.cullingThreshold;
     const mask = serial !== this.savedEditSerial || force ? state.deletedMask.slice() : null;
     this.pending++;
     state.setSaveState("saving");
@@ -43,7 +44,9 @@ export class PreviewEditPersistence {
         const current = this.current();
         if (!current) return;
         if (mask && (serial !== this.savedEditSerial || force)) {
-          const reservation = await beginGaussianEditSave(this.projectId, crop, current.editing.revision);
+          const reservation = cullingThreshold == null
+            ? await beginGaussianEditSave(this.projectId, crop, current.editing.revision)
+            : await beginGaussianEditSave(this.projectId, crop, current.editing.revision, cullingThreshold);
           if (reservation.expectedMaskBytes !== mask.byteLength) throw new Error(translate(getCurrentLocale(), "viewer.maskLength"));
           const editing = await commitGaussianEditSave(reservation.editId, mask);
           this.savedEditSerial = serial;

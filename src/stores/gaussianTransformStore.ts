@@ -28,8 +28,16 @@ export function countMaskBits(mask: Uint8Array) {
   for (const byte of mask) for (let value = byte; value; value &= value - 1) count += 1;
   return count;
 }
+export function combinedDeletionMask(manual: Uint8Array, automatic: Uint8Array): Uint8Array {
+  if (automatic.length === 0) return manual;
+  if (manual.length !== automatic.length) throw new Error(translate(getCurrentLocale(), "viewer.deletedMaskCount"));
+  const result = manual.slice();
+  for (let i = 0; i < result.length; i += 1) result[i] |= automatic[i];
+  return result;
+}
 
 type HistoryEntry =
+  | { kind: "culling"; before: number; after: number; delta: Uint8Array; bytes: number }
   | { kind: "transform"; before: GaussianTransform; after: GaussianTransform; bytes: number }
   | { kind: "crop"; before: GaussianCrop; after: GaussianCrop; bytes: number }
   | { kind: "cropFreeze"; crop: Exclude<GaussianCrop, null>; delta: Uint8Array; bytes: number }
@@ -49,6 +57,15 @@ const xorMask = (value: Uint8Array, delta: Uint8Array) => {
 const pushHistory = (history: HistoryEntry[], entry: HistoryEntry) => trimHistory([...history, entry]);
 
 interface GaussianTransformState {
+  automaticMask: Uint8Array;
+  defaultAutomaticMask: Uint8Array;
+  cullingPreviewMask: Uint8Array | null;
+  cullingBusyToken: string | null;
+  cullingReady: boolean;
+  setInitialCulling: (token: string, mask: Uint8Array, defaultMask: Uint8Array) => void;
+  previewCulling: (token: string, mask?: Uint8Array) => void;
+  cancelCulling: (token: string) => void;
+  commitCulling: (token: string, threshold: number, mask: Uint8Array) => void;
   descriptor: (GaussianPreviewDescriptor & { assetUrl: string; editMaskAssetUrl: string | null }) | null;
   transform: GaussianTransform;
   editing: GaussianEditState;
@@ -88,6 +105,7 @@ interface GaussianTransformState {
 
 const EMPTY_EDITING: GaussianEditState = { crop: null, revision: 0, sourceSplatCount: 0, deletedCount: 0 };
 function applyEntry(state: GaussianTransformState, entry: HistoryEntry, direction: "undo" | "redo") {
+  if (entry.kind === "culling") return { automaticMask: xorMask(state.automaticMask, entry.delta), editing: { ...state.editing, cullingThreshold: direction === "undo" ? entry.before : entry.after }, selectionMask: new Uint8Array(state.selectionMask.length), selectedCount: 0, editChangeSerial: state.editChangeSerial + 1 };
   if (entry.kind === "transform") return { transform: cloneTransform(direction === "undo" ? entry.before : entry.after) };
   if (entry.kind === "crop") return { editing: { ...state.editing, crop: cloneCrop(direction === "undo" ? entry.before : entry.after) }, editChangeSerial: state.editChangeSerial + 1 };
   if (entry.kind === "cropFreeze") {
@@ -110,6 +128,7 @@ function applyEntry(state: GaussianTransformState, entry: HistoryEntry, directio
 }
 
 export const useGaussianTransformStore = create<GaussianTransformState>((set, get) => ({
+  automaticMask: new Uint8Array(), defaultAutomaticMask: new Uint8Array(), cullingPreviewMask: null, cullingBusyToken: null, cullingReady: true,
   descriptor: null,
   transform: cloneTransform(IDENTITY_TRANSFORM),
   editing: { ...EMPTY_EDITING },
@@ -122,6 +141,7 @@ export const useGaussianTransformStore = create<GaussianTransformState>((set, ge
     const loadedEditing = descriptor.editing ?? { ...EMPTY_EDITING, sourceSplatCount: descriptor.splatCount };
     set({
       descriptor, transform: cloneTransform(descriptor.transform),
+      automaticMask: new Uint8Array(), defaultAutomaticMask: new Uint8Array(), cullingPreviewMask: null, cullingBusyToken: null, cullingReady: !descriptor.culling,
       editing: { ...loadedEditing, crop: cloneCrop(loadedEditing.crop), sourceSplatCount: descriptor.splatCount },
       tool: "transform", deletedMask: new Uint8Array(length), selectionMask: new Uint8Array(length), selectedCount: 0,
       history: [], future: [], transactionStart: null, cropTransactionStart: undefined,
@@ -130,6 +150,7 @@ export const useGaussianTransformStore = create<GaussianTransformState>((set, ge
   },
   close: () => set({
     descriptor: null, transform: cloneTransform(IDENTITY_TRANSFORM), editing: { ...EMPTY_EDITING }, tool: "transform",
+    automaticMask: new Uint8Array(), defaultAutomaticMask: new Uint8Array(), cullingPreviewMask: null, cullingBusyToken: null, cullingReady: true,
     deletedMask: new Uint8Array(), selectionMask: new Uint8Array(), selectedCount: 0,
     history: [], future: [], transactionStart: null, cropTransactionStart: undefined,
     revision: 0, editChangeSerial: 0, saveState: "saved", saveError: null,
@@ -176,6 +197,34 @@ export const useGaussianTransformStore = create<GaussianTransformState>((set, ge
     const deletedMask = mask.slice();
     set({ deletedMask, editing: { ...state.editing, deletedCount: countMaskBits(deletedMask) } });
   },
+  setInitialCulling: (token, mask, defaultMask) => {
+    const state = get();
+    if (state.descriptor?.culling?.token !== token) return;
+    if (mask.length !== state.deletedMask.length || defaultMask.length !== mask.length) throw new Error(translate(getCurrentLocale(), "viewer.deletedMaskCount"));
+    set({ automaticMask: mask.slice(), defaultAutomaticMask: defaultMask.slice(), cullingReady: true });
+  },
+  previewCulling: (token, mask) => {
+    const state = get();
+    if (state.descriptor?.culling?.token !== token || !state.cullingReady) return;
+    if (mask && mask.length !== state.deletedMask.length) throw new Error(translate(getCurrentLocale(), "viewer.deletedMaskCount"));
+    set({ cullingBusyToken: token, ...(mask ? { cullingPreviewMask: mask } : {}) });
+  },
+  cancelCulling: (token) => {
+    if (get().cullingBusyToken === token) set({ cullingBusyToken: null, cullingPreviewMask: null });
+  },
+  commitCulling: (token, threshold, mask) => {
+    const state = get(); const culling = state.descriptor?.culling;
+    if (!culling || culling.token !== token || !state.cullingReady || state.cullingBusyToken !== token) return;
+    if (!Number.isInteger(threshold) || threshold < 2 || threshold > culling.maximumThreshold || mask.length !== state.deletedMask.length) throw new Error(translate(getCurrentLocale(), "viewer.deletedMaskCount"));
+    const before = state.editing.cullingThreshold ?? culling.defaultThreshold;
+    if (before === threshold) { set({ cullingBusyToken: null, cullingPreviewMask: null }); return; }
+    const delta = xorMask(state.automaticMask, mask);
+    set({ automaticMask: mask.slice(), cullingPreviewMask: null, cullingBusyToken: null,
+      editing: { ...state.editing, cullingThreshold: threshold },
+      selectionMask: new Uint8Array(state.selectionMask.length), selectedCount: 0,
+      history: pushHistory(state.history, { kind: "culling", before, after: threshold, delta, bytes: delta.byteLength + 64 }), future: [],
+      revision: state.revision + 1, editChangeSerial: state.editChangeSerial + 1, saveState: "dirty" });
+  },
   setSelectionMask: (mask) => { const copy = mask.slice(); set({ selectionMask: copy, selectedCount: countMaskBits(copy) }); },
   clearSelection: () => set((state) => ({ selectionMask: new Uint8Array(state.selectionMask.length), selectedCount: 0 })),
   deleteSelection: () => {
@@ -187,12 +236,15 @@ export const useGaussianTransformStore = create<GaussianTransformState>((set, ge
   },
   resetAll: () => {
     const state = get();
+    const defaultThreshold = state.descriptor?.culling?.defaultThreshold;
     const alreadyOriginal = equalTransform(state.transform, IDENTITY_TRANSFORM)
       && state.editing.crop === null
-      && !state.deletedMask.some(Boolean);
+      && !state.deletedMask.some(Boolean)
+      && (defaultThreshold === undefined || (state.editing.cullingThreshold ?? defaultThreshold) === defaultThreshold);
     set({
       transform: cloneTransform(IDENTITY_TRANSFORM),
-      editing: { ...state.editing, crop: null, deletedCount: 0 },
+      editing: { ...state.editing, crop: null, deletedCount: 0, ...(defaultThreshold === undefined ? {} : { cullingThreshold: defaultThreshold }) },
+      automaticMask: state.defaultAutomaticMask.slice(), cullingPreviewMask: null, cullingBusyToken: null,
       deletedMask: new Uint8Array(state.deletedMask.length),
       selectionMask: new Uint8Array(state.selectionMask.length),
       selectedCount: 0,

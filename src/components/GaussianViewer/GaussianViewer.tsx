@@ -66,11 +66,12 @@ import {
   commitGaussianVideoExport,
   revealFile,
   readGaussianPreviewChunk,
+  readGaussianCullingMask,
 } from "../../lib/backend";
 import { ownedBinaryChunk } from "../../lib/binaryChunk";
 import { previewAssetUrl as withPreviewAssetRevision } from "../../lib/previewAssetUrl";
 import { getCurrentLocale, translate, useI18n, type TranslationKey } from "../../i18n";
-import { useGaussianTransformStore } from "../../stores/gaussianTransformStore";
+import { combinedDeletionMask, countMaskBits, useGaussianTransformStore } from "../../stores/gaussianTransformStore";
 import type {
   GaussianCrop,
   GaussianEditorTool,
@@ -137,6 +138,7 @@ import { modelPivotFromPly, rotateAroundModelCenter, type ModelPivot } from "./M
 import { readGizmoMode, saveGizmoMode, type GizmoMode } from "./GizmoPreferences";
 import { readRoamSpeed, saveRoamSpeed } from "./RoamPreferences";
 import { RoamSpeedControl } from "./RoamSpeedControl";
+import { CullingControl } from "./CullingControl";
 import { PreviewEditFocus } from "./PreviewEditFocus";
 import { PlyExportDialog, type PlyExportDialogState } from "./PlyExportDialog";
 import { createModelExport, type ModelExportOperation } from "../../lib/modelExport";
@@ -910,18 +912,21 @@ const LoadedSplatScene = forwardRef<SplatSceneApi, SplatSceneProps>(function Loa
     return selection.select(rectangle, selectionMode, editorStateRef.current.crop);
   }, []);
 
-  const freezeCrop = useCallback((currentCrop: Exclude<GaussianCrop, null>, currentDeletedMask: Uint8Array) => {
+  const freezeCrop = useCallback(async (currentCrop: Exclude<GaussianCrop, null>, currentDeletedMask: Uint8Array) => {
     const selection = selectionRef.current;
     if (!selection) return Promise.reject(new Error(t("viewer.selectorNotReady")));
     if (contextLostRef.current) return Promise.reject(new Error(t("viewer.contextReload")));
-    return selection.freezeCrop(currentCrop, currentDeletedMask);
+    const manual = await selection.freezeCrop(currentCrop, currentDeletedMask);
+    const current = useGaussianTransformStore.getState();
+    if (current.automaticMask.length) await selection.applyMasks(combinedDeletionMask(manual, current.automaticMask), new Uint8Array(manual.length));
+    return manual;
   }, []);
 
   const invertSelection = useCallback(async () => {
     const selection = selectionRef.current;
     if (!selection || contextLostRef.current) throw new Error(translate(getCurrentLocale(), "viewer.selectorNotReady"));
     const current = useGaussianTransformStore.getState();
-    await selection.applyMasks(current.deletedMask, current.selectionMask);
+    if (current.automaticMask.length) await selection.applyMasks(combinedDeletionMask(current.deletedMask, current.automaticMask), current.selectionMask);
     return selection.invertSelection();
   }, []);
 
@@ -1054,6 +1059,10 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
 }) {
   const { locale, t, formatNumber } = useI18n();
   const store = useGaussianTransformStore();
+  const effectiveDeletedMask = useMemo(() => {
+    return combinedDeletionMask(store.deletedMask, store.cullingPreviewMask ?? store.automaticMask);
+  }, [store.deletedMask, store.automaticMask, store.cullingPreviewMask]);
+  const automaticallyRemoved = useMemo(() => countMaskBits(store.cullingPreviewMask ?? store.automaticMask), [store.cullingPreviewMask, store.automaticMask]);
   const sceneApiRef = useRef<SplatSceneApi | null>(null);
   const captureGuideRef = useRef<HTMLDivElement | null>(null);
   const persistenceRef = useRef<PreviewEditPersistence | null>(null);
@@ -1121,7 +1130,8 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
   const gaussianExporting = !["closed", "completed", "error"].includes(gaussianExportDialog.phase);
   const mcpExporting = useMcpExportActivity(state => state.projectId !== null && state.projectId === store.descriptor?.projectId);
   const localOperationBusy = savingEdits || navigationSaving || pendingNavigation !== null || htmlBusy || htmlConfirm || cropFreezing || gaussianExporting || !["idle", "completed", "error"].includes(videoPhase);
-  const editorBusy = localOperationBusy || gizmoDragging || selectionBusy || selectionDrag !== null;
+  const cullingBusy = Boolean(store.cullingBusyToken && store.cullingBusyToken === store.descriptor?.culling?.token);
+  const editorBusy = localOperationBusy || gizmoDragging || selectionBusy || selectionDrag !== null || cullingBusy || !store.cullingReady;
   useEffect(() => {
     const projectId = store.descriptor?.projectId ?? null;
     useMcpExportActivity.setState({ editorProjectId: projectId, editorBusy });
@@ -1130,8 +1140,8 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
     };
   }, [store.descriptor?.projectId, editorBusy]);
   const operationBusy = localOperationBusy || mcpExporting;
-  const busy = operationBusy || gizmoDragging || selectionBusy;
-  const interactionBlocked = operationBusy || selectionBusy || viewport.phase !== "ready" || cropFreezeError !== null;
+  const busy = operationBusy || gizmoDragging || selectionBusy || cullingBusy;
+  const interactionBlocked = operationBusy || selectionBusy || cullingBusy || !store.cullingReady || viewport.phase !== "ready" || cropFreezeError !== null;
   const focusAllowedRef = useRef(false);
   focusAllowedRef.current = mode === "adjust" && !interactionBlocked && !gizmoDragging && selectionDrag === null;
   useEffect(() => {
@@ -1233,6 +1243,20 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
       });
     return () => { active = false; };
   }, [loadedMaskKey, rendererRevision, store.descriptor?.editMaskAssetUrl, store.descriptor?.projectId]);
+  useEffect(() => {
+    const descriptor = useGaussianTransformStore.getState().descriptor;
+    if (!descriptor?.culling || useGaussianTransformStore.getState().cullingReady) return;
+    const { token, defaultThreshold } = descriptor.culling;
+    let disposed = false;
+    const threshold = descriptor.editing.cullingThreshold ?? defaultThreshold;
+    void readGaussianCullingMask(descriptor.projectId, token, threshold).then(async mask => {
+      const baseline = threshold === defaultThreshold ? mask : await readGaussianCullingMask(descriptor.projectId, token, defaultThreshold);
+      if (!disposed && useGaussianTransformStore.getState().descriptor?.culling?.token === token) useGaussianTransformStore.getState().setInitialCulling(token, mask, baseline);
+    }).catch((error: unknown) => {
+      if (!disposed && useGaussianTransformStore.getState().descriptor?.culling?.token === token) setViewport(current => ({ ...current, phase: "error", error: String(error) }));
+    });
+    return () => { disposed = true; };
+  }, [store.descriptor?.culling?.token, rendererRevision]);
   useEffect(() => {
     if (!saveNotice) return;
     const timeout = window.setTimeout(() => setSaveNotice(null), 4_000);
@@ -1787,7 +1811,7 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
           {store.tool !== "transform" && <button type="button" title={`${t("viewer.invertSelectionTitle")} · ${invertShortcutLabel}`} aria-keyshortcuts="Control+I Meta+I" aria-pressed={store.tool === "rectangle" ? undefined : Boolean(store.editing.crop?.inverted)} disabled={busy || viewport.phase !== "ready" || (store.tool !== "rectangle" && store.editing.crop === null)} onClick={invertSelection}><InvertSelectionIcon size={14} />{t("viewer.invertSelection")}</button>}
           <button type="button" title={t("viewer.undoTitle")} disabled={store.history.length === 0 || busy} onClick={() => runHistory("undo")}><Undo2 size={14} />{t("viewer.undo")}</button>
           <button type="button" title={t("viewer.redoTitle")} disabled={store.future.length === 0 || busy} onClick={() => runHistory("redo")}><Redo2 size={14} />{t("viewer.redo")}</button>
-          <button type="button" title={t("viewer.resetAllTitle")} disabled={busy || (store.history.length === 0 && store.editing.crop === null && store.editing.deletedCount === 0 && store.transform.scale === 1 && store.transform.position.every((value) => value === 0) && store.transform.rotation.every((value) => value === 0))} onClick={() => { store.resetAll(); setGaussianExportResult(null); returnCanvasFocus(); }}><RotateCcw size={14} />{t("viewer.resetAll")}</button>
+          <button type="button" title={t("viewer.resetAllTitle")} disabled={busy || (store.history.length === 0 && store.editing.crop === null && store.editing.deletedCount === 0 && (!store.descriptor.culling || (store.editing.cullingThreshold ?? store.descriptor.culling.defaultThreshold) === store.descriptor.culling.defaultThreshold) && store.transform.scale === 1 && store.transform.position.every((value) => value === 0) && store.transform.rotation.every((value) => value === 0))} onClick={() => { store.resetAll(); setGaussianExportResult(null); returnCanvasFocus(); }}><RotateCcw size={14} />{t("viewer.resetAll")}</button>
           <button type="button" disabled={busy || viewport.phase !== "ready"} onClick={() => void saveEdits()}>{savingEdits ? <LoaderCircle className="spin" size={14} /> : <Save size={14} />} {savingEdits ? t("viewer.saving") : t("viewer.saveEdits")}</button>
         </> : <>
           <button type="button" disabled={busy || viewport.phase !== "ready"} onClick={() => sceneApiRef.current?.replay()}><Play size={14} />{t("viewer.replay")}</button>
@@ -1801,7 +1825,7 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
     <div className="preview-editor">
       <div ref={viewportElementRef} inert={operationBusy} className={`gaussian-viewport tool-${store.tool}`} onPointerDownCapture={rectanglePointerDown} onPointerMoveCapture={rectanglePointerMove} onPointerUpCapture={rectanglePointerEnd} onPointerCancelCapture={rectanglePointerEnd}>
         <Application key={`${store.descriptor.projectId}-${rendererRevision}`} autoRender={false} className="gaussian-canvas" deviceTypes={previewDeviceTypes()} graphicsDeviceOptions={{ antialias: false, alpha: false, preserveDrawingBuffer: true, powerPreference: "high-performance" }}>
-          <SplatScene ref={sceneApiRef} projectId={store.descriptor.projectId} assetUrl={previewAssetUrl} fileSize={store.descriptor.fileSize} readToken={store.descriptor.readToken} referenceView={store.descriptor.referenceView} splatCount={store.descriptor.splatCount} transform={store.transform} mode={mode} tool={store.tool} crop={store.editing.crop} deletedMask={store.deletedMask} selectionMask={store.selectionMask} editorMasksReady={!store.descriptor.editMaskAssetUrl || loadedMaskKey === `${store.descriptor.projectId}:${store.descriptor.editMaskAssetUrl}`} gizmoMode={gizmoMode} roamSpeed={roamSpeed} interactionBlocked={interactionBlocked || selectionDrag !== null} onGizmoDragging={onGizmoDragging} onOrthographicViewChange={onViewDirectionChange} onStatus={onStatus} onAnimationStatus={onAnimationStatus} />
+          <SplatScene ref={sceneApiRef} projectId={store.descriptor.projectId} assetUrl={previewAssetUrl} fileSize={store.descriptor.fileSize} readToken={store.descriptor.readToken} referenceView={store.descriptor.referenceView} splatCount={store.descriptor.splatCount} transform={store.transform} mode={mode} tool={store.tool} crop={store.editing.crop} deletedMask={effectiveDeletedMask} selectionMask={store.selectionMask} editorMasksReady={store.cullingReady && (!store.descriptor.editMaskAssetUrl || loadedMaskKey === `${store.descriptor.projectId}:${store.descriptor.editMaskAssetUrl}`)} gizmoMode={gizmoMode} roamSpeed={roamSpeed} interactionBlocked={interactionBlocked || selectionDrag !== null} onGizmoDragging={onGizmoDragging} onOrthographicViewChange={onViewDirectionChange} onStatus={onStatus} onAnimationStatus={onAnimationStatus} />
         </Application>
         {mode === "preview" && <div ref={captureGuideRef} className={`portrait-capture-guide orientation-${orientation}`} style={guideSize} aria-hidden="true">
           <div className="portrait-frame-label"><span>{gaussianVideoDimensions(orientation).width} × {gaussianVideoDimensions(orientation).height}</span><span>30 FPS</span></div>
@@ -1813,8 +1837,12 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
         {cropFreezing && <div className="viewport-overlay"><LoaderCircle className="spin" size={22} /><strong>{t("viewer.freezing")}</strong><span>{t("viewer.wait")}</span></div>}
         {cropFreezeError && !cropFreezing && <div className="viewport-overlay error"><strong>{t("viewer.freezeFailed")}</strong><p>{cropFreezeError}</p><div className="viewport-error-actions"><button type="button" onClick={() => setCropFreezeError(null)}>{t("viewer.backToEdit")}</button></div></div>}
         {selectionDrag && <div className={`rectangle-selection-box mode-${selectionDrag.selectionMode}`} style={selectionRectStyle} aria-hidden="true" />}
-        {mode === "adjust" && store.tool === "transform" && <TransformPanel transform={store.transform} onBegin={store.beginTransaction} onChange={store.setTransformLive} onCommit={store.commitTransaction} onFocusCanvas={returnCanvasFocus} onRotationChange={changeRotation} gizmoMode={gizmoMode} onGizmoModeChange={changeGizmoMode} disabled={busy || viewport.phase !== "ready"} />}
-        {mode === "adjust" && (store.tool === "sphere" || store.tool === "box") && <SelectionPanel crop={store.editing.crop} kind={store.tool} onBegin={store.beginCropTransaction} onChange={store.setCropLive} onCommit={store.commitCropTransaction} onFocusCanvas={returnCanvasFocus} onEnable={() => { const tool = useGaussianTransformStore.getState().tool; if (tool === "sphere" || tool === "box") enableCrop(tool); }} />}
+        {mode === "adjust" && store.tool === "transform" && <TransformPanel transform={store.transform} onBegin={store.beginTransaction} onChange={store.setTransformLive} onCommit={store.commitTransaction} onFocusCanvas={returnCanvasFocus} onRotationChange={changeRotation} gizmoMode={gizmoMode} onGizmoModeChange={changeGizmoMode} disabled={busy || viewport.phase !== "ready"}>
+          <CullingControl disabled={operationBusy || gizmoDragging || selectionBusy || selectionDrag !== null || viewport.phase !== "ready"} onFocusCanvas={returnCanvasFocus} onError={error => setViewport(current => ({ ...current, phase: "error", error: String(error) }))} />
+        </TransformPanel>}
+        {mode === "adjust" && (store.tool === "sphere" || store.tool === "box") && <SelectionPanel crop={store.editing.crop} kind={store.tool} onBegin={store.beginCropTransaction} onChange={store.setCropLive} onCommit={store.commitCropTransaction} onFocusCanvas={returnCanvasFocus} onEnable={() => { const tool = useGaussianTransformStore.getState().tool; if (tool === "sphere" || tool === "box") enableCrop(tool); }}>
+          <CullingControl disabled={operationBusy || gizmoDragging || selectionBusy || selectionDrag !== null || viewport.phase !== "ready"} onFocusCanvas={returnCanvasFocus} onError={error => setViewport(current => ({ ...current, phase: "error", error: String(error) }))} />
+        </SelectionPanel>}
         {mode === "preview" && <div className="animation-hud">
           <span className={`animation-pulse phase-${animationStatus.phase}`} />
           <b>{t(phaseLabelKeys[animationStatus.phase])}</b>
@@ -1830,7 +1858,7 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
     </div>
     <footer className="preview-statusbar">
       <div className="preview-status-items">
-      <span><b>{t("viewer.splats")}</b>{formatNumber(store.descriptor.splatCount)}</span>
+      <span><b>{t("viewer.splats")}</b>{formatNumber(store.descriptor.splatCount - automaticallyRemoved)}</span>
       {mode === "adjust" && store.selectedCount > 0 && <span className="selection-count"><b>{t("viewer.selected")}</b>{formatNumber(store.selectedCount)}</span>}
       {mode === "adjust" && store.editing.deletedCount > 0 && <span><b>{t("viewer.deleted")}</b>{formatNumber(store.editing.deletedCount)}</span>}
       <span><b>{t("viewer.fileSize")}</b>{formatBytes(store.descriptor.fileSize, locale)}</span>

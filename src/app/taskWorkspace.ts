@@ -11,8 +11,9 @@ export interface TaskDraft {
   inputErrors?:Record<string,string>;
   colmapInspection?: import('../types/inputs').ColmapInspection | null;
   frameSamplingFps?: number | null;
-  generationPolicyVersion: 4 | 5 | 6 | 7;
+  generationPolicyVersion: 4 | 5 | 6 | 7 | 8;
   autoRetryEnabled: boolean;
+  geometryAssistanceEnabled?: boolean;
   frameSamplingRatio: number | null;
   gpsDetection?: { sourceIdentity: string; detected: boolean };
   gpsFallback?: string;
@@ -53,7 +54,7 @@ interface PersistedWorkspace {
   schemaVersion: 1;
   nextOrdinal: number;
   selected: TaskSelection;
-  drafts: Array<Pick<TaskDraft, "id" | "ordinal" | "kind" | "inputType" | "inputPath" | "quality" | "sourceProjectId" | "sourceProjectName" | "linkedProjectId" | "running" | "projectionAnswer" | "inputs" | "colmapDiscovery" | "frameSamplingFps"> & { generationPolicyVersion?: 4 | 5 | 6 | 7; autoRetryEnabled?: boolean; frameSamplingRatio?: number | null; plannerEnabled?: boolean; videoProjection?: import("../types/pipeline").VideoProjection }>;
+  drafts: Array<Pick<TaskDraft, "id" | "ordinal" | "kind" | "inputType" | "inputPath" | "quality" | "sourceProjectId" | "sourceProjectName" | "linkedProjectId" | "running" | "projectionAnswer" | "inputs" | "colmapDiscovery" | "frameSamplingFps" | "geometryAssistanceEnabled"> & { generationPolicyVersion?: TaskDraft['generationPolicyVersion']; autoRetryEnabled?: boolean; frameSamplingRatio?: number | null; plannerEnabled?: boolean; videoProjection?: import("../types/pipeline").VideoProjection }>;
 }
 
 const newId = () => {
@@ -67,7 +68,7 @@ const newId = () => {
   return `${hex.slice(0, 4).join("")}-${hex.slice(4, 6).join("")}-${hex.slice(6, 8).join("")}-${hex.slice(8, 10).join("")}-${hex.slice(10).join("")}`;
 };
 
-function restoredInputs(value: unknown, policyVersion?: 4 | 5 | 6 | 7): import('../types/inputs').GenerationInputs | undefined {
+function restoredInputs(value: unknown, policyVersion?: TaskDraft['generationPolicyVersion']): import('../types/inputs').GenerationInputs | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const input = value as import('../types/inputs').GenerationInputs;
   if(input.mode==='colmap')return input.input && typeof input.input.model==='string' && typeof input.input.images==='string' && (input.input.database==null||typeof input.input.database==='string') ? input : undefined;
@@ -96,7 +97,7 @@ function restoredColmapDiscovery(value: unknown): import('../types/inputs').Colm
 
 export function createGenerationDraft(ordinal: number, plannerEnabled = true, plannerDefaultPending = false): TaskDraft {
   return {
-    autoRetryEnabled: true, frameSamplingRatio: null, generationPolicyVersion: 7,
+    autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, generationPolicyVersion: 8,
     videoProjection: "auto", projectionDetection: null,
     id: newId(), ordinal, kind: "generation", inputType: "video", inputPath: null,
     quality: "balanced", plannerEnabled, plannerDefaultPending, sourceProjectId: null, sourceProjectName: null,
@@ -132,7 +133,7 @@ export function loadTaskWorkspace(): { drafts: TaskDraft[]; selected: TaskSelect
       const running = Boolean(draft.running) && !restoredRunning;
       restoredRunning ||= running;
       let inputs=restoredInputs(draft.inputs, draft.generationPolicyVersion);
-      const savedPolicyVersion = draft.generationPolicyVersion === 7 ? 7 : draft.generationPolicyVersion === 6 ? 6 : draft.generationPolicyVersion === 5 ? 5 : 4;
+      const savedPolicyVersion = draft.generationPolicyVersion === 8 ? 8 : draft.generationPolicyVersion === 7 ? 7 : draft.generationPolicyVersion === 6 ? 6 : draft.generationPolicyVersion === 5 ? 5 : 4;
       // Version 5's editable draft UI interpreted 6/8/12 as removal rates and
       // could never select the exact source rate. It has not started a task yet,
       // so move only that standby intent to the corrected v6 planner. Created
@@ -157,6 +158,8 @@ export function loadTaskWorkspace(): { drafts: TaskDraft[]; selected: TaskSelect
       generationPolicyVersion,
       frameSamplingFps: typeof draft.frameSamplingFps==='number' && Number.isFinite(draft.frameSamplingFps) && draft.frameSamplingFps>=.1 ? draft.frameSamplingFps : null,
       autoRetryEnabled: typeof draft.autoRetryEnabled === 'boolean' ? draft.autoRetryEnabled : true,
+      geometryAssistanceEnabled: typeof draft.geometryAssistanceEnabled === 'boolean'
+        ? draft.geometryAssistanceEnabled : running || draft.linkedProjectId ? undefined : true,
       frameSamplingRatio: typeof draft.frameSamplingRatio === 'number' && Number.isFinite(draft.frameSamplingRatio) && draft.frameSamplingRatio >= .001 && draft.frameSamplingRatio <= 1 ? draft.frameSamplingRatio : null,
       videoProjection: ["auto", "perspective", "equirectangular"].includes(draft.videoProjection ?? "") ? draft.videoProjection! : "auto",
       projectionAnswer: draft.projectionAnswer && typeof draft.projectionAnswer.identity === "string" && ["perspective", "equirectangular"].includes(draft.projectionAnswer.projection) ? draft.projectionAnswer : null,
@@ -194,9 +197,9 @@ export function saveTaskWorkspace(drafts: TaskDraft[], selected: TaskSelection, 
     schemaVersion: 1,
     nextOrdinal,
     selected,
-    drafts: drafts.map(({ id, ordinal, kind, inputType, inputPath, quality, plannerEnabled, plannerDefaultPending, sourceProjectId, sourceProjectName, linkedProjectId, running, videoProjection, projectionAnswer, autoRetryEnabled, frameSamplingRatio,inputs,colmapDiscovery,frameSamplingFps,generationPolicyVersion }) => ({
+    drafts: drafts.map(({ id, ordinal, kind, inputType, inputPath, quality, plannerEnabled, plannerDefaultPending, sourceProjectId, sourceProjectName, linkedProjectId, running, videoProjection, projectionAnswer, autoRetryEnabled, geometryAssistanceEnabled, frameSamplingRatio,inputs,colmapDiscovery,frameSamplingFps,generationPolicyVersion }) => ({
       inputs,colmapDiscovery,frameSamplingFps,generationPolicyVersion,
-      autoRetryEnabled, frameSamplingRatio,
+      autoRetryEnabled, geometryAssistanceEnabled, frameSamplingRatio,
       videoProjection, projectionAnswer,
       id, ordinal, kind, inputType, inputPath, quality, sourceProjectId, sourceProjectName,
       linkedProjectId, running,
@@ -213,4 +216,4 @@ export function draftDisplayName(draft: TaskDraft, newTaskLabel: string, reshoot
   return newTaskLabel;
 }
 
-export const draftGenerationPolicy = (draft: TaskDraft): import('../types/pipeline').GenerationPolicy => draft.inputs ? ({version:draft.generationPolicyVersion,autoRetryEnabled:draft.autoRetryEnabled,frameSamplingRatio:draft.frameSamplingFps==null&&draft.inputs.mode==='materials'&&draft.inputs.items.length===1&&draft.inputs.items[0].source.kind==='video'?draft.frameSamplingRatio:null,frameSamplingFps:draft.frameSamplingFps??null}) : ({ version: 3, autoRetryEnabled: draft.autoRetryEnabled, frameSamplingRatio: draft.inputType === 'video' ? draft.frameSamplingRatio : null });
+export const draftGenerationPolicy = (draft: TaskDraft): import('../types/pipeline').GenerationPolicy => draft.inputs ? ({version:draft.generationPolicyVersion,autoRetryEnabled:draft.autoRetryEnabled,geometryAssistanceEnabled:draft.geometryAssistanceEnabled,frameSamplingRatio:draft.frameSamplingFps==null&&draft.inputs.mode==='materials'&&draft.inputs.items.length===1&&draft.inputs.items[0].source.kind==='video'?draft.frameSamplingRatio:null,frameSamplingFps:draft.frameSamplingFps??null}) : ({ version: 3, autoRetryEnabled: draft.autoRetryEnabled, geometryAssistanceEnabled:draft.geometryAssistanceEnabled, frameSamplingRatio: draft.inputType === 'video' ? draft.frameSamplingRatio : null });

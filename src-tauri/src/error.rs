@@ -28,6 +28,8 @@ impl InputAdmissionReason {
 pub enum SplatError {
     #[error("{0}")]
     InputAdmission(InputAdmissionReason),
+    #[error("深度与法线辅助暂不可用，请关闭该选项后再生成。")]
+    GeometryUnavailable { detail: String },
     #[error("{source}\n{detail}")]
     Diagnostic {
         source: Box<SplatError>,
@@ -126,6 +128,12 @@ impl serde::Serialize for SplatError {
             value.serialize_field("code", reason.code())?;
             value.serialize_field("reason", reason)?;
             value.serialize_field("message", &reason.to_string())?;
+            value.end()
+        } else if let Self::GeometryUnavailable { .. } = self {
+            use serde::ser::SerializeStruct;
+            let mut value = serializer.serialize_struct("GeometryAdmissionError", 2)?;
+            value.serialize_field("code", "GEOMETRY_UNAVAILABLE")?;
+            value.serialize_field("message", &self.to_string())?;
             value.end()
         } else {
             serializer.serialize_str(&self.to_string())

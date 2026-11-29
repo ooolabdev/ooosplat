@@ -1,11 +1,13 @@
 import type { GaussianCrop } from "../../types/pipeline";
+import type { ReactNode } from "react";
 import { useI18n } from "../../i18n";
 import { NumberField } from "./TransformPanel";
 
 const CROP_EXTENT_MIN = 0.000001;
 const CROP_EXTENT_MAX = 1e12;
 
-export function SelectionPanel({ crop, kind, onBegin, onChange, onCommit, onFocusCanvas, onEnable }: {
+export function SelectionPanel({ crop, kind, onBegin, onChange, onCommit, onFocusCanvas, onEnable, children }: {
+  children?: ReactNode;
   crop: GaussianCrop;
   kind: "sphere" | "box";
   onBegin: () => void;
@@ -52,5 +54,6 @@ export function SelectionPanel({ crop, kind, onBegin, onChange, onCommit, onFocu
       <p>{t("panel.noCrop", { kind: kindLabel })}</p>
       <button type="button" onClick={onEnable}>{t("panel.enableCrop", { kind: kindLabel })}</button>
     </div>}
+    {children}
   </aside>;
 }

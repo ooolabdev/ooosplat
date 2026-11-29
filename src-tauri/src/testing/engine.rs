@@ -56,6 +56,12 @@ pub(super) fn operation(spec: &ProcessSpec) -> Result<(String, String)> {
         "colmap"
     } else if name.starts_with("brush_app") {
         "brush"
+    } else if name.starts_with("ooo-splat-inference") {
+        if args.first().is_some_and(|a| a == "--geometry-request") {
+            "geometry"
+        } else {
+            "inference"
+        }
     } else {
         return Err(invalid(format!("undeclared executable {name}")));
     };
@@ -79,6 +85,18 @@ pub(super) fn operation(spec: &ProcessSpec) -> Result<(String, String)> {
             }
             .into(),
             "brush" => "train".into(),
+            "inference" => "predict".into(),
+            "geometry" => {
+                let path = args
+                    .get(1)
+                    .ok_or_else(|| invalid("missing compute request"))?;
+                let path = safe_path(&host()?.root, Path::new(path.as_ref()))?;
+                ooo_splat_inference::geometry_job::Request::read(&path)
+                    .map_err(invalid)?
+                    .operation
+                    .name()
+                    .into()
+            }
             _ => args
                 .first()
                 .ok_or_else(|| invalid("empty COLMAP command"))?
@@ -107,6 +125,10 @@ fn help() -> String {
 fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<()> {
     let allowed = match (engine, operation) {
         ("colmap", "help") => "-h --help -version",
+        ("brush", "help") => "--help",
+        ("inference", "predict") => "--request",
+        ("geometry", "free_space" | "votes") => "--geometry-request",
+        ("colmap", "image_undistorter") => "--image_path --input_path --output_path --output_type --copy_policy --max_image_size --max_scale",
         ("colmap", "feature_extractor") => "--database_path --image_path --image_list_path --FeatureExtraction.gpu_index --FeatureExtraction.max_image_size --FeatureExtraction.use_gpu --ImageReader.camera_model --ImageReader.camera_params --ImageReader.existing_camera_id --ImageReader.mask_path --ImageReader.single_camera --SiftExtraction.max_num_features",
         ("colmap", "mapper" | "pose_prior_mapper") => "--database_path --image_path --input_path --output_path --Mapper.ba_global_backend --Mapper.ba_local_backend --Mapper.ba_global_gpu_index --Mapper.ba_refine_focal_length --Mapper.ba_refine_principal_point --Mapper.ba_refine_extra_params --Mapper.constant_camera_list_path --Mapper.fix_existing_frames --Mapper.image_list_path --Mapper.init_image_id1 --Mapper.init_max_forward_motion --Mapper.init_min_tri_angle --Mapper.multiple_models --Mapper.random_seed --Mapper.tri_ignore_two_view_tracks",
         ("colmap", "matches_importer") => "--database_path --match_list_path --match_type --FeatureMatching.gpu_index --FeatureMatching.use_gpu",
@@ -114,7 +136,7 @@ fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<
         ("colmap", "sequential_matcher") => "--database_path --FeatureMatching.gpu_index --FeatureMatching.use_gpu --SequentialMatching.loop_detection --SequentialMatching.loop_detection_num_images --SequentialMatching.loop_detection_period --SequentialMatching.overlap --SequentialMatching.vocab_tree_path",
         ("colmap", "vocab_tree_matcher") => "--database_path --FeatureMatching.gpu_index --FeatureMatching.use_gpu --VocabTreeMatching.vocab_tree_path --VocabTreeMatching.num_images",
         ("colmap", "vocab_tree_retriever") => "--database_image_list_path --database_path --num_checks --num_images --num_images_after_verification --num_neighbors --query_image_list_path --vocab_tree_path",
-        ("brush", "train") => "--export-every --export-name --export-path --growth-grad-threshold --growth-select-fraction --growth-start-iter --growth-stop-iter --max-resolution --max-splats --refine-every --sh-degree --total-train-iters --max-scene-batch-cache-size --alpha-mode --lr-mean --lr-mean-end --lr-coeffs-dc --lr-opac --lr-scale --lr-rotation --mean-noise-weight",
+        ("brush", "train") => "--export-every --export-name --export-path --growth-grad-threshold --growth-select-fraction --growth-start-iter --growth-stop-iter --max-resolution --max-splats --refine-every --sh-degree --total-train-iters --max-scene-batch-cache-size --alpha-mode --lr-mean --lr-mean-end --lr-coeffs-dc --lr-opac --lr-scale --lr-rotation --mean-noise-weight --geometry-supervision --geometry-orientation --geometry-free-space --geometry-depth-distortion --geometry-orientation-weight --geometry-free-space-weight --geometry-depth-distortion-weight",
         ("ffprobe", "probe" | "timestamps") => "-v -of -select_streams -show_entries -show_frames -show_format -show_streams",
         ("ffmpeg", "extract" | "preview") => "-filter_script:v -filter_complex_script -fps_mode -hide_banner -i -nostats -nostdin -progress -q:v -start_number -stats_enc_pre -stats_enc_pre_fmt -y -ss -vf -frames:v -map -c:v -pix_fmt",
         _ => return Err(invalid("unmodelled argument grammar")),
@@ -156,7 +178,12 @@ fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<
         }
         index += 1;
         if !switches.contains(&flag.as_str()) {
-            if args.get(index).is_none_or(|value| value.starts_with('-')) {
+            if args.get(index).is_none_or(|value| {
+                value.starts_with('-')
+                    && !(flag == "--max_image_size"
+                        && value == "-1"
+                        && operation == "image_undistorter")
+            }) {
                 return Err(invalid(format!("missing value for {flag}")));
             }
             index += 1;
@@ -227,6 +254,7 @@ pub async fn execute(
         "--query_image_list_path",
         "--vocab_tree_path",
         "--export-path",
+        "--request",
         "-i",
         "-filter_script:v",
         "-filter_complex_script",
@@ -241,10 +269,10 @@ pub async fn execute(
             }
         }
     }
-    if engine == "brush" {
+    if engine == "brush" && operation == "train" {
         safe_path(&h.root, Path::new(brush_dataset(&args)?))?;
     }
-    let mut init_files: Vec<String> = if engine == "brush" {
+    let mut init_files: Vec<String> = if engine == "brush" && operation == "train" {
         std::fs::read_dir(brush_dataset(&args)?)?
             .map(|e| e.map_err(SplatError::from))
             .collect::<Result<Vec<_>>>()?
@@ -442,6 +470,22 @@ pub async fn execute(
         let mut code=0;
         let mut stderr=String::new();
         let mut stdout=match outcome {
+            "geometry_incompatible" | "geometry_oom" if engine=="geometry" => {
+                use ooo_splat_inference::geometry_job as job;
+                let path=safe_path(&h.root,Path::new(argument(&args,"--geometry-request")?))?;
+                let request=job::Request::read(&path).map_err(invalid)?;
+                let reason=if outcome=="geometry_oom" {job::Fallback::AllocationOom} else {job::Fallback::AdapterUnavailable};
+                code=job::FALLBACK_EXIT;
+                stderr=format!("{}\n",json!({"event":"geometryFallback","version":job::VERSION,"jobId":request.job_id,"reason":reason}));
+                String::new()
+            },
+            "webgpu_incompatible" if engine=="inference" && operation=="predict" => {
+                let path=safe_path(&h.root,Path::new(argument(&args,"--request")?))?;
+                let req:ooo_splat_inference::Request=serde_json::from_reader(std::fs::File::open(path)?)?;
+                if req.device!=(ooo_splat_inference::Device::WebGpu{index:3}) { return Err(invalid("expected the qualified Dawn adapter")); }
+                code=ooo_splat_inference::GPU_INCOMPATIBLE_EXIT;
+                stderr="{\"event\":\"webgpuIncompatible\",\"reason\":\"no_gpu_compute\"}\n".into();String::new()
+            },
             "geometry"=>{code=1;stderr="No good initial image pair found.\nFailed to create any sparse model\n".into();String::new()},
             "oom"=>{code=1;stderr="GPU out of memory: failed to allocate device memory\n".into();"Refine iter 200, 1000 splats.\n".into()},
             "export"=>{stderr=format!("Export at iteration {} failed: Export failed: final.ply.tmp: native storage error (os error 112)\n",argument(&args,"--total-train-iters")?);String::new()},
@@ -528,6 +572,10 @@ fn success(
             return Ok(help());
         }
         match (engine, op) {
+            ("brush", "help") if h.scenario.geometry => Ok("--geometry-supervision\n--geometry-orientation\n--geometry-free-space\n--geometry-depth-distortion\n--geometry-orientation-weight\n--geometry-free-space-weight\n--geometry-depth-distortion-weight\n".into()),
+            ("inference", "predict") => artifacts::geometry_maps(h,args),
+            ("geometry", "free_space" | "votes") => artifacts::geometry_compute(h,args),
+            ("colmap", "image_undistorter") if h.scenario.geometry => artifacts::undistort(args),
             ("colmap", "feature_extractor") => artifacts::features(args),
             ("colmap", "vocab_tree_retriever") => {
                 let candidates =

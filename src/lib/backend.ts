@@ -205,8 +205,12 @@ export async function readGaussianPreviewChunk(readToken: string, offset: number
 export async function releaseGaussianPreview(projectId: string): Promise<void> { return invoke("release_gaussian_preview", { projectId }); }
 export async function saveGaussianTransform(projectId: string, transform: GaussianTransform): Promise<GaussianTransform> { return invoke("save_gaussian_transform", { projectId, transform }); }
 export async function exportTransformedGaussian(projectId: string, transform: GaussianTransform, editRevision?: number): Promise<GaussianExportResult> { return invoke("export_transformed_gaussian", { projectId, transform, editRevision }); }
-export async function beginGaussianEditSave(projectId: string, crop: GaussianCrop, baseRevision: number): Promise<GaussianEditSaveSession> {
-  return invoke("begin_gaussian_edit_save", { projectId, editState: { crop, baseRevision } });
+export async function readGaussianCullingMask(projectId: string, token: string, threshold: number): Promise<Uint8Array> {
+  const bytes = await invoke<ArrayBuffer | Uint8Array>("read_gaussian_culling_mask", { projectId, token, threshold });
+  return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+}
+export async function beginGaussianEditSave(projectId: string, crop: GaussianCrop, baseRevision: number, cullingThreshold?: number | null): Promise<GaussianEditSaveSession> {
+  return invoke("begin_gaussian_edit_save", { projectId, editState: { crop, baseRevision, ...(cullingThreshold == null ? {} : { cullingThreshold }) } });
 }
 export async function commitGaussianEditSave(editId: string, mask: Uint8Array): Promise<GaussianEditState> {
   return invoke("commit_gaussian_edit_save", mask, { headers: { "x-ooosplat-edit-id": editId } });

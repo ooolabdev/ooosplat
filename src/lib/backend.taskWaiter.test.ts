@@ -180,7 +180,7 @@ describe('identified task result waiter', () => {
   });
 
   it.each([
-    ['new materials', () => startInputsPipeline({ mode: 'materials', items: [] }, 'balanced', 'E:/projects', 'draft', { version: 7, autoRetryEnabled: true, frameSamplingRatio: null })],
+    ['new materials', () => startInputsPipeline({ mode: 'materials', items: [] }, 'balanced', 'E:/projects', 'draft', { version: 8, autoRetryEnabled: true, frameSamplingRatio: null })],
     ['legacy generation', () => startPipeline('E:/input.mp4', 'balanced', 'E:/projects')],
     ['project continuation', () => resumePipeline('project', 'old-run')],
     ['legacy reshoot', () => startReshootPipeline({ sourceProjectId: 'source', reshootPath: 'E:/input.mp4', inputType: 'video', projectsRoot: 'E:/projects' })],

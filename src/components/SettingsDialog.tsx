@@ -7,11 +7,13 @@ import { PrivacySettingsPanel } from "./TelemetryPreferences";
 import { McpSettingsPanel } from "./McpSettingsPanel";
 import { getGpuSettings, setGpuSettings } from "../lib/backend";
 import type { HardwareSettingsView } from "../types/pipeline";
+import { THEME_MODES, type AppearanceControl } from "../app/appearance";
 
 type SettingsSection = "interface" | "hardware" | "updates" | "privacy" | "mcp";
 const sections: SettingsSection[] = ["interface", "hardware", "updates", "privacy", "mcp"];
 
-export function SettingsDialog({ preferences, telemetryBusy, showRuntimePanel, onTelemetryChange, onRuntimePanelChange, onClose, updatePanel }: {
+export function SettingsDialog({ appearance, preferences, telemetryBusy, showRuntimePanel, onTelemetryChange, onRuntimePanelChange, onClose, updatePanel }: {
+  appearance: AppearanceControl;
   updatePanel?: ReactNode;
   preferences: TelemetryPreferences | null;
   telemetryBusy: boolean;
@@ -86,6 +88,16 @@ export function SettingsDialog({ preferences, telemetryBusy, showRuntimePanel, o
         <div className="settings-content">
           {section === "interface" && <section id="settings-panel-interface" role="tabpanel" aria-labelledby="settings-tab-interface">
             <div className="settings-section-heading"><h3>{t("settings.interface")}</h3><p>{t("settings.interfaceHint")}</p></div>
+            <div className="settings-row settings-appearance-row">
+              <label htmlFor="settings-appearance">{t("settings.appearance")}</label>
+              <select id="settings-appearance" value={appearance.mode} aria-busy={appearance.saving} onChange={event => {
+                const mode = THEME_MODES.find(option => option === event.target.value);
+                if (mode) void appearance.changeMode(mode);
+              }}>
+                {THEME_MODES.map(mode => <option key={mode} value={mode}>{t(`settings.appearance.${mode}`)}</option>)}
+              </select>
+            </div>
+            {appearance.failed && <p role="alert" className="settings-unavailable">{t("settings.appearance.saveFailed")}</p>}
             <div className="settings-row">
               <div><strong>{t("settings.runtimePanel")}</strong><p>{t("settings.runtimePanelHint")}</p></div>
               <button type="button" role="switch" aria-checked={showRuntimePanel} aria-label={t("settings.runtimePanel")} className={showRuntimePanel ? "settings-switch enabled" : "settings-switch"} onClick={() => onRuntimePanelChange(!showRuntimePanel)}><span /></button>

@@ -1,5 +1,5 @@
 export type Quality = "fast" | "balanced" | "high";
-export interface GenerationPolicy { version: 1 | 2 | 3 | 4 | 5 | 6 | 7; autoRetryEnabled: boolean; frameSamplingRatio: number | null; frameSamplingFps?:number|null; }
+export interface GenerationPolicy { version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8; autoRetryEnabled: boolean; geometryAssistanceEnabled?: boolean; frameSamplingRatio: number | null; frameSamplingFps?:number|null; }
 export type EngineKind = "ffmpeg" | "ffprobe" | "colmap" | "brush";
 export type RunPhase = "idle" | "analyzing" | "running" | "completed" | "failed" | "cancelled";
 export type ProjectStatus = "running" | "completed" | "failed" | "cancelled" | "interrupted";
@@ -22,7 +22,12 @@ export interface ColmapAccelerationStatus {
   requirements: AccelerationRequirements;
   detectedNvidiaDeviceCount?: number;
 }
-export interface EngineStatus { kind: EngineKind; path: string; exists: boolean; canStart: boolean; version: string | null; cpuOnly: boolean | null; acceleration: ColmapAccelerationStatus | null; colmapCliFamily?: "legacy39" | "modern4"; detail: string; }
+export interface GeometryModelHealth {
+  state: "notConfigured" | "ready" | "invalid";
+  path: string | null;
+  detail: string;
+}
+export interface EngineStatus { kind: EngineKind; path: string; exists: boolean; canStart: boolean; version: string | null; cpuOnly: boolean | null; acceleration: ColmapAccelerationStatus | null; colmapCliFamily?: "legacy39" | "modern4"; geometryModel?: GeometryModelHealth; detail: string; }
 export interface VideoInfo {
   duration: number;
   width: number;
@@ -306,6 +311,7 @@ export type GaussianCrop =
   | { kind: "box"; center: [number, number, number]; size: [number, number, number]; inverted?: boolean }
   | null;
 export interface GaussianEditState {
+  cullingThreshold?: number | null;
   crop: GaussianCrop;
   revision: number;
   sourceSplatCount: number;
@@ -316,6 +322,7 @@ export interface GaussianEditSaveSession {
   expectedMaskBytes: number;
 }
 export interface GaussianPreviewDescriptor {
+  culling?: { token: string; defaultThreshold: number; maximumThreshold: number } | null;
   projectId: string;
   modelPath: string;
   assetPath: string;

@@ -7,7 +7,6 @@ use crate::{
     error::{Result, SplatError},
     project::GaussianTransform,
     reconstruction::{
-        edit_mask::read_mask,
         ply::{inspect_gaussian_ply, PlyInfo},
         splat_transform::{export_transformed_ply_to, GaussianExportEdits},
     },
@@ -255,7 +254,7 @@ async fn run_export(
     let _metadata = state.metadata_write.lock().await;
     cancelled(&session.cancel)?;
     let (root, source, metadata) =
-        catalog::registered_final_ply_for_project(session.project_id).await?;
+        catalog::registered_editable_ply_for_project(session.project_id).await?;
     if metadata.editing.revision != session.revision || metadata.transform != session.transform {
         return Err(SplatError::Process(
             "Edit revision conflict; wait for edits to save and retry".into(),
@@ -283,7 +282,7 @@ async fn run_export(
     tokio::task::spawn_blocking(move || {
         let info = inspect_gaussian_ply(&source)?;
         let editing = metadata.editing.validate(info.splat_count)?;
-        let mask = read_mask(&root, editing)?;
+        let mask = catalog::effective_edit_mask(&root, editing)?;
         let model = session
             .root
             .join(format!(".ooosplat-html-{}.ply.tmp", session.export_id));

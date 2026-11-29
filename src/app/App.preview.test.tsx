@@ -387,7 +387,7 @@ describe("App preview workspace", () => {
     await act(async () => container.querySelector<HTMLButtonElement>('.primary-action')!.click()); await flush();
     expect(container.querySelector('.preflight-dialog')).toBeNull();
     expect(mocks.startPipeline).toHaveBeenCalledTimes(1);
-    expect(mocks.startPipeline).toHaveBeenCalledWith('E:/Download/LocalSend/IMG_8023.MOV', 'balanced', 'E:\\Projects', true, expect.any(String), 'perspective', 'phone-mov', 'exhaustive', { version: 7, autoRetryEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
+    expect(mocks.startPipeline).toHaveBeenCalledWith('E:/Download/LocalSend/IMG_8023.MOV', 'balanced', 'E:\\Projects', true, expect.any(String), 'perspective', 'phone-mov', 'exhaustive', { version: 8, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
   });
 
   it("requires an inline choice for ambiguous ERP and never opens a projection dialog", async () => {
@@ -572,13 +572,45 @@ describe("App preview workspace", () => {
     expect(container.querySelector('.frame-sampling-control output')?.textContent).toBe('9 FPS');
     expect(mocks.probeAndPlan).toHaveBeenCalledTimes(1);
     expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[0]).toMatchObject({mode:'materials',items:[expect.objectContaining({frameRemovalFps:21})]});
-    expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[2]).toEqual({version:7,autoRetryEnabled:true,frameSamplingRatio:null,frameSamplingFps:null});
+    expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[2]).toEqual({version:8,autoRetryEnabled:true,geometryAssistanceEnabled:true,frameSamplingRatio:null,frameSamplingFps:null});
     const calls = mocks.probeAndPlan.mock.calls.length;
     await act(async () => container.querySelector<HTMLButtonElement>('.planner-switch')!.click()); await flush();
     expect(mocks.probeAndPlan).toHaveBeenCalledTimes(calls);
     await act(async () => container.querySelectorAll<HTMLButtonElement>('.quality-option')[2].click()); await flush();
     expect(container.querySelector('.frame-sampling-control output')?.textContent).toBe('12 FPS');
-    expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[2]).toEqual({version:7,autoRetryEnabled:false,frameSamplingRatio:null,frameSamplingFps:null});
+    expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[2]).toEqual({version:8,autoRetryEnabled:false,geometryAssistanceEnabled:true,frameSamplingRatio:null,frameSamplingFps:null});
+  });
+
+  it('keeps the Beta assistance switch independent of quality, retry and material analysis', async () => {
+    const control = () => container.querySelector<HTMLButtonElement>('.geometry-assistance-switch')!;
+    expect(control().getAttribute('aria-checked')).toBe('true');
+    expect(control().textContent).toContain('Beta');
+    const priorCalls = mocks.inspectMaterialInputs.mock.calls.length;
+    await act(async () => control().click()); await flush();
+    expect(control().getAttribute('aria-checked')).toBe('false');
+    expect(mocks.inspectMaterialInputs).toHaveBeenCalledTimes(priorCalls);
+    await act(async () => container.querySelector<HTMLButtonElement>('.planner-switch')!.click());
+    await act(async () => container.querySelectorAll<HTMLButtonElement>('.quality-option')[2].click());
+    await flush();
+    expect(control().getAttribute('aria-checked')).toBe('false');
+    const saved = JSON.parse(localStorage.getItem('ooo-splat-task-workspace-v1')!);
+    expect(saved.drafts.find((draft: { id: string }) => draft.id === saved.selected.id)).toMatchObject({ geometryAssistanceEnabled: false, autoRetryEnabled: false, quality: 'high' });
+  });
+
+  it('leaves the editable draft intact when geometry resources fail admission', async () => {
+    mocks.selectVideo.mockResolvedValueOnce('E:/clip.mp4');
+    mocks.probeAndPlan.mockResolvedValueOnce({ inputType: 'video', video: { duration:60,width:1920,height:1080,fps:30,totalFrames:1800,hasAlpha:false }, projectionDetection: { sourceIdentity:'clip',confirmedErp:false,requiresChoice:false,supportedErp:false,reason:'',previewJpeg:[] }, imageSequence:null, plan:{estimatedFrames:480} });
+    mocks.startInputsPipeline.mockRejectedValueOnce({ code: 'GEOMETRY_UNAVAILABLE', message: '深度与法线辅助暂不可用，请关闭该选项后再生成。' });
+    await act(async () => container.querySelector<HTMLButtonElement>('.material-input-menu button:first-child')!.click()); await flush();
+    await act(async () => container.querySelector<HTMLButtonElement>('.primary-action')!.click()); await flush();
+    expect(container.querySelector('.detail-error')?.textContent).toContain('深度与法线辅助暂不可用，请关闭该选项后再生成。');
+    expect(container.querySelector('.failure-guidance-dialog')).toBeNull();
+    expect(container.querySelector('.material-row')?.textContent).toContain('clip.mp4');
+    const control = container.querySelector<HTMLButtonElement>('.geometry-assistance-switch')!;
+    expect(control.disabled).toBe(false);
+    await act(async () => control.click()); await flush();
+    expect(control.getAttribute('aria-checked')).toBe('false');
+    expect(container.querySelector('.detail-error')).toBeNull();
   });
 
   it.each(['perspective', 'equirectangular'] as const)('replans quality without redetecting %s or resetting the chosen type', async projection => {
@@ -594,7 +626,7 @@ describe("App preview workspace", () => {
     mocks.probeAndPlan.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     await act(async () => container.querySelector<HTMLButtonElement>('.quality-option:not(.selected)')!.click()); await flush();
     expect(container.querySelector('.frame-sampling-control output')?.textContent).toBe('分析中');
-    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith('E:/clip.mp4', 'fast', true, { inputType: 'video', video, imageSequence: null, projectionDetection }, expect.any(Function), { version: 7, autoRetryEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
+    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith('E:/clip.mp4', 'fast', true, { inputType: 'video', video, imageSequence: null, projectionDetection }, expect.any(Function), { version: 8, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
     expect(container.querySelector('.media-source-status.checking')).toBeNull();
     expect(container.querySelector<HTMLSelectElement>('.video-type-select')?.value).toBe(projection);
     expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(true);
@@ -603,7 +635,7 @@ describe("App preview workspace", () => {
     expect(mocks.probeAndPlan).toHaveBeenCalledTimes(2);
     mocks.probeAndPlan.mockResolvedValueOnce({ ...probe, plan: { estimatedFrames: 80 } });
     await act(async () => finish(probe)); await flush();
-    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith('E:/clip.mp4', 'high', true, { inputType: 'video', video, imageSequence: null, projectionDetection }, expect.any(Function), { version: 7, autoRetryEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
+    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith('E:/clip.mp4', 'high', true, { inputType: 'video', video, imageSequence: null, projectionDetection }, expect.any(Function), { version: 8, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
     expect(container.querySelector<HTMLSelectElement>('.video-type-select')?.value).toBe(projection);
     expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(false);
     await act(async () => container.querySelector<HTMLButtonElement>('.quality-option.selected')!.click()); await flush();
@@ -627,7 +659,7 @@ describe("App preview workspace", () => {
     expect(container.querySelector('.media-source-status.checking')).not.toBeNull();
     mocks.probeAndPlan.mockResolvedValueOnce(probe);
     await act(async () => finish(probe)); await flush();
-    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith('E:/clip.mp4', 'fast', true, { inputType: 'video', video, imageSequence: null, projectionDetection }, expect.any(Function), { version: 7, autoRetryEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
+    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith('E:/clip.mp4', 'fast', true, { inputType: 'video', video, imageSequence: null, projectionDetection }, expect.any(Function), { version: 8, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
     expect(container.querySelector('.media-source-status.checking')).toBeNull();
     expect(container.querySelector('.media-source-copy > strong')?.getAttribute('title')).toContain('已识别完整 ERP');
     expect(container.querySelector('.media-source-metadata')).not.toBeNull();
@@ -950,7 +982,7 @@ describe("App preview workspace", () => {
     await flush();
 
     expect(mocks.classifyMaterialPaths).toHaveBeenCalledWith(["E:\\素材\\测试 clip.mov"]);
-    expect(mocks.probeAndPlan).toHaveBeenCalledWith("E:\\素材\\测试 clip.mov", "balanced", true, undefined, expect.any(Function), { version: 7, autoRetryEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
+    expect(mocks.probeAndPlan).toHaveBeenCalledWith("E:\\素材\\测试 clip.mov", "balanced", true, undefined, expect.any(Function), { version: 8, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
     expect(container.querySelector(".draft-row .project-path")?.textContent).toContain("测试 clip.mov");
   });
 
@@ -1062,7 +1094,7 @@ describe("App preview workspace", () => {
     await act(async () => planner.click());
     await flush();
     expect(planner.getAttribute("aria-checked")).toBe("false");
-    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith("E:\\Media\\next.mp4", "balanced", true, undefined, expect.any(Function), { version: 7, autoRetryEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
+    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith("E:\\Media\\next.mp4", "balanced", true, undefined, expect.any(Function), { version: 8, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
     await act(async () => container.querySelector<HTMLButtonElement>(".group-add-action")?.click());
     expect(container.querySelector<HTMLButtonElement>(".planner-switch")?.getAttribute("aria-checked")).toBe("true");
 

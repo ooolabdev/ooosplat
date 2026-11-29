@@ -324,7 +324,7 @@ async fn resume_and_legacy_retry_tool_aliases_share_continuation_without_new_con
 }
 
 #[test]
-fn generation_policy_schema_accepts_saved_versions_and_defaults_to_v7() {
+fn generation_policy_schema_accepts_saved_versions_and_defaults_to_v8() {
     let definition = definitions()
         .into_iter()
         .find(|t| t.name == "create_generation_task")
@@ -334,9 +334,9 @@ fn generation_policy_schema_accepts_saved_versions_and_defaults_to_v7() {
         .pointer("/properties/generation_policy/properties/version")
         .unwrap();
     assert_eq!(version["minimum"], 1);
-    assert_eq!(version["maximum"], 7);
-    assert_eq!(version["default"], 7);
-    for version in [1, 2, 3, 4, 5, 6, 7] {
+    assert_eq!(version["maximum"], 8);
+    assert_eq!(version["default"], 8);
+    for version in 1..=8 {
         let request: CreateRequest = serde_json::from_value(json!({"input_path":"clip.mp4","quality":"fast",
             "client_request_id":"version-test","generation_policy":{"version":version,"frameSamplingRatio":0.9}})).unwrap();
         assert_eq!(
@@ -463,12 +463,11 @@ async fn official_client_token_free_http_smoke_and_local_request_rejections() {
         app_status.structured_content.as_ref().unwrap()["authorized_input_roots"][0],
         serde_json::to_value(std::fs::canonicalize(temp.path()).unwrap()).unwrap()
     );
-    let arguments =
-        json!({"input_path":input,"quality":"fast","client_request_id":"protocol-request-1"});
+    let arguments = json!({"input_path":input,"quality":"fast","client_request_id":"protocol-request-1","generation_policy":{"geometryAssistanceEnabled":false}});
     let inspected = client
         .call_tool(
             CallToolRequestParams::new("inspect_generation_input").with_arguments(
-                json!({"input_path":input,"quality":"fast"})
+                json!({"input_path":input,"quality":"fast","generation_policy":{"geometryAssistanceEnabled":false}})
                     .as_object()
                     .unwrap()
                     .clone(),
@@ -482,6 +481,17 @@ async fn official_client_token_free_http_smoke_and_local_request_rejections() {
     assert_eq!(inspected["plan_is_estimate"], true);
     assert!(inspected["max_splats"].is_null());
     assert!(!inspected.to_string().contains("preview_jpeg"));
+    let unavailable = client.call_tool(
+        CallToolRequestParams::new("create_generation_task").with_arguments(
+            json!({"input_path":input,"quality":"fast","client_request_id":"unavailable-assistance"}).as_object().unwrap().clone()
+        ),
+    ).await.unwrap();
+    assert_eq!(unavailable.is_error, Some(true));
+    assert_eq!(
+        unavailable.structured_content.unwrap()["error"]["code"],
+        "GEOMETRY_UNAVAILABLE"
+    );
+    assert!(tasks.all().await.unwrap().is_empty());
     let created = client
         .call_tool(
             CallToolRequestParams::new("create_generation_task")
@@ -615,7 +625,7 @@ async fn official_client_token_free_http_smoke_and_local_request_rejections() {
     );
     legacy.cancel().await.unwrap();
     // Turning off the HTTP entry point also leaves a second accepted execution alive.
-    let created=client.call_tool(CallToolRequestParams::new("create_generation_task").with_arguments(json!({"input_path":input,"quality":"fast","client_request_id":"protocol-request-2"}).as_object().unwrap().clone())).await.unwrap();
+    let created=client.call_tool(CallToolRequestParams::new("create_generation_task").with_arguments(json!({"input_path":input,"quality":"fast","client_request_id":"protocol-request-2","generation_policy":{"geometryAssistanceEnabled":false}}).as_object().unwrap().clone())).await.unwrap();
     let second = created.structured_content.unwrap()["task_id"]
         .as_str()
         .unwrap()
