@@ -1,17 +1,19 @@
 # Local SfM speed experiments
 
-Normal builds enable scoped BA, project-local retrieval-index reuse and match-expansion evidence. Only newly created ordinary visual reconstructions that select global Ceres get the 1.30 schedule, including their Bridge pass. Reshoots, ERP, dedicated GPS passes and Caspar (including its Ceres retry) keep the native schedule. The saved policy controls continuation; merely finding GPS metadata in an ordinary visual database does not change its route. No new UI or project schema version. Use a fresh, private output directory for native replays.
+Normal builds enable a 1.30 global BA schedule across new Mapper tasks, project-local retrieval-index reuse and match-expansion evidence. This changes the growth triggers, not backend selection or constraints. The saved policy controls continuation; existing v4 projects retain their scoped schedule. Use a fresh, private output directory for native replays.
 
 | Cargo feature | What is being tested |
 | --- | --- |
-| `sfm-ba-scoped` (default) | New tasks save BA policy v4. Both growth ratios follow the initial backend and route of this Mapper invocation, including alternate seeds and fallback. Missing/v1 records keep COLMAP defaults; saved pilot v2/v3 keep their original 1.20/1.30 schedules. |
-| `sfm-ba-120` / `sfm-ba-130` (replay only) | With `--no-default-features`, new fixture tasks can reproduce pilot v2/v3. A normal build always creates v4 tasks. |
+| `sfm-ba-130-default` (default) | New tasks save BA policy v5. Both growth ratios are 1.30 for ordinary, ERP, mixed, reshoot, GPS, Bridge and Caspar (including its Ceres retry). No BA is added to direct training. |
+| `sfm-ba-120` / `sfm-ba-130` / `sfm-ba-scoped` (replay only) | With `--no-default-features`, reproduce pilot v2/v3 or scoped v4. Missing/v1 records keep COLMAP defaults. V4 keeps 1.30 only on ordinary visual Ceres, including its Bridge. |
 | `sfm-retrieval-cache` | On the locked retriever, cache the indexed subset under `work/colmap/retrieval-index-v1`. A warm call still prepares IDF and runs the actual query. No partial file is a hit. |
 | `sfm-match-delta` | Record completed first-pass coverage, filter expanded candidates, compare verified correspondence content. Unknown evidence follows the existing conservative rerun. |
 
 ## Reproducing the experiments
 
 Use the same offline, locked COLMAP binary, an idle machine, and a fresh output directory. Run timing jobs serially, without building or running training at the same time. The Python scripts use only the Python 3.11+ standard library. Their counters and exact correspondence comparisons can be tested with `python tests/sfm-speed/test_report.py`.
+
+**Panorama rollout:** `python -B tests/sfm-speed/panorama_ab.py --project <offline-ERP-project> --colmap <binary> --out <new-directory>` compares 1.10 and 1.30 on private copies, including exact registration names and aligned camera geometry. Use `--candidate-first` to reverse run order. The 86-frame 172-flowstate fixture also supports `--mixed-control`: it computes fresh features/matches from real ERP views and disjoint-timestamp derived front views, and checks that common 3D tracks span both camera types. This is not an independent two-device capture. For the application's automatic initialization, set `OOOSPLAT_SFM_PANORAMA`, `OOOSPLAT_SFM_ENGINES` and `OOOSPLAT_SFM_OUT`, then run `cargo test --manifest-path src-tauri/Cargo.toml --lib sfm_speed_native_panorama_policy -- --ignored --nocapture`. Compare its outputs with `panorama_ab.py --production-run <erp-production-auto> --colmap <binary> --out <new-directory>`. See the [panorama results](PANORAMA.md).
 
 1. **BA:** `python scripts/sfm-ba-experiment.py --history <ba-room-review-20261129> --out <fresh-room-output>`. Verifies the historical binary/database hashes, pilots 1.20/1.30, runs three fresh paired baseline/winner trials, then an automatic-initial-pair check. Each trial saves its command, native log, model, timing, registered-name differences and aligned pose errors. A failure or interruption does not become a timing result.
 2. **Retrieval:** set `OOOSPLAT_SFM_349` to the historical 349-image project, `OOOSPLAT_SFM_COLMAP` to the bundled executable and `OOOSPLAT_SFM_OUT` to an existing private benchmark folder. Run `cargo test --manifest-path src-tauri/Cargo.toml --lib sfm_speed_native_349 -- --ignored --nocapture`. Replays the 203-image bank with both the source-loop and cross-source query settings, checks the complete ordered candidate lists and measures both calls together (including disk I/O).

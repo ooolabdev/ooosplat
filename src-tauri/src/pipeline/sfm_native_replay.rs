@@ -15,6 +15,120 @@ fn fresh_fixture(original: &Path, name: &str) -> PathBuf {
     output
 }
 
+/// Automatic initialization through the production ERP collection executor.
+/// It must send the shipping v5 schedule, but omit it for a v4 ERP resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the real 86-frame ERP fixture, private output and bundled COLMAP"]
+async fn sfm_speed_native_panorama_policy() {
+    use crate::engines::colmap::sfm_identity::file_hash;
+    let original = env_path("OOOSPLAT_SFM_PANORAMA");
+    let output = fresh_fixture(&original, "erp-production-auto");
+    let runner = PipelineRunner::new(
+        EnginePaths::from_root(env_path("OOOSPLAT_SFM_ENGINES")),
+        |_| {},
+    );
+    let token = runner.process_manager.child_token();
+    let src_db = original.join("work/colmap/database.db");
+    for suffix in ["-wal", "-journal"] {
+        let sidecar = src_db.with_file_name(format!("database.db{suffix}"));
+        assert!(!sidecar.exists() || fs::metadata(sidecar).unwrap().len() == 0);
+    }
+    let sha = file_hash(&src_db, &token).unwrap();
+    assert_eq!(
+        sha,
+        "44a0117a06acca05f508861fd1587568c9ac63553af40092bb4f30d1ab15d0e9"
+    );
+    let state_bytes = fs::read(original.join("state.json")).unwrap();
+    let mut state: PipelineStateFile = serde_json::from_slice(&state_bytes).unwrap();
+    let request = serde_json::from_value(serde_json::json!({"mode":"materials","items":[
+        {"id":"erp","source":{"kind":"video","path":"panorama.mp4"},"projection":"equirectangular"}
+    ]}))
+    .unwrap();
+    let mut c = InputCheckpoint::new(request);
+    let frames = output.join("frames");
+    let images = output.join("colmap_frames");
+    let mut names = vec![];
+    for (dir, dest) in [("frames", &frames), ("colmap_frames", &images)] {
+        fs::create_dir(dest).unwrap();
+        for entry in fs::read_dir(original.join("work").join(dir)).unwrap() {
+            let entry = entry.unwrap();
+            assert!(entry.file_type().unwrap().is_file());
+            if dir == "colmap_frames" {
+                names.push(entry.file_name().into_string().unwrap());
+            }
+            fs::copy(entry.path(), dest.join(entry.file_name())).unwrap();
+        }
+    }
+    names.sort();
+    assert_eq!(names.len(), 86);
+    c.sources.push(serde_json::from_value(serde_json::json!({
+        "id":"erp","identity":"erp-native","projection":"equirectangular","names":names,"originals":[]
+    })).unwrap());
+    let accel: crate::engines::ColmapAccelerationStatus = serde_json::from_value(serde_json::json!({
+        "backend":"cpu","detectionState":"unavailable","reasonCode":"noNvidiaGpu","reason":"fixture: Ceres",
+        "requirements":{"minimumDriverVersion":"","minimumComputeCapability":""}
+    })).unwrap();
+    state.inputs = Some(c.clone());
+    let shipping = crate::pipeline::ba_policy::VERSION;
+    assert_eq!(shipping, 5);
+    let mut results = vec![];
+    for version in [4, shipping] {
+        let mut paths =
+            ProjectPaths::existing(uuid::Uuid::new_v4(), output.join(format!("v{version}")));
+        fs::create_dir_all(&paths.logs).unwrap();
+        fs::create_dir_all(&paths.colmap).unwrap();
+        paths.frames = frames.clone();
+        paths.colmap_frames = images.clone();
+        let db = paths.colmap.join("database.db");
+        fs::copy(&src_db, &db).unwrap();
+        assert_eq!(file_hash(&db, &token).unwrap(), sha);
+        state.ba_policy_version = Some(version);
+        let start = Instant::now();
+        runner
+            .collection_mapper(&paths, &c, &state, None, &accel)
+            .await
+            .unwrap();
+        let seconds = start.elapsed().as_secs_f64();
+        let (model, report) = best_model(&sparse_attempt(&paths, &state), 86).unwrap();
+        assert!(crate::reconstruction::colmap_model::read_cameras(&model)
+            .unwrap()
+            .iter()
+            .all(|cam| cam.model_id == 17));
+        let log = fs::read_to_string(paths.logs.join("colmap.log")).unwrap();
+        let lines: Vec<_> = log.lines().map(str::trim).collect();
+        for key in [
+            "--Mapper.ba_global_frames_ratio",
+            "--Mapper.ba_global_points_ratio",
+        ] {
+            assert_eq!(
+                lines.iter().filter(|v| **v == key).count(),
+                usize::from(version == shipping)
+            );
+            assert_eq!(
+                lines.windows(2).any(|p| p == [key, "1.30"]),
+                version == shipping
+            );
+        }
+        for pair in [
+            ["--Mapper.ba_local_backend", "CERES"],
+            ["--Mapper.ba_global_backend", "CERES"],
+            ["--Mapper.init_min_tri_angle", "1"],
+            ["--Mapper.init_max_forward_motion", "1"],
+        ] {
+            assert!(lines.windows(2).any(|p| p == pair));
+        }
+        assert!(!lines.contains(&"--Mapper.init_image_id1"));
+        assert_eq!(report.registered_images, 86);
+        results.push(serde_json::json!({"version":version,"registered":report.registered_images,"points":report.points_3d,
+            "seconds":seconds,"model":model.strip_prefix(&output).unwrap()}));
+    }
+    assert_eq!(file_hash(&src_db, &token).unwrap(), sha);
+    assert_eq!(fs::read(original.join("state.json")).unwrap(), state_bytes);
+    crate::project::manager::atomic_write_json(&output.join("result.json"), &results)
+        .await
+        .unwrap();
+}
+
 /// Replay only the two changed Mapper invocations using prepared images and
 /// verified matches. Derive the Bridge selection again; never force a seed or
 /// pass a BA flag from the test. Each writable DB is a fresh private copy.
@@ -50,7 +164,7 @@ async fn sfm_speed_native_002cut() {
     })).unwrap();
     assert_eq!(
         crate::pipeline::ba_policy::VERSION,
-        4,
+        5,
         "run with the shipping defaults"
     );
     state.ba_policy_version = Some(crate::pipeline::ba_policy::VERSION);

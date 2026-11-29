@@ -10,10 +10,11 @@ edition = "2021"
 default-run = "ooo-splat"
 
 [features]
-default = ["sfm-ba-scoped", "sfm-retrieval-cache", "sfm-match-delta"]
+default = ["sfm-ba-130-default", "sfm-retrieval-cache", "sfm-match-delta"]
 local-colmap = []
 e2e = []
-# Normal builds create scoped v4 tasks. The two pilot features remain for offline replays.
+# New tasks use v5. v2/v3 pilots and the scoped v4 switch remain available for offline replays.
+sfm-ba-130-default = []
 sfm-ba-scoped = []
 sfm-ba-120 = []
 sfm-ba-130 = []

@@ -57,8 +57,8 @@ impl MapperBaPolicy {
     }
 }
 
-/// Identifies the operation, not just the executable: GPS and a full reshoot can
-/// also run an unconstrained ordinary `mapper`. Only its own Bridge is ordinary.
+/// Historical v4 eligibility is based on the operation, not just the executable:
+/// GPS and a full reshoot can also run an unconstrained ordinary `mapper`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MapperScope {
     OrdinaryVisual,
@@ -1635,6 +1635,8 @@ async fn select_mapper_args(
                 )),
             }
         };
+    // Only saved v4 tasks restrict the schedule this way. v5 changes the two
+    // global triggers, never which backend or geometry constraints are selected.
     let ordinary_ceres = scope == MapperScope::OrdinaryVisual
         && selection.gpu_index.is_none()
         && !panorama_marker
@@ -2327,7 +2329,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sfm_speed_scoped_schedule_follows_actual_mapper_route_and_backend() {
+    async fn sfm_speed_v5_extends_global_schedule_without_changing_v4_routes_or_backends() {
         use MapperScope::{OrdinaryVisual, Other};
         let dir = tempfile::tempdir().unwrap();
         let db = super::super::colmap_ba::compatible_database_for_test(dir.path());
@@ -2363,7 +2365,12 @@ mod tests {
                 None,
             ),
             (
-                ["pose_prior_mapper"].as_slice(),
+                [
+                    "pose_prior_mapper",
+                    "--use_robust_loss_on_prior_position",
+                    "1",
+                ]
+                .as_slice(),
                 ceres,
                 OrdinaryVisual,
                 None,
@@ -2387,19 +2394,29 @@ mod tests {
                 None,
             ),
         ] {
-            let (args, ba) = select_mapper_args(
-                &exe,
-                &db,
-                raw.iter().map(OsString::from).collect(),
-                dir.path(),
-                policy,
-                scope,
-                &log,
-            )
-            .await
-            .unwrap();
-            assert!(ba.gpu_index.is_none());
-            assert_schedule(&args, expected);
+            for (version, ratio) in [(4, expected), (5, Some("1.30"))] {
+                let raw: Vec<_> = raw.iter().map(OsString::from).collect();
+                let (args, ba) = select_mapper_args(
+                    &exe,
+                    &db,
+                    raw.clone(),
+                    dir.path(),
+                    MapperBaPolicy {
+                        policy_version: Some(version),
+                        ..policy
+                    },
+                    scope,
+                    &log,
+                )
+                .await
+                .unwrap();
+                assert!(ba.gpu_index.is_none());
+                assert!(
+                    args.starts_with(&raw),
+                    "keep prior, seed and fixed geometry constraints"
+                );
+                assert_schedule(&args, ratio);
+            }
         }
         super::super::colmap_ba::cache_success_for_test(&exe, 3).await;
         for (version, historical) in [
@@ -2408,6 +2425,7 @@ mod tests {
             (Some(2), Some("1.20")),
             (Some(3), Some("1.30")),
             (Some(4), None),
+            (Some(5), Some("1.30")),
         ] {
             let (args, ba) = select_mapper_args(
                 &exe,
@@ -2432,18 +2450,27 @@ mod tests {
             assert_schedule(&fallback, expected);
         }
         std::fs::write(dir.path().join("panorama-camera.json"), "{}").unwrap();
-        let (args, _) = select_mapper_args(
-            &exe,
-            &db,
-            vec!["mapper".into()],
-            dir.path(),
-            ceres,
-            OrdinaryVisual,
-            &log,
-        )
-        .await
-        .unwrap();
-        assert_schedule(&args, None);
+        for (version, ratio) in [(4, None), (5, Some("1.30"))] {
+            let (args, ba) = select_mapper_args(
+                &exe,
+                &db,
+                vec!["mapper".into()],
+                dir.path(),
+                MapperBaPolicy {
+                    policy_version: Some(version),
+                    ..ceres
+                },
+                OrdinaryVisual,
+                &log,
+            )
+            .await
+            .unwrap();
+            assert!(ba.gpu_index.is_none());
+            assert!(args
+                .windows(2)
+                .any(|v| v[0] == "--Mapper.init_min_tri_angle" && v[1] == "1"));
+            assert_schedule(&args, ratio);
+        }
     }
 
     #[test]

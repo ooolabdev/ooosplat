@@ -10,6 +10,40 @@ SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 
 
 class BenchmarkReport(unittest.TestCase):
+    def test_panorama_cross_tracks_are_shared_points_not_just_registered_counts(self):
+        mixed = runpy.run_path(str(Path(__file__).with_name("panorama_ab.py")))["cross_tracks"]
+        with tempfile.TemporaryDirectory() as td:
+            model = Path(td)
+            names = ["erp.jpg","erp2.jpg","front.png"]
+            with (model/"images.bin").open("wb") as f:
+                f.write(struct.pack("<Q",len(names)))
+                for i,name in enumerate(names,1):
+                    f.write(struct.pack("<i7di",i,1.,0.,0.,0.,0.,0.,0.,i))
+                    f.write(name.encode()+b"\0"+struct.pack("<Q",0))
+            with (model/"points3D.bin").open("wb") as f:
+                f.write(struct.pack("<Q",3))
+                for i,track in enumerate(([1,2],[3],[1,2,3]),1):
+                    f.write(struct.pack("<Q3d3BdQ",i,0.,0.,0.,0,0,0,0.,len(track)))
+                    for image in track:
+                        f.write(struct.pack("<ii",image,0))
+            self.assertEqual(mixed(model,dict(zip(names,[17,17,1]))),1)
+
+    def test_panorama_recipe_requires_success_and_retains_erp_constraints(self):
+        read = runpy.run_path(str(Path(__file__).with_name("panorama_ab.py")))["recorded_recipe"]
+        command = ("executable: test\narguments:\n  mapper\n  --Mapper.ba_local_backend\n  CERES\n"
+                   "  --Mapper.ba_global_backend\n  CERES\n  --Mapper.init_min_tri_angle\n  1\n")
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td)/"logs/colmap.log"
+            path.parent.mkdir()
+            failed = command+"x] Registering initial image pair #8 and #9\nexit_code: Some(1)\n"
+            path.write_text(failed,encoding="utf-8")
+            with self.assertRaises(ValueError):
+                read(Path(td))
+            path.write_text(command+"x] Registering initial image pair #2 and #3\nexit_code: Some(0)\n"+failed,encoding="utf-8")
+            opts,pair = read(Path(td))
+            self.assertEqual(opts["--Mapper.init_min_tri_angle"],"1")
+            self.assertEqual(pair,("2","3"))
+
     def test_rank_prefix_is_directed_and_ordered(self):
         parse = runpy.run_path(str(SCRIPTS / "sfm-speed-report.py"))["ranked_pairs"]
         lines = ["x] Querying for image q.jpg [1/2]", "x] image_id=2, image_name=b.jpg, score=0.7",

@@ -44,9 +44,11 @@ The shared SfM implementation restores the 0.7.1 native single-input matchers an
 
 ## BA 后端与素材提示
 
-新任务保存独立的 `baPolicyVersion=4`，不改变抽帧策略或训练配方。普通生成、兼容的普通补拍及 Bridge 共用后端选择器；仅支持经验证的 `PINHOLE`／`SIMPLE_RADIAL` 相机及约束，且关键点和几何验证匹配总数均达到保存阈值（默认各200万）、实际GPU探测通过时，使用局部Ceres／全局Caspar。ERP／含ERP混合、GPS位置先验、未知或不兼容相机及传感器约束均使用Ceres，不丢弃观测或先验。GPS仅辅助匹配而实际使用普通Mapper时可以进入同一后端选择。
+新任务保存独立的 `baPolicyVersion=5`，不改变抽帧策略或训练配方。普通生成、兼容的普通补拍及 Bridge 共用后端选择器；仅支持经验证的 `PINHOLE`／`SIMPLE_RADIAL` 相机及约束，且关键点和几何验证匹配总数均达到保存阈值（默认各200万）、实际GPU探测通过时，使用局部Ceres／全局Caspar。ERP／含ERP混合、GPS位置先验、未知或不兼容相机及传感器约束均使用Ceres，不丢弃观测或先验。GPS仅辅助匹配而实际使用普通Mapper时可以进入同一后端选择。
 
-只有新建普通视觉重建选择全局 Ceres 时，图像数和稀疏点数的两个全局 BA 增长比例才设为 `1.30`；普通多素材及其 Bridge 同样适用。素材带 EXIF GPS 不等于运行了 GPS 专用重建。全景、含全景混合、补拍（含全量回退）、固定相机、GPS 专用重建和 Caspar（含本次调用回退 Ceres）均维持引擎原频率。局部 BA、绝对触发间隔及最终优化不变。历史任务按保存版本运行：缺失／v1 使用原频率；实验 v2／v3 分别保留原来的 `1.20`／`1.30`。
+新任务运行 Mapper 时，图像数和稀疏点数的两个全局 BA 增长比例均为 `1.30`。普通、全景、混合、补拍（含固定旧相机或全量回退）、GPS、Bridge、全局 Caspar 及其 Ceres 回退使用同一频率；不更换后端，不放松旧相机或 GPS 先验约束。局部 BA、绝对触发间隔及最终优化不变；跳过 SfM 的路径不增加 BA。
+
+继续已有任务仍读取保存版本：缺失／v1 沿用引擎默认，v2／v3 分别为 `1.20`／`1.30`；v4 只有新建普通视觉重建的全局 Ceres（含其普通 Bridge）用 `1.30`，其他路线保持原频率。
 
 同一项目内，已验证的词汇树索引可供不同查询或候选数复用。扩大匹配范围后，仅在可以证明候选已尝试、且已验证像对没有实质变化时跳过重复工作；无法证明时沿用原匹配／重建流程。
 
@@ -54,7 +56,7 @@ The shared SfM implementation restores the 0.7.1 native single-input matchers an
 
 所有任务的素材统计不再独立展示，素材信息保留在输入框。Alpha仅按每项保存的通道信息显示“检测到 Alpha 通道”，不等于有透明像素或已生成Mask；历史缺失信息不重新扫描。
 
-New tasks freeze an optional, independent BA scope version. Compatible ordinary/reshoot/Bridge mapping uses local Ceres and global Caspar only after data-size, GPU, camera and constraint checks. ERP and GPS position priors retain Ceres without dropping observations or priors. Older tasks retain their scope; caches and publication recovery are not invalidated by the added field. Alpha hints now belong to each input and report channel presence only, not transparent pixels or mask creation.
+New tasks freeze BA policy v5: both global growth ratios are 1.30 across Mapper routes. Backend selection, local/final refinement, frozen cameras and GPS position priors are unchanged; ERP and position-prior mapping still use Ceres. Continuation retains the saved schedule, including v4's ordinary-visual-Ceres-only scope. Alpha hints describe channel presence, not transparent pixels or mask creation.
 
 本轮自动／原生验证及未完成项目见验证记录。
 
