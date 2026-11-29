@@ -9,6 +9,11 @@ homepage = "https://github.com/ooolabdev/ooosplat"
 edition = "2021"
 default-run = "ooo-splat"
 
+[workspace]
+members = ["inference-worker"]
+default-members = ["."]
+resolver = "2"
+
 [features]
 default = ["sfm-ba-130-default", "sfm-retrieval-cache", "sfm-match-delta"]
 local-colmap = []
@@ -47,6 +52,7 @@ required-features = ["e2e"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+ooo-splat-inference = { path = "inference-worker", default-features = false, features = ["geometry-core"] }
 rmcp = { version = "=3.5.1", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
 axum = { version = "=0.8.9", features = ["json"] }
 schemars = "1"

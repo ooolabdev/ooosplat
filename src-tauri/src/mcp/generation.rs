@@ -218,10 +218,7 @@ pub(super) async fn inspect(tools: &McpTools, request: InspectRequest) -> Result
     }
     let identity = source_identity(&path)?;
     let policy = request.generation_policy.unwrap_or_default().validate()?;
-    let policy = GenerationPolicy {
-        version: crate::pipeline::generation_policy::VERSION,
-        ..policy
-    };
+    let policy = policy.for_new_task();
     let (core_id, material, source) = materials::inspect_single(
         tools,
         path.clone(),
@@ -413,10 +410,8 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
             ..Default::default()
         })
         .validate()?;
-    let policy = GenerationPolicy {
-        version: crate::pipeline::generation_policy::VERSION,
-        ..policy
-    };
+    let geometry_explicit = policy.geometry_assistance_enabled.is_some();
+    let policy = policy.for_new_task();
     let mut intent = serde_json::to_value(&request)?;
     intent.as_object_mut().unwrap().remove("preflight_id");
     intent.as_object_mut().unwrap().remove("client_request_id");
@@ -433,7 +428,14 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
             .request_parameters
             .as_ref()
             .and_then(|p| p.get("mcp_intent"))
-            == Some(&intent)
+            .is_some_and(|saved| {
+                crate::pipeline::generation_policy::matches_creation_intent(
+                    saved,
+                    &intent,
+                    "generation_policy",
+                    geometry_explicit,
+                )
+            })
         {
             return public_task(old);
         }
@@ -446,9 +448,17 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
             legacy["reshootOptions"] = serde_json::to_value(options)?;
             legacy["source_project_id"] = json!(request.source_project_id);
         }
-        if crate::tasks::camera_grouping_request_intent(&old.request_parameters)
-            == Some(crate::tasks::generation_parameters(Some(legacy))?)
-            && request.preflight_id.is_none()
+        let legacy = crate::tasks::generation_parameters(Some(legacy))?;
+        if crate::tasks::camera_grouping_request_intent(&old.request_parameters).is_some_and(
+            |saved| {
+                crate::pipeline::generation_policy::matches_creation_intent(
+                    &saved,
+                    &legacy,
+                    "generationPolicy",
+                    geometry_explicit,
+                )
+            },
+        ) && request.preflight_id.is_none()
             && request.input_source_identity.is_none()
             && serde_json::to_value(&request.answers)? == serde_json::to_value(Answers::default())?
         {
@@ -551,7 +561,7 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
     let settings = crate::project::catalog::load_settings().await?;
     let task = tools
         .tasks
-        .create(
+        .create_with_engines(
             None,
             inspection.path,
             request.quality,
@@ -560,6 +570,7 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
             "mcp",
             Some(request.client_request_id),
             Some(parameters),
+            tools.engines.clone(),
         )
         .await?;
     if let Some(id) = request.source_project_id {

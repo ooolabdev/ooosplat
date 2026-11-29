@@ -139,6 +139,8 @@ impl GaussianCrop {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GaussianEditing {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub culling_threshold: Option<u32>,
     #[serde(default)]
     pub crop: Option<GaussianCrop>,
     #[serde(default)]
@@ -362,6 +364,8 @@ pub struct FrameState {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrushTrainingCheckpoint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<Box<crate::pipeline::geometry_supervision::GeometryCheckpoint>>,
     /// Absent in existing projects: keep their historical ordinary/reshoot
     /// command-line semantics rather than silently changing Alpha handling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -987,6 +991,7 @@ mod tests {
         .validate()
         .is_err());
         assert!(GaussianEditing {
+            culling_threshold: None,
             crop: Some(crop),
             revision: 1,
             source_splat_count: 9,

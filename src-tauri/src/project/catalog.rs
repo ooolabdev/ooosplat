@@ -592,6 +592,107 @@ pub async fn registered_final_ply_for_project(
     Ok((root, std::fs::canonicalize(path)?, metadata))
 }
 
+pub fn geometry_publication(
+    root: &Path,
+) -> Result<Option<crate::reconstruction::splat_transform::geometry_culling::GeometryPublication>> {
+    let path = root
+        .join("work")
+        .join(crate::pipeline::publication::TRANSACTION_FILE_NAME);
+    let bytes = match crate::project::manager::read_durable_json_bytes_sync(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let transaction: crate::pipeline::publication::PublicationTransaction =
+        serde_json::from_slice(&bytes)?;
+    if let Some(geometry) = &transaction.identity.geometry {
+        if transaction.version != crate::pipeline::publication::PUBLICATION_VERSION
+            || geometry.filtered_sha256 != transaction.candidate_sha256
+        {
+            return Err(SplatError::Process(
+                "Geometry publication identity mismatch".into(),
+            ));
+        }
+    }
+    if transaction.identity.geometry.is_some()
+        && !matches!(
+            transaction.phase,
+            crate::pipeline::publication::PublicationPhase::Committed
+                | crate::pipeline::publication::PublicationPhase::ProjectViewsReconciled
+                | crate::pipeline::publication::PublicationPhase::Reconciled
+        )
+    {
+        return Err(SplatError::Process(
+            "Geometry result is not committed".into(),
+        ));
+    }
+    Ok(transaction.identity.geometry)
+}
+
+/// Published final.ply remains immutable. Geometry models have a different,
+/// explicitly verified editable index domain; all edit/export callers use it.
+pub async fn registered_editable_ply_for_project(
+    id: Uuid,
+) -> Result<(PathBuf, PathBuf, ProjectMetadata)> {
+    let (root, final_ply, metadata) = registered_final_ply_for_project(id).await?;
+    let path = if let Some(geometry) = geometry_publication(&root)? {
+        let root = root.clone();
+        tokio::task::spawn_blocking(move || {
+            geometry
+                .verify(&root, &tokio_util::sync::CancellationToken::new())
+                .map(|(raw, _)| raw)
+        })
+        .await
+        .map_err(|e| SplatError::Process(e.to_string()))??
+    } else {
+        final_ply
+    };
+    Ok((root, path, metadata))
+}
+
+pub fn culling_threshold(root: &Path, requested: Option<u32>) -> Result<Option<u32>> {
+    match geometry_publication(root)? {
+        Some(g) => {
+            let value = requested.unwrap_or(g.default_threshold);
+            if !(2..=g.maximum_threshold).contains(&value) {
+                return Err(SplatError::Process(
+                    "Invalid geometry culling threshold".into(),
+                ));
+            }
+            Ok(Some(value))
+        }
+        None if requested.is_some() => {
+            Err(SplatError::Process("Missing geometry vote cache".into()))
+        }
+        None => Ok(None),
+    }
+}
+
+pub fn effective_edit_mask(
+    root: &Path,
+    editing: crate::project::GaussianEditing,
+) -> Result<Vec<u8>> {
+    let mut mask = crate::reconstruction::edit_mask::read_mask(root, editing)?;
+    if let Some(g) = geometry_publication(root)? {
+        let automatic = g.mask(
+            root,
+            editing.culling_threshold.unwrap_or(g.default_threshold),
+            &tokio_util::sync::CancellationToken::new(),
+        )?;
+        if automatic.len() != mask.len() {
+            return Err(SplatError::Process("Geometry edit index mismatch".into()));
+        }
+        for (a, b) in mask.iter_mut().zip(automatic) {
+            *a |= b;
+        }
+    } else if editing.culling_threshold.is_some() {
+        return Err(SplatError::Process(
+            "Geometry edit index unavailable".into(),
+        ));
+    }
+    Ok(mask)
+}
+
 async fn scan_root(root: &Path, destinations: &mut Vec<PathBuf>) -> Result<()> {
     if !root.is_dir() {
         return Ok(());

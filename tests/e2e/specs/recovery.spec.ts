@@ -15,7 +15,7 @@ test.describe('OOM retries', () => {
   });
   test('disabled automatic retry fails after exactly one launch', async ({ app }) => {
     await app.chooseInputs(); await app.quality('fast');
-    await app.page.locator('.planner-switch').click(); await app.generate();
+    await app.page.locator('.planner-switch:not(.geometry-assistance-switch)').click(); await app.generate();
     const s = await app.waitTerminal('failed');
     expect(s.calls.filter(c => c.operation === 'train')).toHaveLength(1);
     expect(app.project(s).state.brushTraining.oomRetryUsed).toBe(false);

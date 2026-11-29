@@ -7,8 +7,8 @@ import path from 'node:path';
 test.describe('disabled retry authorization continuation',()=>{
   test.use({scenario:{name:'disabled-retry-continue',inputs:[{name:'photos',kind:'images'}],faults:[{operation:'brush:train',occurrence:2,task:1,outcome:'oom'}],barriers:[{id:'train',operation:'training',boundary:'partial',task:1}]}});
   test('continuing cannot enable a saved disabled retry policy',async({app})=>{
-    await app.chooseInputs();await app.quality('fast');await app.page.locator('.planner-switch').click();await app.generate();const ref=await app.reference();
-    const expected={version:7,autoRetryEnabled:false,frameSamplingRatio:null,frameSamplingFps:null};
+    await app.chooseInputs();await app.quality('fast');await app.page.locator('.planner-switch:not(.geometry-assistance-switch)').click();await app.generate();const ref=await app.reference();
+    const expected={version:8,autoRetryEnabled:false,geometryAssistanceEnabled:false,frameSamplingRatio:null,frameSamplingFps:null};
     const hit=await app.waitHit('train');expect(app.project(await app.snapshot(),ref.taskId).state.generationPolicy).toEqual(expected);
     await interrupt(app,hit,'cancel-restart');const snapshot=await app.waitTerminal('failed',ref.taskId),task=app.task(snapshot,ref.taskId);
     expect(snapshot.calls.filter(c=>c.scope?.taskId===ref.taskId&&c.operation==='train')).toHaveLength(2);

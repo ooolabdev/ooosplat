@@ -131,14 +131,17 @@ async fn admission_is_answer_gated_cached_identity_bound_and_idempotent() {
             .save(directory.join(format!("{i:03}.png")))
             .unwrap();
     }
-    let request = json!({"input_path":directory,"quality":"fast","client_request_id":"admission"});
+    let request = json!({"input_path":directory,"quality":"fast","client_request_id":"admission","generation_policy":{"geometryAssistanceEnabled":false}});
     let error = create(&tools, request.clone()).await.unwrap_err();
     assert_eq!(error.code, "CONFIRMATION_REQUIRED");
     assert!(tools.tasks.all().await.unwrap().is_empty());
     let inspect_request = || InspectRequest {
         input_path: directory.to_string_lossy().into(),
         quality: Quality::Fast,
-        generation_policy: None,
+        generation_policy: Some(GenerationPolicy {
+            geometry_assistance_enabled: Some(false),
+            ..Default::default()
+        }),
         source_project_id: None,
     };
     let first = inspect(&tools, inspect_request()).await.unwrap();
@@ -149,6 +152,7 @@ async fn admission_is_answer_gated_cached_identity_bound_and_idempotent() {
     replan.quality = Quality::High;
     replan.generation_policy = Some(GenerationPolicy {
         frame_sampling_ratio: Some(0.5),
+        geometry_assistance_enabled: Some(false),
         ..Default::default()
     });
     let changed_config = inspect(&tools, replan).await.unwrap();
@@ -267,7 +271,10 @@ async fn scalar_and_ordered_admission_share_inspection_without_repeated_headers(
         InspectRequest {
             input_path: directory.to_string_lossy().into(),
             quality: Quality::Fast,
-            generation_policy: None,
+            generation_policy: Some(GenerationPolicy {
+                geometry_assistance_enabled: Some(false),
+                ..Default::default()
+            }),
             source_project_id: None,
         },
     )
@@ -279,7 +286,7 @@ async fn scalar_and_ordered_admission_share_inspection_without_repeated_headers(
         &tools,
         json!({"inputs":{"mode":"materials","items":[{
         "id":"input","source":{"kind":"imageFolder","path":directory}
-    }]},"quality":"fast"}),
+    }]},"quality":"fast","generation_policy":{"geometryAssistanceEnabled":false}}),
     )
     .await
     .unwrap();
@@ -290,12 +297,13 @@ async fn scalar_and_ordered_admission_share_inspection_without_repeated_headers(
     );
     let pending = create(
         &tools,
-        json!({"input_path":directory,"quality":"fast","client_request_id":"mixed-scalar"}),
+        json!({"input_path":directory,"quality":"fast","client_request_id":"mixed-scalar","generation_policy":{"geometryAssistanceEnabled":false}}),
     )
     .await
     .unwrap_err();
     assert_eq!(pending.code, "CONFIRMATION_REQUIRED");
     let created = create(&tools, json!({"input_path":directory,"quality":"fast","client_request_id":"mixed-scalar",
+        "generation_policy":{"geometryAssistanceEnabled":false},
         "preflight_id":scalar.id,"input_source_identity":scalar.identity,"answers":{"small_images":true}
     })).await.unwrap();
     assert_eq!(created["status"], "created");

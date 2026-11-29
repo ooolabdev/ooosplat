@@ -33,6 +33,9 @@ pub struct EngineStatus {
     pub acceleration: Option<ColmapAccelerationStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub colmap_cli_family: Option<ColmapCliFamily>,
+    /// Desktop-only optional inference resource status; never an engine gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry_model: Option<crate::pipeline::geometry_supervision::GeometryModelHealth>,
     pub detail: String,
 }
 
@@ -308,6 +311,19 @@ impl EnginePaths {
             brush: root.join("linux").join("brush").join("brush_app"),
             root,
         };
+        // Diagnostic development override only: a version string or PATH
+        // lookup is not sufficient to admit a different Brush runtime.
+        if cfg!(debug_assertions) {
+            if let Some(override_path) = std::env::var_os("OOOSPLAT_BRUSH")
+                .map(PathBuf::from)
+                .filter(|p| crate::pipeline::geometry_supervision::local_brush_support(p))
+            {
+                return Self {
+                    brush: override_path,
+                    ..paths
+                };
+            }
+        }
         paths
     }
 
@@ -467,6 +483,7 @@ fn missing(kind: EngineKind, path: &Path) -> EngineStatus {
         cpu_only: None,
         acceleration: None,
         colmap_cli_family: None,
+        geometry_model: None,
         detail: format!("未找到 {}", path.display()),
     }
 }
@@ -502,6 +519,7 @@ async fn check_basic(kind: EngineKind, path: &Path, args: &[&str]) -> EngineStat
                 cpu_only: None,
                 acceleration: None,
                 colmap_cli_family: None,
+                geometry_model: None,
                 detail: if output.success {
                     "引擎可启动".into()
                 } else {
@@ -524,6 +542,7 @@ async fn check_basic(kind: EngineKind, path: &Path, args: &[&str]) -> EngineStat
             cpu_only: None,
             acceleration: None,
             colmap_cli_family: None,
+            geometry_model: None,
             detail: error.to_string(),
         },
     }
@@ -693,6 +712,7 @@ async fn check_colmap_uncached(
                         requirements_or_default(engines_root),
                     )),
                     colmap_cli_family: None,
+                    geometry_model: None,
                     detail: error.to_string(),
                 }
             }
@@ -792,6 +812,7 @@ async fn check_colmap_uncached(
         cpu_only,
         acceleration: Some(acceleration),
         colmap_cli_family: cli_family,
+        geometry_model: None,
         detail,
     }
 }

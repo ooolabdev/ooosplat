@@ -60,6 +60,17 @@ it('localizes approved ordinary training preparation logs without panorama wordi
     ['正在准备训练图片', 'Preparing training images'],
     ['正在校验训练图片和相机数据', 'Validating training images and cameras'],
     ['正在保存生成检查点', 'Saving generation checkpoint'],
+    ['正在生成深度图与法线图（CPU）', 'Generating depth and normal maps (CPU)'],
+    ['正在生成深度图（CUDA）', 'Generating depth maps (CUDA)'],
+    ['正在生成深度图（DirectML）', 'Generating depth maps (DirectML)'],
+    ['正在校准深度尺度', 'Calibrating depth scale'],
+    ['正在计算多视角自由空间', 'Computing multi-view free space'],
+    ['正在校验几何训练数据', 'Validating geometry training data'],
+    ['正在计算多视角空域投票', 'Computing multi-view free-space votes'],
+    ['多视角自由空间使用 WebGPU 计算', 'Multi-view free space computed with WebGPU'],
+    ['多视角空域投票使用 WebGPU 计算', 'Multi-view free-space votes computed with WebGPU'],
+    ['几何计算使用 CPU 兼容路径', 'Using the CPU compatibility path for geometry computation'],
+    ['GPU 几何计算显存不足，缩小批次重试', 'Geometry GPU memory allocation failed; retrying with smaller batches'],
     ['训练图片准备完成，即将启动训练', 'Training images are ready. Starting training.'],
     ['已校验并复用训练缓存', 'Verified and reused training caches'],
     ['视频帧数量与抽帧计划不一致', 'The video frame count does not match the frame sampling plan'],
@@ -68,6 +79,19 @@ it('localizes approved ordinary training preparation logs without panorama wordi
     expect(localizePipelineMessage('zh-CN', message)).toBe(message);
     expect(localizePipelineMessage('en', message)).toBe(expected);
     expect(expected).not.toMatch(/panorama/i);
+  }
+});
+
+it('localizes geometry success, reuse and health without hiding actual counts', () => {
+  for (const [message, english] of [
+    ['深度图与法线图生成完成：17/17', 'Depth and normal maps generated: 17/17'],
+    ['复用已生成的深度图：17/17', 'Reusing depth maps: 17/17'],
+    ['几何训练数据准备完成', 'Geometry training data is ready'],
+    ['空域剔除完成：已剔除 32 个 Splat，保留 32 个 Splat', 'Free-space culling complete: removed 32 splats, retained 32 splats'],
+    ['MoGe-2 模型资源校验失败：hash mismatch', 'MoGe-2 model resource verification failed: hash mismatch'],
+  ]) {
+    expect(localizePipelineMessage('zh-CN', message)).toBe(message);
+    expect(localizePipelineMessage('en', message)).toBe(english);
   }
 });
 

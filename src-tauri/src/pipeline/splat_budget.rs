@@ -78,6 +78,24 @@ impl FineSplatBudget {
         self.validate_values(sparse_points)
     }
 
+    /// Revalidate saved and measured budgets before comparing the integer
+    /// evidence. The derived track-length mean may round by one ULP during
+    /// JSON round-trip; a real pixel, track, quality or resolution change
+    /// still forbids reuse of the frozen recipe.
+    pub(crate) fn matches_measurement(
+        self,
+        measured: Self,
+        quality: Quality,
+        max_resolution: u32,
+    ) -> Result<bool> {
+        self.validated_ceiling_for_quality(measured.sparse_points, quality, max_resolution)?;
+        measured.validated_ceiling_for_quality(measured.sparse_points, quality, max_resolution)?;
+        Ok(Self {
+            mean_track_length: measured.mean_track_length,
+            ..self
+        } == measured)
+    }
+
     fn validate_values(self, sparse_points: u64) -> Result<u32> {
         if self.sparse_points != sparse_points
             || self.tracked_points > sparse_points
@@ -380,6 +398,22 @@ fn brush_output_dimensions((width, height): (u32, u32), max: u32) -> (u32, u32) 
     }
 }
 
+/// Reuse the precise raster-size contract for geometry target sampling.
+pub(crate) fn training_raster_dimensions(
+    path: &Path,
+    dimensions: (u32, u32),
+    max: u32,
+    cancel: &CancellationToken,
+) -> Result<(u32, u32)> {
+    if max == 0 || dimensions.0 == 0 || dimensions.1 == 0 {
+        return Err(invalid());
+    }
+    Ok(brush_output_dimensions(
+        jpeg_decode_dimensions(path, dimensions, max, cancel)?,
+        max,
+    ))
+}
+
 /// Pinned Brush uses jpeg-decoder's IDCT thumbnail before its final resize for
 /// ordinary 8-bit JPEGs. Read only marker headers (at most 64 KiB), not pixels;
 /// unsupported/ambiguous JPEG metadata follows Brush's native decode fallback.
@@ -676,6 +710,32 @@ mod tests {
             restored.validated_ceiling(3).unwrap(),
             legacy.requested_max_splats
         );
+    }
+
+    #[test]
+    fn remeasured_budget_tolerates_only_derived_float_round_trip() {
+        let (_temp, model, root) = fixture();
+        let cancel = CancellationToken::new();
+        for quality in [Quality::Fast, Quality::Balanced, Quality::High] {
+            let measured = calculate_for_quality(&model, &root, quality, 4, &cancel).unwrap();
+            let mut saved = measured;
+            saved.mean_track_length = f64::from_bits(measured.mean_track_length.to_bits() + 1);
+            assert!(saved.matches_measurement(measured, quality, 4).unwrap());
+
+            saved.mean_track_length += 0.01;
+            assert!(saved.matches_measurement(measured, quality, 4).is_err());
+
+            let mut changed = measured;
+            changed.effective_pixels += 1;
+            changed.requested_max_splats = ceiling_with_coefficient(
+                changed.effective_pixels,
+                changed.tracked_points,
+                changed.observations,
+                changed.coefficient,
+            )
+            .unwrap();
+            assert!(!measured.matches_measurement(changed, quality, 4).unwrap());
+        }
     }
 
     #[test]

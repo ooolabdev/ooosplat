@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { useI18n } from "../../i18n";
 import type { GaussianTransform } from "../../types/pipeline";
 import type { GizmoMode } from "./GizmoPreferences";
@@ -151,7 +151,8 @@ export function NumberField({
   </div>;
 }
 
-export function TransformPanel({ transform, onBegin, onChange, onCommit, onFocusCanvas, onRotationChange, gizmoMode = "translate", onGizmoModeChange, disabled = false }: {
+export function TransformPanel({ transform, onBegin, onChange, onCommit, onFocusCanvas, onRotationChange, gizmoMode = "translate", onGizmoModeChange, disabled = false, children }: {
+  children?: ReactNode;
   transform: GaussianTransform;
   onBegin: () => void;
   onChange: (transform: GaussianTransform) => void;
@@ -193,5 +194,6 @@ export function TransformPanel({ transform, onBegin, onChange, onCommit, onFocus
     <section><h4>{t("panel.position")}</h4><div className="transform-fields">{vectorField("position", 0, transform.position[0])}{vectorField("position", 1, transform.position[1])}{vectorField("position", 2, transform.position[2])}</div></section>
     <section><h4>{t("panel.rotation")}</h4><div className="transform-fields">{vectorField("rotation", 0, transform.rotation[0])}{vectorField("rotation", 1, transform.rotation[1])}{vectorField("rotation", 2, transform.rotation[2])}</div><p>{t("panel.angle")}</p></section>
     <section><h4>{t("panel.scale")}</h4><NumberField label={t("panel.uniform")} name={t("panel.uniformScale")} value={transform.scale} mode="scale" min={TRANSFORM_SCALE_MIN} max={TRANSFORM_SCALE_MAX} disabled={disabled} onBegin={onBegin} onCommit={onCommit} onFocusCanvas={onFocusCanvas} onChange={(scale) => onChange({ ...transform, scale })} /></section>
+    {children}
   </aside>;
 }

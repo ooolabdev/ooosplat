@@ -1069,7 +1069,14 @@ impl PipelineRunner {
         {
             return Err(invalid_working_set());
         }
-        if working.brush_training.resolved.is_none() {
+        // Only historical single-input tasks use their saved legacy
+        // resolution resolver here. New policies must wait for the shared
+        // runner to select the final (possibly geometry-derived) dataset.
+        if working.brush_training.resolved.is_none()
+            && working
+                .generation_policy
+                .is_some_and(|policy| !policy.uses_registered_training_resolution())
+        {
             let policy = working.generation_policy.unwrap();
             let initial = working
                 .inputs

@@ -10,13 +10,100 @@ use crate::{
     },
 };
 
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
+
+/// The largest actual prepared view of each projection, considering only
+/// registered images. ERP sizes refer to the derived cube faces, never to the
+/// original spherical image or the largest unused camera in a model.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RegisteredTrainingDimensions {
+    pub ordinary_max_edge: Option<u32>,
+    pub erp_max_edge: Option<u32>,
+}
+
+impl RegisteredTrainingDimensions {
+    pub fn max_edge(self) -> Result<u32> {
+        self.ordinary_max_edge
+            .into_iter()
+            .chain(self.erp_max_edge)
+            .max()
+            .filter(|edge| *edge > 0)
+            .ok_or_else(|| SplatError::Process("Missing registered training dimensions".into()))
+    }
+}
+
+/// Creation always normalizes the requested version. A replay of a lost v7
+/// create response must still return the existing task, not start a new v8
+/// task or turn an otherwise identical request into a conflict. Only ignore
+/// the normalized transition; every other field must be exactly identical.
+pub(crate) fn matches_creation_intent(
+    saved: &serde_json::Value,
+    current: &serde_json::Value,
+    policy_key: &str,
+    geometry_explicit: bool,
+) -> bool {
+    if saved == current {
+        return true;
+    }
+    let saved_version = saved
+        .get(policy_key)
+        .and_then(|p| p.get("version"))
+        .and_then(|v| v.as_u64());
+    let current_version = current
+        .get(policy_key)
+        .and_then(|p| p.get("version"))
+        .and_then(|v| v.as_u64());
+    let mut replay = current.clone();
+    if saved_version != current_version {
+        if saved_version != Some(7) || current_version != Some(u64::from(VERSION)) {
+            return false;
+        }
+        replay[policy_key]["version"] = serde_json::json!(7);
+    }
+    // An omitted new preference is not a request to change an already
+    // registered legacy task. Explicitly choosing a mode is a new intent.
+    if !geometry_explicit
+        && saved
+            .get(policy_key)
+            .and_then(|p| p.get("geometryAssistanceEnabled"))
+            .is_none()
+        && replay[policy_key]["geometryAssistanceEnabled"] == serde_json::Value::Bool(true)
+    {
+        if let Some(policy) = replay
+            .get_mut(policy_key)
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            policy.remove("geometryAssistanceEnabled");
+        }
+    }
+    if saved
+        .get(policy_key)
+        .and_then(|p| p.get("geometryViewPolicy"))
+        .is_none()
+        && replay
+            .get(policy_key)
+            .and_then(|p| p.get("geometryViewPolicy"))
+            .is_some_and(|v| v == "bounded64V2")
+    {
+        if let Some(p) = replay.get_mut(policy_key).and_then(|v| v.as_object_mut()) {
+            p.remove("geometryViewPolicy");
+        }
+    }
+    saved == &replay
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct GenerationPolicy {
     pub version: u32,
     pub auto_retry_enabled: bool,
+    /// Absent in existing work orders: retain their saved automatic geometry
+    /// recipe. New admissions always freeze an explicit user/default choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry_assistance_enabled: Option<bool>,
+    /// New work orders only; absent on resume means exact all-view geometry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry_view_policy: Option<ooo_splat_inference::geometry_schedule::Policy>,
     /// None retains the exact tier FPS default, without UI rounding.
     pub frame_sampling_ratio: Option<f64>,
     /// Version 4 shared target. None retains the exact per-tier FPS default.
@@ -28,6 +115,8 @@ impl Default for GenerationPolicy {
         Self {
             version: VERSION,
             auto_retry_enabled: true,
+            geometry_assistance_enabled: None,
+            geometry_view_policy: None,
             frame_sampling_ratio: None,
             frame_sampling_fps: None,
         }
@@ -35,6 +124,69 @@ impl Default for GenerationPolicy {
 }
 
 impl GenerationPolicy {
+    pub fn for_new_task(mut self) -> Self {
+        self.version = VERSION;
+        if *self.geometry_assistance_enabled.get_or_insert(true) {
+            self.geometry_view_policy =
+                Some(ooo_splat_inference::geometry_schedule::Policy::Bounded64V2);
+        } else {
+            self.geometry_view_policy = None;
+        }
+        self
+    }
+
+    /// v8 corrects the argument passed to Brush, not the video working size
+    /// or any SfM options. Old tasks still use their original execution path.
+    pub(crate) const fn uses_registered_training_resolution(self) -> bool {
+        self.version >= 8
+    }
+
+    /// Resolve the single Brush load limit without letting a panoramic face
+    /// shrink ordinary images, or letting a full-resolution photograph bypass
+    /// the configured Fast/Balanced limit. The input is the actual final
+    /// dataset, after any compatibility/geometry conversion.
+    pub(crate) fn registered_training_max_resolution(
+        self,
+        quality: Quality,
+        resolution: &PlannerResolutionPlan,
+        dimensions: RegisteredTrainingDimensions,
+    ) -> Result<u32> {
+        let actual = dimensions.max_edge()?;
+        let ordinary_limit = if quality == Quality::High {
+            actual
+        } else {
+            resolution.brush_initial_max_resolution.max(1)
+        };
+        let ordinary = dimensions.ordinary_max_edge.unwrap_or(0);
+        let faces = dimensions.erp_max_edge.unwrap_or(0);
+        let limit = ordinary.min(ordinary_limit).max(faces);
+        // All bundled profiles fit in a single scalar limit. Custom profiles
+        // that do not fit must not change either projection's resolution
+        // silently. No additional resampling path is introduced here.
+        if ordinary.min(limit) > ordinary_limit {
+            return Err(SplatError::Process(format!(
+                "Incompatible mixed training resolution: ordinary limit {ordinary_limit}, ERP face size {faces}"
+            )));
+        }
+        Ok(limit)
+    }
+
+    /// Only the old collection runner used the working long edge as the actual
+    /// load limit, for every quality/projection. Keep that behavior for an
+    /// already-created v1-v7 task even if it had not reached training yet.
+    pub(crate) fn collection_training_max_resolution(
+        self,
+        quality: Quality,
+        resolution: &PlannerResolutionPlan,
+        dimensions: RegisteredTrainingDimensions,
+    ) -> Result<u32> {
+        if self.uses_registered_training_resolution() {
+            self.registered_training_max_resolution(quality, resolution, dimensions)
+        } else {
+            Ok(resolution.working_long_edge())
+        }
+    }
+
     fn default_tier_fps(quality: Quality) -> f64 {
         match quality {
             Quality::Fast => 6.0,
@@ -229,9 +381,8 @@ impl GenerationPolicy {
         )
     }
 
-    /// The shared dataset runner may retain larger prepared views than the
-    /// legacy recipe. Budget the pixels Brush will actually load, without
-    /// changing either path's existing resolution policy.
+    /// Build a recipe from the already selected training raster limit. Both
+    /// the pixel budget and geometry targets must use this same limit.
     #[allow(clippy::too_many_arguments)]
     pub fn training_with_max_resolution(
         self,
@@ -996,6 +1147,150 @@ mod tests {
         );
         assert_eq!(super::super::splat_budget::coefficient(Quality::High), 0.5);
     }
+    #[test]
+    fn v8_uses_registered_views_instead_of_overwriting_tier_resolution() {
+        let current = GenerationPolicy::default();
+        for (quality, ordinary_limit, face) in [
+            (Quality::Fast, 1600, 512),
+            (Quality::Balanced, 1920, 768),
+            (Quality::High, 5712, 1920),
+        ] {
+            let plan = current.resolution(quality, Some(8192), 4284, 5712, false);
+            for (ordinary, erp, expected) in [
+                (Some(5712), None, ordinary_limit),
+                (None, Some(face), face),
+                (Some(5712), Some(face), ordinary_limit.max(face)),
+                (Some(320), None, 320),
+                (Some(320), Some(face), face),
+            ] {
+                let dimensions = RegisteredTrainingDimensions {
+                    ordinary_max_edge: ordinary,
+                    erp_max_edge: erp,
+                };
+                assert_eq!(
+                    current
+                        .collection_training_max_resolution(quality, &plan, dimensions)
+                        .unwrap(),
+                    expected,
+                );
+                for version in 1..=7 {
+                    let old = GenerationPolicy { version, ..current };
+                    assert_eq!(
+                        old.collection_training_max_resolution(quality, &plan, dimensions)
+                            .unwrap(),
+                        5712
+                    );
+                    assert_eq!(old.resolution(quality, Some(8192), 4284, 5712, false), plan);
+                }
+            }
+            let video_plan = current.resolution(quality, Some(8192), 4284, 5712, true);
+            assert_eq!(video_plan.working_long_edge(), ordinary_limit);
+            let old = GenerationPolicy {
+                version: 7,
+                ..current
+            };
+            assert_eq!(
+                old.frame_plan(&video(1800, 30.), quality),
+                current.frame_plan(&video(1800, 30.), quality)
+            );
+        }
+    }
+
+    #[test]
+    fn custom_mixed_resolution_cannot_silently_override_either_projection() {
+        let current = GenerationPolicy::default();
+        let mut plan = current.resolution(Quality::Fast, None, 6000, 4000, false);
+        plan.brush_initial_max_resolution = 256;
+        let dimensions = RegisteredTrainingDimensions {
+            ordinary_max_edge: Some(6000),
+            erp_max_edge: Some(512),
+        };
+        assert!(current
+            .registered_training_max_resolution(Quality::Fast, &plan, dimensions)
+            .is_err());
+        let small = RegisteredTrainingDimensions {
+            ordinary_max_edge: Some(128),
+            ..dimensions
+        };
+        assert_eq!(
+            current
+                .registered_training_max_resolution(Quality::Fast, &plan, small)
+                .unwrap(),
+            512
+        );
+        assert!(current
+            .registered_training_max_resolution(Quality::Fast, &plan, Default::default())
+            .is_err());
+    }
+
+    #[test]
+    fn v7_creation_replay_matches_only_the_same_normalized_intent() {
+        let saved = serde_json::json!({"quality":"fast","generation_policy":{"version":7,"autoRetryEnabled":false}});
+        let mut current = saved.clone();
+        current["generation_policy"]["version"] = serde_json::json!(VERSION);
+        current["generation_policy"]["geometryAssistanceEnabled"] = serde_json::json!(true);
+        assert!(matches_creation_intent(
+            &saved,
+            &current,
+            "generation_policy",
+            false
+        ));
+        assert!(!matches_creation_intent(
+            &saved,
+            &current,
+            "generation_policy",
+            true
+        ));
+        current["generation_policy"]["geometryAssistanceEnabled"] = serde_json::json!(false);
+        assert!(!matches_creation_intent(
+            &saved,
+            &current,
+            "generation_policy",
+            true
+        ));
+        current["generation_policy"]["geometryAssistanceEnabled"] = serde_json::json!(true);
+        current["quality"] = serde_json::json!("balanced");
+        assert!(!matches_creation_intent(
+            &saved,
+            &current,
+            "generation_policy",
+            false
+        ));
+        current["quality"] = serde_json::json!("fast");
+        current["generation_policy"]["autoRetryEnabled"] = serde_json::json!(true);
+        assert!(!matches_creation_intent(
+            &saved,
+            &current,
+            "generation_policy",
+            false
+        ));
+    }
+
+    #[test]
+    fn geometry_default_is_only_applied_at_new_task_admission() {
+        let legacy = serde_json::from_value::<GenerationPolicy>(serde_json::json!({
+            "version":7,"autoRetryEnabled":false
+        }))
+        .unwrap();
+        assert_eq!(legacy.geometry_assistance_enabled, None);
+        assert!(serde_json::to_value(legacy)
+            .unwrap()
+            .get("geometryAssistanceEnabled")
+            .is_none());
+        assert_eq!(
+            legacy.for_new_task().geometry_assistance_enabled,
+            Some(true)
+        );
+        let explicit = GenerationPolicy {
+            geometry_assistance_enabled: Some(false),
+            ..legacy
+        };
+        assert_eq!(
+            explicit.for_new_task().geometry_assistance_enabled,
+            Some(false)
+        );
+    }
+
     #[test]
     fn oom_changes_only_ceiling_and_never_discards_initial_points() {
         let p = GenerationPolicy::default();

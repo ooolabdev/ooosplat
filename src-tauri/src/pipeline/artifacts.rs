@@ -1148,6 +1148,34 @@ fn verified_collection_candidate(
     cancel: &CancellationToken,
 ) -> Result<Option<PathBuf>> {
     check_cancel(cancel)?;
+    if let Some(raw) = state
+        .brush_training
+        .geometry
+        .as_ref()
+        .and_then(|g| g.raw.as_ref())
+    {
+        if !state.brush_complete
+            || !state.retry_cache_pending.is_empty()
+            || state.database_recovery_pending.is_some()
+            || raw.recipe_identity != candidate_recipe_identity(state)?
+        {
+            return Err(SplatError::Process(
+                "Saved geometry raw candidate identity changed".into(),
+            ));
+        }
+        let path =
+            crate::pipeline::geometry_supervision::owned(&paths.project, &raw.relative_path)?;
+        let info = inspect_gaussian_ply(&path)?;
+        if info.splat_count != raw.output.splat_count
+            || info.file_size != raw.output.file_size
+            || crate::video::panorama::fingerprint_cancellable(&path, cancel)? != raw.sha256
+        {
+            return Err(SplatError::Process(
+                "Frozen geometry raw candidate is invalid".into(),
+            ));
+        }
+        return Ok(Some(path));
+    }
     let Some(checkpoint) = state.inputs.as_ref() else {
         return Ok(None);
     };
@@ -2208,7 +2236,7 @@ fn optional_directory(path: &Path) -> Result<bool> {
     }
 }
 
-fn candidate_recipe_identity(state: &PipelineStateFile) -> Result<String> {
+pub(super) fn candidate_recipe_identity(state: &PipelineStateFile) -> Result<String> {
     let initialization = state.reshoot.as_ref().and_then(|reshoot| {
         reshoot.recipe.as_ref().map(|recipe| {
             (
@@ -2268,7 +2296,23 @@ fn candidate_recipe_identity(state: &PipelineStateFile) -> Result<String> {
     // None is byte-for-byte compatible with every historical candidate. New
     // camera policies must be bound even for the legacy single-path executor.
     let identity = bind_camera_policy_identity(&identity, state.camera_grouping_policy_version)?;
-    bind_ordinary_preparation_identity(&identity, state.ordinary_image_preparation_version)
+    let identity =
+        bind_ordinary_preparation_identity(&identity, state.ordinary_image_preparation_version)?;
+    if let Some(geometry) = state.brush_training.geometry.as_ref() {
+        return Ok(format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(
+                "geometry-candidate-v1",
+                identity,
+                &geometry.effective,
+                &geometry.resource_sha256,
+                &geometry.brush_sha256,
+                geometry.device,
+                &geometry.prepared,
+            ))?)
+        ));
+    }
+    Ok(identity)
 }
 
 /// Legacy replay uses its already prepared pixels rather than the modern

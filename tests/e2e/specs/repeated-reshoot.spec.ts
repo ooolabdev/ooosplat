@@ -126,7 +126,7 @@ test.describe('all added sources unregistered',()=>{
   test.use({scenario:{name:'all-zero-per-source',inputs,faults:[1,2,3,4].map(occurrence=>({operation:'colmap:mapper',occurrence,task:2,outcome:'success' as const,registeredBySource:{b:0,c:0}}))}});
   test('cannot publish an unchanged old scene or launch training',async({app})=>{
     const {ref:a,snapshot:original}=await seed(app);const root=app.project(original,a.taskId).path,hashes=await criticalHashes(root);
-    await app.reshoot(a.taskId);await app.chooseInputs([1,2]);await app.page.locator('.planner-switch').click();await app.generate();const dialog=app.page.locator('.preflight-dialog');await dialog.locator('input[value=appearance]').check();await dialog.locator('button.primary-action').click();
+    await app.reshoot(a.taskId);await app.chooseInputs([1,2]);await app.page.locator('.planner-switch:not(.geometry-assistance-switch)').click();await app.generate();const dialog=app.page.locator('.preflight-dialog');await dialog.locator('input[value=appearance]').check();await dialog.locator('button.primary-action').click();
     for(let n=0;n<2;n++){await expect(dialog.locator('input[value=unsure]')).toBeVisible();await dialog.locator('input[value=unsure]').check();await dialog.locator('button.primary-action').click();}
     const b=await app.reference(a.taskId);const snapshot=await app.waitTerminal('failed',b.taskId);expect(snapshot.calls.filter(c=>c.scope?.taskId===b.taskId&&c.operation==='train')).toHaveLength(0);expect(app.task(snapshot,b.taskId).result).toBeNull();expect(await criticalHashes(root)).toEqual(hashes);
   });

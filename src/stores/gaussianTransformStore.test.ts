@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { IDENTITY_TRANSFORM, maskBit, setMaskBit, useGaussianTransformStore } from "./gaussianTransformStore";
+import { combinedDeletionMask, IDENTITY_TRANSFORM, maskBit, setMaskBit, useGaussianTransformStore } from "./gaussianTransformStore";
 import type { GaussianCrop } from "../types/pipeline";
 
 const loadProject = (splatCount = 16) => useGaussianTransformStore.getState().load({
@@ -18,6 +18,46 @@ const loadProject = (splatCount = 16) => useGaussianTransformStore.getState().lo
 
 describe("GaussianTransformStore", () => {
   beforeEach(() => useGaussianTransformStore.getState().close());
+
+  it("restores only automatically removed indices and keeps crop, manual edits and chronological history", () => {
+    loadProject();
+    const state = useGaussianTransformStore.getState;
+    state().load({ ...state().descriptor!, culling: { token: "first", defaultThreshold: 2, maximumThreshold: 5 } });
+    expect(state().cullingReady).toBe(false);
+    state().setInitialCulling("first", new Uint8Array([3, 0]), new Uint8Array([3, 0]));
+    const crop = { kind: "sphere" as const, center: [0, 1, 2] as [number, number, number], radius: 3 };
+    state().beginCropTransaction(); state().setCropLive(crop); state().commitCropTransaction();
+    state().setSelectionMask(new Uint8Array([4, 0])); state().deleteSelection();
+    state().previewCulling("first", new Uint8Array([2, 0]));
+    expect(state().revision).toBe(2);
+    expect(combinedDeletionMask(state().deletedMask, state().cullingPreviewMask!)).toEqual(new Uint8Array([6, 0]));
+    state().commitCulling("first", 4, new Uint8Array([2, 0]));
+    expect(state().history).toHaveLength(3);
+    expect(state().editing).toMatchObject({ cullingThreshold: 4, deletedCount: 1, crop });
+    expect(state().deletedMask).toEqual(new Uint8Array([4, 0]));
+    state().undo(); expect(state().automaticMask).toEqual(new Uint8Array([3, 0]));
+    state().redo(); expect(state().automaticMask).toEqual(new Uint8Array([2, 0]));
+    state().previewCulling("first", new Uint8Array(2)); state().commitCulling("first", 5, new Uint8Array(2));
+    expect(combinedDeletionMask(state().deletedMask, state().automaticMask)).toEqual(new Uint8Array([4, 0]));
+    state().resetAll(); expect(state().editing.cullingThreshold).toBe(2);
+    expect(state().automaticMask).toEqual(new Uint8Array([3, 0]));
+  });
+
+  it("ignores masks and completion from an expired preview, including the same project", () => {
+    loadProject();
+    const state = useGaussianTransformStore.getState;
+    const descriptor = state().descriptor!;
+    state().load({ ...descriptor, culling: { token: "old", defaultThreshold: 2, maximumThreshold: 5 } });
+    state().setInitialCulling("old", new Uint8Array([3, 0]), new Uint8Array([3, 0]));
+    state().previewCulling("old");
+    state().load({ ...descriptor, culling: { token: "new", defaultThreshold: 2, maximumThreshold: 5 } });
+    state().setInitialCulling("new", new Uint8Array([8, 0]), new Uint8Array([8, 0]));
+    state().previewCulling("new");
+    state().cancelCulling("old"); state().commitCulling("old", 5, new Uint8Array(2));
+    state().setInitialCulling("old", new Uint8Array(2), new Uint8Array(2));
+    expect(state().cullingBusyToken).toBe("new"); expect(state().history).toHaveLength(0);
+    expect(state().automaticMask).toEqual(new Uint8Array([8, 0]));
+  });
 
   it("cancels a live transform without creating history or losing previous edits and save failures", () => {
     loadProject();

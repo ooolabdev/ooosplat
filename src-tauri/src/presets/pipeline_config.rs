@@ -13,6 +13,9 @@ const EMBEDDED_CONFIG: &str = include_str!("../../../config/pipeline-optimizatio
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PipelineOptimizationConfig {
+    /// Missing in historical snapshots: keep their original RGB training.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<crate::reconstruction::geometry::GeometryConfig>,
     #[serde(rename = "_comment", default)]
     pub comment: Option<BilingualComment>,
     pub schema_version: u32,
@@ -265,6 +268,9 @@ fn parse_and_validate(json: &str) -> Result<PipelineOptimizationConfig, String> 
 
 impl PipelineOptimizationConfig {
     fn validate(&self) -> Result<(), String> {
+        if let Some(geometry) = self.geometry {
+            geometry.validate()?;
+        }
         self.panorama_training.validate()?;
         if self.schema_version != 1 {
             return Err(format!(
@@ -470,6 +476,10 @@ mod tests {
     fn embedded_configuration_is_valid() {
         let config = parse_and_validate(EMBEDDED_CONFIG).unwrap();
         assert_eq!(config.schema_version, 1);
+        assert_eq!(
+            config.geometry,
+            Some(crate::reconstruction::geometry::GeometryConfig::default())
+        );
         for quality in [Quality::Fast, Quality::Balanced, Quality::High] {
             assert!(
                 config

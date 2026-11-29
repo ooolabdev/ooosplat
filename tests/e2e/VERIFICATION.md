@@ -4,6 +4,17 @@
 
 现有分支 `test/playwright-recipe-e2e`，本地 `main`/HEAD 基线 `5f1df30fd67e22f5869cee92eed0a34e59c50463`。按后续指示未使用新分支。原有 44 例保留，扩展至 268 例；[覆盖矩阵](LIFECYCLE_MATRIX.md)、[缺陷证据](ISSUES.md)、[既有忽略测试及原因](IGNORED_TESTS.md)。不提交、不推送、不更新远端、不安装打包、不运行真实生成引擎或 GPU 探测，不上传数据。
 
+## 独立深度与法线辅助（Beta）— 2026-11-28
+
+当前实验分支 `feat/moge2-geometry-culling`，基线 `6e1dfe3`，保留原有未提交内容。新增默认开启的任务选择；关闭时使用普通训练路径，开启且任一原始或补拍来源有 Alpha 通道时仅使用法线。实际有效配方、选择及继承的 Alpha 信息由现有状态和源快照保存。剔除滑轨只改变显示映射（0 表示无自动剔除），不改变保存、撤销、位图和导出使用的原始阈值。
+
+- 前端 1,004 项、诊断协议 7 项通过；Rust 工作区 1,170 项通过（主库 1,167、CLI 1、推理协议库 2），52 项既有忽略，4 项 Windows 符号链接权限测试按既有 OS1314 限制排除。生产构建、E2E TypeScript、文档、Rust 格式及普通／E2E Clippy `-D warnings` 通过。
+- 原生 Windows 初轮 **22/22** 通过：`20261128135558934-fd4633e3-935d-4b31-b9cd-2b5f98c0ef20`。覆盖三档完整几何配方、GPU 兼容回退、原始结果及发布恢复，以及新增辅助开关、资源不可用准入、Alpha、补拍和 OOM。
+- 最终普通／辅助联合回归 **44/44** 通过：`20261128140157790-9d4ee61c-a162-460b-bb3b-5fe6edbecc86`。覆盖透明与全不透明 Alpha 图片、透明视频、混合输入、无 Alpha ERP、两次连续补拍、OOM 后中断继续、无剔除预览描述符、MCP／CLI 默认开启、三档普通图片／视频／ERP、帧率、相机分组、四种补拍方案、队列和迟到运行隔离。浅色／深色实际窗口截图已检查，新开关位于自动重试下面。
+- 补拍回退专项 **5/5** 通过：`20261128140802201-ca780f5a-285c-412e-a7ed-6140d714c2f3`。开启辅助的 Alpha 补拍由 Warm 回退至 Cold 时初始化来源改变，法线配方不变、不重复推理、不产生自由空间或可调剔除结果；导出错误、崩溃和零新增注册仍沿用原有拒绝条件。
+
+三轮为相应定向回归，存在重叠用例，零测试重跑；不代表全部生命周期矩阵重新验收。报告保留在 `.cache/e2e/artifacts/`。未运行真实 COLMAP／MoGe GPU 推理或完整 Brush 训练，不宣称已验证真实画质、性能、显存或其他平台；未修改版本、项目 schema、上传协议，未提交或推送。
+
 ## 素材数量准入与显卡检测 — 2026-11-28
 
 main 独立工作树：单张 JPG/PNG、单图文件夹可预检；首次仅一张纯图片时在启动前拒绝，多个来源按合计张数确认，混合视频及补拍不询问张数。GPU 后台退避、重复日志限频、缓存身份和实际任务新鲜校验通过单元回归。
@@ -13,7 +24,11 @@ main 独立工作树：单张 JPG/PNG、单图文件夹可预检；首次仅一�
 - 原生扩展运行 `20261128073906479-563cc1d8-e903-41c8-b974-d597a4272559`：53/54 通过；发现旧单路径 MCP 规划器把松散单图误当视频。修复后 11 例回归中 10 例通过，另 1 例在 MCP 本地会话初始化时遇到连接重置（尚未发起素材请求）。测试改为等待真实会话就绪，仅处理连接建立的瞬时错误，不重试工具调用。
 - 最终新增九例运行 `20261128075123046-d02b1583-2727-4b84-8967-f9908041a3f0`：9/9 通过，零测试重跑；覆盖单图、跨目录 30 张边界、混合视频、单图补拍及 MCP/CLI 单路径。前述 54 例没有在最终修正后重新完整执行。
 
+同步至 `feat/moge2-geometry-culling`（本地共享提交 `6e1dfe3`）后，保留既有 v8、MoGe 资源和训练分辨率逻辑。前端 1,000 项、诊断协议 7 项、Rust 1,163 项通过（51 项既有忽略，4 项 Windows 符号链接权限排除）；生产构建、格式检查、E2E TypeScript、文档和普通／E2E Clippy 通过。原生运行 `20261128075621694-6da70500-aac7-460c-b455-06c0dc8b01bc`：30/30 通过，约 5.5 分钟，零重跑。覆盖新增素材准入、MCP/CLI、三档大尺寸素材与 ERP、混合 MoGe 训练数据、Warm 补拍、OOM／推理前中断继续。混合视频不再等待旧图片数量确认，原配方、预算、初始化和恢复断言保持不变。
+
 各执行均使用隔离小型素材及模拟外部引擎，不证明真实 SfM、GPU 兼容、画质或线上成功率。没有发出线上统计或诊断请求。
+
+本次 main 报告保存在 `.worktrees/main-input-admission-gpu/.cache/e2e/artifacts/`，实验分支报告保存在 `.cache/e2e/artifacts/`。按用户授权清理了本轮 111 个隔离测试副本及已用完的 main 专用可重建编译中间文件，报告及失败 trace 保留。
 
 ## 补拍准备清单断言补验 — 2026-11-20
 
@@ -285,6 +300,55 @@ The annotation identified a real replacement failure, not a simulated engine err
 Failed run directories and local traces are retained. New green runs do not erase the original failures or establish that unrelated production I/O errors have all been resolved.
 
 ## Contract evidence
+
+Training-resolution v8 regression (2026-11-28, local Windows): `training-resolution.spec.ts geometry.spec.ts recovery.spec.ts recipes.spec.ts` passed all 32 scenarios; the final rerun of `entrypoints.spec.ts training-resolution.spec.ts` passed all 21. Artifacts: `.cache/e2e/artifacts/20261128054642773-61e195f4-6d5f-41ae-aa04-76fe8c1f5710` and `.cache/e2e/artifacts/20261128055624762-5b0ddb89-d918-48aa-9f36-2cdeb909c202`. The 17 new high-resolution scenarios check both ordinary limits, native Detailed, actual ERP face sizes, mixed geometry, Warm initialization, frozen geometry preparation and OOM/continue. Two additional large-video cases validate MCP and CLI command arguments and pixel budgets. An earlier expansion exposed an oversized simulated MoGe receipt; the mock was corrected to respect the real model's 1064-edge limit, with production validation unchanged. No failure was skipped or silently retried. These are targeted passing invocations, not a new certification of the entire lifecycle matrix or real GPU training.
+
+## Bounded camera scheduling / 大场景几何计算（2026-11-29）
+
+The sixth real Fast benchmark (“同一场景多段素材”) was **stopped on request**, not classified as a quality or training failure. Five earlier cases finished. The batch was not resumed; the source project, its partial results and the pre-MoGe baselines were preserved. All replays used fresh isolated job directories, verified original camera bits and depth hashes. No COLMAP, Brush training, or publication of a sixth result was performed.
+
+| Replay (Windows/Vulkan, RTX 3060 Ti) | Result |
+| --- | --- |
+| Real sixth job, 2,113 training views, 1,804 reliable | All 2,113 free-space maps completed in **119.17 s wall**, 115.61 s inside the worker, versus more than six hours without completion in the original run. 2,113 input depth decodes, 1,804 neighbor uploads, 115,456 candidate links, max 64 per image. Explicit GPU buffers peaked at 23,569,016 bytes (not total VRAM). This excludes MoGe inference and Brush. |
+| Same cameras, 16 uniformly sampled maps from the 1,781 completed reliable old maps | Of **1,437,975** cells, the exhaustive maps had 190,782 supported. Final bounded maps gained 26,409 and lost 2,644: **13.27% → 14.92%** supported. Nonzero cells retained the original depth. The first proximity-biased candidate ranking gave 40.26% and was not adopted. This is a map comparison, **not** PSNR or a generation-quality result. |
+| Real 32-view project, capped/native rasters, 226,389 original Gaussian records | Output hashes, vote counts and maximum threshold matched all three frozen exhaustive outputs exactly. This covers raw-record ordering and the inputs consumed by preview/publish. |
+| 1,804-view voting stress fixture | Real 226,389-row PLY in its own coordinate frame, with its reliable depth maps and poses repeated under different view IDs. Each reliable view decoded/uploaded once; 12,597,462 omitted pairs checked, 372 real surface vetoes, zero unverified in this fixture. A separate deliberately tiny guard budget left unsupported certificates unverified (never deleted). **Not** a reconstruction or a real trained model of the sixth scene. |
+
+Native CPU/GPU differential fixtures exercise both exhaustive and bounded policies; compare the output hashes, candidate-plan identity, veto and unverified counts. Existing work orders without a view policy remain exhaustive. A v2 worker receipt missing a candidate identity, exceeding 64 primary cameras or reporting the wrong decode count is refused. The Gaussian mask reader enforces the same unverified bit at every preview and publication threshold. Linux/macOS native acceleration, real sixth-scene post-training results, visual quality and PSNR were not measured.
+
+After the other tests finished, a back-to-back 32-view replay of the previous and final worker produced identical outputs: capped-resolution maps **1.203 → 0.984 s**, native-resolution maps **10.610 → 10.250 s**, and votes **0.829 → 0.891 s** wall time. These are individual timings, not a general speedup claim. The final 1,804-view synthetic vote replay took **25.14 s** wall.
+
+Local checks: 1,176 application Rust unit tests plus one CLI test, 15 worker unit tests and three explicitly invoked native comparison tests passed. The two geometry Playwright specs passed **19/19** with simulated external engines (including CPU fallback, cancellation/continue, publication recovery, Warm reshoot, Alpha-only restrictions and the persisted candidate identities). Frontend tests (1,004), diagnostics tests (7), frontend production build, normal desktop/CLI debug builds, E2E TypeScript, rustfmt and ordinary/E2E/worker Clippy passed. Unrelated ignored tests remain ignored.
+
+复测入口：`scripts/geometry-schedule-benchmark.py <原 request.json> <新 resources.json>` 只写入仓库内独立测试目录，不恢复任务。最终大场景回执：`.cache/geometry-gpu-validation/schedule-9ryuawgk/work/geometry-compute/e96a3c38-b4b1-4030-941b-b4b23f7e7206/receipt.json`。这不是整批训练提速倍数；旧副本没有完成，不能据此声称画质与穷举相同。
+
+本机开发版启动方法（从仓库根目录执行，未启动客户端）。此清单使用已经验证的 RTX 3060 Ti 和原有 fused Brush；旧清单不声明新的计算能力。已存在的任务继续使用保存的策略，需要对照新的限额时请新建任务。
+
+```powershell
+$env:OOOSPLAT_INFERENCE_RESOURCES = (Resolve-Path '.cache\geometry-dev\resources-1795918622701-1388\resources.json').Path
+$env:OOOSPLAT_BRUSH = 'E:\Project\OOOBrush-fused-render\target\release\brush-cli.exe'
+npm run tauri -- dev
+```
+
+## Independent geometry compute / 独立几何计算（2026-11-29）
+
+Native Windows/Vulkan acceptance on NVIDIA GeForce RTX 3060 Ti. The source is the existing v8 Fast project `20261128-144241_images_f56de9ef` (32 registered views, 226,389 original Gaussians). Only its depth maps and raw model were copied into `.cache/geometry-gpu-validation/project-1795884228385`; the application generated request cameras and exact training rasters using its real functions. No SfM or training was rerun, and the original depth/raw hashes matched the copies.
+
+| Operation | Optimized CPU reference | Independent GPU worker (warm, including receipt revalidation) |
+| --- | ---: | ---: |
+| Free-space maps, saved 1600 edge | 7.116 s | 1.129 s |
+| Free-space maps, original 4224×5633 / 4218×5624 raster | 86.277 s | 11.473 s |
+| Post-training votes | 1.037 s | 0.996 s |
+
+The values are local calculation measurements, not total generation durations. The GPU phase includes actual dispatch, exact CPU boundary correction, and output validation. First-run shader compilation can be significant (one cold independent vote run took 7.733 s); the warm small-model vote improvement is not a 2× acceleration. The large free-space bottleneck improved approximately 6–7.5× on this input. Synthetic 35-view tests covered multiple GPU batches, unreliable calibration, odd raster sizes, depth discontinuities, invalid/saturated depth, degenerate/extreme Gaussians and all three shader entry points. GPU-less Naga validation also passes.
+
+All native free-space PNG hashes and all nine-byte vote records matched the CPU reference exactly, including the original-resolution case. The 32 saved-resolution maps also matched all 32 historical project maps. Every admissible mask threshold 2–30 matched; the filtered PLY at threshold 2 had the identical SHA-256 `7ad851e0056f4d6f81f95cb28d2bb6741d73e4d06adbf5cb80e6204a096dce0e`, matching the original project's published `final.ply`. The final worker was also executed in a separate process with a deliberately missing ORT runtime and no model files. Its receipts matched the reference. Explicit buffer budget peaks (including reserved upload space) were 30,294,112 / 267,915,208 / 108,834,168 bytes for the three operations above, not total physical VRAM measurements.
+
+真实 GPU 测试使用隔离副本，不修改原模型，不故意制造硬件 OOM。兼容回退和显存分配失败由模拟流程验证；其他 GPU、Linux/macOS 和完整几何训练仍未做原生验收，未验证的后端继续使用 CPU。资源清单 `.cache/geometry-dev/resources-1795885481715-134708/resources.json` 已绑定新的 worker，同时对真实图片重新验证 MoGe WebGPU 推理（153 个 GPU 计算节点）；保留原 Brush 哈希。
+
+Control-flow regression: the first 42-case native Windows suite had 37 passes. Four new compute cases exposed a Windows canonical-path mismatch after preparing the trained candidate, and an allocation-retry test used an incorrect accessibility locator. Both defects were fixed, with an additional private selected-device binding for publish-only continuation (no Brush/COLMAP probe). The final `geometry-compute.spec.ts entrypoints.spec.ts` invocation passed **16/16**, including ordinary generation, Warm reshoot with unchanged source files, all four allocation attempts followed by exact CPU fallback with Automatic retry disabled, compatibility fallback, crash/continue, cancellation/continue, publication recovery, Alpha restriction, MCP and CLI. Initial failure evidence is retained in `.cache/e2e/artifacts/20261128170208299-4e7aedfd-cd34-4961-b7e7-9cafd930a9e2`; passing rerun: `.cache/e2e/artifacts/20261128171352308-752d1d59-71b3-465c-b9b9-d29e832a7c0e`.
+
+Final Rust application tests: 1171 library passes, 53 ignored, four previously known Windows symlink privilege (OS1314) cases filtered, plus the CLI test. Independent worker library: 11 passes. Normal/E2E application and worker Clippy (`-D warnings`), Rust formatting, TypeScript E2E typecheck, frontend build and frontend/diagnostic tests passed. The default parallel frontend invocation hit a timeout in the existing 90-photo log replay; its isolated run and the full frontend suite with two workers passed without changing assertions or timeouts. These are local tests; no remote CI, real training, multi-GPU hardware or actual memory-exhaustion certification is claimed.
 
 - Independent constants: ordinary tiers use reviewed caps 6192 / 12385 / 15481 for 30×96×64 images and 32 sparse points; ERP high uses 1280. Exact Brush option sets also reject unexpected learning-rate/noise overrides.
 - Wrong iteration count, FPS, Gaussian initialization presence and duplicate Brush launch fail the same assertions used by positive tests; the mock does not rewrite the recipe.

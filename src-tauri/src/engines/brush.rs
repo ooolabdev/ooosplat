@@ -159,6 +159,8 @@ pub struct BrushGpuLaunchPolicy {
 }
 
 pub struct BrushTrainingOptions<'a> {
+    /// None means the runtime is an older CLI without geometry flags.
+    pub geometry: Option<crate::reconstruction::geometry::GeometryConfig>,
     pub init_sh_degree: Option<u32>,
     pub alpha_mode: Option<&'static str>,
     pub warm: Option<crate::pipeline::reshoot::WarmStartParameters>,
@@ -431,6 +433,10 @@ pub async fn train(
         options.preset,
         options.panorama && options.warm.is_none(),
     );
+    if let Some(geometry) = options.geometry {
+        geometry.validate().map_err(SplatError::Process)?;
+        args.extend(geometry.cli_args());
+    }
     if let Some(degree) = options.init_sh_degree.filter(|_| options.warm.is_none()) {
         if degree > 3 {
             return Err(SplatError::Process(
@@ -626,6 +632,7 @@ mod tests {
             root.path(),
             &output,
             BrushTrainingOptions {
+                geometry: None,
                 init_sh_degree: None,
                 alpha_mode: None,
                 warm: None,
@@ -665,6 +672,7 @@ mod tests {
             root.path(),
             root.path(),
             BrushTrainingOptions {
+                geometry: None,
                 init_sh_degree: None,
                 alpha_mode: None,
                 warm: None,

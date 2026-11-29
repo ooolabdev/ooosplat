@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+mod appearance;
 pub mod commands;
 pub mod diagnostics;
 pub mod engines;
@@ -65,12 +66,18 @@ pub fn run_app() {
     let mut context = tauri::generate_context!();
     #[cfg(feature = "e2e")]
     testing::configure_context(&mut context).expect("isolated WebView2 configuration");
+    #[cfg(windows)]
+    appearance::windows::defer_main_window(&mut context);
     builder
         // Keep this first so a second process exits before other plugins initialize.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             use tauri::Manager;
 
             if let Some(window) = app.get_webview_window("main") {
+                #[cfg(windows)]
+                if !window.is_visible().unwrap_or(false) {
+                    return;
+                }
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
@@ -97,6 +104,7 @@ pub fn run_app() {
         })
         .setup(|app| {
             use tauri::Manager;
+            appearance::initialize(app)?;
             let tasks = app.state::<commands::PipelineController>().inner().clone();
             tasks.attach(app.handle().clone());
             tasks.spawn_notification_pump();
@@ -120,6 +128,12 @@ pub fn run_app() {
         })
         .manage(mcp::McpController::default())
         .invoke_handler(tauri::generate_handler![
+            appearance::get_appearance,
+            appearance::set_appearance,
+            #[cfg(windows)]
+            appearance::windows::appearance_page_ready,
+            #[cfg(all(windows, feature = "e2e"))]
+            appearance::windows::e2e_startup_appearance,
             #[cfg(feature = "e2e")]
             testing::e2e_snapshot,
             #[cfg(feature = "e2e")]
@@ -180,6 +194,7 @@ pub fn run_app() {
             commands::set_gpu_settings,
             commands::delete_project,
             commands::prepare_gaussian_preview,
+            commands::read_gaussian_culling_mask,
             commands::read_gaussian_preview_chunk,
             commands::release_gaussian_preview,
             commands::save_gaussian_transform,

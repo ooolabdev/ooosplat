@@ -1,0 +1,1475 @@
+//! Durable geometry recipe and its independently validated inference assets.
+use crate::{
+    error::{Result, SplatError},
+    pipeline::{
+        runner::{application_activity::ApplicationActivity, EventSink},
+        PipelineStage,
+    },
+    process::{ProcessManager, ProcessObserver, ProcessSpec, ProcessStream, ProcessUpdate},
+    project::ProjectOutput,
+    reconstruction::geometry::{self, GeometryConfig},
+};
+use ooo_splat_inference as inference;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant, SystemTime},
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeometryCheckpoint {
+    pub effective: GeometryConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha_channel_restricted: Option<bool>,
+    pub reason: Option<String>,
+    pub resource_manifest: Option<PathBuf>,
+    pub resource_sha256: Option<String>,
+    pub brush_sha256: Option<String>,
+    pub device: inference::Device,
+    pub prepared: Option<PreparedGeometry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<FrozenRaw>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedGeometry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_policy: Option<inference::geometry_schedule::Policy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_identity: Option<String>,
+    pub version: u32,
+    pub dataset_relative: PathBuf,
+    pub base_identity: String,
+    pub max_resolution: u32,
+    pub files: BTreeMap<PathBuf, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrozenRaw {
+    pub relative_path: PathBuf,
+    pub sha256: String,
+    pub recipe_identity: String,
+    pub output: ProjectOutput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_proof: Option<crate::pipeline::reshoot_connection::ConnectionProof>,
+}
+impl PartialEq for FrozenRaw {
+    fn eq(&self, other: &Self) -> bool {
+        self.relative_path == other.relative_path
+            && self.sha256 == other.sha256
+            && self.recipe_identity == other.recipe_identity
+            && self.output.splat_count == other.output.splat_count
+            && self.output.file_size == other.output.file_size
+            && self.connection_proof == other.connection_proof
+    }
+}
+
+pub fn local_manifest() -> Option<PathBuf> {
+    #[cfg(feature = "e2e")]
+    if crate::testing::enabled() {
+        return crate::testing::geometry_manifest();
+    }
+    // Until official assets are released, only an explicit debug resource
+    // manifest can opt into the new engine. Existing release locks stay intact.
+    if cfg!(debug_assertions) {
+        std::env::var_os("OOOSPLAT_INFERENCE_RESOURCES").map(PathBuf::from)
+    } else {
+        None
+    }
+}
+
+fn wrap(e: impl std::fmt::Display) -> SplatError {
+    SplatError::Process(format!("Geometry inference: {e}"))
+}
+
+fn inference_error(e: Box<dyn std::error::Error + Send + Sync>) -> SplatError {
+    match e.downcast::<std::io::Error>() {
+        Ok(io) => SplatError::Io(*io),
+        Err(other) => wrap(other),
+    }
+}
+
+pub async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    crate::presets::spawn_pipeline_blocking(work)
+        .await
+        .map_err(wrap)?
+}
+
+pub async fn hash(path: &Path, cancel: &CancellationToken) -> Result<String> {
+    let (path, cancel) = (path.to_owned(), cancel.clone());
+    blocking(move || crate::video::panorama::fingerprint_cancellable(&path, &cancel)).await
+}
+
+pub fn local_brush_support(executable: &Path) -> bool {
+    local_manifest()
+        .and_then(|path| inference::Resources::read(&path).ok())
+        .is_some_and(|resources| {
+            inference::sha256(executable).is_ok_and(|sha| sha == resources.brush_sha256)
+        })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GeometryModelState {
+    NotConfigured,
+    Ready,
+    Invalid,
+}
+
+/// A display-only resource check. A verified model is not proof that an
+/// inference session or a particular GPU can execute it successfully.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeometryModelHealth {
+    pub state: GeometryModelState,
+    pub path: Option<PathBuf>,
+    pub detail: String,
+}
+
+fn model_health_for_manifest(manifest: &Path, brush: &Path) -> GeometryModelHealth {
+    let mut display_path = manifest.to_owned();
+    let result = (|| -> inference::Result<()> {
+        let manifest = manifest.canonicalize()?;
+        let root = manifest
+            .parent()
+            .ok_or_else(|| inference::error("Missing resource root"))?;
+        let resources = inference::Resources::read(&manifest)?;
+        if let Some(graph) = resources
+            .models
+            .get(inference::MOGE2_MODEL_ID)
+            .and_then(|model| model.graphs.get("geometry"))
+        {
+            display_path = root.join(&graph.path);
+        }
+        let graphs = resources.verify_model(root, inference::MOGE2_MODEL_ID)?;
+        display_path = graphs
+            .get("geometry")
+            .ok_or_else(|| inference::error("Missing MoGe-2 graph"))?
+            .clone();
+        inference::verified_asset(root, &resources.worker)?;
+        inference::verified_asset(root, &resources.runtime)?;
+        if let Some(pack) = &resources.webgpu {
+            inference::verified_asset(root, &pack.plugin)?;
+        }
+        for asset in &resources.runtime_libraries {
+            inference::verified_asset(root, asset)?;
+        }
+        if inference::sha256(brush)? != resources.brush_sha256 {
+            return Err(inference::error(
+                "Geometry runtime manifest does not match Brush",
+            ));
+        }
+        Ok(())
+    })();
+    let (state, detail) = match result {
+        Ok(()) => (
+            GeometryModelState::Ready,
+            "模型资源校验通过；实际推理将在任务中验证".into(),
+        ),
+        Err(error) => (
+            GeometryModelState::Invalid,
+            format!("MoGe-2 模型资源校验失败：{error}"),
+        ),
+    };
+    GeometryModelHealth {
+        state,
+        path: Some(display_path),
+        detail,
+    }
+}
+
+pub async fn check_model_health(brush: &Path) -> GeometryModelHealth {
+    let Some(manifest) = local_manifest() else {
+        return GeometryModelHealth {
+            state: GeometryModelState::NotConfigured,
+            path: None,
+            detail: "未配置 MoGe-2 模型".into(),
+        };
+    };
+    #[cfg(feature = "e2e")]
+    if crate::testing::enabled() {
+        return GeometryModelHealth {
+            state: GeometryModelState::Ready,
+            path: Some(manifest),
+            detail: "Simulated model; real inference forbidden".into(),
+        };
+    }
+    let brush = brush.to_owned();
+    let failure_path = manifest.clone();
+    tokio::task::spawn_blocking(move || model_health_for_manifest(&manifest, &brush))
+        .await
+        .unwrap_or_else(|error| GeometryModelHealth {
+            state: GeometryModelState::Invalid,
+            path: Some(failure_path),
+            detail: format!("MoGe-2 模型资源校验失败：{error}"),
+        })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResourceStamp {
+    path: PathBuf,
+    size: u64,
+    modified: SystemTime,
+}
+
+fn resource_stamp(path: &Path) -> Result<ResourceStamp> {
+    let path = path.canonicalize()?;
+    let metadata = path.metadata()?;
+    if !metadata.is_file() {
+        return Err(geometry::invalid("Missing geometry resource file"));
+    }
+    Ok(ResourceStamp {
+        path,
+        size: metadata.len(),
+        modified: metadata.modified()?,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct AdmissionIdentity {
+    resources: inference::Resources,
+    files: Vec<ResourceStamp>,
+}
+
+fn admission_identity(manifest: &Path, brush: &Path) -> Result<AdmissionIdentity> {
+    let manifest = manifest.canonicalize()?;
+    let resources = inference::Resources::read(&manifest).map_err(inference_error)?;
+    let root = manifest
+        .parent()
+        .ok_or_else(|| geometry::invalid("Missing resource directory"))?;
+    let mut files = vec![resource_stamp(&manifest)?, resource_stamp(brush)?];
+    #[cfg(feature = "e2e")]
+    if crate::testing::enabled() {
+        // The simulator deliberately supplies no real model weights. Its
+        // exact manifest and executable identities still scope the receipt.
+        return Ok(AdmissionIdentity { resources, files });
+    }
+    let model = resources
+        .models
+        .get(inference::MOGE2_MODEL_ID)
+        .ok_or_else(|| geometry::invalid("Missing MoGe-2 resources"))?;
+    for asset in std::iter::once(&resources.worker)
+        .chain(std::iter::once(&resources.runtime))
+        .chain(resources.runtime_libraries.iter())
+        .chain(resources.webgpu.iter().map(|provider| &provider.plugin))
+        .chain(model.graphs.values())
+        .chain(model.auxiliary.iter())
+    {
+        files.push(resource_stamp(&root.join(&asset.path))?);
+    }
+    Ok(AdmissionIdentity { resources, files })
+}
+
+fn unavailable(detail: impl std::fmt::Display) -> SplatError {
+    SplatError::GeometryUnavailable {
+        detail: detail.to_string(),
+    }
+}
+
+pub(crate) fn assistance_config(config: Option<GeometryConfig>) -> Result<GeometryConfig> {
+    let config = config
+        .ok_or_else(|| unavailable("Geometry recipe missing"))?
+        .effective();
+    config.validate().map_err(unavailable)?;
+    if !config.orientation {
+        return Err(unavailable("Normal assistance is not configured"));
+    }
+    Ok(config)
+}
+
+/// Checked only at enabled new-task admission. A successful static resource
+/// receipt avoids hashing a large graph
+/// twice during create/start, but is invalidated by resource identity changes.
+pub(crate) async fn require_admission(
+    policy: Option<crate::pipeline::generation_policy::GenerationPolicy>,
+    config: Option<GeometryConfig>,
+    brush: &Path,
+) -> Result<()> {
+    if !policy.is_some_and(|p| p.geometry_assistance_enabled == Some(true)) {
+        return Ok(());
+    }
+    assistance_config(config)?;
+    let manifest =
+        local_manifest().ok_or_else(|| unavailable("MoGe-2 resources not configured"))?;
+    static CHECKED: OnceLock<tokio::sync::Mutex<Option<(Instant, AdmissionIdentity)>>> =
+        OnceLock::new();
+    let mut checked = CHECKED.get_or_init(Default::default).lock().await;
+    let identity = {
+        let (manifest, brush) = (manifest.clone(), brush.to_owned());
+        blocking(move || admission_identity(&manifest, &brush))
+            .await
+            .map_err(unavailable)?
+    };
+    if checked.as_ref().is_some_and(|(at, previous)| {
+        previous == &identity && at.elapsed() < Duration::from_secs(600)
+    }) {
+        return Ok(());
+    }
+    let health = check_model_health(brush).await;
+    if health.state != GeometryModelState::Ready {
+        return Err(unavailable(health.detail));
+    }
+    let manager = ProcessManager::new();
+    verify_geometry_cli(brush, &manager, None)
+        .await
+        .map_err(unavailable)?;
+    let after = {
+        let brush = brush.to_owned();
+        blocking(move || admission_identity(&manifest, &brush))
+            .await
+            .map_err(unavailable)?
+    };
+    if after != identity {
+        return Err(unavailable(
+            "Geometry resources changed during verification",
+        ));
+    }
+    *checked = Some((Instant::now(), identity));
+    Ok(())
+}
+
+async fn verify_geometry_cli(
+    brush: &Path,
+    process: &ProcessManager,
+    log_path: Option<PathBuf>,
+) -> Result<()> {
+    let help = process
+        .clone()
+        .with_output_capture_limit(256 * 1024)
+        .run(ProcessSpec {
+            executable: brush.to_owned(),
+            args: vec!["--help".into()],
+            working_directory: None,
+            log_path,
+            observer: None,
+        })
+        .await?;
+    if !help.success
+        || [
+            "--geometry-supervision",
+            "--geometry-orientation",
+            "--geometry-free-space",
+            "--geometry-depth-distortion",
+            "--geometry-orientation-weight",
+            "--geometry-free-space-weight",
+            "--geometry-depth-distortion-weight",
+        ]
+        .iter()
+        .any(|flag| !help.stdout.contains(flag))
+    {
+        return Err(geometry::invalid(
+            "Verified Brush does not support the geometry CLI contract",
+        ));
+    }
+    Ok(())
+}
+
+pub fn log(path: &Path, message: impl AsRef<str>) {
+    // Technical activity is deliberately not a new UI message or failure cause.
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(
+            file,
+            "{} {}",
+            chrono::Utc::now().to_rfc3339(),
+            message.as_ref()
+        );
+    }
+}
+
+fn begin_preparation_activity(
+    events: Option<&EventSink>,
+    cancel: &CancellationToken,
+    label: &'static str,
+    total: Option<u64>,
+) -> Option<Arc<ApplicationActivity>> {
+    events.map(|events| {
+        Arc::new(ApplicationActivity::begin_logged(
+            events,
+            PipelineStage::TrainingSplats,
+            cancel,
+            label,
+            total,
+        ))
+    })
+}
+
+fn inference_label(normals: bool, device: inference::Device) -> &'static str {
+    match (normals, device) {
+        (true, inference::Device::Cpu) => "正在生成深度图与法线图（CPU）",
+        // Device attribution is logged separately, only after verified dispatch.
+        (true, inference::Device::WebGpu { .. }) => "正在生成深度图与法线图",
+        (false, inference::Device::WebGpu { .. }) => "正在生成深度图",
+        (true, inference::Device::Cuda { .. }) => "正在生成深度图与法线图（CUDA）",
+        (true, inference::Device::DirectMl { .. }) => "正在生成深度图与法线图（DirectML）",
+        (false, inference::Device::Cpu) => "正在生成深度图（CPU）",
+        (false, inference::Device::Cuda { .. }) => "正在生成深度图（CUDA）",
+        (false, inference::Device::DirectMl { .. }) => "正在生成深度图（DirectML）",
+    }
+}
+
+#[derive(Deserialize)]
+struct CompatibilityEvent {
+    event: String,
+    reason: inference::GpuCompatibility,
+}
+fn compatibility_exit(
+    device: inference::Device,
+    output: &crate::process::ProcessOutput,
+) -> Option<inference::GpuCompatibility> {
+    if !matches!(device, inference::Device::WebGpu { .. })
+        || output.success
+        || output.termination.abnormal()
+        || output.exit_code != Some(inference::GPU_INCOMPATIBLE_EXIT)
+    {
+        return None;
+    }
+    let line = output.stderr.lines().last()?;
+    let msg = serde_json::from_str::<CompatibilityEvent>(line).ok()?;
+    (msg.event == "webgpuIncompatible").then_some(msg.reason)
+}
+
+pub(super) enum Preparation {
+    Ready(PreparedGeometry),
+    CpuRequired(inference::GpuCompatibility),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InferenceImageProgress {
+    version: u32,
+    event: String,
+    job_id: String,
+    current: u64,
+    total: u64,
+}
+
+fn inference_image_progress(line: &str, job_id: &str, total: u64) -> Option<u64> {
+    if line.len() > 4096 {
+        return None;
+    }
+    let progress: InferenceImageProgress = serde_json::from_str(line).ok()?;
+    (progress.version == inference::PROTOCOL_VERSION
+        && progress.event == "imageComplete"
+        && progress.job_id == job_id
+        && progress.total == total
+        && (1..=total).contains(&progress.current))
+    .then_some(progress.current)
+}
+
+fn inference_observer(
+    job: String,
+    total: u64,
+    activity: Arc<ApplicationActivity>,
+    expected_adapter: Option<String>,
+) -> ProcessObserver {
+    let last = Mutex::new(0);
+    Arc::new(move |update| {
+        if let ProcessUpdate::Line {
+            stream: ProcessStream::Stdout,
+            line,
+        } = update
+        {
+            if let Some(expected) = expected_adapter.as_deref() {
+                if line.len() <= 1024 && line.contains("backendVerified") {
+                    if let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) {
+                        if msg["event"] == "backendVerified"
+                            && msg["provider"] == "WebGPU"
+                            && msg["version"] == inference::PROTOCOL_VERSION
+                            && msg["jobId"] == job
+                            && msg["adapter"] == expected
+                            && msg["gpuComputeNodes"].as_u64().is_some_and(|n| n > 0)
+                        {
+                            activity.log(format!("MoGe-2：WebGPU · {expected}"));
+                        }
+                    }
+                }
+            }
+            if let Some(current) = inference_image_progress(&line, &job, total) {
+                let mut last = last.lock().unwrap_or_else(|p| p.into_inner());
+                if current > *last {
+                    *last = current;
+                    activity.update(current, total);
+                }
+            }
+        }
+    })
+}
+
+fn rel(root: &Path, path: &Path) -> Result<PathBuf> {
+    path.strip_prefix(root)
+        .map(Path::to_owned)
+        .map_err(|_| geometry::invalid("Geometry artifact outside project"))
+}
+pub fn owned(root: &Path, relative: &Path) -> Result<PathBuf> {
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(geometry::invalid("Invalid geometry artifact path"));
+    }
+    // Keep the caller's project-path spelling for the existing publication
+    // transaction and its relative-path checks (notably Windows verbatim paths).
+    let path = root.join(relative);
+    let mut cur = root.canonicalize()?;
+    for c in relative.components() {
+        cur.push(c);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                #[cfg(windows)]
+                let redirected = {
+                    use std::os::windows::fs::MetadataExt;
+                    meta.file_attributes() & 0x400 != 0 || meta.file_type().is_symlink()
+                };
+                #[cfg(not(windows))]
+                let redirected = meta.file_type().is_symlink();
+                if redirected {
+                    return Err(geometry::invalid("Redirected geometry artifact"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(path)
+}
+
+impl GeometryCheckpoint {
+    pub fn cli(&self) -> Option<GeometryConfig> {
+        self.brush_sha256.as_ref().map(|_| self.effective)
+    }
+    pub fn active(&self) -> bool {
+        self.effective.training_enabled() || self.effective.post_cull
+    }
+    pub async fn verify_engine(&self, exe: &Path, cancel: &CancellationToken) -> Result<()> {
+        self.effective.validate().map_err(SplatError::Process)?;
+        if self.active()
+            && (self.brush_sha256.is_none()
+                || self.resource_sha256.is_none()
+                || self.resource_manifest.is_none())
+        {
+            return Err(geometry::invalid(
+                "Saved active geometry recipe is missing its resource identity",
+            ));
+        }
+        if let Some(expected) = &self.brush_sha256 {
+            if hash(exe, cancel).await? != *expected {
+                return Err(geometry::invalid("Saved geometry Brush identity changed"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Explicit RGB-only work must not depend on model weights or the inference
+/// runtime. Only a manifest-bound Brush is allowed to receive geometry flags;
+/// the locked historical executable continues to receive its original CLI.
+pub(super) async fn resolve_disabled(
+    requested: Option<GeometryConfig>,
+    brush: &Path,
+    process: &ProcessManager,
+    logs: &Path,
+) -> Result<Option<Box<GeometryCheckpoint>>> {
+    let mut result = GeometryCheckpoint {
+        effective: requested.unwrap_or_default().disabled(),
+        alpha_channel_restricted: None,
+        reason: Some("user_disabled".into()),
+        resource_manifest: None,
+        resource_sha256: None,
+        brush_sha256: None,
+        device: inference::Device::Cpu,
+        prepared: None,
+        raw: None,
+    };
+    result.effective.validate().map_err(SplatError::Process)?;
+    if let Some(resources) =
+        local_manifest().and_then(|path| inference::Resources::read(&path).ok())
+    {
+        let actual = hash(brush, &process.child_token()).await?;
+        if actual == resources.brush_sha256 {
+            verify_geometry_cli(brush, process, Some(logs.join("geometry-capabilities.log")))
+                .await?;
+            result.brush_sha256 = Some(actual);
+        }
+    }
+    log(
+        &logs.join("geometry.log"),
+        "geometry disabled: user selection",
+    );
+    Ok(Some(Box::new(result)))
+}
+
+pub async fn resolve(
+    requested: Option<GeometryConfig>,
+    brush: &Path,
+    hardware: Option<&crate::engines::gpu_selection::ResolvedHardwarePlan>,
+    process: &ProcessManager,
+    logs: &Path,
+) -> Result<Option<Box<GeometryCheckpoint>>> {
+    if requested.is_none() && local_manifest().is_none() {
+        return Ok(None);
+    }
+    let effective = requested
+        .unwrap_or_else(|| GeometryConfig::default().disabled())
+        .effective();
+    effective.validate().map_err(SplatError::Process)?;
+    let mut result = GeometryCheckpoint {
+        effective,
+        alpha_channel_restricted: None,
+        reason: None,
+        resource_manifest: None,
+        resource_sha256: None,
+        brush_sha256: None,
+        device: inference::Device::Cpu,
+        prepared: None,
+        raw: None,
+    };
+    let Some(manifest) = local_manifest() else {
+        result.effective = effective.disabled();
+        result.reason = Some("legacy_or_unverified_runtime".into());
+        log(
+            &logs.join("geometry.log"),
+            "geometry disabled: legacy or unverified runtime",
+        );
+        return Ok(Some(Box::new(result)));
+    };
+    let manifest = manifest.canonicalize()?;
+    let resources = inference::Resources::read(&manifest).map_err(inference_error)?;
+    let actual = hash(brush, &process.child_token()).await?;
+    if actual != resources.brush_sha256 {
+        return Err(geometry::invalid(
+            "Geometry runtime manifest does not match Brush",
+        ));
+    }
+    verify_geometry_cli(brush, process, Some(logs.join("geometry-capabilities.log"))).await?;
+    result.brush_sha256 = Some(actual);
+    result.resource_sha256 = Some(hash(&manifest, &process.child_token()).await?);
+    result.resource_manifest = Some(manifest);
+    // CUDA ordinals come from the existing selected-device mapping, never a
+    // guessed WGPU/DXGI order. DirectML is supported in the worker but only
+    // admitted by a proven adapter binding (not available in the current plan).
+    if let Some(pack) = resources.webgpu.as_ref() {
+        let binding = hardware
+            .filter(|h| {
+                h.selection_confidence
+                    != crate::engines::gpu_selection::SelectionConfidence::Ordered
+            })
+            .and_then(|h| {
+                let mut known = pack
+                    .adapters
+                    .iter()
+                    .filter(|(_, name)| name.eq_ignore_ascii_case(&h.device_name));
+                let first = known.next()?;
+                known.next().is_none().then_some(*first.0)
+            });
+        if let Some(index) = binding {
+            result.device = inference::Device::WebGpu { index };
+        } else {
+            result.reason = Some("webgpu_adapter_unconfirmed".into());
+        }
+    } else if resources.cuda {
+        if let Some(index) = hardware
+            .filter(|h| {
+                h.selection.selection_confidence
+                    != crate::engines::gpu_selection::SelectionConfidence::Ordered
+            })
+            .and_then(|h| h.colmap_gpu_index)
+        {
+            result.device = inference::Device::Cuda { index };
+        }
+    }
+    Ok(Some(Box::new(result)))
+}
+
+impl PreparedGeometry {
+    fn verify(
+        &self,
+        root: &Path,
+        effective: GeometryConfig,
+        cancel: &CancellationToken,
+        strict_raster: bool,
+    ) -> Result<PathBuf> {
+        if self.version != geometry::ALGORITHM_VERSION
+            || self.files.is_empty()
+            || (self.view_policy.is_some()
+                && effective.free_space
+                && !self
+                    .candidate_identity
+                    .as_ref()
+                    .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())))
+        {
+            return Err(geometry::invalid("Unsupported geometry cache"));
+        }
+        for (relative, sha) in &self.files {
+            geometry::cancelled(cancel)?;
+            let path = owned(root, relative)?;
+            if crate::video::panorama::fingerprint_cancellable(&path, cancel)? != *sha {
+                return Err(geometry::invalid("Geometry cache content changed"));
+            }
+        }
+        let dataset = owned(root, &self.dataset_relative)?;
+        let model = crate::reconstruction::direct_input::read_model(&dataset.join("sparse/0"))?;
+        let views = geometry::views(&model)?;
+        let mut expected = std::collections::BTreeSet::new();
+        for view in &views {
+            geometry::cancelled(cancel)?;
+            expected.insert(self.dataset_relative.join("images").join(&view.name));
+            for (required, folder) in [
+                (effective.needs_depth(), "depths"),
+                (effective.orientation, "normals"),
+                (effective.free_space, "free-space"),
+            ] {
+                if required {
+                    expected.insert(self.dataset_relative.join(folder).join(view.depth_name()));
+                }
+            }
+            if strict_raster && effective.free_space {
+                let dimensions = crate::pipeline::splat_budget::training_raster_dimensions(
+                    &dataset.join("images").join(&view.name),
+                    (view.camera.width, view.camera.height),
+                    self.max_resolution,
+                    cancel,
+                )?;
+                let actual =
+                    image::image_dimensions(dataset.join("free-space").join(view.depth_name()))
+                        .map_err(|error| match error {
+                            image::ImageError::IoError(error) => SplatError::Io(error),
+                            other => wrap(other),
+                        })?;
+                // Free-space is a stride-four grid, not a full-size depth map.
+                if actual != (dimensions.0.div_ceil(4), dimensions.1.div_ceil(4)) {
+                    return Err(geometry::invalid(
+                        "Free-space raster does not match Brush resolution",
+                    ));
+                }
+            }
+        }
+        if effective.needs_calibration() {
+            expected.insert(self.dataset_relative.join("depth-calibration.json"));
+        }
+        for name in ["cameras.bin", "images.bin", "points3D.bin"] {
+            expected.insert(self.dataset_relative.join("sparse/0").join(name));
+        }
+        if self
+            .files
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            != expected
+        {
+            return Err(geometry::invalid("Geometry cache dependency set mismatch"));
+        }
+        Ok(dataset.canonicalize()?)
+    }
+
+    pub async fn verify_async(
+        &self,
+        root: &Path,
+        effective: GeometryConfig,
+        cancel: &CancellationToken,
+        strict_raster: bool,
+    ) -> Result<PathBuf> {
+        let (prepared, root, cancel) = (self.clone(), root.to_owned(), cancel.clone());
+        blocking(move || prepared.verify(&root, effective, &cancel, strict_raster)).await
+    }
+}
+
+// Only an owned, uncommitted per-image inference entry may be regenerated.
+// Keep malformed/partial entries for diagnosis instead of removing files.
+async fn check_cached_map(
+    root: &Path,
+    request: &std::sync::Arc<inference::Request>,
+    image: &inference::ImageInput,
+    normals: bool,
+) -> Result<bool> {
+    let (root, request, image) = (root.to_owned(), request.clone(), image.clone());
+    blocking(move || {
+        let dir = inference::receipt_dir(&request, &image, normals).map_err(inference_error)?;
+        owned(&root, &rel(&root, &dir)?)?;
+        for name in ["receipt.json", "depth.png", "normal.png"] {
+            owned(&root, &rel(&root, &dir.join(name))?)?;
+        }
+        let invalid = match inference::read_receipt(&request, &image, normals) {
+            Ok(Some(_)) => return Ok(true),
+            Ok(None) => true,
+            Err(e) => match e.downcast_ref::<std::io::Error>() {
+                Some(io)
+                    if matches!(
+                        io.kind(),
+                        std::io::ErrorKind::InvalidData
+                            | std::io::ErrorKind::NotFound
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    true
+                }
+                Some(_) => return Err(inference_error(e)),
+                None if e.downcast_ref::<serde_json::Error>().is_some() => true,
+                None => return Err(inference_error(e)),
+            },
+        };
+        if invalid && dir.try_exists()? {
+            let archive = dir.with_extension(format!("invalid-{}", uuid::Uuid::new_v4()));
+            std::fs::rename(&dir, archive)?;
+        }
+        Ok(false)
+    })
+    .await
+}
+
+async fn install_map(source: &Path, target: &Path) -> Result<()> {
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let temp = target.with_extension(format!("partial-{}", uuid::Uuid::new_v4()));
+    tokio::fs::copy(source, &temp).await?;
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&temp)
+        .await?
+        .sync_all()
+        .await?;
+    tokio::fs::rename(&temp, target).await?;
+    Ok(())
+}
+
+/// Only this function invokes the shared inference process. All callbacks are
+/// technical records; the ordinary UI's phase and progress contract is intact.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn prepare(
+    checkpoint: &GeometryCheckpoint,
+    root: &Path,
+    dataset: &Path,
+    base_identity: String,
+    max_resolution: u32,
+    logs: &Path,
+    process: &ProcessManager,
+    events: Option<&EventSink>,
+    strict_raster: bool,
+    compute: &super::geometry_compute::Context,
+) -> Result<Preparation> {
+    let cancel = process.child_token();
+    geometry::cancelled(&cancel)?;
+    let mut checking = begin_preparation_activity(events, &cancel, "正在检查可复用结果", None);
+    if let Some(saved) = &checkpoint.prepared {
+        if saved.view_policy == compute.policy
+            && saved.base_identity == base_identity
+            && saved.max_resolution == max_resolution
+            && saved.dataset_relative == rel(root, dataset)?
+        {
+            match saved
+                .verify_async(root, checkpoint.effective, &cancel, strict_raster)
+                .await
+            {
+                Ok(_) => {
+                    if let Some(activity) = &checking {
+                        activity.log("复用已完成的几何训练数据".into());
+                    }
+                    return Ok(Preparation::Ready(saved.clone()));
+                }
+                Err(SplatError::Cancelled) => return Err(SplatError::Cancelled),
+                Err(SplatError::Io(e)) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e.into())
+                }
+                Err(_) => {}
+            }
+        }
+        if checkpoint.raw.is_some() {
+            return Err(geometry::invalid(
+                "Geometry data of trained candidate changed",
+            ));
+        }
+    }
+    let mut candidate_identity = None;
+    let model_path = dataset.join("sparse/0");
+    let (model, views) = blocking(move || {
+        let model = crate::reconstruction::direct_input::read_model(&model_path)?;
+        let views = geometry::views(&model)?;
+        Ok((model, views))
+    })
+    .await?;
+    let effective = checkpoint.effective;
+    let mut files = BTreeMap::new();
+    let started = std::time::Instant::now();
+    let manifest = checkpoint
+        .resource_manifest
+        .as_ref()
+        .ok_or_else(|| geometry::invalid("Missing geometry runtime manifest"))?;
+    if hash(manifest, &cancel).await? != checkpoint.resource_sha256.clone().unwrap_or_default() {
+        return Err(geometry::invalid("Geometry resource manifest has changed"));
+    }
+    if effective.needs_depth() {
+        let manifest_copy = manifest.clone();
+        let requested_device = checkpoint.device;
+        let (worker, runtime, plugin_dir, adapter_name) = blocking(move || {
+            let resources = inference::Resources::read(&manifest_copy).map_err(inference_error)?;
+            let resource_root = manifest_copy
+                .parent()
+                .ok_or_else(|| geometry::invalid("Missing resource root"))?;
+            let worker = inference::verified_asset(resource_root, &resources.worker)
+                .map_err(inference_error)?;
+            let runtime = inference::verified_asset(resource_root, &resources.runtime)
+                .map_err(inference_error)?;
+            // Model and provider assets are verified again by the isolated worker
+            // before ORT loads them; the host does not need to hash them twice.
+            let plugin_dir = resources
+                .webgpu
+                .as_ref()
+                .map(|p| resource_root.join(&p.plugin.path))
+                .and_then(|p| p.parent().map(Path::to_owned));
+            let adapter_name = match requested_device {
+                inference::Device::WebGpu { index } => resources
+                    .webgpu
+                    .as_ref()
+                    .and_then(|p| p.adapters.get(&index))
+                    .cloned(),
+                _ => None,
+            };
+            Ok((worker, runtime, plugin_dir, adapter_name))
+        })
+        .await?;
+        let mut images = Vec::with_capacity(views.len());
+        for view in &views {
+            let path = crate::reconstruction::direct_input::image_path(
+                &dataset.join("images"),
+                &view.name,
+            )?;
+            let sha = hash(&path, &cancel).await?;
+            files.insert(
+                rel(root, &dataset.join("images").join(&view.name))?,
+                sha.clone(),
+            );
+            images.push(inference::ImageInput {
+                name: view.name.clone(),
+                sha256: sha,
+                camera: view.camera,
+            });
+        }
+        let cache = owned(root, Path::new("work/geometry-inference"))?;
+        tokio::fs::create_dir_all(&cache).await?;
+        let request = std::sync::Arc::new(inference::Request {
+            version: inference::PROTOCOL_VERSION,
+            job_id: uuid::Uuid::new_v4().to_string(),
+            resource_manifest: manifest.clone(),
+            resource_sha256: checkpoint.resource_sha256.clone().unwrap_or_default(),
+            model_id: inference::MOGE2_MODEL_ID.into(),
+            device: checkpoint.device,
+            input_root: dataset.join("images"),
+            output_root: cache.join("maps"),
+            model: inference::ModelRequest::Moge2 {
+                images: images.clone(),
+                normals: effective.orientation,
+            },
+        });
+        let mut needs_run = false;
+        for image in &images {
+            geometry::cancelled(&cancel)?;
+            if !check_cached_map(root, &request, image, effective.orientation).await? {
+                needs_run = true;
+            }
+        }
+        let inference_activity = if needs_run {
+            drop(checking.take());
+            begin_preparation_activity(
+                events,
+                &cancel,
+                inference_label(effective.orientation, checkpoint.device),
+                Some(images.len() as u64),
+            )
+        } else {
+            None
+        };
+        if needs_run {
+            if matches!(request.device, inference::Device::Cpu)
+                && checkpoint
+                    .reason
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("webgpu_"))
+            {
+                if let Some(activity) = &inference_activity {
+                    activity.log(
+                        match checkpoint.reason.as_deref() {
+                            Some("webgpu_adapter_unconfirmed") => {
+                                "MoGe-2：无法确认所选显卡，改用 CPU 推理"
+                            }
+                            Some("webgpu_adapter_unavailable") => {
+                                "MoGe-2：所选显卡不可用，改用 CPU 推理"
+                            }
+                            Some("webgpu_no_gpu_compute") => {
+                                "MoGe-2：未检测到 GPU 计算，改用 CPU 推理"
+                            }
+                            _ => "MoGe-2：WebGPU 不兼容，改用 CPU 推理",
+                        }
+                        .into(),
+                    );
+                }
+                log(
+                    &logs.join("geometry.log"),
+                    format!(
+                        "MoGe-2: CPU · {}",
+                        checkpoint.reason.as_deref().unwrap_or_default()
+                    ),
+                );
+            }
+            let job = cache.join(format!("request-{}.json", request.job_id));
+            crate::project::manager::atomic_write_json(&job, request.as_ref()).await?;
+            let mut path_entries = vec![runtime.parent().unwrap().to_path_buf()];
+            path_entries.extend(plugin_dir);
+            let loader_var = if cfg!(target_os = "macos") {
+                "DYLD_LIBRARY_PATH"
+            } else if cfg!(target_os = "linux") {
+                "LD_LIBRARY_PATH"
+            } else {
+                "PATH"
+            };
+            if let Some(paths) = std::env::var_os(loader_var) {
+                path_entries.extend(std::env::split_paths(&paths));
+            }
+            let environment = [(
+                loader_var.into(),
+                std::env::join_paths(path_entries).map_err(wrap)?,
+            )];
+            let output = process
+                .clone()
+                .with_output_capture_limit(64 * 1024)
+                .run_with_environment(
+                    ProcessSpec {
+                        executable: worker,
+                        args: vec!["--request".into(), job.into_os_string()],
+                        working_directory: Some(cache),
+                        log_path: Some(logs.join("geometry-inference.log")),
+                        observer: inference_activity.as_ref().map(|activity| {
+                            inference_observer(
+                                request.job_id.clone(),
+                                images.len() as u64,
+                                activity.clone(),
+                                adapter_name.clone(),
+                            )
+                        }),
+                    },
+                    &environment,
+                )
+                .await?;
+            if !output.success {
+                if let Some(reason) = compatibility_exit(request.device, &output) {
+                    return Ok(Preparation::CpuRequired(reason));
+                }
+                return Err(geometry::invalid(&format!(
+                    "MoGe inference failed ({}): {}",
+                    output.termination,
+                    output.failure_detail()
+                )));
+            }
+        }
+        for image in &images {
+            geometry::cancelled(&cancel)?;
+            let (request_copy, image_copy) = (request.clone(), image.clone());
+            let receipt = blocking(move || {
+                inference::read_receipt(&request_copy, &image_copy, effective.orientation)
+                    .map_err(inference_error)
+            })
+            .await?
+            .ok_or_else(|| geometry::invalid("Incomplete inference output"))?;
+            let dir =
+                inference::receipt_dir(&request, image, effective.orientation).map_err(wrap)?;
+            let name = Path::new(&image.name).with_extension("png");
+            let depth = dataset.join("depths").join(&name);
+            owned(root, &rel(root, &depth)?)?;
+            install_map(&dir.join("depth.png"), &depth).await?;
+            let path = depth.clone();
+            if blocking(move || Ok(geometry::read_depth(&path)?.dimensions())).await?
+                != (receipt.depth.width, receipt.depth.height)
+            {
+                return Err(geometry::invalid("Depth dimensions mismatch"));
+            }
+            files.insert(rel(root, &depth)?, receipt.depth.sha256);
+            if let Some(normal) = receipt.normal {
+                let dest = dataset.join("normals").join(&name);
+                owned(root, &rel(root, &dest)?)?;
+                install_map(&dir.join("normal.png"), &dest).await?;
+                let path = dest.clone();
+                blocking(
+                    move || match image::open(&path).map_err(geometry::image_error)? {
+                        image::DynamicImage::ImageRgb8(map)
+                            if map.dimensions() == (receipt.depth.width, receipt.depth.height) =>
+                        {
+                            Ok(())
+                        }
+                        _ => Err(geometry::invalid("Normal map format mismatch")),
+                    },
+                )
+                .await?;
+                files.insert(rel(root, &dest)?, normal.sha256);
+            }
+        }
+        log(
+            &logs.join("geometry.log"),
+            format!(
+                "moge2 complete views={} elapsed_ms={}",
+                images.len(),
+                started.elapsed().as_millis()
+            ),
+        );
+        let label = if effective.orientation {
+            "深度图与法线图"
+        } else {
+            "深度图"
+        };
+        let total = images.len();
+        if let Some(activity) = inference_activity {
+            // The receipt and installed maps have all been verified. A child
+            // progress line alone never establishes successful preparation.
+            activity.update(total as u64, total as u64);
+            activity.finish();
+            activity.log(format!("{label}生成完成：{total}/{total}"));
+        } else if let Some(activity) = &checking {
+            activity.log(format!("复用已生成的{label}：{total}/{total}"));
+        }
+    } else {
+        for view in &views {
+            let path = dataset.join("images").join(&view.name);
+            files.insert(rel(root, &path)?, hash(&path, &cancel).await?);
+        }
+    }
+    drop(checking);
+    if effective.needs_calibration() {
+        let start = std::time::Instant::now();
+        let dataset_copy = dataset.to_owned();
+        let token = cancel.clone();
+        let log_path = logs.join("geometry.log");
+        let calibration_activity =
+            begin_preparation_activity(events, &cancel, "正在校准深度尺度", None);
+        let free_space = effective.free_space;
+        let (calibration, raster_views) = blocking(move || {
+            let cal = geometry::calibrate(&model, &views, &dataset_copy, &token)?;
+            log(
+                &log_path,
+                format!(
+                    "calibration complete views={} reliable={} elapsed_ms={}",
+                    cal.len(),
+                    cal.values().filter(|c| c.confidence >= 0.4).count(),
+                    start.elapsed().as_millis()
+                ),
+            );
+            drop(calibration_activity);
+            let mut raster_views = views;
+            if free_space {
+                for view in &mut raster_views {
+                    let camera = &mut view.camera;
+                    let (w, h) = crate::pipeline::splat_budget::training_raster_dimensions(
+                        &dataset_copy.join("images").join(&view.name),
+                        (camera.width, camera.height),
+                        max_resolution,
+                        &token,
+                    )?;
+                    let sx = w as f64 / camera.width as f64;
+                    let sy = h as f64 / camera.height as f64;
+                    camera.width = w;
+                    camera.height = h;
+                    camera.fx *= sx;
+                    camera.cx *= sx;
+                    camera.fy *= sy;
+                    camera.cy *= sy;
+                }
+            }
+            Ok((cal, raster_views))
+        })
+        .await?;
+        if effective.free_space {
+            let activity = begin_preparation_activity(
+                events,
+                &cancel,
+                "正在计算多视角自由空间",
+                Some(raster_views.len() as u64),
+            );
+            let start = std::time::Instant::now();
+            candidate_identity = super::geometry_compute::free_space(
+                compute,
+                root,
+                dataset,
+                raster_views,
+                calibration.clone(),
+                logs,
+                process,
+                activity.clone(),
+            )
+            .await?;
+            if let Some(activity) = &activity {
+                activity.finish();
+            }
+            log(
+                &logs.join("geometry.log"),
+                format!(
+                    "free_space complete elapsed_ms={}",
+                    start.elapsed().as_millis()
+                ),
+            );
+        }
+        let path = dataset.join("depth-calibration.json");
+        crate::project::manager::atomic_write_json(&path, &calibration).await?;
+        files.insert(rel(root, &path)?, hash(&path, &cancel).await?);
+        if effective.free_space {
+            for key in calibration.keys() {
+                let name = Path::new(key)
+                    .strip_prefix("images")
+                    .map_err(wrap)?
+                    .with_extension("png");
+                let path = dataset.join("free-space").join(name);
+                files.insert(rel(root, &path)?, hash(&path, &cancel).await?);
+            }
+        }
+    }
+    let _validating = begin_preparation_activity(events, &cancel, "正在校验几何训练数据", None);
+    for name in ["cameras.bin", "images.bin", "points3D.bin"] {
+        let path = dataset.join("sparse/0").join(name);
+        files.insert(rel(root, &path)?, hash(&path, &cancel).await?);
+    }
+    let prepared = PreparedGeometry {
+        view_policy: compute.policy,
+        candidate_identity: compute.policy.and(candidate_identity),
+        version: geometry::ALGORITHM_VERSION,
+        dataset_relative: rel(root, dataset)?,
+        base_identity,
+        max_resolution,
+        files,
+    };
+    prepared
+        .verify_async(root, effective, &cancel, strict_raster)
+        .await?;
+    Ok(Preparation::Ready(prepared))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_recipe_checks_free_space_raster_even_with_matching_file_hashes() {
+        let root = tempfile::tempdir().unwrap();
+        let dataset = root.path().join("dataset");
+        let input = crate::reconstruction::direct_input::tests::fixture(&dataset, false);
+        let model = crate::reconstruction::direct_input::read_model(&input.model).unwrap();
+        model.write(&dataset.join("sparse/0")).unwrap();
+        let config = GeometryConfig {
+            orientation: false,
+            depth_distortion: false,
+            post_cull: false,
+            ..Default::default()
+        };
+        let mut files = vec![
+            dataset.join("sparse/0/cameras.bin"),
+            dataset.join("sparse/0/images.bin"),
+            dataset.join("sparse/0/points3D.bin"),
+        ];
+        let mut calibration = BTreeMap::new();
+        for folder in ["depths", "free-space"] {
+            std::fs::create_dir_all(dataset.join(folder)).unwrap();
+        }
+        for view in geometry::views(&model).unwrap() {
+            let depth = dataset.join("depths").join(view.depth_name());
+            let free = dataset.join("free-space").join(view.depth_name());
+            geometry::Depth::from_pixel(64, 48, image::Luma([32768]))
+                .save(&depth)
+                .unwrap();
+            // Brush's 32x24 raster, sampled at stride four.
+            geometry::Depth::from_pixel(8, 6, image::Luma([32768]))
+                .save(&free)
+                .unwrap();
+            files.extend([dataset.join("images").join(&view.name), depth, free]);
+            calibration.insert(
+                view.key(),
+                geometry::Calibration {
+                    scale: 1.,
+                    confidence: 1.,
+                    points: 1,
+                    coverage: 1.,
+                    check_error: None,
+                },
+            );
+        }
+        let cal = dataset.join("depth-calibration.json");
+        std::fs::write(&cal, serde_json::to_vec(&calibration).unwrap()).unwrap();
+        files.push(cal);
+        let cancel = CancellationToken::new();
+        let mut prepared = PreparedGeometry {
+            view_policy: None,
+            candidate_identity: None,
+            version: geometry::ALGORITHM_VERSION,
+            dataset_relative: PathBuf::from("dataset"),
+            base_identity: "validated-fixture".into(),
+            max_resolution: 32,
+            files: files
+                .into_iter()
+                .map(|path| {
+                    (
+                        path.strip_prefix(root.path()).unwrap().to_owned(),
+                        crate::video::panorama::fingerprint_cancellable(&path, &cancel).unwrap(),
+                    )
+                })
+                .collect(),
+        };
+        assert!(prepared.verify(root.path(), config, &cancel, true).is_ok());
+
+        // A hash-consistent grid from the wrong (unscaled) recipe is still
+        // unusable for new work. Preserve the old verification semantics.
+        let relative = PathBuf::from("dataset/free-space/normal.png");
+        let path = root.path().join(&relative);
+        geometry::Depth::from_pixel(16, 12, image::Luma([32768]))
+            .save(&path)
+            .unwrap();
+        prepared.files.insert(
+            relative,
+            crate::video::panorama::fingerprint_cancellable(&path, &cancel).unwrap(),
+        );
+        assert!(prepared.verify(root.path(), config, &cancel, false).is_ok());
+        let error = prepared
+            .verify(root.path(), config, &cancel, true)
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Free-space raster does not match Brush resolution"));
+    }
+
+    #[test]
+    fn only_final_typed_compatibility_exit_retries_on_cpu() {
+        use crate::process::{ProcessOutput, ProcessTermination};
+        let mut event = ProcessOutput {
+            success: false,
+            exit_code: Some(78),
+            termination: ProcessTermination::default(),
+            stdout: String::new(),
+            stderr: "{\"event\":\"webgpuIncompatible\",\"reason\":\"no_gpu_compute\"}\n".into(),
+        };
+        let gpu = inference::Device::WebGpu { index: 3 };
+        assert_eq!(
+            compatibility_exit(gpu, &event),
+            Some(inference::GpuCompatibility::NoGpuCompute)
+        );
+        assert!(compatibility_exit(inference::Device::Cpu, &event).is_none());
+        event.termination.signal = Some(9);
+        assert!(compatibility_exit(gpu, &event).is_none());
+        event.termination.signal = None;
+        event.exit_code = Some(1);
+        assert!(compatibility_exit(gpu, &event).is_none());
+        event.exit_code = Some(78);
+        event
+            .stderr
+            .push_str("inference_failed: permission denied\n");
+        assert!(compatibility_exit(gpu, &event).is_none());
+    }
+
+    #[test]
+    fn only_current_job_counts_are_admitted() {
+        let mut event = serde_json::json!({
+            "version": inference::PROTOCOL_VERSION,
+            "event": "imageComplete", "jobId": "current", "current": 3, "total": 17,
+        });
+        assert_eq!(
+            inference_image_progress(&event.to_string(), "current", 17),
+            Some(3)
+        );
+        assert_eq!(
+            inference_image_progress(&event.to_string(), "older", 17),
+            None
+        );
+        assert_eq!(
+            inference_image_progress(&event.to_string(), "current", 18),
+            None
+        );
+        event["current"] = serde_json::json!(18);
+        assert_eq!(
+            inference_image_progress(&event.to_string(), "current", 17),
+            None
+        );
+        event["current"] = serde_json::json!(0);
+        assert_eq!(
+            inference_image_progress(&event.to_string(), "current", 17),
+            None
+        );
+        event["current"] = serde_json::json!(17);
+        event["version"] = serde_json::json!(999);
+        assert_eq!(
+            inference_image_progress(&event.to_string(), "current", 17),
+            None
+        );
+        assert_eq!(
+            inference_image_progress("unstructured diagnostic", "current", 17),
+            None
+        );
+        assert_eq!(
+            inference_image_progress(&"x".repeat(4097), "current", 17),
+            None
+        );
+    }
+
+    #[test]
+    fn missing_or_invalid_model_manifest_is_not_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("resources.json");
+        let brush = dir.path().join("brush");
+        let missing = model_health_for_manifest(&manifest, &brush);
+        assert_eq!(missing.state, GeometryModelState::Invalid);
+        assert_eq!(missing.path.as_deref(), Some(manifest.as_path()));
+        std::fs::write(&manifest, b"{}").unwrap();
+        assert_eq!(
+            model_health_for_manifest(&manifest, &brush).state,
+            GeometryModelState::Invalid
+        );
+        let asset = inference::Asset {
+            path: "model.onnx".into(),
+            sha256: inference::MOGE2_SHA256.into(),
+        };
+        let resources = inference::Resources {
+            version: inference::PROTOCOL_VERSION,
+            platform: std::env::consts::OS.into(),
+            architecture: std::env::consts::ARCH.into(),
+            worker: asset.clone(),
+            runtime: asset.clone(),
+            runtime_version: "1.24.test".into(),
+            brush_sha256: String::new(),
+            models: BTreeMap::from([(
+                inference::MOGE2_MODEL_ID.into(),
+                inference::ModelResources {
+                    graphs: BTreeMap::from([("geometry".into(), asset)]),
+                    auxiliary: vec![],
+                },
+            )]),
+            runtime_libraries: vec![],
+            cuda: false,
+            webgpu: None,
+            geometry_compute_protocol: None,
+            directml: false,
+        };
+        std::fs::write(&manifest, serde_json::to_vec(&resources).unwrap()).unwrap();
+        let health = model_health_for_manifest(&manifest, &brush);
+        assert_eq!(health.state, GeometryModelState::Invalid);
+        assert!(health.path.unwrap().ends_with("model.onnx"));
+        std::fs::write(dir.path().join("model.onnx"), b"not the verified model").unwrap();
+        assert_eq!(
+            model_health_for_manifest(&manifest, &brush).state,
+            GeometryModelState::Invalid
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the explicitly configured local model and Brush resources"]
+    async fn verified_local_model_health_is_ready() {
+        let brush = PathBuf::from(std::env::var_os("OOOSPLAT_BRUSH").unwrap());
+        let health = check_model_health(&brush).await;
+        assert_eq!(health.state, GeometryModelState::Ready, "{}", health.detail);
+        assert!(health.path.unwrap().is_file());
+    }
+}

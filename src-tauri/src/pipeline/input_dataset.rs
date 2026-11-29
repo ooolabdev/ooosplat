@@ -1,5 +1,6 @@
 //! Reuse supported native training views; derive ERP/compatibility views only.
 use super::*;
+use crate::pipeline::generation_policy::RegisteredTrainingDimensions;
 use crate::reconstruction::direct_input::{read_model, read_undistorted_training_model, Model};
 use crate::video::panorama;
 
@@ -11,6 +12,10 @@ pub(super) struct Dataset {
     pub reference: String,
     #[serde(default)]
     pub derivation_version: u32,
+    /// Invocation-local dimensions, recovered from the validated final model
+    /// even on cache hits. Keep the historical on-disk dataset key unchanged.
+    #[serde(skip)]
+    pub registered_dimensions: RegisteredTrainingDimensions,
 }
 
 const DATASET_DERIVATION_VERSION: u32 = 3;
@@ -138,6 +143,60 @@ fn training_model_subset(authority: &Model, erp: bool) -> Model {
     prune(&mut model, |camera| (camera.model_id == 17) == erp);
     model
 }
+
+pub(super) fn registered_training_dimensions(
+    authority: &Model,
+    derived: &Model,
+) -> Result<RegisteredTrainingDimensions> {
+    let ordinary_cameras = authority
+        .cameras
+        .iter()
+        .filter(|camera| camera.model_id != 17)
+        .map(|camera| camera.id)
+        .collect::<HashSet<_>>();
+    let ordinary_names = authority
+        .images
+        .iter()
+        .filter(|image| ordinary_cameras.contains(&image.pose.camera_id))
+        .map(|image| image.pose.name.as_str())
+        .collect::<HashSet<_>>();
+    let has_registered_erp = authority.images.iter().any(|image| {
+        authority
+            .cameras
+            .iter()
+            .any(|camera| camera.id == image.pose.camera_id && camera.model_id == 17)
+    });
+    let cameras = derived
+        .cameras
+        .iter()
+        .map(|camera| (camera.id, camera))
+        .collect::<HashMap<_, _>>();
+    let mut dimensions = RegisteredTrainingDimensions::default();
+    for image in &derived.images {
+        let camera = cameras
+            .get(&image.pose.camera_id)
+            .ok_or_else(|| SplatError::Process("Missing registered training camera".into()))?;
+        let edge = u32::try_from(camera.width.max(camera.height))
+            .ok()
+            .filter(|edge| *edge > 0)
+            .ok_or_else(|| SplatError::Process("Training dimensions overflow".into()))?;
+        // Ordinary conversions retain the exact authoritative names; the
+        // generated ERP views have their own prefix. An unknown ordinary
+        // image must not be mistaken for ERP and escape the tier limit.
+        let target = if ordinary_names.contains(image.pose.name.as_str()) {
+            &mut dimensions.ordinary_max_edge
+        } else if has_registered_erp && image.pose.name.starts_with("erp/") {
+            &mut dimensions.erp_max_edge
+        } else {
+            return Err(SplatError::Process(
+                "Unknown registered training image".into(),
+            ));
+        };
+        *target = Some(target.unwrap_or(0).max(edge));
+    }
+    dimensions.max_edge()?;
+    Ok(dimensions)
+}
 impl PipelineRunner {
     pub(super) async fn input_dataset(
         &self,
@@ -150,6 +209,7 @@ impl PipelineRunner {
         let executable = self.engines.brush.clone();
         let native_runtime = crate::presets::spawn_pipeline_blocking(move || {
             brush::supports_native_colmap(&executable, 0)
+                || crate::pipeline::geometry_supervision::local_brush_support(&executable)
         })
         .await
         .map_err(|error| SplatError::Process(error.to_string()))?;
@@ -257,7 +317,8 @@ impl PipelineRunner {
         ))?;
         let signature = root.join("inputs-dataset.json");
         if let Ok(bytes) = tokio::fs::read(&signature).await {
-            if let Ok((previous, dataset)) = serde_json::from_slice::<(String, Dataset)>(&bytes) {
+            if let Ok((previous, mut dataset)) = serde_json::from_slice::<(String, Dataset)>(&bytes)
+            {
                 if (previous == key
                     || previous == old_key
                     || (dataset.derivation_version == 0 && previous == legacy_key))
@@ -311,6 +372,8 @@ impl PipelineRunner {
                                     })
                             })
                         {
+                            dataset.registered_dimensions =
+                                registered_training_dimensions(&authority, &model)?;
                             verification.finish();
                             self.events.training_substage("trainingValidation");
                             self.events.stage(
@@ -650,6 +713,7 @@ impl PipelineRunner {
             max_edge,
             reference,
             derivation_version: DATASET_DERIVATION_VERSION,
+            registered_dimensions: registered_training_dimensions(&authority, &derived)?,
         };
         crate::project::manager::atomic_write_json(&signature, &(&key, &dataset)).await?;
         #[cfg(feature = "e2e")]
@@ -842,6 +906,35 @@ mod tests {
             ),
             Err(SplatError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn registered_dimensions_ignore_unused_cameras_and_follow_the_final_conversion() {
+        let root = tempfile::tempdir().unwrap();
+        let input = crate::reconstruction::direct_input::tests::fixture(root.path(), false);
+        let authority = read_model(&input.model).unwrap();
+        let mut derived = training_model_subset(&authority, false);
+        let mut unused = derived.cameras[0].clone();
+        unused.id = 999;
+        unused.width = 16000;
+        unused.height = 9000;
+        derived.cameras.push(unused);
+        // Geometry/undistortion can change the actual registered pixel raster.
+        for camera in derived.cameras.iter_mut().filter(|c| c.id != 999) {
+            camera.width = 2000;
+            camera.height = 1500;
+        }
+        assert_eq!(
+            registered_training_dimensions(&authority, &derived).unwrap(),
+            RegisteredTrainingDimensions {
+                ordinary_max_edge: Some(2000),
+                erp_max_edge: None,
+            }
+        );
+        // Renaming an ordinary view cannot turn it into an unrestricted
+        // panorama face, even when it resembles a generated face name.
+        derived.images[0].pose.name = "erp/unexpected.png".into();
+        assert!(registered_training_dimensions(&authority, &derived).is_err());
     }
 
     fn fixture_paths(root: &Path) -> (ProjectPaths, crate::pipeline::inputs::ColmapInput) {
@@ -1240,6 +1333,13 @@ mod tests {
             .unwrap();
         assert!(dataset.has_erp);
         assert!(dataset.reference.ends_with("front.png"));
+        assert_eq!(
+            dataset.registered_dimensions,
+            RegisteredTrainingDimensions {
+                ordinary_max_edge: Some(64),
+                erp_max_edge: Some(32),
+            }
+        );
         let model = read_model(&dataset.path.join("sparse/0")).unwrap();
         assert_eq!(model.images.len(), 7);
         assert_eq!(model.points[0].xyz, [0., 0., 5.]);
@@ -1270,6 +1370,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cached.reference, dataset.reference);
+        assert_eq!(cached.registered_dimensions, dataset.registered_dimensions);
         assert_eq!(
             std::fs::metadata(&signature).unwrap().modified().unwrap(),
             before

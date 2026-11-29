@@ -12,7 +12,8 @@ export interface Media {
 }
 export interface Scenario {
   name: string; inputs: Media[]; allowedOperations?: string[]; multipleGpus?: boolean; cpuColmap?: boolean; sharedJsonReaders?: boolean;
-  faults?: { operation: string; occurrence: number; outcome: 'success' | 'geometry' | 'oom' | 'export' | 'crash' | 'io' | 'zero'; gate?: string; registered?: number; task?: number; source?: string; registeredBySource?: Record<string, number> }[];
+  geometry?: boolean; geometryWebgpu?: boolean; geometryCompute?: boolean;
+  faults?: { operation: string; occurrence: number; outcome: 'success' | 'geometry' | 'oom' | 'export' | 'crash' | 'io' | 'zero' | 'webgpu_incompatible' | 'geometry_incompatible' | 'geometry_oom'; gate?: string; registered?: number; task?: number; source?: string; registeredBySource?: Record<string, number> }[];
   barriers?: BarrierRule[];
   lateEvent?: { id: string; task: number; operation: string };
 }
@@ -55,7 +56,8 @@ export class NativeApp {
   browser: Browser | null = null;
   page!: Page;
   private output = '';
-  constructor(public root: string, private token: string, private playwright: typeof import('@playwright/test').chromium) {}
+  private readonly configuredAssistance = new Set<string>();
+  constructor(public root: string, private token: string, private playwright: typeof import('@playwright/test').chromium, private geometryAvailable = false) {}
   async start() {
     const port = await freePort();
     this.process = spawn(path.join(workspace, 'src-tauri/target/debug/ooo-splat-e2e.exe'), [], {
@@ -100,6 +102,24 @@ export class NativeApp {
     const task=this.task(await this.snapshot());
     await this.page.evaluate(args => (window as any).__TAURI_INTERNALS__.invoke('e2e_release', args), {gate,taskId:task.task_id,runId:task.run_id});
   }
+  async setGeometryAssistance(enabled: boolean) {
+    const draft = this.page.locator('.project-row[data-draft-id][aria-pressed="true"]');
+    const id = await draft.getAttribute('data-draft-id');
+    const control = this.page.getByRole('switch', { name: '深度与法线辅助', exact: true });
+    await expect(control).toBeEnabled();
+    if (await control.getAttribute('aria-checked') !== String(enabled)) await control.click();
+    await expect(control).toHaveAttribute('aria-checked', String(enabled));
+    if (id) this.configuredAssistance.add(id);
+  }
+  private async configureAssistance() {
+    const draft = this.page.locator('.project-row[data-draft-id][aria-pressed="true"]');
+    const id = await draft.getAttribute('data-draft-id');
+    if (id && !this.configuredAssistance.has(id)) {
+      // Existing RGB recipe cases explicitly decline the Beta feature through
+      // the real UI. Geometry cases exercise the default-enabled setting.
+      await this.setGeometryAssistance(this.geometryAvailable);
+    }
+  }
   async chooseInputs(indices = [0]) {
     const state = await this.snapshot();
     // Native folder pickers cannot return video files. Exercise the actual
@@ -119,11 +139,13 @@ export class NativeApp {
       await expect(this.page.locator('.material-item')).toHaveCount(count);
       await expect(this.page.locator('.material-row.checking')).toHaveCount(0);
     }
+    await this.configureAssistance();
   }
   async quality(value: 'fast' | 'balanced' | 'high') {
     await this.page.getByRole('radio',{name:new RegExp(`^${{fast:'快速',balanced:'均衡',high:'精细'}[value]}`)}).click();
   }
   async generate() {
+    await this.configureAssistance();
     const draft = this.page.locator('.project-row[data-draft-id][aria-pressed="true"]');
     await expect(draft).toHaveCount(1); this.taskId = (await draft.getAttribute('data-draft-id'))!;
     await this.page.getByRole('button', { name: '开始生成', exact: true }).click();
@@ -214,8 +236,8 @@ export const test = base.extend<{ app: NativeApp; scenario: Scenario }>({
     const root = path.join(workspace, '.cache/e2e/runs', `${info.workerIndex}-${token}`);
     await mkdir(path.join(root, 'temp'), { recursive: true });
     await writeFile(path.join(root, '.owner'), token);
-    await writeFile(path.join(root, 'scenario.json'), JSON.stringify({ ...scenario, allowedOperations: scenario.allowedOperations ?? operations }, null, 2));
-    const app = new NativeApp(root, token, playwright.chromium);
+    await writeFile(path.join(root, 'scenario.json'), JSON.stringify({ ...scenario, allowedOperations: scenario.allowedOperations ?? (scenario.geometry ? [...operations, 'brush:help', 'inference:predict', 'colmap:image_undistorter', ...(scenario.geometryCompute ? ['geometry:free_space', 'geometry:votes'] : [])] : operations) }, null, 2));
+    const app = new NativeApp(root, token, playwright.chromium, scenario.geometry ?? false);
     try {
       await app.start();
       await use(app);

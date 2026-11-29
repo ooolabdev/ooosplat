@@ -173,6 +173,7 @@ mod tests {
         let mask = vec![0b0101_0011, 0b0000_0001];
         write_mask_atomic(root.path(), 4, 9, &mask).unwrap();
         let editing = GaussianEditing {
+            culling_threshold: None,
             crop: None,
             revision: 4,
             source_splat_count: 9,

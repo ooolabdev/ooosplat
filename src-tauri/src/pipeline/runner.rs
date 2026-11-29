@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 
 #[path = "application_activity.rs"]
-mod application_activity;
+pub(super) mod application_activity;
 #[cfg(test)]
 #[path = "continuation_reliability_tests.rs"]
 mod continuation_reliability_tests;
@@ -31,6 +31,8 @@ use feature_progress::{FeatureGroupProgress, FeatureProgressScope};
 #[cfg(test)]
 #[path = "feature_progress_tests.rs"]
 mod feature_progress_tests;
+#[path = "geometry_runner.rs"]
+mod geometry_runner;
 #[path = "input_dataset.rs"]
 mod input_dataset;
 #[path = "inputs_runner.rs"]
@@ -254,7 +256,7 @@ pub struct ReshootInputInfo {
 }
 
 #[derive(Clone)]
-struct EventSink {
+pub(super) struct EventSink {
     context: Arc<std::sync::Mutex<OperationContext>>,
     bound_operation: Option<super::event::PipelineOperation>,
     // 0 ordinary; 1 training/panorama; 2/3 legacy ERP preparation/validation;
@@ -2994,7 +2996,7 @@ impl PipelineRunner {
         warning: Option<String>,
     ) -> Result<PipelineResult> {
         self.events.source(None);
-        let activity =
+        let mut activity =
             self.application_activity(PipelineStage::Exporting, "正在校验并发布 final.ply", None);
         // Freeze the facts before publication. A crash here must not send the
         // next continuation back through training-data preparation or Brush.
@@ -3016,20 +3018,88 @@ impl PipelineRunner {
             })
             .await
             .map_err(|error| SplatError::Process(error.to_string()))??;
+            if let Some(proof) = state
+                .brush_training
+                .geometry
+                .as_ref()
+                .and_then(|g| g.raw.as_ref())
+                .filter(|raw| raw.sha256 == hash)
+                .and_then(|raw| raw.connection_proof.clone())
+            {
+                if let Some(reshoot) = state.reshoot.as_mut() {
+                    reshoot.connection_proof = Some(proof);
+                }
+            }
             self.ensure_reshoot_candidate_connection(paths, state, hash)
                 .await?;
         }
-        state.validated_output = Some(output.clone());
+        let has_postprocessing = state
+            .brush_training
+            .geometry
+            .as_ref()
+            .is_some_and(|g| g.effective.post_cull);
+        let (candidate, output, geometry) = if has_postprocessing {
+            // Geometry work owns its own operation and quiet notices. Rebind
+            // the publication activity once that work has really finished.
+            drop(activity);
+            let result =
+                Box::pin(self.finish_geometry(manager, paths, state, candidate, output)).await?;
+            activity = self.application_activity(
+                PipelineStage::Exporting,
+                "正在校验并发布 final.ply",
+                None,
+            );
+            result
+        } else {
+            Box::pin(self.finish_geometry(manager, paths, state, candidate, output)).await?
+        };
+        if let Some(geometry) = &geometry {
+            if crate::pipeline::reshoot_connection::required(state) {
+                // Hard filtering retains original Gaussian coordinates; the
+                // already proven raw candidate is the only source of its proof.
+                if !crate::pipeline::reshoot_connection::candidate_is_proven(
+                    state,
+                    &geometry.raw_sha256,
+                )? {
+                    return Err(SplatError::Process(
+                        legacy_work_order::UNRESTORABLE_RECIPE.into(),
+                    ));
+                }
+                let proof = state
+                    .reshoot
+                    .as_mut()
+                    .and_then(|r| r.connection_proof.as_mut())
+                    .ok_or_else(|| {
+                        SplatError::Process(legacy_work_order::UNRESTORABLE_RECIPE.into())
+                    })?;
+                crate::pipeline::reshoot_connection::bind_candidate(
+                    proof,
+                    geometry.filtered_sha256.clone(),
+                );
+            }
+        }
+        // Geometry keeps the raw validated facts until the publication commit;
+        // a failed install must still be resumable without Brush.
+        if state
+            .brush_training
+            .geometry
+            .as_ref()
+            .and_then(|g| g.raw.as_ref())
+            .is_none()
+        {
+            state.validated_output = Some(output.clone());
+        }
         manager.write_state(&paths.state, state).await?;
         let publication = crate::pipeline::publication::publish_candidate(
             &paths.project,
             &paths
                 .work
                 .join(crate::pipeline::publication::TRANSACTION_FILE_NAME),
-            candidate,
+            &candidate,
             &paths.project.join("final.ply"),
             output,
             crate::pipeline::publication::PublicationIdentity {
+                geometry,
                 run_id: self.execution_run_id,
                 attempt_id: attempt,
                 source_identity: state
@@ -3162,8 +3232,13 @@ impl PipelineRunner {
             // installed output belongs to this attempt. Invalidate training
             // and publication only; the artifact normalizer can still retain
             // prepared media, features, matches and reconstruction.
-            state.brush_complete = false;
-            state.validated_output = None;
+            let raw = state
+                .brush_training
+                .geometry
+                .as_ref()
+                .and_then(|g| g.raw.as_ref());
+            state.brush_complete = raw.is_some();
+            state.validated_output = raw.map(|r| r.output.clone());
             state.stage = PipelineStage::TrainingSplats;
             project_manager.write_state(&paths.state, state).await?;
             let archived = transaction_path.with_file_name(format!(
@@ -3677,9 +3752,12 @@ impl PipelineRunner {
         };
         let mut migrated_state = state.clone();
         let mut migrated_metadata = metadata.clone();
-        if let Err(error) = self
-            .ensure_reshoot_snapshot_v3(paths, &mut migrated_metadata, &mut migrated_state)
-            .await
+        if let Err(error) = Box::pin(self.ensure_reshoot_snapshot_v3(
+            paths,
+            &mut migrated_metadata,
+            &mut migrated_state,
+        ))
+        .await
         {
             if matches!(error, SplatError::Cancelled) || error.io_error().is_some() {
                 return Err(error);
@@ -5117,11 +5195,13 @@ impl PipelineRunner {
         panorama: bool,
         max_resolution: u32,
     ) -> Result<()> {
+        let Some(policy) = state.generation_policy else {
+            return Ok(());
+        };
         if panorama
-            || state
-                .generation_policy
-                .is_none_or(|p| !p.requires_pixel_budget(quality))
-            || state.brush_training.resolved.is_some()
+            || !policy.requires_pixel_budget(quality)
+            || (state.brush_training.resolved.is_some()
+                && !policy.uses_registered_training_resolution())
         {
             return Ok(());
         }
@@ -5136,6 +5216,9 @@ impl PipelineRunner {
                 )?;
             }
             return Ok(());
+        }
+        if state.brush_training.resolved.is_some() {
+            return Err(SplatError::Process("Saved Splat budget is missing".into()));
         }
         let model = model.to_owned();
         let images = images.to_owned();
@@ -5185,6 +5268,99 @@ impl PipelineRunner {
         resolved: ResolvedBrushTrainingPreset,
         _estimated_duration_ms: u64,
     ) -> Result<PathBuf> {
+        // Historical recipes may run with a new local CLI, but must never
+        // acquire its map-driven auto defaults. Modern tasks resolve geometry
+        // before selecting their actual training dataset.
+        let choice = state
+            .generation_policy
+            .and_then(|policy| policy.geometry_assistance_enabled);
+        if choice == Some(false)
+            && state
+                .brush_training
+                .geometry
+                .as_ref()
+                .is_none_or(|g| !g.active() && g.brush_sha256.is_none())
+        {
+            state.brush_training.geometry =
+                crate::pipeline::geometry_supervision::resolve_disabled(
+                    state.configuration.as_ref().and_then(|c| c.geometry),
+                    &self.engines.brush,
+                    &self.process_manager,
+                    &paths.logs,
+                )
+                .await?;
+            project_manager
+                .write_state_for_training(&paths.state, state)
+                .await?;
+        } else if choice.is_none()
+            && state
+                .brush_training
+                .geometry
+                .as_ref()
+                .is_none_or(|g| !g.active() && g.brush_sha256.is_none())
+            && crate::pipeline::geometry_supervision::local_manifest().is_some()
+        {
+            state.brush_training.geometry = crate::pipeline::geometry_supervision::resolve(
+                None,
+                &self.engines.brush,
+                state.resolved_hardware.as_ref(),
+                &self.process_manager,
+                &paths.logs,
+            )
+            .await?;
+            project_manager
+                .write_state_for_training(&paths.state, state)
+                .await?;
+        }
+        if choice == Some(true)
+            && !state
+                .brush_training
+                .geometry
+                .as_ref()
+                .is_some_and(|g| g.active() && g.alpha_channel_restricted.is_some())
+        {
+            return Err(SplatError::Process(
+                "Missing saved geometry assistance recipe".into(),
+            ));
+        }
+        if let Some(geometry) = &state.brush_training.geometry {
+            if (choice == Some(false) && geometry.active())
+                || (geometry.alpha_channel_restricted == Some(true)
+                    && (geometry.effective.free_space
+                        || geometry.effective.depth_distortion
+                        || geometry.effective.post_cull))
+            {
+                return Err(SplatError::Process(
+                    "Saved geometry assistance recipe does not match the input contract".into(),
+                ));
+            }
+            geometry
+                .verify_engine(&self.engines.brush, &self.process_manager.child_token())
+                .await?;
+            if geometry.active() {
+                let prepared = geometry
+                    .prepared
+                    .as_ref()
+                    .ok_or_else(|| SplatError::Process("Missing geometry training data".into()))?;
+                if prepared.max_resolution != resolved.preset.max_resolution
+                    || prepared
+                        .verify_async(
+                            &paths.project,
+                            geometry.effective,
+                            &self.process_manager.child_token(),
+                            state
+                                .generation_policy
+                                .is_some_and(|p| p.uses_registered_training_resolution()),
+                        )
+                        .await?
+                        != dataset.canonicalize()?
+                {
+                    return Err(SplatError::Process(
+                        "Geometry training dataset changed".into(),
+                    ));
+                }
+            }
+        }
         let mut resolved = resolved;
         if state.generation_policy.is_some() && state.brush_training.oom_retry_used {
             if let Some(count) = state.brush_training.oom_retry_source_count {
@@ -5260,6 +5436,7 @@ impl PipelineRunner {
             dataset,
             &paths.brush,
             brush::BrushTrainingOptions {
+                geometry: state.brush_training.geometry.as_ref().and_then(|g| g.cli()),
                 init_sh_degree: state.inputs.as_ref().and_then(|i| i.init_sh_degree),
                 alpha_mode,
                 warm,
@@ -5387,6 +5564,7 @@ impl PipelineRunner {
                     dataset,
                     &paths.brush,
                     brush::BrushTrainingOptions {
+                        geometry: state.brush_training.geometry.as_ref().and_then(|g| g.cli()),
                         init_sh_degree: state.inputs.as_ref().and_then(|i| i.init_sh_degree),
                         alpha_mode,
                         warm,
@@ -8789,6 +8967,11 @@ mod tests {
             // or rejected just because this executable supports a new budget.
             let old = crate::presets::resolve_brush_training_preset(quality, true, None, 4, 1);
             resumed.brush_training.resolved = Some(old);
+            assert!(runner
+                .prepare_fine_splat_budget(&mut resumed, quality, &missing, &missing, false, 3)
+                .await
+                .is_err());
+            resumed.generation_policy.as_mut().unwrap().version = 7;
             runner
                 .prepare_fine_splat_budget(&mut resumed, quality, &missing, &missing, false, 3)
                 .await
@@ -9367,6 +9550,8 @@ mod tests {
         let policy = super::super::generation_policy::GenerationPolicy {
             version: 5,
             auto_retry_enabled: true,
+            geometry_assistance_enabled: None,
+            geometry_view_policy: None,
             frame_sampling_ratio: None,
             frame_sampling_fps: None,
         };

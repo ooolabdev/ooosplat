@@ -10,6 +10,8 @@ pub mod execution_plan;
 pub(crate) mod feature_input;
 pub(crate) mod focal_preflight;
 pub mod generation_policy;
+pub(crate) mod geometry_compute;
+pub mod geometry_supervision;
 pub mod input_admission;
 pub mod input_discovery;
 pub mod inputs;

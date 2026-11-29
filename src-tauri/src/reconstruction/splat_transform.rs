@@ -3,7 +3,6 @@
 //! SH rotation follows the MIT-licensed PlayCanvas splat-transform implementation.
 
 use std::{
-    collections::HashMap,
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
@@ -17,8 +16,11 @@ use crate::{
     reconstruction::ply::{inspect_gaussian_ply, PlyInfo},
 };
 
-const MAX_HEADER_BYTES: usize = 1024 * 1024;
+use ooo_splat_inference::geometry_core::{read_float, PlyLayout};
 const ROWS_PER_CHUNK: usize = 4096;
+
+#[path = "splat_transform/geometry_culling.rs"]
+pub mod geometry_culling;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InvalidGaussianKind {
@@ -198,15 +200,6 @@ fn publish_export(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug)]
-struct PlyLayout {
-    header: Vec<u8>,
-    count: u64,
-    stride: usize,
-    offsets: HashMap<String, usize>,
-    rest_count: usize,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct Quaternion {
     x: f64,
@@ -335,103 +328,12 @@ fn parse_layout(reader: &mut impl BufRead) -> Result<PlyLayout> {
 }
 
 fn parse_layout_with_empty(reader: &mut impl BufRead, allow_empty: bool) -> Result<PlyLayout> {
-    let mut header = Vec::new();
-    let mut line = Vec::new();
-    let mut format_ok = false;
-    let mut vertex_seen = false;
-    let mut in_vertex = false;
-    let mut count = 0_u64;
-    let mut stride = 0_usize;
-    let mut offsets = HashMap::new();
-
-    loop {
-        line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
-            return Err(unsupported("PLY header 未完整结束"));
-        }
-        header.extend_from_slice(&line);
-        if header.len() > MAX_HEADER_BYTES {
-            return Err(unsupported("PLY header 超过 1 MB"));
-        }
-        let text = String::from_utf8_lossy(&line);
-        let trimmed = text.trim();
-        if header.len() == line.len() && trimmed != "ply" {
-            return Err(unsupported("缺少 ply 文件标识"));
-        }
-        if trimmed == "format binary_little_endian 1.0" {
-            format_ok = true;
-        } else if let Some(rest) = trimmed.strip_prefix("element ") {
-            let mut parts = rest.split_whitespace();
-            let name = parts.next().unwrap_or_default();
-            let element_count = parts
-                .next()
-                .and_then(|value| value.parse::<u64>().ok())
-                .ok_or_else(|| unsupported("element 数量无效"))?;
-            in_vertex = name == "vertex";
-            if in_vertex {
-                if vertex_seen {
-                    return Err(unsupported("vertex 包含重复声明"));
-                }
-                vertex_seen = true;
-                count = element_count;
-            } else if element_count > 0 {
-                // Gaussian validation only reads vertex payloads. In
-                // particular, a zero-vertex file with an absent face payload
-                // is structurally incomplete, not a complete zero-point
-                // training result that may authorize an algorithm fallback.
-                return Err(unsupported("仅支持 vertex 数据元素"));
-            }
-        } else if trimmed.starts_with("property ") && in_vertex {
-            let parts = trimmed.split_whitespace().collect::<Vec<_>>();
-            if parts.len() != 3 || !matches!(parts[1], "float" | "float32") {
-                return Err(unsupported("vertex 只支持标量 float32 属性"));
-            }
-            if offsets.insert(parts[2].to_string(), stride).is_some() {
-                return Err(unsupported("vertex 包含重复属性"));
-            }
-            stride += 4;
-        }
-        if trimmed == "end_header" {
-            break;
-        }
-    }
-
-    if !format_ok || !vertex_seen || (!allow_empty && count == 0) || stride == 0 {
-        return Err(unsupported("格式、vertex 数量或属性布局无效"));
-    }
-    for name in [
-        "x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity", "scale_0", "scale_1", "scale_2",
-        "rot_0", "rot_1", "rot_2", "rot_3",
-    ] {
-        if !offsets.contains_key(name) {
-            return Err(unsupported(format!("缺少 {name} 属性")));
-        }
-    }
-    let rest_count = (0..)
-        .take_while(|index| offsets.contains_key(&format!("f_rest_{index}")))
-        .count();
-    if !matches!(rest_count, 0 | 9 | 24 | 45) {
-        return Err(unsupported("f_rest 属性必须完整对应 SH degree 0–3"));
-    }
-    if offsets.keys().any(|name| {
-        name.strip_prefix("f_rest_")
-            .and_then(|value| value.parse::<usize>().ok())
-            .is_some_and(|index| index >= rest_count)
-    }) {
-        return Err(unsupported("f_rest 属性编号不连续"));
-    }
-
-    Ok(PlyLayout {
-        header,
-        count,
-        stride,
-        offsets,
-        rest_count,
-    })
-}
-
-fn read_float(row: &[u8], offset: usize) -> f64 {
-    f32::from_le_bytes(row[offset..offset + 4].try_into().expect("float slice")) as f64
+    ooo_splat_inference::geometry_core::parse_layout_with_empty(reader, allow_empty).map_err(
+        |error| match error {
+            ooo_splat_inference::geometry_core::Error::Invalid(detail) => unsupported(detail),
+            other => other.into(),
+        },
+    )
 }
 
 fn write_float(row: &mut [u8], offset: usize, value: f64) {

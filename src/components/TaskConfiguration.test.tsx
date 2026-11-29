@@ -22,6 +22,21 @@ const props = { sourcePath: 'E:/input.mov', projectsRoot: 'E:/Projects', inputTy
   video, estimatedFrames: 251, estimate: { estimatedMs: 120000, lowerBoundMs: 90000, upperBoundMs: 150000,
     confidence: 'low' as const, sampleCount: 0, basis: '' } };
 
+it('shows the independent saved assistance choice in read-only details without inventing old choices', async () => {
+  const policy = { version: 8 as const, autoRetryEnabled: true, frameSamplingRatio: null };
+  await act(async () => root.render(<LanguageProvider><TaskConfiguration {...props} generationPolicy={policy}/></LanguageProvider>));
+  expect(host.querySelector('.geometry-assistance-switch')).toBeNull();
+  for (const enabled of [true, false]) {
+    await act(async () => root.render(<LanguageProvider><TaskConfiguration {...props} completed generationPolicy={{ ...policy, geometryAssistanceEnabled: enabled }}/></LanguageProvider>));
+    const control = host.querySelector<HTMLButtonElement>('.geometry-assistance-switch')!;
+    expect(control.disabled).toBe(true);
+    expect(control.getAttribute('aria-checked')).toBe(String(enabled));
+    expect(control.textContent).toContain('深度与法线辅助');
+    expect(control.textContent).toContain('Beta');
+    expect(control.previousElementSibling?.classList.contains('planner-switch')).toBe(true);
+  }
+});
+
 it.each([{ completed: true, active: false }, { completed: false, active: false }, { completed: false, active: true }])(
   'keeps old single-source Alpha in its gray input detail without standalone metrics (%j)', async state => {
     await act(async () => root.render(<LanguageProvider><TaskConfiguration {...props} {...state}/></LanguageProvider>));

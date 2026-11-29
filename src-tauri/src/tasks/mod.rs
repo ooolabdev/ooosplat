@@ -289,6 +289,9 @@ impl std::fmt::Display for ServiceError {
 impl std::error::Error for ServiceError {}
 impl From<crate::error::SplatError> for ServiceError {
     fn from(e: crate::error::SplatError) -> Self {
+        if matches!(&e, crate::error::SplatError::GeometryUnavailable { .. }) {
+            return Self::new("GEOMETRY_UNAVAILABLE", e.to_string());
+        }
         if let crate::error::SplatError::InputAdmission(reason) = &e {
             let mut error = Self::new(reason.code(), e.to_string());
             error.reason = Some(*reason);
@@ -317,6 +320,13 @@ impl From<serde_json::Error> for ServiceError {
 pub type Result<T> = std::result::Result<T, ServiceError>;
 
 pub(crate) fn generation_parameters(parameters: Option<Value>) -> Result<Value> {
+    normalize_generation_parameters(parameters, true)
+}
+
+fn normalize_generation_parameters(
+    parameters: Option<Value>,
+    new_geometry_default: bool,
+) -> Result<Value> {
     let mut parameters = parameters.unwrap_or_else(|| serde_json::json!({}));
     if !parameters.is_object() {
         return Err(ServiceError::new(
@@ -340,10 +350,13 @@ pub(crate) fn generation_parameters(parameters: Option<Value>) -> Result<Value> 
     policy.validate()?;
     // This function admits new tasks. Every continuation retains its saved
     // policy and must not be silently migrated to today's defaults.
-    let policy = crate::pipeline::generation_policy::GenerationPolicy {
+    let mut policy = crate::pipeline::generation_policy::GenerationPolicy {
         version: crate::pipeline::generation_policy::VERSION,
         ..policy
     };
+    if new_geometry_default {
+        policy = policy.for_new_task();
+    }
     parameters["generationPolicy"] = serde_json::to_value(policy)?;
     if parameters.get("reshootOptions").is_some_and(Value::is_null) {
         parameters.as_object_mut().unwrap().remove("reshootOptions");
@@ -975,6 +988,33 @@ impl TaskService {
         key: Option<String>,
         parameters: Option<Value>,
     ) -> Result<TaskRecord> {
+        self.create_with_engines(
+            id,
+            input,
+            quality,
+            projects_root,
+            planner_enabled,
+            source,
+            key,
+            parameters,
+            crate::pipeline::runner::default_engine_paths(None),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_with_engines(
+        &self,
+        id: Option<Uuid>,
+        input: PathBuf,
+        quality: Quality,
+        projects_root: PathBuf,
+        planner_enabled: bool,
+        source: &str,
+        key: Option<String>,
+        parameters: Option<Value>,
+        engines: EnginePaths,
+    ) -> Result<TaskRecord> {
         let service = self.clone();
         let source = source.to_owned();
         tokio::spawn(async move {
@@ -988,6 +1028,7 @@ impl TaskService {
                     &source,
                     key,
                     parameters,
+                    engines,
                 )
                 .await
         })
@@ -1006,8 +1047,19 @@ impl TaskService {
         source: &str,
         key: Option<String>,
         parameters: Option<Value>,
+        engines: EnginePaths,
     ) -> Result<TaskRecord> {
-        let mut parameters = generation_parameters(parameters)?;
+        let geometry_explicit = parameters
+            .as_ref()
+            .and_then(|p| p.pointer("/generationPolicy/geometryAssistanceEnabled"))
+            .is_some_and(Value::is_boolean);
+        // Deprecated single-path IPC callers without a choice still use the
+        // historical runner. All current material requests freeze the mode.
+        let new_geometry_default = geometry_explicit
+            || parameters
+                .as_ref()
+                .is_some_and(|p| p.get("inputs").is_some());
+        let mut parameters = normalize_generation_parameters(parameters, new_geometry_default)?;
         if let Some(value) = parameters.get_mut("inputs") {
             let inputs =
                 serde_json::from_value::<crate::pipeline::inputs::GenerationInputs>(value.clone())?
@@ -1037,7 +1089,20 @@ impl TaskService {
                 .find(|t| t.client_request_id.as_ref() == Some(key))
                 .cloned()
             {
-                return if camera_grouping_request_intent(&old.request_parameters) == parameters {
+                let saved = camera_grouping_request_intent(&old.request_parameters);
+                return if saved == parameters
+                    || saved
+                        .as_ref()
+                        .zip(parameters.as_ref())
+                        .is_some_and(|(saved, current)| {
+                            crate::pipeline::generation_policy::matches_creation_intent(
+                                saved,
+                                current,
+                                "generationPolicy",
+                                geometry_explicit,
+                            )
+                        })
+                {
                     Ok(old)
                 } else {
                     Err(ServiceError::new(
@@ -1155,6 +1220,19 @@ impl TaskService {
                 "项目根目录必须为绝对路径",
             ));
         }
+        if inputs.is_none() && policy.geometry_assistance_enabled == Some(true) {
+            return Err(ServiceError::new(
+                "INVALID_ARGUMENT",
+                "Geometry assistance requires a material work order",
+            ));
+        }
+        let configuration = (*crate::presets::pipeline_optimization_config()).clone();
+        crate::pipeline::geometry_supervision::require_admission(
+            Some(policy),
+            configuration.geometry,
+            &engines.brush,
+        )
+        .await?;
         let now = Utc::now();
         let task = TaskRecord {
             ordinary_image_preparation_version:
@@ -1188,7 +1266,7 @@ impl TaskService {
             source_project_id,
             planner_enabled,
             projects_root,
-            configuration: (*crate::presets::pipeline_optimization_config()).clone(),
+            configuration,
             generation_policy: parameters
                 .as_ref()
                 .and_then(|p| p.get("generationPolicy"))
@@ -1810,6 +1888,12 @@ impl TaskService {
             continuation_state = Some(saved);
         }
         if !continuing || task.project_id.is_none() {
+            crate::pipeline::geometry_supervision::require_admission(
+                task.generation_policy,
+                task.configuration.geometry,
+                &engines.brush,
+            )
+            .await?;
             if task
                 .request_parameters
                 .as_ref()
@@ -1888,7 +1972,10 @@ impl TaskService {
         if !continuing && task.generation_policy.is_none() {
             task.planner_enabled = true;
             task.configuration = (*crate::presets::pipeline_optimization_config()).clone();
-            task.request_parameters = Some(generation_parameters(task.request_parameters.take())?);
+            task.request_parameters = Some(normalize_generation_parameters(
+                task.request_parameters.take(),
+                false,
+            )?);
         }
         let run_id = Uuid::new_v4();
         if let Some(parent) = self.run_lock_path.parent() {

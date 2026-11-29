@@ -426,7 +426,16 @@ fn load(root: &Path) -> Result<TrainingReferenceView> {
         .and_then(|state| state.pointer("/inputs/referenceImage"))
         .and_then(|v| v.as_str())
     {
-        return read_view(&root.join("work/brush/dataset"), Some(reference));
+        let dataset = if let Some(relative) = state
+            .as_ref()
+            .and_then(|s| s.pointer("/brushTraining/geometry/prepared/datasetRelative"))
+            .and_then(|v| v.as_str())
+        {
+            crate::pipeline::geometry_supervision::owned(root, Path::new(relative))?
+        } else {
+            root.join("work/brush/dataset")
+        };
+        return read_view(&dataset, Some(reference));
     }
     // Projection is persisted in state.json, never re-detected from mutable source media.
     let panorama = state

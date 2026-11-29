@@ -11,6 +11,27 @@ const LABELS: &[&str] = &[
     "正在整理补拍画面",
     "正在检查画面与蒙版",
     "正在校验训练图片和相机数据",
+    "正在生成深度图与法线图（CPU）",
+    "正在生成深度图与法线图",
+    "正在生成深度图",
+    "MoGe-2：无法确认所选显卡，改用 CPU 推理",
+    "MoGe-2：所选显卡不可用，改用 CPU 推理",
+    "MoGe-2：未检测到 GPU 计算，改用 CPU 推理",
+    "MoGe-2：WebGPU 不兼容，改用 CPU 推理",
+    "正在生成深度图与法线图（CUDA）",
+    "正在生成深度图与法线图（DirectML）",
+    "正在生成深度图（CPU）",
+    "正在生成深度图（CUDA）",
+    "正在生成深度图（DirectML）",
+    "正在校准深度尺度",
+    "正在计算多视角自由空间",
+    "正在校验几何训练数据",
+    "正在计算多视角空域投票",
+    "多视角自由空间使用 WebGPU 计算",
+    "多视角空域投票使用 WebGPU 计算",
+    "几何计算使用 CPU 兼容路径",
+    "GPU 几何计算显存不足，缩小批次重试",
+    "正在进行多视角空域剔除",
     "正在检查可复用结果",
     "正在保存生成检查点",
     "正在检查图片焦距信息",
@@ -163,6 +184,48 @@ fn bridge_summary(event: &PipelineEvent, message: &str) -> Option<String> {
     ))
 }
 
+fn geometry_summary(event: &PipelineEvent, text: &str) -> Option<String> {
+    if event.kind != EventKind::Log || event.current.is_some() || event.total.is_some() {
+        return None;
+    }
+    match event.stage {
+        PipelineStage::TrainingSplats => {
+            if matches!(text, "几何训练数据准备完成" | "复用已完成的几何训练数据")
+            {
+                return Some(text.to_owned());
+            }
+            for prefix in [
+                "深度图生成完成：",
+                "深度图与法线图生成完成：",
+                "复用已生成的深度图：",
+                "复用已生成的深度图与法线图：",
+            ] {
+                let parts = [prefix, "/", ""];
+                if let Some(numbers) = parse(text, &parts) {
+                    if numbers[0].value > 0 && numbers[0].value == numbers[1].value {
+                        return Some(reconstruct(&parts, &numbers));
+                    }
+                }
+            }
+        }
+        PipelineStage::Exporting => {
+            if matches!(
+                text,
+                "复用已完成的空域投票" | "有效深度视角不足，跳过空域剔除"
+            ) {
+                return Some(text.to_owned());
+            }
+            let parts = ["空域剔除完成：已剔除 ", " 个 Splat，保留 ", " 个 Splat"];
+            if let Some(numbers) = parse(text, &parts) {
+                numbers[0].value.checked_add(numbers[1].value)?;
+                return Some(reconstruct(&parts, &numbers));
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
 pub(super) fn message(event: &PipelineEvent) -> Option<String> {
     if event.engine != Some(PipelineEngine::System)
         || !matches!(
@@ -178,6 +241,11 @@ pub(super) fn message(event: &PipelineEvent) -> Option<String> {
         .map_or((event.message.as_str(), ""), |base| (base, QUIET));
     if let Some(result) = bridge_summary(event, base) {
         return Some(format!("{result}{suffix}"));
+    }
+    if suffix.is_empty() {
+        if let Some(result) = geometry_summary(event, base) {
+            return Some(result);
+        }
     }
     // The application aggregates feature extraction across camera groups. Its
     // raw COLMAP logs remain untrusted and never enter this branch.
@@ -283,6 +351,43 @@ mod tests {
         raw.engine = Some(PipelineEngine::Colmap);
         raw.kind = EventKind::Log;
         assert!(message(&raw).is_none());
+    }
+
+    #[test]
+    fn geometry_messages_keep_valid_counts_but_not_paths_or_free_text() {
+        for text in [
+            "正在生成深度图与法线图（CPU）：1/17",
+            "正在生成深度图（CUDA）：17/17",
+            "正在校准深度尺度。此步骤可能耗时较长，请耐心等待",
+            "正在计算多视角自由空间：7/17",
+            "正在校验几何训练数据",
+        ] {
+            assert_eq!(message(&event(text)).as_deref(), Some(text));
+        }
+        for text in [
+            "深度图与法线图生成完成：17/17",
+            "复用已生成的深度图：17/17",
+            "几何训练数据准备完成",
+        ] {
+            let mut value = event(text);
+            value.kind = EventKind::Log;
+            assert_eq!(message(&value).as_deref(), Some(text));
+        }
+        let mut value = event("空域剔除完成：已剔除 32 个 Splat，保留 32 个 Splat");
+        value.stage = PipelineStage::Exporting;
+        value.kind = EventKind::Log;
+        assert_eq!(message(&value).as_deref(), Some(value.message.as_str()));
+        value.message.push_str(" C:\\private\\image.png");
+        assert!(message(&value).is_none());
+        for text in [
+            "深度图与法线图生成完成：16/17",
+            "正在生成深度图（CPU）：18/17",
+            "正在生成深度图（CPU）：1/17 private/path",
+        ] {
+            let mut value = event(text);
+            value.kind = EventKind::Log;
+            assert!(message(&value).is_none(), "{text}");
+        }
     }
 
     #[test]

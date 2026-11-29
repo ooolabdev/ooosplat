@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LanguageProvider } from "../i18n";
-import type { EngineKind, EngineStatus } from "../types/pipeline";
+import type { EngineKind, EngineStatus, GeometryModelHealth } from "../types/pipeline";
 import { EngineStatusPopover, enginePanelLayout } from "./EngineStatusPopover";
 
 const engine = (kind: EngineKind, canStart = true): EngineStatus => ({
@@ -39,6 +39,37 @@ afterEach(async () => {
 });
 
 describe('engine status hover panel', () => {
+  it.each([
+    ['zh-CN', '引擎就绪', '模型状态正常', '1 个引擎异常', '模型状态异常', '模型状态未配置'],
+    ['en', 'Engines ready', 'Model statusReady', '1 engine issues', 'Model statusUnavailable', 'Model statusNot configured'],
+  ])('shows optional MoGe-2 resource health without changing core-engine readiness (%s)', async (locale, ready, modelReady, issues, invalid, unconfigured) => {
+    const withModel = (state: GeometryModelHealth['state']) => {
+      const engines = allEngines();
+      engines[3].geometryModel = {
+        state, path: state === 'notConfigured' ? null : '\\\\?\\E:\\models\\moge2.onnx',
+        detail: state === 'ready' ? '模型资源校验通过；实际推理将在任务中验证' : state === 'invalid' ? 'MoGe-2 模型资源校验失败：hash mismatch' : '未配置 MoGe-2 模型',
+      };
+      return engines;
+    };
+    await render(withModel('ready'), locale);
+    expect(trigger().textContent).toBe(ready);
+    expect(trigger().textContent).not.toContain('MoGe');
+    await hover(); await advance(150);
+    const model = () => panel()?.querySelector<HTMLElement>('[aria-label="MoGe-2"]');
+    expect(model()?.textContent).toContain(modelReady);
+    expect(model()?.querySelector('dd')?.textContent).toBe('E:\\models\\moge2.onnx');
+    expect(model()?.querySelector('b')?.classList.contains('engine-available')).toBe(true);
+    await render(withModel('invalid'), locale);
+    expect(trigger().textContent).toBe(issues);
+    expect(model()?.textContent).toContain(invalid);
+    expect(model()?.querySelector('pre')?.textContent).toContain('hash mismatch');
+    expect(model()?.querySelector('b')?.classList.contains('engine-issue')).toBe(true);
+    await render(withModel('notConfigured'), locale);
+    expect(trigger().textContent).toBe(ready);
+    expect(model()?.textContent).toContain(unconfigured);
+    expect(model()?.querySelector('dd')).toBeNull();
+    expect(model()?.querySelector('b')?.classList.contains('engine-issue')).toBe(false);
+  });
   it.each([
     ['zh-CN', '引擎就绪', '4 个引擎异常', '正在检查引擎'],
     ['en', 'Engines ready', '4 engine issues', 'Checking engines'],

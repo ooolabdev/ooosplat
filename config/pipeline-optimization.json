@@ -4,6 +4,17 @@
     "en": "OOOSplat automatic-optimization runtime parameters. Keep schemaVersion at 1 and restart the app after changes."
   },
   "schemaVersion": 1,
+  "geometry": {
+    "version": 1,
+    "orientation": true,
+    "orientationWeight": 0.05,
+    "freeSpace": true,
+    "freeSpaceWeight": 0.02,
+    "depthDistortion": true,
+    "depthDistortionWeight": 0.01,
+    "postCull": true,
+    "minimumVotes": 2
+  },
   "panoramaTraining": {
     "recipeVersion": 1,
     "fast": {

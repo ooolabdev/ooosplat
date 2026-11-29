@@ -139,6 +139,10 @@ struct FrozenReshootSourceBatch {
     panorama_records: Vec<PanoramaFrameRecord>,
     #[serde(default)]
     video: bool,
+    /// Source channel presence, not the pixel format of derived training
+    /// views. Optional so historical snapshot identities remain valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alpha_channel: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ordinary_image_preparation_version: Option<u32>,
 }
@@ -196,6 +200,7 @@ fn frozen_source_batches(
         camera_ids: source.camera_ids.clone(),
         panorama_records: source.panorama_records.clone(),
         video: source.video.is_some(),
+        alpha_channel: source_alpha_channel(source),
         ordinary_image_preparation_version: source.ordinary_image_preparation_version,
     };
     if source.id != "__source" {
@@ -292,6 +297,100 @@ fn frozen_source_batches(
         ));
     }
     Ok(context.source_batches)
+}
+
+fn source_alpha_channel(source: &SourceCheckpoint) -> Option<bool> {
+    if source_requires_feature_masks(source) {
+        Some(true)
+    } else if source
+        .video
+        .as_ref()
+        .is_some_and(|info| !info.pixel_format.is_empty())
+        || source.image_sequence.is_some()
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn legacy_source_alpha_channel(state: &PipelineStateFile) -> Option<bool> {
+    if state.video.as_ref().is_some_and(|info| info.has_alpha)
+        || state
+            .image_sequence
+            .as_ref()
+            .is_some_and(|info| info.has_alpha)
+        || state.frames.as_ref().is_some_and(|frames| frames.has_alpha)
+        || state
+            .brush_training
+            .geometry
+            .as_ref()
+            .is_some_and(|g| g.alpha_channel_restricted == Some(true))
+    {
+        Some(true)
+    } else if state
+        .video
+        .as_ref()
+        .is_some_and(|info| !info.pixel_format.is_empty())
+        || state.image_sequence.is_some()
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn batch_alpha_channel(
+    batch: &FrozenReshootSourceBatch,
+    frames: &Path,
+    masks: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<bool> {
+    if let Some(alpha) = batch.alpha_channel {
+        return Ok(alpha);
+    }
+    // Historical snapshots may lack the original channel metadata. Only
+    // inspect the frozen source frames and their own masks, never the RGBA
+    // cube faces or undistorted training derivatives.
+    for name in &batch.names {
+        crate::reconstruction::geometry::cancelled(cancel)?;
+        let image = crate::reconstruction::direct_input::image_path(frames, name)?;
+        if crate::video::image_projection::inspect(&image)?.alpha {
+            return Ok(true);
+        }
+        let mask_name = format!("{name}.png");
+        match std::fs::symlink_metadata(masks.join(&mask_name)) {
+            Ok(_) => {
+                crate::reconstruction::direct_input::image_path(masks, &mask_name)?;
+                return Ok(true);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn collection_has_alpha_channel(
+    paths: &ProjectPaths,
+    state: &PipelineStateFile,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<bool> {
+    let inputs = state.inputs.as_ref().ok_or_else(|| {
+        SplatError::Process("Missing source metadata for geometry assistance".into())
+    })?;
+    for source in &inputs.sources {
+        crate::reconstruction::geometry::cancelled(cancel)?;
+        if source_alpha_channel(source) == Some(true) {
+            return Ok(true);
+        }
+        for batch in frozen_source_batches(&paths.project, state, source)? {
+            if batch_alpha_channel(&batch, &paths.frames, &paths.masks, cancel)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 pub(super) fn source_preparation_policies(
@@ -429,7 +528,10 @@ impl PipelineRunner {
         } else {
             self.authorize_reshoot_source(provenance.source_project_id)
                 .await?;
-            let source = super::reshoot_runner::source_assets(provenance.source_project_id).await?;
+            let source = Box::pin(super::reshoot_runner::source_assets(
+                provenance.source_project_id,
+            ))
+            .await?;
             let source_identity = super::reshoot_runner::source_identity(&source)?;
             let expected = state
                 .reshoot
@@ -504,6 +606,7 @@ impl PipelineRunner {
                     camera_ids: Vec::new(),
                     panorama_records: panorama_records.clone(),
                     video: source.metadata.input_type == ProjectInputType::Video,
+                    alpha_channel: source.state.as_ref().and_then(legacy_source_alpha_channel),
                     ordinary_image_preparation_version: source
                         .state
                         .as_ref()
@@ -514,9 +617,18 @@ impl PipelineRunner {
                         }),
                 });
             }
-            for batch in &source_batches {
-                validate_batch_preparation(batch)?;
-            }
+            let frames = source.images.clone();
+            let masks = source.masks.clone();
+            let cancel = self.process_manager.child_token();
+            source_batches = crate::pipeline::geometry_supervision::blocking(move || {
+                for batch in &mut source_batches {
+                    validate_batch_preparation(batch)?;
+                    batch.alpha_channel =
+                        Some(batch_alpha_channel(batch, &frames, &masks, &cancel)?);
+                }
+                Ok(source_batches)
+            })
+            .await?;
             let context = FrozenReshootSourceContext {
                 source_identity: source_identity.clone(),
                 names: names.clone(),
@@ -556,11 +668,43 @@ impl PipelineRunner {
                     source: context_source.clone(),
                     relative_path: PathBuf::from("source/context.json"),
                 });
+            let mut effective_seed = None;
             if let Some(ply) = catalog::project_model_path(&source.root, &source.metadata)
                 .filter(|_| source.metadata.imported.is_none())
                 .filter(|path| inspect_gaussian_ply(path).is_ok())
             {
-                builder = builder.source_ply(ply);
+                let warm = state
+                    .reshoot
+                    .as_ref()
+                    .and_then(|r| r.recipe.as_ref())
+                    .is_some_and(|r| {
+                        r.actual.training == crate::pipeline::reshoot::TrainingMode::Warm
+                    });
+                if let Some(geometry) =
+                    catalog::geometry_publication(&source.root)?.filter(|_| warm)
+                {
+                    let root = source.root.clone();
+                    let editing = source.metadata.editing;
+                    let transform = source.metadata.transform;
+                    let destination = paths.work.join(format!(
+                        ".reshoot-geometry-init-{}.ply",
+                        uuid::Uuid::new_v4()
+                    ));
+                    let target = destination.clone();
+                    let token = self.process_manager.child_token();
+                    crate::presets::spawn_pipeline_blocking(move||{
+                        let (raw,_)=geometry.verify(&root,&token)?;let editing=editing.validate(geometry.raw_count)?;
+                        let mask=catalog::effective_edit_mask(&root,editing)?;
+                        crate::reconstruction::splat_transform::geometry_culling::filter_saved_edits(&raw,&target,transform,editing.crop,mask,&token)
+                    }).await.map_err(|e|SplatError::Process(e.to_string()))??;
+                    if super::reshoot_runner::source_identity(&source)? != source_identity {
+                        return Err(SplatError::Process("INPUT_CHANGED".into()));
+                    }
+                    builder = builder.source_ply(destination.clone());
+                    effective_seed = Some(destination);
+                } else {
+                    builder = builder.source_ply(ply);
+                }
             }
             for name in &names {
                 let frame = crate::reconstruction::direct_input::image_path(&source.images, name)?;
@@ -605,6 +749,9 @@ impl PipelineRunner {
                 activity.finish();
             }
             let _ = tokio::fs::remove_file(context_source).await;
+            if let Some(seed) = effective_seed {
+                let _ = tokio::fs::remove_file(seed).await;
+            }
             result?
         };
 
@@ -896,10 +1043,7 @@ impl PipelineRunner {
         })?;
         let authority = paths.colmap.join("authoritative");
         let mut frozen_source = if metadata.reshoot.is_some() {
-            Some(
-                self.ensure_reshoot_snapshot_v3(paths, metadata, &mut state)
-                    .await?,
-            )
+            Some(Box::pin(self.ensure_reshoot_snapshot_v3(paths, metadata, &mut state)).await?)
         } else {
             None
         };
@@ -1105,8 +1249,10 @@ impl PipelineRunner {
                                 let frozen = match frozen_source.take() {
                                     Some(frozen) => frozen,
                                     None => {
-                                        self.ensure_reshoot_snapshot_v3(paths, metadata, &mut state)
-                                            .await?
+                                        Box::pin(self.ensure_reshoot_snapshot_v3(
+                                            paths, metadata, &mut state,
+                                        ))
+                                        .await?
                                     }
                                 };
                                 let source_identity = frozen.context.source_identity.clone();
@@ -1875,18 +2021,91 @@ impl PipelineRunner {
                             .await?;
                         connection_validated = true;
                     }
-                    let dataset = training_dataset
+                    let base_dataset = training_dataset
                         .as_ref()
                         .expect("validated training dataset");
+                    let geometry_dataset = if state.brush_complete {
+                        None
+                    } else {
+                        let records = checkpoint
+                            .sources
+                            .iter()
+                            .flat_map(|s| s.panorama_records.clone())
+                            .collect::<Vec<_>>();
+                        Box::pin(self.select_geometry_training_dataset(
+                            manager,
+                            paths,
+                            &mut state,
+                            base_dataset,
+                            model,
+                            metadata.quality,
+                            &records,
+                            &names,
+                        ))
+                        .await?
+                    };
+                    let dataset = geometry_dataset.as_ref().unwrap_or(base_dataset);
+                    let registered_resolution = policy.uses_registered_training_resolution();
+                    let memory = acceleration.usable_gpu_total_memory_mb();
+                    let base_edge = if registered_resolution {
+                        base_dataset.registered_dimensions.max_edge()?
+                    } else {
+                        base_dataset.max_edge
+                    };
+                    let resolution = state.resolution_plan.unwrap_or_else(|| {
+                        policy.resolution(metadata.quality, memory, base_edge, base_edge, false)
+                    });
+                    let planned_max_resolution = policy.collection_training_max_resolution(
+                        metadata.quality,
+                        &resolution,
+                        dataset.registered_dimensions,
+                    )?;
+                    let saved_max_resolution = state
+                        .brush_training
+                        .resolved
+                        .map_or(planned_max_resolution, |r| r.preset.max_resolution);
+                    if registered_resolution
+                        && !state.brush_complete
+                        && [
+                            state.brush_training.resolved,
+                            state.brush_training.initial_resolved,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .any(|recipe| recipe.preset.max_resolution != planned_max_resolution)
+                    {
+                        return Err(SplatError::Process(
+                            "Saved training resolution differs from the validated training views"
+                                .into(),
+                        ));
+                    }
+                    // Old snapshots preserve both their actual load limit and
+                    // their original geometry/initialization preparation order.
+                    // New work freezes the complete recipe before inference.
+                    if !registered_resolution {
+                        if let Some(derived) = geometry_dataset.as_ref() {
+                            Box::pin(self.prepare_geometry_training(
+                                manager,
+                                paths,
+                                &mut state,
+                                base_dataset,
+                                derived,
+                                saved_max_resolution,
+                                false,
+                            ))
+                            .await?;
+                        }
+                    }
+                    let mut geometry_pending = registered_resolution && geometry_dataset.is_some();
                     let mut previous_training_failure: Option<SplatError> = None;
-                    let candidate = loop {
+                    loop {
                         let mut initial = report.points_3d;
                         let mut initialization = crate::pipeline::brush_initialization::InitializationContract::SparsePoints;
                         // Initialization isolation must never precede the durable
                         // recipe/fallback state that tells a resumed run what to do.
                         if !state.brush_complete {
                             state.brush_training.dataset_identity =
-                                Some(read_training_dataset_identity(&dataset.path).await?);
+                                Some(read_training_dataset_identity(&base_dataset.path).await?);
                             manager
                                 .write_state_for_training(&paths.state, &state)
                                 .await?;
@@ -2041,33 +2260,35 @@ impl PipelineRunner {
                             None,
                             None,
                         );
-                        let memory = acceleration.usable_gpu_total_memory_mb();
-                        let resolution = state.resolution_plan.unwrap_or_else(|| {
-                            policy.resolution(
-                                metadata.quality,
-                                memory,
-                                dataset.max_edge,
-                                dataset.max_edge,
-                                false,
-                            )
-                        });
+                        let saved_resolved = state.brush_training.resolved;
+                        let had_saved_budget = state.brush_training.fine_splat_budget.is_some();
+                        let max_resolution = saved_resolved
+                            .map_or(planned_max_resolution, |r| r.preset.max_resolution);
+                        let budget_dataset = if registered_resolution {
+                            dataset
+                        } else {
+                            base_dataset
+                        };
                         self.prepare_fine_splat_budget(
                             &mut state,
                             metadata.quality,
-                            &dataset.path.join("sparse/0"),
-                            &dataset.path.join("images"),
+                            &budget_dataset.path.join("sparse/0"),
+                            &budget_dataset.path.join("images"),
                             dataset.has_erp,
-                            resolution.working_long_edge(),
+                            if registered_resolution {
+                                max_resolution
+                            } else {
+                                resolution.working_long_edge()
+                            },
                         )
                         .await?;
-                        let saved_resolved = state.brush_training.resolved;
-                        let mut resolved = if let Some(saved) = saved_resolved {
+                        let resolved = if let Some(saved) = saved_resolved {
                             saved
                         } else if dataset.has_erp {
                             policy.panorama_training(
                                 metadata.quality,
                                 memory,
-                                dataset.max_edge,
+                                max_resolution,
                                 report.points_3d,
                                 initial,
                             )?
@@ -2079,12 +2300,27 @@ impl PipelineRunner {
                                 report.points_3d,
                                 initial,
                                 state.brush_training.fine_splat_budget.as_ref(),
-                                resolution.working_long_edge(),
+                                max_resolution,
                             )?
                         };
-                        // Face resolution must never clamp ordinary views in a mixed dataset.
-                        if saved_resolved.is_none() {
-                            resolved.preset.max_resolution = resolution.working_long_edge();
+                        if registered_resolution && !state.brush_complete && !dataset.has_erp {
+                            let ceiling = state
+                                .brush_training
+                                .fine_splat_budget
+                                .ok_or_else(|| {
+                                    SplatError::Process("Saved Splat budget is missing".into())
+                                })?
+                                .validated_ceiling_for_quality(
+                                    report.points_3d,
+                                    metadata.quality,
+                                    max_resolution,
+                                )?;
+                            if resolved.configured_max_splats != Some(ceiling) {
+                                return Err(SplatError::Process(
+                                    "Splat budget does not match the resolved training recipe"
+                                        .into(),
+                                ));
+                            }
                         }
                         if resolved
                             .preset
@@ -2099,9 +2335,26 @@ impl PipelineRunner {
                             .get_or_insert(resolved);
                         state.brush_training.resolved = Some(resolved);
                         state.brush_training.dataset_identity =
-                            Some(read_training_dataset_identity(&dataset.path).await?);
+                            Some(read_training_dataset_identity(&base_dataset.path).await?);
                         if saved_resolved.is_none() {
                             state.resolution_plan = Some(resolution);
+                        }
+                        if registered_resolution && !state.brush_complete {
+                            self.events.send(
+                                PipelineStage::TrainingSplats,
+                                Some(PipelineEngine::System),
+                                EventKind::Log,
+                                EventLevel::Info,
+                                None,
+                                false,
+                                format!("[TrainingResolution] quality={} workingMax={} sfmMax={} plannedOrdinaryMax={} ordinaryViewMax={:?} erpFaceMax={:?} brushMax={}",
+                                    metadata.quality, base_edge, resolution.sfm_max_image_size,
+                                    resolution.brush_initial_max_resolution,
+                                    dataset.registered_dimensions.ordinary_max_edge,
+                                    dataset.registered_dimensions.erp_max_edge,
+                                    resolved.preset.max_resolution),
+                                None, None, None,
+                            );
                         }
                         self.prepare_brush_observation(&state);
                         self.events.training_substage("trainingCheckpoint");
@@ -2120,6 +2373,19 @@ impl PipelineRunner {
                         manager
                             .write_state_for_training(&paths.state, &state)
                             .await?;
+                        if geometry_pending {
+                            Box::pin(self.prepare_geometry_training(
+                                manager,
+                                paths,
+                                &mut state,
+                                base_dataset,
+                                dataset,
+                                resolved.preset.max_resolution,
+                                had_saved_budget,
+                            ))
+                            .await?;
+                            geometry_pending = false;
+                        }
                         let mut attempt = paths.clone();
                         let training_attempt = state
                             .reshoot
@@ -2205,11 +2471,28 @@ impl PipelineRunner {
                         match validation {
                             Ok(path) => {
                                 state.brush_complete = true;
+                                let ply = inspect_gaussian_ply(&path).map_err(|error| error.with_io_diagnostic(
+                                    "training_preparation_operation=validate_brush_output\npath_role=brush_candidate\nio_substep=read_and_validate"
+                                ))?;
+                                let output = ProjectOutput {
+                                    final_ply: paths.project.join("final.ply"),
+                                    file_size: ply.file_size,
+                                    splat_count: ply.splat_count,
+                                    input_images: report.input_images,
+                                    registered_images: report.registered_images,
+                                    registered_ratio: report.registered_ratio,
+                                    points_3d: report.points_3d,
+                                };
+                                Box::pin(self.freeze_geometry_raw(
+                                    manager, paths, &mut state, &path, &output,
+                                ))
+                                .await?;
+                                state.validated_output = Some(output);
                                 self.record_collection_artifacts(paths, &mut state).await?;
                                 manager
                                     .write_state_for_training(&paths.state, &state)
                                     .await?;
-                                break path;
+                                break;
                             }
                             Err(error) => {
                                 let fallback = invalid
@@ -2261,22 +2544,11 @@ impl PipelineRunner {
                                 );
                             }
                         }
-                    };
-                    let ply = inspect_gaussian_ply(&candidate).map_err(|error| error.with_io_diagnostic(
-                        "training_preparation_operation=validate_brush_output\npath_role=brush_candidate\nio_substep=read_and_validate"
-                    ))?;
-                    state.validated_output = Some(ProjectOutput {
-                        final_ply: paths.project.join("final.ply"),
-                        file_size: ply.file_size,
-                        splat_count: ply.splat_count,
-                        input_images: report.input_images,
-                        registered_images: report.registered_images,
-                        registered_ratio: report.registered_ratio,
-                        points_3d: report.points_3d,
-                    });
-                    manager
-                        .write_state_for_training(&paths.state, &state)
-                        .await?;
+                    }
+                    // The validated output is persisted in the same training
+                    // checkpoint above, including an immutable raw receipt for
+                    // geometry tasks. Publication does not need Brush again.
+                    debug_assert!(state.validated_output.is_some());
                 }
                 GenerationAction::Publish => {
                     let candidate = completed_candidate.expect("validated completed candidate");

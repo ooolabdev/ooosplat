@@ -35,7 +35,7 @@ test.describe('zero new registration', () => {
   test('retry authorization disabled cannot publish just the old scene', async ({ app }) => {
     await app.chooseInputs(); await app.quality('fast'); await app.generate(); await app.waitTerminal();
     await app.reshoot();
-    await app.chooseInputs([1]); await app.page.locator('.planner-switch').click();
+    await app.chooseInputs([1]); await app.page.locator('.planner-switch:not(.geometry-assistance-switch)').click();
     await app.generate(); await app.answerReshoot('appearance');
     await expect.poll(async () => (await app.snapshot()).tasks.some(t => t.status === 'failed')).toBe(true);
     const s = await app.snapshot(); expect(s.calls.filter(c => c.operation === 'train')).toHaveLength(1);

@@ -105,6 +105,12 @@ pub struct Scenario {
     #[serde(default)]
     pub shared_json_readers: bool,
     #[serde(default)]
+    pub geometry: bool,
+    #[serde(default)]
+    pub geometry_webgpu: bool,
+    #[serde(default)]
+    pub geometry_compute: bool,
+    #[serde(default)]
     pub barriers: Vec<lifecycle::Barrier>,
     #[serde(default)]
     pub late_event: Option<lifecycle::LateRule>,
@@ -283,6 +289,12 @@ pub fn data_root() -> Result<PathBuf> {
 pub fn engines_root() -> Result<PathBuf> {
     Ok(host()?.root.join("engines"))
 }
+pub fn geometry_manifest() -> Option<PathBuf> {
+    HARNESS
+        .get()
+        .filter(|h| h.scenario.geometry)
+        .map(|h| h.root.join("engines/geometry/resources.json"))
+}
 pub fn validate_path(root: &Path, path: &Path) -> Result<()> {
     safe_path(root, path).map(|_| ())
 }
@@ -432,8 +444,22 @@ pub fn inventory() -> Result<GpuInventory> {
             colmap_compatible: !h.scenario.cpu_colmap,
             colmap_gpu_index: (!h.scenario.cpu_colmap).then_some(index as u32),
             recommended: index == 0,
-            selection_confidence: SelectionConfidence::Ordered,
+            selection_confidence: if h.scenario.geometry_webgpu {
+                SelectionConfidence::UniqueModel
+            } else {
+                SelectionConfidence::Ordered
+            },
             duplicate_model: false,
+            geometry_adapter: h.scenario.geometry_compute.then(|| {
+                ooo_splat_inference::geometry_job::AdapterBinding {
+                    name: format!("E2E GPU {index}"),
+                    vendor_id: 0x10de,
+                    device_id: 1,
+                    kind: "DiscreteGpu".into(),
+                    backend: "Vulkan".into(),
+                    pci_bus_id: Some(format!("0000:{index:02x}:00.0")),
+                }
+            }),
         })
         .collect();
     Ok(GpuInventory {
@@ -495,6 +521,7 @@ pub fn health(paths: &crate::engines::EnginePaths) -> Result<Vec<crate::engines:
             },
             colmap_cli_family: (kind == EngineKind::Colmap)
                 .then_some(crate::engines::colmap::ColmapCliFamily::Modern4),
+            geometry_model: None,
             detail: "Simulated engine; real execution forbidden".into(),
         })
     })

@@ -36,7 +36,8 @@ export function EngineStatusPopover({ engines }: { engines: EngineStatus[] }) {
   const [open, setOpen] = useState(false);
   const [layout, setLayout] = useState<CSSProperties>({});
   const id = useId();
-  const issueCount = engines.filter(engine => !engine.canStart).length;
+  const model = engines.find(engine => engine.kind === "brush")?.geometryModel;
+  const issueCount = engines.filter(engine => !engine.canStart).length + (model?.state === "invalid" ? 1 : 0);
   const checking = engines.length === 0;
   const summary = checking ? t("top.checkingEngines") : issueCount ? t("top.engineIssues", { count: issueCount }) : t("top.enginesReady");
 
@@ -119,7 +120,7 @@ export function EngineStatusPopover({ engines }: { engines: EngineStatus[] }) {
       <span>{summary}</span>
     </button>
     {open ? <div ref={panel} id={id} className="engine-diagnostics-panel" role="region" aria-labelledby={`${id}-trigger`} tabIndex={0} style={layout}>
-      {checking ? <p className="engine-checking">{summary}</p> : engines.map(engine => <section key={engine.kind} className="engine-diagnostics-item" aria-label={ENGINE_LABELS[engine.kind]}>
+      {checking ? <p className="engine-checking">{summary}</p> : <>{engines.map(engine => <section key={engine.kind} className="engine-diagnostics-item" aria-label={ENGINE_LABELS[engine.kind]}>
         <div className="engine-item-heading">
           <strong>{ENGINE_LABELS[engine.kind]}</strong>
           <div className="engine-item-flags">
@@ -130,6 +131,16 @@ export function EngineStatusPopover({ engines }: { engines: EngineStatus[] }) {
         <dl className="engine-item-path"><dt>{t("top.enginePath")}</dt><dd>{displayPath(engine.path)}</dd></dl>
         {engine.detail ? <pre className={`engine-item-detail${engine.canStart ? "" : " engine-issue"}`}>{localizePipelineMessage(locale, engine.detail)}</pre> : null}
       </section>)}
+      {model ? <section className="engine-diagnostics-item" aria-label="MoGe-2">
+        <div className="engine-item-heading">
+          <strong>MoGe-2</strong>
+          <div className="engine-item-flags">
+            <span>{t("top.modelStatus")}<b className={model.state === "ready" ? "engine-available" : model.state === "invalid" ? "engine-issue" : ""}>{t(model.state === "ready" ? "top.modelReady" : model.state === "invalid" ? "top.modelInvalid" : "top.modelNotConfigured")}</b></span>
+          </div>
+        </div>
+        {model.path ? <dl className="engine-item-path"><dt>{t("top.enginePath")}</dt><dd>{displayPath(model.path)}</dd></dl> : null}
+        {model.detail ? <pre className={`engine-item-detail${model.state === "invalid" ? " engine-issue" : ""}`}>{localizePipelineMessage(locale, model.detail)}</pre> : null}
+      </section> : null}</>}
     </div> : null}
   </div>;
 }

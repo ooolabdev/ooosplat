@@ -6,6 +6,7 @@ import { MediaSourceStatus } from './MediaSourceStatus';
 import { FrameSamplingControl } from './FrameSamplingControl';
 import {MaterialInputs, materialMetadataSummary} from './MaterialInputs';
 import {FrameFpsControl} from './FrameFpsControl';
+import { GeometryAssistanceSwitch } from './GeometryAssistanceSwitch';
 import { useState } from 'react';
 import type { ColmapAccelerationStatus, FramePlan, ImageSequenceInfo, InputType, Quality, RuntimeEstimate, VideoInfo } from '../types/pipeline';
 
@@ -89,6 +90,7 @@ export function TaskConfiguration({ inputs,gpsAssistance = inputs?.gpsAssistance
             : null)}
         <div className="quality-list" role="radiogroup" aria-label={t('quality.label')}>{(['fast', 'balanced', 'high'] as const).map(value => <button key={value} type="button" role="radio" disabled aria-checked={quality === value} className={quality === value ? 'quality-option selected' : 'quality-option'}><span className="radio-mark"><span /></span><span><strong>{t(`quality.${value}`)}</strong><small>{t(`quality.${value}Hint`)}</small></span></button>)}</div>
         <button className="planner-switch" type="button" role="switch" aria-checked={generationPolicy?.autoRetryEnabled ?? plannerEnabled} disabled><span><strong>{t(generationPolicy ? 'retry.label' : 'planner.label')}</strong><small>{t(generationPolicy ? 'retry.hint' : 'planner.hint')}</small></span><i aria-hidden="true"><span /></i></button>
+        {typeof generationPolicy?.geometryAssistanceEnabled === 'boolean' && <GeometryAssistanceSwitch enabled={generationPolicy.geometryAssistanceEnabled} disabled />}
         {completed && automaticallyRetried && <p className="field-note">{t('retry.used')}</p>}
       </div>
     </div>

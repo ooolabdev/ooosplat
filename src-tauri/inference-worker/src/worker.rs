@@ -1,0 +1,233 @@
+//! Process-local inference runtime, shared by statically registered adapters.
+use super::*;
+use ort::{ep, session::Session};
+use std::io::Write;
+
+mod moge2;
+mod webgpu;
+
+pub struct Runtime {
+    device: Device,
+    webgpu: Option<webgpu::Backend>,
+}
+
+impl Runtime {
+    fn new(request: &Request, resources: &Resources) -> Result<Self> {
+        let root = request
+            .resource_manifest
+            .parent()
+            .ok_or_else(|| error("Missing resource root"))?;
+        for asset in &resources.runtime_libraries {
+            verified_asset(root, asset)?;
+        }
+        let runtime = verified_asset(root, &resources.runtime)?;
+        let backend = webgpu::initialize(request, resources, root, &runtime)?;
+        match request.device {
+            Device::Cuda { .. } if !resources.cuda => {
+                return Err(error("Unverified CUDA provider"))
+            }
+            Device::DirectMl { .. } if !resources.directml => {
+                return Err(error("Unverified DirectML provider"))
+            }
+            _ => {}
+        }
+        Ok(Self {
+            device: request.device,
+            webgpu: backend,
+        })
+    }
+
+    pub fn session(&self, graph: &Path) -> Result<Session> {
+        let builder = Session::builder()?
+            .with_parallel_execution(false)
+            .map_err(|e| error(e.to_string()))?;
+        let mut builder = match self.device {
+            Device::Cpu => builder,
+            Device::WebGpu { index } => {
+                let backend = self
+                    .webgpu
+                    .as_ref()
+                    .ok_or_else(|| error("Missing WebGPU binding"))?;
+                return backend.session(builder, index, graph);
+            }
+            Device::Cuda { index } => builder
+                .with_execution_providers([ep::CUDA::default()
+                    .with_device_id(i32::try_from(index)?)
+                    .build()
+                    .error_on_failure()])
+                .map_err(|e| error(e.to_string()))?,
+            Device::DirectMl { index } => builder
+                .with_memory_pattern(false)
+                .map_err(|e| error(e.to_string()))?
+                .with_execution_providers([ep::DirectML::default()
+                    .with_device_id(i32::try_from(index)?)
+                    .build()
+                    .error_on_failure()])
+                .map_err(|e| error(e.to_string()))?,
+        };
+        Ok(builder.commit_from_file(graph)?)
+    }
+}
+
+/// A single job owns one runtime and can open any number of locked graphs.
+/// New models get their own typed requests and adapter, not a second process manager.
+pub fn run(path: &Path) -> Result<()> {
+    if path.metadata()?.len() > 64 * 1024 * 1024 {
+        return Err(error("Oversized inference request"));
+    }
+    let request: Request = serde_json::from_reader(File::open(path)?)?;
+    if request.version != PROTOCOL_VERSION
+        || request.job_id.is_empty()
+        || request.job_id.len() > 128
+        || !request.input_root.is_absolute()
+        || !request.output_root.is_absolute()
+        || !request.resource_manifest.is_absolute()
+        || sha256(&request.resource_manifest)? != request.resource_sha256
+    {
+        return Err(error("Invalid inference request identity"));
+    }
+    let resources = Resources::read(&request.resource_manifest)?;
+    let resource_root = request
+        .resource_manifest
+        .parent()
+        .ok_or_else(|| error("Missing resource root"))?;
+    let graphs = resources.verify_model(resource_root, &request.model_id)?;
+    let input_root = request.input_root.canonicalize()?;
+    std::fs::create_dir_all(&request.output_root)?;
+    let output_root = request.output_root.canonicalize()?;
+    if input_root == output_root
+        || output_root.starts_with(&input_root)
+        || input_root.starts_with(&output_root)
+    {
+        return Err(error("Inference output must be separate from inputs"));
+    }
+    let runtime = Runtime::new(&request, &resources)?;
+    let result = run_model(&request, &graphs, &input_root, &output_root, &runtime);
+    // Release every session before unregistering the plugin (particularly on
+    // Windows, where waiting for DLL_PROCESS_DETACH can race Dawn teardown).
+    if let Some(backend) = runtime.webgpu {
+        if let Err(shutdown) = backend.close() {
+            return match result {
+                Ok(()) => Err(shutdown),
+                // An unsafe teardown is operational, even if the original
+                // issue would otherwise permit a fresh CPU process.
+                Err(cause) => Err(error(format!(
+                    "{cause}; WebGPU shutdown failed: {shutdown}"
+                ))),
+            };
+        }
+    }
+    result
+}
+
+fn run_model(
+    request: &Request,
+    graphs: &std::collections::BTreeMap<String, PathBuf>,
+    input_root: &Path,
+    output_root: &Path,
+    runtime: &Runtime,
+) -> Result<()> {
+    match &request.model {
+        ModelRequest::Moge2 { images, normals } => {
+            if request.model_id != MOGE2_MODEL_ID || images.is_empty() {
+                return Err(error("Invalid MoGe-2 request"));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for image in images {
+                relative_name(&image.name)?;
+                if !image.camera.valid() || !seen.insert(&image.name) {
+                    return Err(error("Invalid inference view"));
+                }
+            }
+            let setup = std::time::Instant::now();
+            let mut model = moge2::Moge2::new(
+                runtime,
+                graphs
+                    .get("geometry")
+                    .ok_or_else(|| error("Missing graph"))?,
+            )?;
+            eprintln!("moge_session_ms={}", setup.elapsed().as_millis());
+            for (index, image) in images.iter().enumerate() {
+                let identity = image_identity(request, image, *normals)?;
+                if read_receipt(request, image, *normals)?.is_none() {
+                    let source = input_root
+                        .join(relative_name(&image.name)?)
+                        .canonicalize()?;
+                    if !source.starts_with(input_root) || sha256(&source)? != image.sha256 {
+                        return Err(error("Inference source changed"));
+                    }
+                    let start = std::time::Instant::now();
+                    let maps = model
+                        .predict(&source, image.camera, *normals)
+                        .map_err(|e| webgpu::execution_error(request.device, e))?;
+                    if let Some(backend) = &runtime.webgpu {
+                        backend.verify_execution(&mut model.session, &request.job_id)?;
+                    }
+                    eprintln!("moge_prediction_ms={}", start.elapsed().as_millis());
+                    if sha256(&source)? != image.sha256 {
+                        return Err(error("Inference source changed during inference"));
+                    }
+                    let dest = output_root.join(&identity);
+                    let temporary = output_root.join(format!(
+                        "{identity}.partial-{}-{}",
+                        std::process::id(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)?
+                            .as_nanos()
+                    ));
+                    std::fs::create_dir(&temporary)?;
+                    let depth_path = temporary.join("depth.png");
+                    maps.depth.save(&depth_path)?;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&depth_path)?
+                        .sync_all()?;
+                    let depth = MapFile {
+                        sha256: sha256(&depth_path)?,
+                        width: maps.depth.width(),
+                        height: maps.depth.height(),
+                    };
+                    let normal = if let Some(normals) = maps.normal {
+                        let path = temporary.join("normal.png");
+                        normals.save(&path)?;
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(&path)?
+                            .sync_all()?;
+                        Some(MapFile {
+                            sha256: sha256(&path)?,
+                            width: normals.width(),
+                            height: normals.height(),
+                        })
+                    } else {
+                        None
+                    };
+                    let receipt = ImageReceipt {
+                        version: PROTOCOL_VERSION,
+                        input_identity: identity.clone(),
+                        depth,
+                        normal,
+                    };
+                    let mut file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(temporary.join("receipt.json"))?;
+                    serde_json::to_writer(&mut file, &receipt)?;
+                    file.flush()?;
+                    file.sync_all()?;
+                    drop(file);
+                    if dest.exists() {
+                        return Err(error("Inference receipt destination already exists"));
+                    }
+                    std::fs::rename(temporary, dest)?;
+                }
+                println!(
+                    "{}",
+                    serde_json::json!({"version":PROTOCOL_VERSION,"jobId":request.job_id,"event":"imageComplete","current":index+1,"total":images.len(),"mapIdentity":identity})
+                );
+                io::stdout().flush()?;
+            }
+        }
+    }
+    Ok(())
+}
