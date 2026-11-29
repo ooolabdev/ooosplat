@@ -20,9 +20,14 @@ pub(crate) use mapper_outcome::{
 mod initialization_recovery_tests;
 #[cfg(test)]
 mod initialization_runtime_tests;
+mod retrieval_cache;
+pub(crate) mod sfm_identity;
 mod vocabulary;
 
 pub const LOCKED_VERSION: &str = "4.2.1";
+pub(crate) fn retrieval_vocabulary_sha256() -> &'static str {
+    vocabulary::verified_sha()
+}
 pub const LOCKED_COMMIT: &str = "bd1fcf654d2dd8fefa1466999c190a246f83f4b9";
 
 /// Scope is frozen with the task; capability checks apply to every version.
@@ -34,6 +39,30 @@ pub struct MapperBaPolicy {
     pub allow_legacy: bool,
     pub panorama: bool,
     pub pose_priors: bool,
+}
+
+impl MapperBaPolicy {
+    pub(crate) fn for_mapper(
+        version: Option<u32>,
+        automatic: bool,
+        gpu_index: Option<u32>,
+    ) -> Self {
+        Self {
+            policy_version: version,
+            automatic_optimization: automatic,
+            gpu_index,
+            allow_legacy: true,
+            ..Default::default()
+        }
+    }
+}
+
+/// Identifies the operation, not just the executable: GPS and a full reshoot can
+/// also run an unconstrained ordinary `mapper`. Only its own Bridge is ordinary.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MapperScope {
+    OrdinaryVisual,
+    Other,
 }
 
 /// Pixel/camera conversion only: no features, matching, BA, or pose estimation.
@@ -836,6 +865,34 @@ pub async fn run_mapper_with_ba(
     observer: Option<ProcessObserver>,
     policy: MapperBaPolicy,
 ) -> Result<()> {
+    run_mapper_in_scope(
+        executable,
+        database,
+        args,
+        output,
+        working_directory,
+        log,
+        manager,
+        observer,
+        policy,
+        MapperScope::Other,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_mapper_in_scope(
+    executable: &Path,
+    database: &Path,
+    args: Vec<OsString>,
+    output: &Path,
+    working_directory: &Path,
+    log: PathBuf,
+    manager: &ProcessManager,
+    observer: Option<ProcessObserver>,
+    policy: MapperBaPolicy,
+    scope: MapperScope,
+) -> Result<()> {
     if !args
         .first()
         .is_some_and(|arg| arg == "mapper" || arg == "pose_prior_mapper")
@@ -858,16 +915,19 @@ pub async fn run_mapper_with_ba(
     }
     guard_mapper_output(output, working_directory, &args)?;
     tokio::fs::create_dir_all(output).await?;
-    let ceres_args = without_ba_backends(args);
-    let (args, selection) = with_ba_policy(
+    let (args, selection) = select_mapper_args(
         executable,
         database,
-        ceres_args.clone(),
+        args,
         working_directory,
         policy,
+        scope,
         &log,
     )
     .await?;
+    // Freeze the chosen schedule and all geometry options for this invocation,
+    // including every alternative seed and a possible Caspar -> Ceres retry.
+    let ceres_args = without_ba_backends(args.clone());
     run_mapper_with_ceres_fallback(
         executable,
         args,
@@ -900,6 +960,22 @@ fn without_ba_backends(args: Vec<OsString>) -> Vec<OsString> {
         }
     }
     cleaned
+}
+
+fn append_ba_schedule(
+    args: &mut Vec<OsString>,
+    version: Option<u32>,
+    ordinary_ceres: bool,
+) -> Result<()> {
+    if let Some(ratio) = crate::pipeline::ba_policy::growth_ratio(version, ordinary_ceres)? {
+        args.extend([
+            "--Mapper.ba_global_frames_ratio".into(),
+            ratio.into(),
+            "--Mapper.ba_global_points_ratio".into(),
+            ratio.into(),
+        ]);
+    }
+    Ok(())
 }
 
 async fn reset_mapper_output(output: &Path) -> Result<()> {
@@ -938,7 +1014,7 @@ async fn append_log(path: &Path, message: &str) -> Result<()> {
 /// Application explanations must not veto a compatible engine execution or
 /// turn a successful reconstruction into an I/O failure. Raw process logging
 /// and model/database writes deliberately retain their existing error policy.
-async fn append_explanation(path: &Path, message: &str) {
+pub(crate) async fn append_explanation(path: &Path, message: &str) {
     if let Err(error) = append_log(path, message).await {
         tracing::warn!(%error, "Could not append the COLMAP explanation");
     }
@@ -1329,27 +1405,18 @@ pub async fn map(
     observer: Option<ProcessObserver>,
     gpu_index: Option<u32>,
 ) -> Result<()> {
-    tokio::fs::create_dir_all(output).await?;
-    let ceres_args = mapper_args(database, images, None, output, allow_two_view_tracks);
-    let (args, selection) = with_ba(
+    map_visual(
         executable,
         database,
-        ceres_args.clone(),
-        gpu_index,
-        automatic_optimization,
-        &log,
-    )
-    .await?;
-    run_mapper_with_ceres_fallback(
-        executable,
-        args,
-        ceres_args,
+        images,
+        None,
         output,
-        database.parent().unwrap_or(output),
+        allow_two_view_tracks,
+        MapperBaPolicy::for_mapper(None, automatic_optimization, gpu_index),
+        MapperScope::Other,
         log,
         manager,
         observer,
-        &selection,
     )
     .await
 }
@@ -1371,33 +1438,47 @@ pub async fn map_from_existing(
     observer: Option<ProcessObserver>,
     gpu_index: Option<u32>,
 ) -> Result<()> {
-    tokio::fs::create_dir_all(output).await?;
-    let ceres_args = mapper_args(
+    map_visual(
+        executable,
         database,
         images,
         Some(input_model),
         output,
         allow_two_view_tracks,
-    );
-    let (args, selection) = with_ba(
+        MapperBaPolicy::for_mapper(None, automatic_optimization, gpu_index),
+        MapperScope::Other,
+        log,
+        manager,
+        observer,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn map_visual(
+    executable: &Path,
+    database: &Path,
+    images: &Path,
+    input: Option<&Path>,
+    output: &Path,
+    allow_two_view_tracks: bool,
+    policy: MapperBaPolicy,
+    scope: MapperScope,
+    log: PathBuf,
+    manager: &ProcessManager,
+    observer: Option<ProcessObserver>,
+) -> Result<()> {
+    run_mapper_in_scope(
         executable,
         database,
-        ceres_args.clone(),
-        gpu_index,
-        automatic_optimization,
-        &log,
-    )
-    .await?;
-    run_mapper_with_ceres_fallback(
-        executable,
-        args,
-        ceres_args,
+        mapper_args(database, images, input, output, allow_two_view_tracks),
         output,
         database.parent().unwrap_or(output),
         log,
         manager,
         observer,
-        &selection,
+        policy,
+        scope,
     )
     .await
 }
@@ -1445,64 +1526,59 @@ pub async fn map_incremental(
     observer: Option<ProcessObserver>,
     gpu_index: Option<u32>,
 ) -> Result<()> {
-    tokio::fs::create_dir_all(output).await?;
-    let ceres_args = incremental_mapper_args(database, images, input, output, image_list);
-    let (args, selection) = with_ba(
+    map_incremental_with_policy(
         executable,
         database,
-        ceres_args.clone(),
-        gpu_index,
-        automatic_optimization,
-        &log,
+        images,
+        input,
+        output,
+        image_list,
+        MapperBaPolicy::for_mapper(None, automatic_optimization, gpu_index),
+        log,
+        manager,
+        observer,
     )
-    .await?;
-    run_mapper_with_ceres_fallback(
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn map_incremental_with_policy(
+    executable: &Path,
+    database: &Path,
+    images: &Path,
+    input: &Path,
+    output: &Path,
+    image_list: &Path,
+    policy: MapperBaPolicy,
+    log: PathBuf,
+    manager: &ProcessManager,
+    observer: Option<ProcessObserver>,
+) -> Result<()> {
+    run_mapper_with_ba(
         executable,
-        args,
-        ceres_args,
+        database,
+        incremental_mapper_args(database, images, input, output, image_list),
         output,
         database.parent().unwrap_or(output),
         log,
         manager,
         observer,
-        &selection,
+        policy,
     )
     .await
 }
 
-async fn with_ba(
+async fn select_mapper_args(
     executable: &Path,
     database: &Path,
     args: Vec<OsString>,
-    gpu_index: Option<u32>,
-    automatic_optimization: bool,
-    log: &Path,
-) -> Result<(Vec<OsString>, super::colmap_ba::BaSelection)> {
-    with_ba_policy(
-        executable,
-        database,
-        args,
-        database.parent().unwrap_or(Path::new(".")),
-        MapperBaPolicy {
-            automatic_optimization,
-            gpu_index,
-            allow_legacy: true,
-            ..Default::default()
-        },
-        log,
-    )
-    .await
-}
-
-async fn with_ba_policy(
-    executable: &Path,
-    database: &Path,
-    mut args: Vec<OsString>,
     working_directory: &Path,
     policy: MapperBaPolicy,
+    scope: MapperScope,
     log: &Path,
 ) -> Result<(Vec<OsString>, super::colmap_ba::BaSelection)> {
     let shared = crate::pipeline::ba_policy::shared_scope(policy.policy_version)?;
+    let mut args = without_ba_backends(args);
     // The marker is generated from the persisted pipeline checkpoint, never
     // from a CLI version string. All mapper paths, including Bridge, share it.
     let panorama_marker = database
@@ -1559,7 +1635,19 @@ async fn with_ba_policy(
                 )),
             }
         };
-    args = without_ba_backends(args);
+    let ordinary_ceres = scope == MapperScope::OrdinaryVisual
+        && selection.gpu_index.is_none()
+        && !panorama_marker
+        && !policy.panorama
+        && !policy.pose_priors
+        && args.first().is_some_and(|cmd| cmd == "mapper")
+        && !args.iter().any(|a| {
+            a == "--Mapper.constant_camera_list_path" || a == "--Mapper.constant_rig_list_path"
+        })
+        && !args
+            .windows(2)
+            .any(|p| p[0] == "--Mapper.fix_existing_frames" && p[1] != "0" && p[1] != "false");
+    append_ba_schedule(&mut args, policy.policy_version, ordinary_ceres)?;
     if selection.gpu_index.is_some() {
         super::colmap_ba::append_mapper_options(&mut args, &selection);
     } else {
@@ -1955,7 +2043,16 @@ pub async fn retrieve_reshoot_pairs(
     observer: Option<ProcessObserver>,
 ) -> Result<Vec<(String, String)>> {
     retrieve_restricted_pairs(
-        executable, database, old_names, new_names, candidates, false, log, manager, observer,
+        executable,
+        database,
+        old_names,
+        new_names,
+        candidates,
+        false,
+        cfg!(feature = "sfm-retrieval-cache"),
+        log,
+        manager,
+        observer,
     )
     .await
 }
@@ -1973,7 +2070,16 @@ pub async fn retrieve_source_loop_pairs(
 ) -> Result<Vec<(String, String)>> {
     let (ordered, queries) = sequential_loop_query_names(source_names);
     let mut pairs = retrieve_restricted_pairs(
-        executable, database, &ordered, &queries, 50, true, log, manager, observer,
+        executable,
+        database,
+        &ordered,
+        &queries,
+        50,
+        true,
+        cfg!(feature = "sfm-retrieval-cache"),
+        log,
+        manager,
+        observer,
     )
     .await?;
     pairs.retain(|(first, second)| first != second);
@@ -2000,6 +2106,7 @@ async fn retrieve_restricted_pairs(
     new_names: &[String],
     candidates: u32,
     sequential_loop: bool,
+    cache_enabled: bool,
     log: PathBuf,
     manager: &ProcessManager,
     observer: Option<ProcessObserver>,
@@ -2016,6 +2123,28 @@ async fn retrieve_restricted_pairs(
     tokio::fs::write(&new_list, new_names.join("\n")).await?;
     let vocab = vocabulary::prepare(executable, manager.child_token()).await?;
     let old: HashSet<_> = old_names.iter().cloned().collect();
+    let cache = if cache_enabled {
+        let help = command_help(executable, "vocab_tree_retriever", manager).await?;
+        if is_locked_build(&help) && help.contains("--output_index_path") {
+            let (db, exe, names, cancel) = (
+                database.to_owned(),
+                executable.to_owned(),
+                old_names.to_vec(),
+                manager.child_token(),
+            );
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    retrieval_cache::Cache::prepare(&db, &exe, &names, &cancel)
+                })
+                .await
+                .map_err(|e| SplatError::Process(e.to_string()))??,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let new: HashSet<_> = new_names.iter().cloned().collect();
     let pairs = Arc::new(Mutex::new((None::<String>, 0u32, Vec::new())));
     let output = pairs.clone();
@@ -2043,12 +2172,18 @@ async fn retrieve_restricted_pairs(
             observer(update);
         }
     });
+    let index_input = cache.as_ref().map_or(vocab.as_path(), |c| c.input(&vocab));
+    // The locked Faiss reader uses narrow fopen on Windows. The child already
+    // runs in the DB directory: keep cache-owned filenames ASCII/relative.
     let mut args = vec![
         "vocab_tree_retriever".into(),
         "--database_path".into(),
         database.into(),
         "--vocab_tree_path".into(),
-        vocab.into(),
+        index_input
+            .strip_prefix(directory)
+            .unwrap_or(index_input)
+            .into(),
         "--database_image_list_path".into(),
         old_list.into(),
         "--query_image_list_path".into(),
@@ -2057,12 +2192,36 @@ async fn retrieve_restricted_pairs(
         candidates.to_string().into(),
     ];
     append_sequential_loop_retrieval_options(&mut args, sequential_loop);
+    if let Some(cache) = &cache {
+        if let Some(temp) = cache.output() {
+            args.extend([
+                "--output_index_path".into(),
+                temp.strip_prefix(directory).unwrap_or(temp).into(),
+            ]);
+        }
+        let action = if cache.output().is_none() {
+            "hit"
+        } else {
+            "build"
+        };
+        append_explanation(
+            &log,
+            &format!(
+                "[OOOSplat] retrieval index {action}; indexed source images={}\n",
+                old_names.len()
+            ),
+        )
+        .await;
+    }
     run_colmap(executable, args, directory, log, manager, Some(collector)).await?;
     let result = std::mem::take(&mut pairs.lock().expect("retrieval collector").2);
     if result.is_empty() && !new_names.is_empty() && !old_names.is_empty() {
         return Err(SplatError::Process(
             "COLMAP retrieval returned no verifiable source candidates".into(),
         ));
+    }
+    if let Some(cache) = cache {
+        cache.commit(manager.child_token()).await?;
     }
     Ok(result)
 }
@@ -2149,6 +2308,175 @@ pub async fn map_reshoot(
 
 #[cfg(test)]
 mod tests {
+    fn assert_schedule(args: &[OsString], ratio: Option<&str>) {
+        for key in [
+            "--Mapper.ba_global_frames_ratio",
+            "--Mapper.ba_global_points_ratio",
+        ] {
+            assert_eq!(
+                args.windows(2)
+                    .filter(|v| v[0] == key)
+                    .map(|v| v[1].to_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ratio.into_iter().collect::<Vec<_>>()
+            );
+        }
+        assert!(!args.iter().any(
+            |v| v == "--Mapper.ba_global_frames_freq" || v == "--Mapper.ba_global_points_freq"
+        ));
+    }
+
+    #[tokio::test]
+    async fn sfm_speed_scoped_schedule_follows_actual_mapper_route_and_backend() {
+        use MapperScope::{OrdinaryVisual, Other};
+        let dir = tempfile::tempdir().unwrap();
+        let db = super::super::colmap_ba::compatible_database_for_test(dir.path());
+        let exe = dir.path().join("test-probed-colmap");
+        let log = dir.path().join("colmap.log");
+        let ceres = MapperBaPolicy::for_mapper(Some(4), true, None);
+        let ordinary = ["mapper"].as_slice();
+        for (raw, policy, scope, expected) in [
+            (ordinary, ceres, OrdinaryVisual, Some("1.30")),
+            (
+                ["mapper", "--input_path", "initial"].as_slice(),
+                ceres,
+                OrdinaryVisual,
+                Some("1.30"),
+            ),
+            (ordinary, ceres, Other, None), // reshoot / dedicated GPS matcher with ordinary mapper
+            (
+                ordinary,
+                MapperBaPolicy {
+                    panorama: true,
+                    ..ceres
+                },
+                OrdinaryVisual,
+                None,
+            ),
+            (
+                ordinary,
+                MapperBaPolicy {
+                    pose_priors: true,
+                    ..ceres
+                },
+                OrdinaryVisual,
+                None,
+            ),
+            (
+                ["pose_prior_mapper"].as_slice(),
+                ceres,
+                OrdinaryVisual,
+                None,
+            ),
+            (
+                ["mapper", "--Mapper.fix_existing_frames", "1"].as_slice(),
+                ceres,
+                OrdinaryVisual,
+                None,
+            ),
+            (
+                ["mapper", "--Mapper.constant_camera_list_path", "fixed"].as_slice(),
+                ceres,
+                OrdinaryVisual,
+                None,
+            ),
+            (
+                ["mapper", "--Mapper.constant_rig_list_path", "fixed"].as_slice(),
+                ceres,
+                OrdinaryVisual,
+                None,
+            ),
+        ] {
+            let (args, ba) = select_mapper_args(
+                &exe,
+                &db,
+                raw.iter().map(OsString::from).collect(),
+                dir.path(),
+                policy,
+                scope,
+                &log,
+            )
+            .await
+            .unwrap();
+            assert!(ba.gpu_index.is_none());
+            assert_schedule(&args, expected);
+        }
+        super::super::colmap_ba::cache_success_for_test(&exe, 3).await;
+        for (version, historical) in [
+            (None, None),
+            (Some(1), None),
+            (Some(2), Some("1.20")),
+            (Some(3), Some("1.30")),
+            (Some(4), None),
+        ] {
+            let (args, ba) = select_mapper_args(
+                &exe,
+                &db,
+                vec!["mapper".into()],
+                dir.path(),
+                MapperBaPolicy::for_mapper(version, true, Some(3)),
+                OrdinaryVisual,
+                &log,
+            )
+            .await
+            .unwrap();
+            assert_eq!(ba.gpu_index.is_some(), !cfg!(target_os = "macos"));
+            let expected = if version == Some(4) && ba.gpu_index.is_none() {
+                Some("1.30")
+            } else {
+                historical
+            };
+            assert_schedule(&args, expected);
+            let mut fallback = without_ba_backends(args);
+            super::super::colmap_ba::append_explicit_ceres_options(&mut fallback);
+            assert_schedule(&fallback, expected);
+        }
+        std::fs::write(dir.path().join("panorama-camera.json"), "{}").unwrap();
+        let (args, _) = select_mapper_args(
+            &exe,
+            &db,
+            vec!["mapper".into()],
+            dir.path(),
+            ceres,
+            OrdinaryVisual,
+            &log,
+        )
+        .await
+        .unwrap();
+        assert_schedule(&args, None);
+    }
+
+    #[test]
+    fn sfm_speed_schedule_is_frozen_and_survives_backend_replacement() {
+        for (version, expected) in [
+            (None, None),
+            (Some(1), None),
+            (Some(2), Some("1.20")),
+            (Some(3), Some("1.30")),
+        ] {
+            let mut args = vec![
+                "mapper".into(),
+                "--Mapper.ba_global_backend".into(),
+                "CASPAR".into(),
+            ];
+            super::append_ba_schedule(&mut args, version, false).unwrap();
+            for args in [&args, &super::without_ba_backends(args.clone())] {
+                for key in [
+                    "--Mapper.ba_global_frames_ratio",
+                    "--Mapper.ba_global_points_ratio",
+                ] {
+                    assert_eq!(
+                        args.windows(2)
+                            .find(|v| v[0] == key)
+                            .and_then(|v| v[1].to_str()),
+                        expected
+                    );
+                }
+                assert!(!args.iter().any(|v| v == "--Mapper.ba_global_frames_freq"
+                    || v == "--Mapper.ba_global_points_freq"));
+            }
+        }
+    }
     use super::*;
 
     #[test]
@@ -2473,12 +2801,13 @@ mod tests {
         ];
         std::fs::write(root.path().join("fixed.txt"), "1\n").unwrap();
         super::super::colmap_ba::mapper_compatibility(&database, &args, root.path()).unwrap();
-        let (selected, ba) = with_ba_policy(
+        let (selected, ba) = select_mapper_args(
             &executable,
             &database,
             args.clone(),
             root.path(),
             policy,
+            MapperScope::Other,
             &log,
         )
         .await
@@ -2519,12 +2848,13 @@ mod tests {
                 ..policy
             },
         ] {
-            let (selected, ba) = with_ba_policy(
+            let (selected, ba) = select_mapper_args(
                 &executable,
                 &database,
                 args.clone(),
                 root.path(),
                 restricted,
+                MapperScope::Other,
                 &log,
             )
             .await
@@ -2532,12 +2862,13 @@ mod tests {
             assert_eq!(ba.gpu_index, None);
             assert!(!selected.iter().any(|v| v == "CASPAR"));
         }
-        let (_, ba) = with_ba_policy(
+        let (_, ba) = select_mapper_args(
             &executable,
             &database,
             vec!["pose_prior_mapper".into()],
             root.path(),
             policy,
+            MapperScope::Other,
             &log,
         )
         .await
@@ -2547,12 +2878,20 @@ mod tests {
             .unwrap()
             .execute("UPDATE cameras SET model=17 WHERE camera_id=2", [])
             .unwrap();
-        let (_, ba) = with_ba_policy(&executable, &database, args, root.path(), policy, &log)
-            .await
-            .unwrap();
+        let (_, ba) = select_mapper_args(
+            &executable,
+            &database,
+            args,
+            root.path(),
+            policy,
+            MapperScope::Other,
+            &log,
+        )
+        .await
+        .unwrap();
         assert!(ba.gpu_index.is_none());
         assert!(ba.detail.contains("does not support"));
-        assert!(with_ba_policy(
+        assert!(select_mapper_args(
             &executable,
             &database,
             vec!["mapper".into()],
@@ -2561,6 +2900,7 @@ mod tests {
                 policy_version: Some(99),
                 ..policy
             },
+            MapperScope::Other,
             &log
         )
         .await
@@ -2993,12 +3333,13 @@ mod tests {
     async fn panorama_mapper_and_bridge_bypass_caspar_even_with_optimization_and_gpu_enabled() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("panorama-camera.json"), b"{}").unwrap();
-        let (args, selection) = with_ba(
+        let (args, selection) = select_mapper_args(
             Path::new("not-launched"),
             &temp.path().join("database.db"),
             vec!["mapper".into()],
-            Some(2),
-            true,
+            temp.path(),
+            MapperBaPolicy::for_mapper(None, true, Some(2)),
+            MapperScope::Other,
             &temp.path().join("log"),
         )
         .await

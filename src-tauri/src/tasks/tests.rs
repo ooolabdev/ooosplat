@@ -128,7 +128,7 @@ async fn colmap_import_disable_does_not_block_saved_preproject_continuation_or_i
 #[tokio::test]
 async fn ba_scope_is_frozen_before_project_creation_and_old_reservations_keep_their_identity() {
     use sha2::{Digest, Sha256};
-    for version in [None, Some(crate::pipeline::ba_policy::VERSION)] {
+    for version in [None, Some(1), Some(2), Some(3), Some(4)] {
         let (root, service, task) = fixture().await;
         assert_eq!(
             task.ba_policy_version,

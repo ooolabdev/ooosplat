@@ -5,9 +5,14 @@ use crate::reconstruction::direct_input::read_model;
 use crate::video::panorama::VideoProjection;
 #[path = "inputs_bridge.rs"]
 mod bridge;
+#[path = "sfm_expansion.rs"]
+mod expansion;
 #[cfg(test)]
 #[path = "gps_resume_validation.rs"]
 mod gps_resume_validation;
+#[cfg(test)]
+#[path = "sfm_native_replay.rs"]
+mod sfm_native_replay;
 #[cfg(test)]
 #[path = "inputs_runner_tests.rs"]
 mod tests;
@@ -1595,6 +1600,7 @@ impl PipelineRunner {
                         metadata.quality,
                         acceleration,
                         checkpoint.expanded_matching,
+                        None,
                     )
                     .await?;
                     state.matching_complete = true;
@@ -2882,12 +2888,59 @@ impl PipelineRunner {
         quality: Quality,
         accel: &crate::engines::ColmapAccelerationStatus,
         expanded: bool,
-    ) -> Result<()> {
+        delta: Option<(Vec<expansion::Pair>, expansion::Graph)>,
+    ) -> Result<expansion::Change> {
         self.events.source(None);
         use std::io::Write;
         self.events
             .stage(PipelineStage::Matching, 0., "正在匹配图像");
         let db = paths.colmap.join("database.db");
+        if let Some((pairs, before)) = delta {
+            let list = paths
+                .colmap
+                .join(format!("expanded-input-pairs-{}.txt", uuid::Uuid::new_v4()));
+            let submitted = pairs.len();
+            let target = list.clone();
+            let cancel = self.process_manager.child_token();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                colmap::sfm_identity::check(&cancel)?;
+                let mut writer = std::io::BufWriter::new(std::fs::File::create_new(&target)?);
+                for (a, b) in pairs {
+                    colmap::sfm_identity::check(&cancel)?;
+                    writeln!(writer, "{a} {b}")?;
+                }
+                writer.flush()?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| SplatError::Process(e.to_string()))??;
+            colmap::match_pairs(
+                &self.engines.colmap,
+                &db,
+                &list,
+                paths.logs.join("colmap.log"),
+                &self.process_manager,
+                Some(self.process_observer(
+                    PipelineStage::Matching,
+                    PipelineEngine::Colmap,
+                    None,
+                    ObserverMode::Matching,
+                )),
+                accel.gpu_index(),
+            )
+            .await?;
+            let after = expansion::graph(db, self.process_manager.child_token()).await?;
+            let change = before.delta(&after);
+            if let expansion::Change::Verified(ids) = &change {
+                colmap::append_explanation(&paths.logs.join("colmap.log"),&format!("[OOOSplat] expansion submitted {submitted} previously untried pairs; {} verified pairs changed\n",ids.len())).await;
+                tracing::info!(
+                    submitted,
+                    changed_verified_pairs = ids.len(),
+                    "SfM expanded matching"
+                );
+            }
+            return Ok(change);
+        }
         if let Some(strategy) = Self::collection_native_matcher(c) {
             // Preserve the 0.7.1 native block order, sequential overlap and
             // periodic vocabulary queries instead of routing a single input
@@ -2898,7 +2951,7 @@ impl PipelineRunner {
                 None,
                 ObserverMode::Matching,
             ));
-            return match strategy {
+            match strategy {
                 crate::project::ImageMatchingStrategy::Sequential => {
                     colmap::match_sequential(
                         &self.engines.colmap,
@@ -2922,13 +2975,14 @@ impl PipelineRunner {
                     )
                     .await
                 }
-            };
+            }?;
+            return Ok(expansion::Change::Unknown);
         }
         let path = paths.colmap.join("input-pairs.txt");
         let mut pairs = std::io::BufWriter::new(std::fs::File::create(&path)?);
         let items = match &c.request {
             GenerationInputs::Materials { items } => items,
-            _ => return Ok(()),
+            _ => return Ok(expansion::Change::Unknown),
         };
         for (i, a) in c.sources.iter().enumerate() {
             if a.id == "__source" {
@@ -2945,7 +2999,7 @@ impl PipelineRunner {
             let ordered_names = Self::collection_source_matching_names(&db, a)?;
             Self::write_collection_source_pairs(&mut pairs, &ordered_names, sequential)?;
             for b in c.sources.iter().take(i) {
-                if a.names.len().saturating_mul(b.names.len()) <= 20_000 {
+                if Self::cross_pairs_exhaustive(a.names.len(), b.names.len()) {
                     for x in &a.names {
                         for y in &b.names {
                             writeln!(pairs, "{x} {y}")?;
@@ -3009,7 +3063,95 @@ impl PipelineRunner {
             )),
             accel.gpu_index(),
         )
+        .await?;
+        // A valid single-source model already contains that source; it can
+        // never enter disconnected-source expansion. Don't fingerprint a
+        // large singleton (e.g. an ERP set) solely for this experiment.
+        if cfg!(feature = "sfm-match-delta") && !expanded && c.sources.len() > 1 {
+            expansion::record(
+                &db,
+                &self.engines.colmap,
+                c,
+                quality,
+                accel.gpu_index(),
+                self.process_manager.child_token(),
+            )
+            .await?;
+        }
+        Ok(expansion::Change::Unknown)
+    }
+
+    async fn plan_collection_expansion(
+        &self,
+        paths: &ProjectPaths,
+        c: &InputCheckpoint,
+        quality: Quality,
+        accel: &crate::engines::ColmapAccelerationStatus,
+    ) -> Result<expansion::Plan> {
+        if !cfg!(feature = "sfm-match-delta") || Self::collection_native_matcher(c).is_some() {
+            return Ok(expansion::Plan::Legacy);
+        }
+        let db = paths.colmap.join("database.db");
+        let Some(before) = expansion::verified(
+            &db,
+            &self.engines.colmap,
+            c,
+            quality,
+            accel.gpu_index(),
+            self.process_manager.child_token(),
+        )
+        .await?
+        else {
+            return Ok(expansion::Plan::Legacy);
+        };
+        let mut candidates = Vec::new();
+        for (i, a) in c.sources.iter().enumerate() {
+            if a.id == "__source" {
+                continue;
+            }
+            for b in c.sources.iter().take(i) {
+                if !Self::cross_pairs_exhaustive(a.names.len(), b.names.len()) {
+                    candidates.extend(
+                        colmap::retrieve_reshoot_pairs(
+                            &self.engines.colmap,
+                            &db,
+                            &b.names,
+                            &a.names,
+                            60,
+                            paths.logs.join("colmap.log"),
+                            &self.process_manager,
+                            Some(self.process_observer(
+                                PipelineStage::Matching,
+                                PipelineEngine::Colmap,
+                                None,
+                                ObserverMode::Matching,
+                            )),
+                        )
+                        .await?,
+                    );
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(expansion::Plan::Covered);
+        }
+        let first = db.with_file_name("input-pairs.txt");
+        let cancel = self.process_manager.child_token();
+        let novel = tokio::task::spawn_blocking(move || {
+            let remaining = expansion::unattempted(&first, candidates, &cancel)?;
+            expansion::without_stored(&db, remaining, &cancel)
+        })
         .await
+        .map_err(|e| SplatError::Process(e.to_string()))??;
+        Ok(if novel.is_empty() {
+            expansion::Plan::Covered
+        } else {
+            expansion::Plan::Match(novel, before)
+        })
+    }
+
+    fn cross_pairs_exhaustive(a: usize, b: usize) -> bool {
+        a.saturating_mul(b) <= 20_000
     }
     async fn collection_reconcile_after_bridge(
         &self,
@@ -3029,7 +3171,7 @@ impl PipelineRunner {
             .sum();
         let mut rerun_mapper = false;
         loop {
-            if rerun_mapper {
+            if std::mem::take(&mut rerun_mapper) {
                 let incremental = execution_plan_is_incremental(checkpoint);
                 let transparent = self
                     .collection_mapper(
@@ -3096,6 +3238,45 @@ impl PipelineRunner {
             // bounded 60-candidate expansion is now allowed for disconnected
             // sources without inventing another coordinate system.
             if missing_sources > 0 && !checkpoint.expanded_matching {
+                let plan = if cfg!(feature = "sfm-match-delta")
+                    && crate::pipeline::artifacts::unchanged_model_for_expansion(
+                        paths,
+                        state,
+                        self.process_manager.child_token(),
+                    )
+                    .await?
+                {
+                    self.plan_collection_expansion(paths, checkpoint, quality, acceleration)
+                        .await?
+                } else {
+                    expansion::Plan::Legacy
+                };
+                let delta = match plan {
+                    expansion::Plan::Covered if state.reconstruction_complete => {
+                        // No DB write, no invalidation. The existing model still has to
+                        // satisfy the normal per-source and reshoot adoption checks.
+                        colmap::sfm_identity::check(&self.process_manager.child_token())?;
+                        checkpoint.expanded_matching = true;
+                        state.inputs = Some(checkpoint.clone());
+                        manager.write_state(&paths.state, state).await?;
+                        colmap::append_explanation(&paths.logs.join("colmap.log"),"[OOOSplat] expansion already covered by completed matching; retained the validated Mapper result\n").await;
+                        tracing::info!("SfM expansion covered by completed matcher; keeping authoritative model");
+                        continue;
+                    }
+                    expansion::Plan::Match(pairs, graph) => Some((pairs, graph)),
+                    _ => None,
+                };
+                let previous = (
+                    state.reconstruction_complete,
+                    state.brush_complete,
+                    state.validated_output.clone(),
+                    state.gps.clone(),
+                );
+                let saved_model = state
+                    .artifact_manifests
+                    .entries
+                    .get("reconstruction")
+                    .cloned();
                 // Make the mapper result non-reusable before mutating the
                 // match database. If matching is interrupted, resume may run
                 // the mapper once against the partial (still valid) database,
@@ -3110,15 +3291,37 @@ impl PipelineRunner {
                 state.inputs = Some(checkpoint.clone());
                 self.record_collection_artifacts(paths, state).await?;
                 manager.write_state(&paths.state, state).await?;
-                self.collection_matches(paths, checkpoint, quality, acceleration, true)
+                let change = self
+                    .collection_matches(paths, checkpoint, quality, acceleration, true, delta)
                     .await?;
+                rerun_mapper = change.needs_mapper() || !previous.0;
+                if !rerun_mapper {
+                    rerun_mapper = match saved_model {
+                        Some(saved) => {
+                            !crate::pipeline::artifacts::matches_expansion_model(
+                                paths,
+                                saved,
+                                self.process_manager.child_token(),
+                            )
+                            .await?
+                        }
+                        None => true,
+                    };
+                }
+                if !rerun_mapper {
+                    (
+                        state.reconstruction_complete,
+                        state.brush_complete,
+                        state.validated_output,
+                        state.gps,
+                    ) = previous;
+                }
                 checkpoint.expanded_matching = true;
                 state.matching_complete = true;
                 state.stage = PipelineStage::Reconstructing;
                 state.inputs = Some(checkpoint.clone());
                 self.record_collection_artifacts(paths, state).await?;
                 manager.write_state(&paths.state, state).await?;
-                rerun_mapper = true;
                 continue;
             }
 
@@ -3201,46 +3404,34 @@ impl PipelineRunner {
         // source, not whichever newly prepared source last set UI context.
         let mapper_observer_mode = ObserverMode::mapper_for_projection(erp);
         if !erp && !execution_plan_is_reshoot(c) {
-            return (if let Some(base) = input {
-                colmap::map_from_existing(
-                    &self.engines.colmap,
-                    &paths.colmap.join("database.db"),
-                    &paths.colmap_frames,
-                    base,
-                    &sparse_attempt(paths, state),
-                    true,
-                    transparent,
-                    paths.logs.join("colmap.log"),
-                    &self.process_manager,
-                    Some(self.process_observer(
-                        PipelineStage::Reconstructing,
-                        PipelineEngine::Colmap,
-                        Some(names.len() as u64),
-                        mapper_observer_mode,
-                    )),
-                    accel.gpu_index(),
-                )
-                .await
+            let scope = if state.reshoot.is_some() || c.sources.iter().any(|s| s.id == "__source") {
+                colmap::MapperScope::Other
             } else {
-                colmap::map(
-                    &self.engines.colmap,
-                    &paths.colmap.join("database.db"),
-                    &paths.colmap_frames,
-                    &sparse_attempt(paths, state),
-                    transparent,
+                colmap::MapperScope::OrdinaryVisual
+            };
+            return colmap::map_visual(
+                &self.engines.colmap,
+                &paths.colmap.join("database.db"),
+                &paths.colmap_frames,
+                input,
+                &output,
+                transparent,
+                colmap::MapperBaPolicy::for_mapper(
+                    state.ba_policy_version,
                     true,
-                    paths.logs.join("colmap.log"),
-                    &self.process_manager,
-                    Some(self.process_observer(
-                        PipelineStage::Reconstructing,
-                        PipelineEngine::Colmap,
-                        Some(names.len() as u64),
-                        mapper_observer_mode,
-                    )),
                     accel.gpu_index(),
-                )
-                .await
-            })
+                ),
+                scope,
+                paths.logs.join("colmap.log"),
+                &self.process_manager,
+                Some(self.process_observer(
+                    PipelineStage::Reconstructing,
+                    PipelineEngine::Colmap,
+                    Some(names.len() as u64),
+                    mapper_observer_mode,
+                )),
+            )
+            .await
             .map(|_| transparent);
         }
         let fixed = paths.colmap.join("fixed-cameras.txt");

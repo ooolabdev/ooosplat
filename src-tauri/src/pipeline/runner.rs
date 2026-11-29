@@ -4233,14 +4233,18 @@ impl PipelineRunner {
                 0.0,
                 "正在把补拍画面注册到原相机重建中",
             );
-            colmap::map_incremental(
+            colmap::map_incremental_with_policy(
                 &self.engines.colmap,
                 &database,
                 Path::new("../colmap_frames"),
                 Path::new("base-model"),
                 &sparse,
                 Path::new("mapper-images.txt"),
-                state.planner_enabled,
+                colmap::MapperBaPolicy::for_mapper(
+                    state.ba_policy_version,
+                    state.planner_enabled,
+                    acceleration.gpu_index(),
+                ),
                 paths.logs.join("colmap.log"),
                 &self.process_manager,
                 Some(self.process_observer(
@@ -4249,7 +4253,6 @@ impl PipelineRunner {
                     Some(mapper_names.len() as u64),
                     ObserverMode::Mapper,
                 )),
-                acceleration.gpu_index(),
             )
             .await?;
             checkpoint.incremental_reconstruction_complete = true;
@@ -4899,13 +4902,19 @@ impl PipelineRunner {
             reset_directory(&sparse).await?;
             self.events
                 .stage(PipelineStage::Reconstructing, 0.0, "正在增量重建相机轨迹");
-            colmap::map(
+            colmap::map_visual(
                 &self.engines.colmap,
                 &database,
                 colmap_images,
+                None,
                 &sparse,
                 allow_two_view_tracks,
-                state.planner_enabled,
+                colmap::MapperBaPolicy::for_mapper(
+                    state.ba_policy_version,
+                    state.planner_enabled,
+                    gpu_index,
+                ),
+                single_source_mapper_scope(metadata, &state),
                 colmap_log.clone(),
                 &self.process_manager,
                 Some(self.process_observer(
@@ -4914,7 +4923,6 @@ impl PipelineRunner {
                     Some(prepared.extracted_frames),
                     ObserverMode::mapper_for_projection(state.panorama.is_some()),
                 )),
-                gpu_index,
             )
             .await?;
             state.stage = PipelineStage::Reconstructing;
@@ -5934,14 +5942,19 @@ impl PipelineRunner {
         let input_model = initial_model
             .strip_prefix(&paths.colmap)
             .unwrap_or(initial_model);
-        let mapped = colmap::map_from_existing(
+        let mapped = colmap::map_visual(
             &self.engines.colmap,
             database,
             colmap_images,
-            input_model,
+            Some(input_model),
             &bridge_sparse,
-            state.planner_enabled,
             bridge_two_view,
+            colmap::MapperBaPolicy::for_mapper(
+                state.ba_policy_version,
+                state.planner_enabled,
+                gpu_index,
+            ),
+            single_source_mapper_scope(metadata, state),
             colmap_log.with_file_name("colmap-bridge-mapper.log"),
             &self.process_manager,
             Some(self.process_observer(
@@ -5950,7 +5963,6 @@ impl PipelineRunner {
                 Some(prepared.extracted_frames),
                 ObserverMode::mapper_for_projection(state.panorama.is_some()),
             )),
-            gpu_index,
         )
         .await;
         if let Err(error) = mapped {
@@ -8585,6 +8597,22 @@ fn oriented_video_dimensions(video: &VideoInfo) -> (u32, u32) {
         (video.height, video.width)
     } else {
         (video.width, video.height)
+    }
+}
+
+fn single_source_mapper_scope(
+    metadata: &ProjectMetadata,
+    state: &PipelineStateFile,
+) -> colmap::MapperScope {
+    if metadata.imported.is_some()
+        || metadata.reshoot.is_some()
+        || state.reshoot.is_some()
+        || state.panorama.is_some()
+        || state.video_projection == crate::video::panorama::VideoProjection::Equirectangular
+    {
+        colmap::MapperScope::Other
+    } else {
+        colmap::MapperScope::OrdinaryVisual
     }
 }
 

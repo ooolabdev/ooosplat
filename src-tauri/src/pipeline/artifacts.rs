@@ -37,6 +37,56 @@ const TRAINING_DATASET: &str = "trainingDataset";
 const BRUSH_CANDIDATE: &str = "brushCandidate";
 const MATCHING_SEMANTIC_PREFIX: &str = "artifact-matches-v2:";
 
+pub(super) fn expansion_model_manifest(
+    paths: &ProjectPaths,
+    upstream: &str,
+    cancel: &CancellationToken,
+) -> Result<ArtifactManifest> {
+    capture_reconstruction_cancellable(paths, "expansion-check", upstream, None, cancel)
+}
+
+/// No-op expansion is a reuse decision, not a fresh adoption. Check the
+/// actual authoritative model against the previously recorded dependency.
+pub(super) async fn unchanged_model_for_expansion(
+    paths: &ProjectPaths,
+    state: &PipelineStateFile,
+    cancel: CancellationToken,
+) -> Result<bool> {
+    let m = &state.artifact_manifests;
+    if !state.features_complete
+        || !state.matching_complete
+        || !state.reconstruction_complete
+        || !state.retry_cache_pending.is_empty()
+        || m.version != ARTIFACT_MANIFEST_VERSION
+    {
+        return Ok(false);
+    }
+    let (Some(matching), Some(saved)) = (m.entries.get(MATCHING), m.entries.get(RECONSTRUCTION))
+    else {
+        return Ok(false);
+    };
+    if saved.upstream_identity != matching.artifact_identity
+        || matching.artifact_identity.is_empty()
+    {
+        return Ok(false);
+    }
+    matches_expansion_model(paths, saved.clone(), cancel).await
+}
+
+pub(super) async fn matches_expansion_model(
+    paths: &ProjectPaths,
+    saved: ArtifactManifest,
+    cancel: CancellationToken,
+) -> Result<bool> {
+    let paths = paths.clone();
+    tokio::task::spawn_blocking(move || {
+        let current = expansion_model_manifest(&paths, &saved.upstream_identity, &cancel)?;
+        Ok(current.artifact_identity == saved.artifact_identity && current.files == saved.files)
+    })
+    .await
+    .map_err(|e| SplatError::Process(e.to_string()))?
+}
+
 /// Called only after the shared normalizer has verified the upstream chain and
 /// the durable archive barrier has completed. An invalid *derived* dataset may
 /// be rebuilt without discarding the saved recipe or granting new retries.

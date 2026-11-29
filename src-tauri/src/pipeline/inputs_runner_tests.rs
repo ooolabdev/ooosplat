@@ -500,6 +500,82 @@ fn preparation_state(sources: Vec<SourceCheckpoint>) -> PipelineStateFile {
     state
 }
 
+#[tokio::test]
+async fn sfm_speed_completed_expansion_proof_survives_restart_but_not_changed_inputs() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("database.db");
+    let engine = root.path().join("colmap");
+    let pairs = root.path().join("input-pairs.txt");
+    std::fs::write(&engine, b"engine A").unwrap();
+    std::fs::write(&pairs, b"a b\n").unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE images(image_id INTEGER PRIMARY KEY, name TEXT);
+      CREATE TABLE keypoints(image_id INTEGER PRIMARY KEY,data BLOB);
+      CREATE TABLE descriptors(image_id INTEGER PRIMARY KEY,data BLOB);
+      CREATE TABLE matches(pair_id INTEGER PRIMARY KEY,data BLOB);
+      CREATE TABLE two_view_geometries(pair_id INTEGER PRIMARY KEY,rows INTEGER,data BLOB);
+      INSERT INTO images VALUES(1,'a'),(2,'b');
+      INSERT INTO descriptors VALUES(1,X'01'),(2,X'02');
+      INSERT INTO keypoints VALUES(1,X'01'),(2,X'02');",
+    )
+    .unwrap();
+    let c = preparation_state(vec![
+        preparation_source("s1", &["a"], None),
+        preparation_source("s2", &["b"], None),
+    ])
+    .inputs
+    .unwrap();
+    let token = tokio_util::sync::CancellationToken::new();
+    let check = || expansion::verified(&db, &engine, &c, Quality::Fast, None, token.clone());
+    assert!(
+        check().await.unwrap().is_none(),
+        "pair list alone is not coverage"
+    );
+    expansion::record(&db, &engine, &c, Quality::Fast, None, token.clone())
+        .await
+        .unwrap();
+    assert!(check().await.unwrap().is_some());
+    let mut changed_route = c.clone();
+    let mut route = crate::pipeline::execution_plan::ExecutionPlan::normal();
+    route.fallback.reconstruction_fallbacks_used = 1;
+    changed_route.execution_plan = Some(route);
+    assert!(expansion::verified(
+        &db,
+        &engine,
+        &changed_route,
+        Quality::Fast,
+        None,
+        token.clone()
+    )
+    .await
+    .unwrap()
+    .is_none());
+    std::fs::write(&pairs, b"b a\n").unwrap();
+    assert!(check().await.unwrap().is_none());
+    std::fs::write(&pairs, b"a b\n").unwrap();
+    assert!(
+        expansion::verified(&db, &engine, &c, Quality::Fast, Some(2), token.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    conn.execute_batch("UPDATE descriptors SET data=X'03' WHERE image_id=1")
+        .unwrap();
+    assert!(check().await.unwrap().is_none());
+    conn.execute_batch("UPDATE descriptors SET data=X'01' WHERE image_id=1")
+        .unwrap();
+    std::fs::write(&engine, b"engine B").unwrap();
+    assert!(check().await.unwrap().is_none());
+    std::fs::write(&engine, b"engine A").unwrap();
+    conn.execute_batch("INSERT INTO two_view_geometries VALUES(15,1,X'AB')")
+        .unwrap();
+    assert!(check().await.unwrap().is_none());
+    conn.execute_batch("DROP TABLE two_view_geometries")
+        .unwrap();
+    assert!(check().await.is_err(), "real DB error is not a cache miss");
+}
+
 fn write_preparation_frame(paths: &ProjectPaths, name: &str, version: Option<u32>) {
     for directory in [&paths.frames, &paths.colmap_frames, &paths.masks] {
         std::fs::create_dir_all(directory).unwrap();
@@ -1123,6 +1199,119 @@ fn write_valid_brush_candidate(path: &Path) {
         b"ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nproperty float f_dc_0\nproperty float opacity\nproperty float scale_0\nproperty float rot_0\nend_header\n",
     )
     .unwrap();
+}
+
+#[cfg(feature = "sfm-match-delta")]
+#[tokio::test]
+async fn sfm_speed_covered_joint_expansion_and_resume_do_not_launch_an_engine() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = ProjectManager::for_diagnostics(temp.path().into());
+    let paths = ProjectPaths::existing(uuid::Uuid::new_v4(), temp.path().join("project"));
+    std::fs::create_dir_all(&paths.colmap).unwrap();
+    std::fs::create_dir_all(&paths.logs).unwrap();
+    let input =
+        crate::reconstruction::direct_input::tests::fixture(&temp.path().join("fixture"), false);
+    let model = read_model(&input.model).unwrap();
+    model.write(&paths.colmap.join("authoritative")).unwrap();
+    let names = model
+        .images
+        .iter()
+        .map(|i| i.pose.name.as_str())
+        .collect::<Vec<_>>();
+    let mut state = preparation_state(vec![
+        preparation_source("registered", &names, None),
+        preparation_source("omitted", &["other.jpg"], None),
+    ]);
+    state.matching_complete = true;
+    state.reconstruction_complete = true;
+    state.features_complete = true;
+    // This test supplies the upstream ID; the native replay obtains both
+    // manifests from real feature extraction, matching and reconstruction.
+    let saved_match = crate::pipeline::artifacts::ArtifactManifest {
+        attempt_id: "fixture".into(),
+        upstream_identity: "features".into(),
+        expected_count: 0,
+        semantic_identity: None,
+        artifact_identity: "fixture-matching".into(),
+        files: vec![],
+    };
+    let saved_model = crate::pipeline::artifacts::expansion_model_manifest(
+        &paths,
+        &saved_match.artifact_identity,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .unwrap();
+    state.artifact_manifests.version = crate::pipeline::artifacts::ARTIFACT_MANIFEST_VERSION;
+    state
+        .artifact_manifests
+        .entries
+        .insert("matching".into(), saved_match);
+    state
+        .artifact_manifests
+        .entries
+        .insert("reconstruction".into(), saved_model);
+    let mut c = state.inputs.clone().unwrap();
+    let db = paths.colmap.join("database.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("CREATE TABLE images(image_id INTEGER PRIMARY KEY,name TEXT);
+        CREATE TABLE matches(pair_id INTEGER PRIMARY KEY);CREATE TABLE two_view_geometries(pair_id INTEGER PRIMARY KEY,rows INTEGER);").unwrap();
+    for (i, n) in names.iter().copied().chain(["other.jpg"]).enumerate() {
+        conn.execute(
+            "INSERT INTO images VALUES(?1,?2)",
+            rusqlite::params![i + 1, n],
+        )
+        .unwrap();
+    }
+    let first = format!("{} other.jpg\n", names[0]);
+    std::fs::write(paths.colmap.join("input-pairs.txt"), first).unwrap();
+    let mut engines = EnginePaths::from_root(temp.path());
+    engines.colmap = temp.path().join("not-an-engine");
+    std::fs::write(&engines.colmap, b"attempting to launch this must fail").unwrap();
+    let accel: crate::engines::ColmapAccelerationStatus =
+        serde_json::from_value(serde_json::json!({
+            "backend":"cpu","detectionState":"unavailable","reasonCode":"noNvidiaGpu","reason":"",
+            "requirements":{"minimumDriverVersion":"","minimumComputeCapability":""}
+        }))
+        .unwrap();
+    expansion::record(
+        &db,
+        &engines.colmap,
+        &c,
+        Quality::Fast,
+        None,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let runner = PipelineRunner::new(engines, |_| {});
+    runner
+        .collection_reconcile_after_bridge(
+            &manager,
+            &paths,
+            &mut state,
+            &mut c,
+            Quality::Fast,
+            &accel,
+        )
+        .await
+        .unwrap();
+    let mut resumed = manager.read_state(&paths.state).await.unwrap();
+    let mut checked = resumed.inputs.clone().unwrap();
+    assert!(
+        checked.expanded_matching && resumed.reconstruction_complete && resumed.matching_complete
+    );
+    runner
+        .collection_reconcile_after_bridge(
+            &manager,
+            &paths,
+            &mut resumed,
+            &mut checked,
+            Quality::Fast,
+            &accel,
+        )
+        .await
+        .unwrap();
+    assert!(!paths.colmap.join("sparse-attempt-0").exists());
 }
 
 #[tokio::test]

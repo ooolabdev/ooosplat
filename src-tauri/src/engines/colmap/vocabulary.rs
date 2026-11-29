@@ -35,6 +35,10 @@ fn resource_error(detail: impl std::fmt::Display) -> SplatError {
     ))
 }
 
+pub(super) fn verified_sha() -> &'static str {
+    &identity().sha256
+}
+
 fn bundled_path(executable: &Path) -> Result<PathBuf> {
     let root = executable
         .parent()

@@ -10,9 +10,15 @@ edition = "2021"
 default-run = "ooo-splat"
 
 [features]
-default = []
+default = ["sfm-ba-scoped", "sfm-retrieval-cache", "sfm-match-delta"]
 local-colmap = []
 e2e = []
+# Normal builds create scoped v4 tasks. The two pilot features remain for offline replays.
+sfm-ba-scoped = []
+sfm-ba-120 = []
+sfm-ba-130 = []
+sfm-retrieval-cache = []
+sfm-match-delta = []
 
 [lib]
 name = "ooo_splat"
