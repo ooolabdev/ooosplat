@@ -225,7 +225,7 @@ test("Linux preflight reports missing tools, checks build tools and delegates CU
 test("macOS mixed runtime no longer compiles COLMAP while the manual COLMAP-only builder remains", () => {
   const mixed = read("scripts/build-engines-macos.sh"), only = read("scripts/build-colmap-macos.sh");
   assert.match(mixed, /source "\$workspace\/scripts\/colmap-macos-common\.sh"/);
-  assert.match(mixed, /^bundle_macos_runtime$/m);
+  assert.match(mixed, /^bundle_macos_runtime --preserve-signed-brush$/m);
   assert.doesNotMatch(mixed, /^build_macos_colmap$|^collect_macos_colmap_notices$|colmap_archive=/m);
   for (const functionName of ["build_macos_colmap", "collect_macos_colmap_notices", "bundle_macos_runtime"]) assert.match(only, new RegExp(`^${functionName}$`, "m"));
   assert.match(read("scripts/setup-engines-macos.sh"), /setup-colmap-runtime\.mjs" macos/);

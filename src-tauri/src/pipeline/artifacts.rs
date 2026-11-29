@@ -1148,6 +1148,10 @@ fn verified_collection_candidate(
     cancel: &CancellationToken,
 ) -> Result<Option<PathBuf>> {
     check_cancel(cancel)?;
+    // Even a raw geometry candidate is downstream of this durable old barrier.
+    if super::legacy_focal_cache::pending_archive(state) {
+        return Ok(None);
+    }
     if let Some(raw) = state
         .brush_training
         .geometry
@@ -1185,7 +1189,6 @@ fn verified_collection_candidate(
         || !state.brush_complete
         || !state.retry_cache_pending.is_empty()
         || state.database_recovery_pending.is_some()
-        || checkpoint.temporary_png_focal_pending_records.is_some()
         || state.brush_training.dataset_identity.is_none()
     {
         return Ok(None);
@@ -2368,6 +2371,7 @@ pub async fn recover_saved_legacy_candidate(
         || state.brush_training.legacy_dataset_identity.is_none()
         || !state.retry_cache_pending.is_empty()
         || state.database_recovery_pending.is_some()
+        || super::legacy_focal_cache::pending_archive(state)
     {
         return Ok(None);
     }
@@ -2863,9 +2867,9 @@ fn exact_manifest_match(saved: &ArtifactManifest, current: &ArtifactManifest) ->
 
 /// Reinstalling a verified immutable reshoot base changes file timestamps, not
 /// the prepared images or their pixel mapping. Rebind only those strong-hash
-/// base entries after the temporary focal policy archives downstream caches.
+/// base entries after recovery archives downstream caches.
 /// Never establish a fresh weak baseline for other prepared assets here.
-pub(crate) fn rebind_restored_focal_base(
+pub(crate) fn rebind_restored_database_base(
     paths: &ProjectPaths,
     state: &mut PipelineStateFile,
     cancel: &CancellationToken,
@@ -5345,7 +5349,7 @@ mod tests {
             .set_modified(time + std::time::Duration::from_secs(2))
             .unwrap();
         let previous = fixture.state.artifact_manifests.entries[PREPARED].clone();
-        rebind_restored_focal_base(
+        rebind_restored_database_base(
             &fixture.paths,
             &mut fixture.state,
             &CancellationToken::new(),
@@ -5364,7 +5368,7 @@ mod tests {
             .unwrap()
             .set_modified(time + std::time::Duration::from_secs(2))
             .unwrap();
-        assert!(rebind_restored_focal_base(
+        assert!(rebind_restored_database_base(
             &fixture.paths,
             &mut fixture.state,
             &CancellationToken::new()

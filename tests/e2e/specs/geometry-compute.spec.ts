@@ -1,6 +1,7 @@
 import { test, expect, type NativeApp, type Snapshot } from '../fixtures/native';
 import { flags } from '../expected/recipes';
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath, rename } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 
 const photos = { name: 'photos', kind: 'images' as const, width: 256, height: 256, count: 30 };
@@ -37,6 +38,13 @@ test.describe('independent GPU compute worker', () => {
     const p=app.project(s);
     expect(p.state.baPolicyVersion).toBe(5);
     const mappers = s.calls.filter(c => c.engine === 'colmap' && c.operation === 'mapper');
+    const facts = app.task(s).runs.at(-1).run_observations;
+    expect(facts).toMatchObject({
+      geometryMode: 'full', inference: {backend:'webgpu',executions:1},
+      freeSpace:{backend:'webgpu',executions:1}, brushStarts:1, oomRetryStarts:0,
+      sfm:{mapperStarts:mappers.length,lastMapper:{globalFramesRatio:1.30,globalPointsRatio:1.30}},
+    });
+    expect(JSON.stringify(facts)).not.toMatch(/threshold|votes|removed|pciBusId|sha256|E2E GPU/i);
     expect(mappers.length).toBeGreaterThan(0);
     for (const call of mappers) {
       expect(flags(call.args)).toMatchObject({
@@ -59,6 +67,82 @@ test.describe('independent GPU compute worker', () => {
     const log=await readFile(path.join(p.path,'logs/geometry.log'),'utf8');
     expect(log).toContain('free_space backend=webgpu');
     expect(log).toContain('votes backend=webgpu');
+  });
+});
+
+test.describe('manual one-vote preview', () => {
+  test.use({ scenario: { ...base, name: 'geometry-one-vote-preview', inputs: [{ ...photos, count: 70 }] } });
+  test('replays saved votes without depths, preserves manual edits and exports without retraining', async ({ app }) => {
+    await generate(app);
+    const snapshot = await app.waitTerminal();
+    const project = app.project(snapshot), id = app.task(snapshot).project_id;
+    const transaction = JSON.parse(await readFile(path.join(project.path, 'work/publish-transaction.json'), 'utf8'));
+    const g = transaction.identity.geometry;
+    expect(g).toMatchObject({ version: 2, defaultThreshold: 2 });
+    const votes = await readFile(path.join(project.path, g.votesPath));
+    expect(votes.length).toBe(g.rawCount * 9);
+    expect(createHash('sha256').update(votes).digest('hex')).toBe(g.votesSha256);
+    const expected = new Uint8Array(Math.ceil(g.rawCount / 8));
+    let removed = 0, manualIndex = -1;
+    for (let i = 0; i < g.rawCount; i++) {
+      if (votes.readUInt32LE(i * 9) > 0 && votes.readUInt32LE(i * 9 + 4) === 0) {
+        expected[i >> 3] |= 1 << (i & 7);
+        removed++;
+      } else manualIndex = i;
+    }
+    expect(removed).toBeGreaterThan(0);
+    expect(manualIndex).toBeGreaterThanOrEqual(0);
+    const [request] = await requests(snapshot, 'votes');
+    expect(request.views.length).toBeGreaterThan(64);
+    // Make an accidental omitted-view/depth replay fail even on a machine with no worker.
+    // Both rename targets belong to this unique Playwright scenario, never a user project.
+    const depths = await realpath(path.resolve(project.path, request.datasetRelative, 'depths'));
+    const relative = path.relative(await realpath(app.root), depths);
+    expect(relative && !relative.startsWith('..') && !path.isAbsolute(relative)).toBe(true);
+    const offline = depths + '.offline-preview-test';
+    await rename(depths, offline);
+    try {
+      const before = await readFile(path.join(project.path, 'project.json'));
+      const trial = await app.page.evaluate(async projectId => {
+        const invoke = (window as any).__TAURI_INTERNALS__.invoke;
+        const p = await invoke('prepare_gaussian_preview', { projectId });
+        const mask = async (threshold: number) => Array.from(new Uint8Array(await invoke('read_gaussian_culling_mask',
+          { projectId, token: p.culling.token, threshold })));
+        const initial = await mask(2), strongest = await mask(1);
+        const restored = await mask(2), off = await mask(p.culling.maximumThreshold);
+        await invoke('release_gaussian_preview', { projectId });
+        return { initial, strongest, restored, off };
+      }, id);
+      expect(trial.strongest).toEqual(Array.from(expected));
+      expect(trial.restored).toEqual(trial.initial);
+      expect(trial.off).toEqual(Array(expected.length).fill(0));
+      expect(await readFile(path.join(project.path, 'project.json'))).toEqual(before);
+
+      const result = await app.page.evaluate(async ({ projectId, index, bytes }) => {
+        const invoke = (window as any).__TAURI_INTERNALS__.invoke;
+        const p = await invoke('prepare_gaussian_preview', { projectId });
+        const edit = await invoke('begin_gaussian_edit_save', { projectId,
+          editState: { crop: null, baseRevision: p.editing.revision, cullingThreshold: 1 } });
+        const manual = new Uint8Array(bytes);
+        manual[index >> 3] |= 1 << (index & 7);
+        await invoke('commit_gaussian_edit_save', manual, { headers: { 'x-ooosplat-edit-id': edit.editId } });
+        await invoke('release_gaussian_preview', { projectId });
+        const reopened = await invoke('prepare_gaussian_preview', { projectId });
+        const reapplied = new Uint8Array(await invoke('read_gaussian_culling_mask', { projectId,
+          token: reopened.culling.token, threshold: reopened.editing.cullingThreshold }));
+        const exported = await invoke('export_transformed_gaussian', { projectId, transform: reopened.transform,
+          editRevision: reopened.editing.revision });
+        await invoke('release_gaussian_preview', { projectId });
+        return { editing: reopened.editing, mask: Array.from(reapplied), count: exported.splatCount };
+      }, { projectId: id, index: manualIndex, bytes: expected.length });
+      expect(result.editing).toMatchObject({ cullingThreshold: 1, deletedCount: 1 });
+      expect(result.mask).toEqual(Array.from(expected));
+      expect(result.count).toBe(g.rawCount - removed - 1);
+      expect(createHash('sha256').update(await readFile(path.join(project.path, 'final.ply'))).digest('hex')).toBe(g.filteredSha256);
+      expect((await app.snapshot()).calls).toEqual(snapshot.calls);
+    } finally {
+      await rename(offline, depths);
+    }
   });
 });
 
@@ -110,6 +194,9 @@ test.describe('geometry allocation retries', () => {
     verifyCompleted(app,s);
     const reqs=await requests(s,'free_space');
     expect(reqs.map(r=>r.budgetBytes)).toEqual([256,128,64,32].map(M=>M*1024*1024));
+    expect(app.task(s).runs.at(-1).run_observations).toMatchObject({
+      freeSpace:{backend:'cpu',fallback:'allocation_oom',executions:5}, oomRetryStarts:0,
+    });
     expect(new Set(reqs.map(r=>r.jobId)).size).toBe(4);
     for (const req of reqs) {
       expect(req.views).toEqual(reqs[0].views);
@@ -164,6 +251,12 @@ test.describe('geometry cancellation before training', () => {
     verifyCompleted(app,s);
     expect(s.calls.filter(c=>c.engine==='inference')).toHaveLength(1);
     expect(operation(s,'free_space')).toHaveLength(2);
+    const runs = app.task(s).runs;
+    expect(runs.at(-2).run_observations.inference.executions).toBe(1);
+    expect(runs.at(-1).run_observations.inference).toMatchObject({
+      executions: 0, reused: 1, backend: null, elapsedMs: null,
+    });
+    expect(runs.at(-1).run_observations.freeSpace).toMatchObject({ executions: 1, backend: 'webgpu' });
   });
 });
 

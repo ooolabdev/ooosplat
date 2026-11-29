@@ -1,4 +1,8 @@
-# Temporary PNG/XMP focal-length workaround (#73)
+# Retired: temporary PNG/XMP focal-length workaround (#73)
+
+The packaged [COLMAP 4.2.1 runtime.2](https://github.com/ooolabdev/ooosplat-colmap/releases/tag/colmap-4.2.1-runtime.2) fixes this in OpenImageIO. On Windows, real CPU feature extraction read the unchanged original JPEG and PNG as **22,728.659803 px**, with a focal prior and no camera override. The same result was verified after OOOSplat's opaque RGB and Alpha-premultiplied RGB preparation. Normal extraction no longer parses XMP or probes the runtime for this workaround. The metadata copy and grayscale mask paths are unchanged.
+
+Existing valid results are not invalidated by the runtime upgrade. The old optional checkpoint fields are historical evidence, not new calibration inputs. An interrupted archive finishes before reuse; a proven mismatch in an owned working database goes through the existing recoverable archive and feature-extraction path. The implementation notes below describe the **old** behavior.
 
 Implemented on `main`, 2026-10-19. This is an application-side compatibility workaround, not a new focal-length policy. No image rewriting, engine rebuild, setting, dialog or frontend state is added. Issue: https://github.com/ooolabdev/ooosplat/issues/73.
 
@@ -47,12 +51,6 @@ Evidence: `.tmp/png-focal-workaround-H5xqbK/result.json`, with separate JPG/PNG 
 
 Automated coverage includes rational arithmetic, units, namespaces, malformed/uncertain metadata, budgets, lexical/image-list selection, explicit calibration guards, hard-link read-only behavior, old/new state round trips, cache reuse/invalidation and a durable barrier after archive failure. Frontend 453 tests plus 6 diagnostics, Rust 407 tests, frontend build, formatting and Clippy passed. Two existing Windows symlink-permission tests were explicitly excluded; the default Rust run ignores 17 opt-in tests. No full-batch reconstruction or macOS/Linux native regression was run.
 
-## Removal
+## Retirement
 
-After upgrading the runtime and passing the **original unchanged PNG** regression without a camera override:
-
-1. Set the module's single `ENABLED` constant to `false` to disable detection immediately.
-2. For complete removal, delete the module and its declaration, Runner preflight/parameter selection and cache hook, optional checkpoint field/initializer, and patch-specific tests. Existing state files tolerate removal of this optional field.
-3. Keep the generic optional COLMAP camera-parameter argument if useful, passing `None` where the workaround used to supply it. Remove the direct `crc32fast` dependency if unused elsewhere.
-
-Do not broaden the frozen version condition or remove the compatibility patch solely because a version number changed; validate the original file first.
+The original-photo regression above was rerun without an override before removal. The XMP detector, per-process workaround probe and injected focal arguments have been removed. Generic explicit calibration remains available; PNG chunk integrity still uses `crc32fast`. Only legacy checkpoint evidence and interrupted archive recovery remain. See [the runtime.2 verification record](../tests/e2e/VERIFICATION.md).

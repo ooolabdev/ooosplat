@@ -166,6 +166,71 @@ pub fn sanitize(text: &str, private: &[String]) -> String {
         .join("\n")
 }
 
+/// Engine protocol records are useful locally, but may contain image/cache identities
+/// and adapter details. Only failure evidence from those records belongs in a report.
+pub(super) fn report_text(text: &str, private: &[String]) -> String {
+    let mut output = String::new();
+    for line in text.lines() {
+        let json = line.find('{').and_then(|i| {
+            let raw = &line[i..];
+            (raw.contains("\"event\"") && raw.len() <= 16 * 1024)
+                .then(|| serde_json::from_str::<serde_json::Value>(raw).ok())?
+        });
+        let safe_line = match json.as_ref().and_then(|v| v["event"].as_str()) {
+            Some("imageComplete" | "geometryActivity" | "geometryProgress" | "backendVerified") => {
+                continue
+            }
+            Some("geometryIoFailure") => json
+                .as_ref()
+                .and_then(|v| v["osError"].as_i64())
+                .map_or_else(
+                    || "geometry worker I/O failure".to_owned(),
+                    |n| format!("geometry worker I/O failure (os error {n})"),
+                ),
+            Some("geometryFallback" | "webgpuIncompatible") => {
+                let reason = json
+                    .as_ref()
+                    .and_then(|v| v["reason"].as_str())
+                    .and_then(crate::pipeline::run_observation::FallbackReason::from_code);
+                reason.map_or_else(
+                    || "geometry worker fallback".to_owned(),
+                    |r| format!("geometry worker fallback: {r:?}"),
+                )
+            }
+            _ => {
+                let labels = line
+                    .to_ascii_lowercase()
+                    .replace(['"', '\'', ' ', '\t'], "");
+                if [
+                    "mapidentity:",
+                    "jobid:",
+                    "adapterid:",
+                    "pcibusid:",
+                    "pcibusid=",
+                    "latitude:",
+                    "latitude=",
+                    "longitude:",
+                    "longitude=",
+                    "sha256:",
+                    "sha256=",
+                ]
+                .iter()
+                .any(|key| labels.contains(key))
+                {
+                    "[REDACTED_PRIVATE_LINE]".to_owned()
+                } else {
+                    line.to_owned()
+                }
+            }
+        };
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        output.push_str(&safe_line);
+    }
+    sanitize(&output, private)
+}
+
 pub fn bounded(text: &str, bytes: usize) -> String {
     let mut start = text.len().saturating_sub(bytes);
     while !text.is_char_boundary(start) {
@@ -177,6 +242,26 @@ pub fn bounded(text: &str, bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_omits_worker_identifiers_and_progress_but_keeps_the_actual_os_error() {
+        let text = r#"stdout: {"version":1,"event":"imageComplete","jobId":"private-job","mapIdentity":"private-hash","current":4}
+stderr: {"event":"backendVerified","jobId":"private-job","adapter":"private-adapter"}
+stderr: {"event":"geometryIoFailure","jobId":"private-job","osError":112}
+stdout: {"event":"geometryFallback","jobId":"private-job","reason":"AllocationOom"}
+mapSha256=private-hash
+GPSLatitude=12.34
+COLMAP 4.2.1-runtime.2"#;
+        let out = report_text(text, &[]);
+        assert!(
+            out.contains("os error 112")
+                && out.contains("AllocationOom")
+                && out.contains("4.2.1-runtime.2")
+        );
+        for private in ["private-", "imageComplete", "12.34", "backendVerified"] {
+            assert!(!out.contains(private), "{out}");
+        }
+    }
     #[test]
     fn removes_paths_files_hosts_network_addresses_and_credentials() {
         let text = "early eof at \"C:\\Users\\Alice\\private project\\frame.png\"\n/Users/alice/images/test.jpg failed\ninput=\\\\server\\share\\photo.png\ncontact alice@example.com 192.168.1.2 https://private.example/path\nAuthorization: Bearer SECRET\npassword=SECRET\nhostname=my-computer\nmy-file.png error Device Lost";

@@ -11,7 +11,7 @@ function fixture(t, platform = "windows") {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "OOOSplat 中文 Brush test "));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const original = brushLock(platform);
-  const source = path.join(base, "source"), cache = path.join(base, ".cache", "engines", "ooobrush");
+  const source = path.join(base, "source"), cache = path.join(base, ".cache", "engines", "ooobrush", brushTag);
   fs.mkdirSync(source, { recursive: true });
   fs.mkdirSync(cache, { recursive: true });
   const archiveBytes = "locked fake archive", binary = "locked fake headless binary";
@@ -39,6 +39,7 @@ function fixture(t, platform = "windows") {
     calls.push([command, ...args]);
     if (args[0] === "--version") return brushVersion + "\n";
     if (args[0] === "--help") return requiredBrushFlags.join("\n");
+    if (command === "codesign") return "";
     if (command === "ldd") return "libc.so.6 => /lib/libc.so.6";
     if (command === "otool") return `${args[1]}:\n /usr/lib/libSystem.B.dylib (compatibility version 1.0.0)`;
     if (command === "vtool") return "platform MACOS\n minos 15.0";
@@ -58,9 +59,9 @@ function fixture(t, platform = "windows") {
 
 test("all three manifests pin the fork, architecture and published archive digests", () => {
   const hashes = {
-    windows: "2d02edd7bfe1f7a4b665b34b73c4dfb80a5464c543195c0380980754103b5301",
-    linux: "eea89703d98b2fcc090309746ef4ef54271ef402c2b67e644ed7ac1390dcfb4e",
-    macos: "5a47aabf185b9ca5697d760d30f9fbb9e6da7b199137bcc8c8fcf488f84c0869",
+    windows: "a00a633c723d9cb8af77f855fc8945a443d02c3b7daf29affa924673a9ce896f",
+    linux: "08b0847c27d60ca65e84873af508973bb3329cd41e4b8960349afbaa67a5a8a8",
+    macos: "477d2617f3ef7551fd2e0e71d6328c78a5f3f4665a36a6d0958c87b0ad693f2e",
   };
   for (const [platform, digest] of Object.entries(hashes)) {
     const lock = brushLock(platform);
@@ -75,9 +76,10 @@ test("all three manifests pin the fork, architecture and published archive diges
   assert.throws(() => hostPlatform("darwin", "x64"), /no locked runtime/);
   assert.throws(() => hostPlatform("linux", "arm64"), /no locked runtime/);
   const macos = brushLock("macos");
-  assert.equal(macos.binarySha256.toLowerCase(), "da613b4ed1c551f41e448d8ab0dc9caf0f80bfd9f6943542e1b02c93d19ca74a");
-  assert.equal(macos.runtimeBinarySha256.toLowerCase(), "081678076dd31e7d211edf87f9d1619be4953fb6e1ad8a54afcd86f9cd543c82");
-  assert.notEqual(macos.binarySha256.toLowerCase(), macos.runtimeBinarySha256.toLowerCase());
+  assert.equal(macos.binarySha256.toLowerCase(), "27824ff91016d40e3ff4d1f93dfe25fb3bcfb496a384863f9924b84eb9c3e17c");
+  assert.equal(macos.runtimeBinarySha256.toLowerCase(), "27824ff91016d40e3ff4d1f93dfe25fb3bcfb496a384863f9924b84eb9c3e17c");
+  // v1.1.0 is already signed upstream; the macOS bundle preserves those bytes.
+  assert.equal(macos.binarySha256.toLowerCase(), macos.runtimeBinarySha256.toLowerCase());
 });
 
 for (const platform of ["windows", "linux", "macos"]) {
@@ -147,7 +149,7 @@ test("corrupt archive or native CLI failure leaves the previous installation int
   fs.writeFileSync(f.archive, "locked fake archive");
   assert.throws(() => prepareBrush("windows", { ...f.options, run: () => { throw new Error("native CLI timed out"); } }), /timed out/);
   assert.equal(fs.readFileSync(previous, "utf8"), "old binary");
-  assert.equal(fs.existsSync(path.join(f.cache, "windows.install.lock")), false);
+  assert.equal(fs.existsSync(path.join(path.dirname(f.cache), "windows.install.lock")), false);
 });
 
 test("archive pin and safe paths are checked before any extraction", t => {
@@ -211,7 +213,7 @@ test("tampered installed binary and metadata are rejected and recovered from the
 
 test("concurrent setup is rejected without removing another invocation's lock", t => {
   const f = fixture(t);
-  const guard = path.join(f.cache, "windows.install.lock");
+  const guard = path.join(path.dirname(f.cache), "windows.install.lock");
   fs.writeFileSync(guard, "another process owns this lock");
   assert.throws(() => prepareBrush("windows", f.options), /Another setup may be running/);
   assert.equal(fs.readFileSync(guard, "utf8"), "another process owns this lock");

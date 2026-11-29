@@ -373,11 +373,6 @@ async fn sfm_speed_native_201() {
     state.inputs = Some(c.clone());
     let start = Instant::now();
     runner
-        .apply_collection_focal_preflight(&manager, &paths, &mut state)
-        .await
-        .unwrap();
-    c = state.inputs.clone().unwrap();
-    runner
         .collection_features(&manager, &paths, &mut state, &mut c, &accel)
         .await
         .unwrap();

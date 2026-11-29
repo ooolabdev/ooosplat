@@ -2440,7 +2440,7 @@ pub async fn read_gaussian_culling_mask(
         .and_then(|s| s.culling.clone())
         .filter(|s| s.token == token)
         .ok_or_else(|| SplatError::Process("Gaussian preview session ended".into()))?;
-    if !(2..=session.geometry.maximum_threshold).contains(&threshold) {
+    if !session.geometry.allows_edit_threshold(threshold) {
         return Err(SplatError::Process("Invalid geometry threshold".into()));
     }
     let bytes = tokio::task::spawn_blocking(move || {

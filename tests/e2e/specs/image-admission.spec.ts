@@ -1,4 +1,4 @@
-import { test, expect, type NativeApp } from '../fixtures/native';
+import { test, expect, e2eExecutable, type NativeApp } from '../fixtures/native';
 import { completed, derive, generate } from '../fixtures/lifecycle';
 import { McpClient } from '../fixtures/mcp';
 import net from 'node:net';
@@ -93,7 +93,7 @@ test.describe('two singleton sources', () => {
     await app.stop();
     const token = await readFile(path.join(app.root,'.owner'),'utf8');
     const cli = async (...extra: string[]) => new Promise<{code:number|null;output:string}>((resolve,reject) => {
-      const child = spawn(path.resolve('src-tauri/target/debug/splatstudio-e2e.exe'), [
+      const child = spawn(e2eExecutable('splatstudio-e2e'), [
         'generate',file,'--quality','fast','--projects-root',path.join(app.root,'cli-projects'),...extra,
       ], {cwd:path.resolve('.'),windowsHide:true,
         env:{...process.env,OOOSPLAT_E2E_ROOT:app.root,OOOSPLAT_E2E_TOKEN:token,TEMP:path.join(app.root,'temp'),TMP:path.join(app.root,'temp')},

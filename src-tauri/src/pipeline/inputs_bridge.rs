@@ -494,7 +494,6 @@ impl PipelineRunner {
                         panorama_dimensions: None,
                         existing_camera_id: Some(camera),
                         camera_params: None,
-                        ordinary_images: false,
                         max_size,
                         max_features,
                     },

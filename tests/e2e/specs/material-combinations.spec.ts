@@ -85,6 +85,10 @@ test.describe('separate large image order answers',()=>{
     expect(project.state.inputs.request.items.map((i:any)=>i.imageMatchingStrategy)).toEqual(['sequential','exhaustive']);
     expect(snapshot.calls.some(c=>c.operation==='vocab_tree_retriever')).toBe(true);expect(project.state.inputs.sources.map((s:any)=>s.names.length)).toEqual([151,151]);
     const queries=snapshot.calls.filter(c=>c.operation==='vocab_tree_retriever');expect(queries).toHaveLength(2);
+    const hits = queries.filter(c => flags(c.args)['--vocab_tree_path']?.endsWith('.index')).length;
+    expect(app.task(snapshot, ref.taskId).runs.at(-1).run_observations.sfm).toMatchObject({
+      indexBuilds: queries.length - hits, indexReuses: hits,
+    });
     for(const call of queries){const loop=call.args.includes('--num_neighbors');expect(call.args[call.args.indexOf('--num_images')+1]).toBe(loop?'50':'30');
       expect(call.inputLists?.['--database_image_list_path']).toEqual(source(project,'ordered').names);
       expect(call.inputLists?.['--query_image_list_path']).toEqual(loop?source(project,'ordered').names.filter((_:string,index:number)=>index%10===0):source(project,'unordered').names);}

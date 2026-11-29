@@ -54,7 +54,7 @@ but OOOSplat does not enable sequential loop detection in this change. NVIDIA
 runtime files are kept unmodified.
 
 Formal application builds consume the three platform assets from
-[ooolabdev/ooosplat-colmap colmap-4.2.1-runtime.1](https://github.com/ooolabdev/ooosplat-colmap/releases/tag/colmap-4.2.1-runtime.1).
+[ooolabdev/ooosplat-colmap colmap-4.2.1-runtime.2](https://github.com/ooolabdev/ooosplat-colmap/releases/tag/colmap-4.2.1-runtime.2).
 `colmap-runtime.json` locks the direct asset URL, archive, installed inventory,
 build metadata, source commit and build-script commit for every platform.
 
@@ -107,11 +107,11 @@ In Windows PowerShell, use `npm.cmd` when forwarding extra arguments, for exampl
 `npm.cmd run build:local -- --no-bundle`.
 Normal `npm run tauri -- build` and release CI retain strict verification.
 
-## OOOBrush ooo-v1.0.0
+## OOOBrush ooo-v1.1.0
 
 All three platforms download the precompiled headless `brush-cli` from
-[OOOBrush ooo-v1.0.0](https://github.com/ooolabdev/OOOBrush/releases/tag/ooo-v1.0.0),
-commit `866a7d65b4d6a591ba0d52a88f8b20ea3465c1e5`. The release's viewer
+[OOOBrush ooo-v1.1.0](https://github.com/ooolabdev/OOOBrush/releases/tag/ooo-v1.1.0),
+commit `262406cdce65afd80dd95749587c1a6bfdedbd58`. The release's viewer
 `brush` is not installed or bundled. For path compatibility the CLI is renamed:
 
 | Platform | Installed CLI | Release metadata |
@@ -121,12 +121,14 @@ commit `866a7d65b4d6a591ba0d52a88f8b20ea3465c1e5`. The release's viewer
 | macOS arm64 | `engines/macos/arm64/bin/brush_app` | `engines/macos/arm64/licenses/OOOBrush/` |
 
 `npm run setup:brush` prepares Brush independently of COLMAP/FFmpeg;
-`npm run verify:brush` checks the raw installed CLI. Formal macOS bundles use
-the existing combined integrity inventory after relocation/signing instead.
+`npm run verify:brush` checks the raw installed CLI. The release tag is
+`ooo-v1.1.0` even though `--version` still prints `brush-cli 1.0.0`.
+The macOS package preserves the upstream signed Brush bytes and verifies both
+the signature and the runtime digest in the final bundle inventory.
 Installation verifies the locked archive SHA-256, every internal checksum,
 source commit/target, binary hash, license, actual version/help and runtime
 dependencies before replacement. An invalid cached archive is rejected; remove
-only the affected archive from `.cache/engines/ooobrush/` before retrying.
+only the affected archive from `.cache/engines/ooobrush/<release-tag>/` before retrying.
 Do not delete a live `*.install.lock`; an interrupted setup may leave one that
 must be removed only after confirming no Brush setup process is running.
 
@@ -141,6 +143,12 @@ Training uses `--total-train-iters`; existing presets and final PLY publication
 remain unchanged. CLI/process INFO diagnostics are enabled alongside GPU logs,
 and `RUST_BACKTRACE=1` is set only when absent. Diagnostic iterations do not
 change the UI's existing estimated progress or establish successful export.
+An authorized GPU OOM retry uses only the failed process's terminal stderr
+`confirmed_splats`, never its progress or growth target. Older tasks that
+need another training run keep their saved recipe and retry allowance on the
+new CLI. RGB-only jobs explicitly disable geometry. Prepared geometry,
+inference resources and seeds retain their separate integrity checks; an
+already validated candidate or publication is not relabelled or retrained.
 Version/help checks do not validate GPU training. Run `npm run test:brush:gpu`
 on supported hardware for an opt-in four-iteration training test; reports and
 logs are retained in `.cache/brush-acceptance/`. It uses isolated tiny images
@@ -178,7 +186,10 @@ release inputs when available. No registration or uninstall command is needed.
 ## Formal runtime and manual rebuilds
 
 Normal Windows, Ubuntu and macOS application Actions download the reviewed
-`colmap-4.2.1-runtime.1` asset for their platform and verify it before packing.
+`colmap-4.2.1-runtime.2` asset for their platform and verify it before packing.
+Runtime revision 2 fixes PNG/XMP rational focal lengths in OpenImageIO. The
+COLMAP source commit and help version alone cannot distinguish it from revision
+1. The release lock also identifies the patch, BUILD-INFO and payload inventory.
 The old official Windows zip, apt COLMAP and `PATH` are not fallbacks. Local
 development commands do not require the formal identity pins.
 

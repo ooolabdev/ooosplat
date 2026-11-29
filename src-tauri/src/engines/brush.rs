@@ -15,7 +15,7 @@ use crate::{
 const BRUSH_GPU_LOG_FILTER: &str =
     "brush_cli=info,brush_process=info,cubecl_wgpu=info,burn_wgpu=info";
 
-/// Capabilities verified against OOOBrush 866a7d65b4d6a591ba0d52a88f8b20ea3465c1e5.
+/// Capabilities verified against OOOBrush 262406cdce65afd80dd95749587c1a6bfdedbd58.
 /// Its COLMAP reader and renderer both apply these distortion models. A matching
 /// name/version string is not sufficient: custom runtimes retain conversion.
 pub(crate) fn supports_native_colmap(executable: &Path, model_id: u32) -> bool {
@@ -23,29 +23,51 @@ pub(crate) fn supports_native_colmap(executable: &Path, model_id: u32) -> bool {
     if crate::testing::enabled() {
         return matches!(model_id, 0 | 1 | 2 | 3 | 4 | 6);
     }
+    native_colmap_capability().is_some_and(|c| c.native_colmap_model_ids.contains(&model_id))
+        && is_pinned_runtime(executable)
+}
+
+pub(crate) fn pinned_sha256(sha: &str) -> bool {
+    #[cfg(feature = "e2e")]
+    if crate::testing::enabled() {
+        return crate::testing::pinned_geometry_brush_digest(sha);
+    }
+    native_colmap_capability().is_some_and(|c| c.runtime_binary_sha256.eq_ignore_ascii_case(sha))
+}
+
+type BrushBinaryIdentity = (PathBuf, u64, std::time::SystemTime);
+static RUNTIME_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(BrushBinaryIdentity, bool)>>> =
+    std::sync::OnceLock::new();
+fn binary_identity(executable: &Path) -> Option<BrushBinaryIdentity> {
+    let path = std::fs::canonicalize(executable).ok()?;
+    let m = std::fs::metadata(&path).ok()?;
+    if !m.is_file() {
+        return None;
+    }
+    Some((path, m.len(), m.modified().ok()?))
+}
+fn observed_brush_release(
+    executable: &Path,
+) -> Option<crate::pipeline::run_observation::EngineRelease> {
+    if native_colmap_capability()?.version.as_deref() != Some("1.1.0") {
+        return None;
+    }
+    let identity = binary_identity(executable)?;
+    let cache = RUNTIME_CACHE.get()?.lock().ok()?;
+    cache
+        .as_ref()
+        .filter(|(key, ok)| *ok && *key == identity)
+        .map(|_| crate::pipeline::run_observation::EngineRelease::Brush110)
+}
+
+pub(crate) fn is_pinned_runtime(executable: &Path) -> bool {
     let Some(capability) = native_colmap_capability() else {
         return false;
     };
-    if !capability.native_colmap_model_ids.contains(&model_id) {
-        return false;
-    }
-    type Identity = (PathBuf, u64, std::time::SystemTime);
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(Identity, bool)>>> =
-        std::sync::OnceLock::new();
-    let Ok(path) = std::fs::canonicalize(executable) else {
+    let Some(identity) = binary_identity(executable) else {
         return false;
     };
-    let Ok(metadata) = std::fs::metadata(&path) else {
-        return false;
-    };
-    let Ok(modified) = metadata.modified() else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
-    }
-    let identity = (path.clone(), metadata.len(), modified);
-    let mut cache = CACHE
+    let mut cache = RUNTIME_CACHE
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -54,7 +76,7 @@ pub(crate) fn supports_native_colmap(executable: &Path, model_id: u32) -> bool {
             return *verified;
         }
     }
-    let verified = verified_native_binary(&path, &capability.runtime_binary_sha256);
+    let verified = verified_native_binary(&identity.0, &capability.runtime_binary_sha256);
     *cache = Some((identity, verified));
     verified
 }
@@ -62,6 +84,7 @@ pub(crate) fn supports_native_colmap(executable: &Path, model_id: u32) -> bool {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct NativeColmapCapability {
+    version: Option<String>,
     runtime_binary_sha256: String,
     native_colmap_model_ids: Vec<u32>,
 }
@@ -147,6 +170,15 @@ pub(super) const REQUIRED_CLI_FLAGS: &[&str] = &[
     "--export-path",
     "--export-name",
 ];
+pub(crate) const GEOMETRY_CLI_FLAGS: &[&str] = &[
+    "--geometry-supervision",
+    "--geometry-orientation",
+    "--geometry-free-space",
+    "--geometry-depth-distortion",
+    "--geometry-orientation-weight",
+    "--geometry-free-space-weight",
+    "--geometry-depth-distortion-weight",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrushGpuLaunchPolicy {
@@ -159,6 +191,8 @@ pub struct BrushGpuLaunchPolicy {
 }
 
 pub struct BrushTrainingOptions<'a> {
+    /// Observation only; does not change command-line arguments.
+    pub oom_retry: bool,
     /// None means the runtime is an older CLI without geometry flags.
     pub geometry: Option<crate::reconstruction::geometry::GeometryConfig>,
     pub init_sh_degree: Option<u32>,
@@ -471,12 +505,10 @@ pub async fn train(
             .flat_map(|(key, value)| [OsString::from(key), OsString::from(value)]),
         );
     }
-    let last_splat_count = std::sync::Arc::new(std::sync::Mutex::new(None));
     let evidence = std::sync::Arc::new(std::sync::Mutex::new(
         crate::failure::EngineFailureEvidence::brush_training(options.preset.total_steps as u64),
     ));
     let live_evidence = evidence.clone();
-    let counts = last_splat_count.clone();
     let observed_device = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
     let live_device = observed_device.clone();
     let expected_device = options
@@ -486,15 +518,27 @@ pub async fn train(
     let device_mismatch = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
     let live_mismatch = device_mismatch.clone();
     let cancellation = manager.clone();
+    let cap = options.preset.max_splats;
+    let is_retry = options.oom_retry;
+    let runtime = executable.to_owned();
     let observer: ProcessObserver = std::sync::Arc::new(move |update| {
-        if let crate::process::ProcessUpdate::Line { line, .. } = &update {
+        if cancellation.observes_run_facts()
+            && matches!(update, crate::process::ProcessUpdate::Started { .. })
+        {
+            use crate::pipeline::run_observation::Fact;
+            cancellation.observe_fact(Fact::BrushStarted {
+                oom_retry: is_retry,
+                cap,
+            });
+            if let Some(release) = observed_brush_release(&runtime) {
+                cancellation.observe_fact(Fact::Release(release));
+            }
+        }
+        if let crate::process::ProcessUpdate::Line { stream, line } = &update {
             live_evidence
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .observe(line);
-            if let Some(count) = crate::pipeline::runtime::brush_splat_count(line) {
-                *counts.lock().unwrap_or_else(|p| p.into_inner()) = Some(count);
-            }
+                .observe_brush_line(*stream, line);
             if let Some(name) = observed_wgpu_device(line) {
                 *live_device.lock().unwrap_or_else(|p| p.into_inner()) = Some(name.clone());
                 if let Some(expected) = expected_device.as_deref() {
@@ -557,18 +601,16 @@ pub async fn train(
         }
     }
     let evidence = evidence.lock().unwrap_or_else(|p| p.into_inner());
-    resolve_train_output(&output, candidate, alternate, &evidence).map_err(|mut error| {
-        if let SplatError::EngineProcess(failure) = &mut error {
-            **failure = crate::failure::EngineProcessFailure::from_output_with_evidence(
-                crate::pipeline::PipelineEngine::Brush,
-                "train",
-                &output,
-                &evidence,
-            );
-            failure.last_splat_count = *last_splat_count.lock().unwrap_or_else(|p| p.into_inner());
+    let result = resolve_train_output(&output, candidate, alternate, &evidence);
+    if let Err(SplatError::EngineProcess(f)) = &result {
+        if f.classification.kind == Some("brush_out_of_memory") {
+            manager.observe_fact(crate::pipeline::run_observation::Fact::Oom {
+                cap,
+                confirmed: f.confirmed_failure_splats,
+            });
         }
-        error
-    })
+    }
+    result
 }
 
 fn resolve_train_output(
@@ -632,6 +674,7 @@ mod tests {
             root.path(),
             &output,
             BrushTrainingOptions {
+                oom_retry: false,
                 geometry: None,
                 init_sh_degree: None,
                 alpha_mode: None,
@@ -672,6 +715,7 @@ mod tests {
             root.path(),
             root.path(),
             BrushTrainingOptions {
+                oom_retry: false,
                 geometry: None,
                 init_sh_degree: None,
                 alpha_mode: None,
@@ -707,15 +751,15 @@ mod tests {
         let cases = [
             (
                 include_str!("../../../engines/manifest.json"),
-                "f65bba1c7fcbdbb13e9299897ecb885f90f30555bee9452a526e372eacf338df",
+                "799cafcfc6b5fa8181520194977326c6a71c3bba927625830b87be31b2a373e7",
             ),
             (
                 include_str!("../../../engines/manifest.linux.json"),
-                "ca819f94716c04add531e69e5f6812a2d1e9a8cefbc2803da000d905d4fccb0a",
+                "6aaf2b511031279794705e894d7dfe46a636cf31925c37bf665dae5f7ca596b2",
             ),
             (
                 include_str!("../../../engines/manifest.macos.json"),
-                "081678076dd31e7d211edf87f9d1619be4953fb6e1ad8a54afcd86f9cd543c82",
+                "27824ff91016d40e3ff4d1f93dfe25fb3bcfb496a384863f9924b84eb9c3e17c",
             ),
         ];
         for (manifest, digest) in cases {

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { useI18n } from "../../i18n";
 import { readGaussianCullingMask } from "../../lib/backend";
-import { useGaussianTransformStore } from "../../stores/gaussianTransformStore";
+import { MIN_PREVIEW_CULLING_VOTES, useGaussianTransformStore } from "../../stores/gaussianTransformStore";
 
 type Attempt = { token: string; latest: number; running: boolean; commit: boolean; result?: { threshold: number; mask: Uint8Array } };
 
@@ -30,9 +30,10 @@ export function CullingControl({ disabled, onFocusCanvas, onError }: { disabled:
   }, [token]);
   useEffect(() => { if (disabled) cancel(); }, [disabled]);
 
-  if (!descriptor || !culling || culling.maximumThreshold <= 2) return null;
+  if (!descriptor || !culling || culling.maximumThreshold <= MIN_PREVIEW_CULLING_VOTES) return null;
   const projectId = descriptor.projectId;
   const maximum = culling.maximumThreshold;
+  const maximumStrength = maximum - MIN_PREVIEW_CULLING_VOTES;
   const current = savedThreshold ?? culling.defaultThreshold;
   const displayed = draft?.token === culling.token ? draft.threshold : current;
   const strength = maximum - displayed;
@@ -81,9 +82,9 @@ export function CullingControl({ disabled, onFocusCanvas, onError }: { disabled:
   };
   return <section className="geometry-culling-control" title={t("viewer.cullingHint")}>
     <div className="geometry-culling-heading"><label htmlFor="geometry-culling-threshold">{t("viewer.cullingStrength")}</label><output>{strength}</output></div>
-    <input id="geometry-culling-threshold" type="range" min={0} max={maximum - 2} step={1} value={strength}
-      aria-valuetext={String(strength)} disabled={disabled || !ready}
-      style={{ "--geometry-culling-progress": `${100 * strength / (maximum - 2)}%` } as CSSProperties}
+    <input id="geometry-culling-threshold" type="range" min={0} max={maximumStrength} step={1} value={strength}
+      aria-valuetext={String(strength)} aria-description={t("viewer.cullingHint")} disabled={disabled || !ready}
+      style={{ "--geometry-culling-progress": `${100 * strength / maximumStrength}%` } as CSSProperties}
       onChange={event => change(maximum - Number(event.currentTarget.value))}
       onPointerDown={() => { if (attemptRef.current?.commit) cancel(); }}
       onPointerUp={() => { if (!disabled) { commit(); onFocusCanvas(); } }} onPointerCancel={cancel} onBlur={commit}

@@ -241,6 +241,8 @@ pub(super) struct ColmapHealthKey {
     executable: Option<FileProbeStamp>,
     manifest: Option<FileProbeStamp>,
     runtime: Option<FileProbeStamp>,
+    release_info: Option<FileProbeStamp>,
+    release_inventory: Option<FileProbeStamp>,
 }
 
 pub(super) fn colmap_health_key(path: &Path, root: &Path) -> ColmapHealthKey {
@@ -250,12 +252,20 @@ pub(super) fn colmap_health_key(path: &Path, root: &Path) -> ColmapHealthKey {
         executable: file_probe_stamp(path),
         manifest: file_probe_stamp(&requirements_manifest_path(root)),
         runtime: path.parent().and_then(file_probe_stamp),
+        release_info: path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(|dir| file_probe_stamp(&dir.join("BUILD-INFO.json"))),
+        release_inventory: path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(|dir| file_probe_stamp(&dir.join("SHA256SUMS"))),
     }
 }
 
 #[derive(Default)]
 struct ColmapHealthCache {
-    latest: std::sync::Mutex<Option<(Instant, ColmapHealthKey, EngineStatus)>>,
+    latest: std::sync::Mutex<Option<(Instant, ColmapHealthKey, EngineStatus, bool)>>,
     gate: tokio::sync::Mutex<()>,
 }
 
@@ -265,14 +275,33 @@ impl ColmapHealthCache {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
-            .filter(|(at, saved, _)| saved == key && at.elapsed() <= ACCELERATION_CACHE_TTL)
-            .map(|(_, _, status)| status.clone())
+            .filter(|(at, saved, _, _)| saved == key && at.elapsed() <= ACCELERATION_CACHE_TTL)
+            .map(|(_, _, status, _)| status.clone())
     }
 }
 
 fn colmap_health_cache() -> &'static ColmapHealthCache {
     static CACHE: OnceLock<ColmapHealthCache> = OnceLock::new();
     CACHE.get_or_init(Default::default)
+}
+
+/// Reuse the actual help + distribution verification. Never start a probe for analytics.
+pub(crate) fn observed_colmap_release(
+    path: &Path,
+) -> Option<crate::pipeline::run_observation::EngineRelease> {
+    let cache = colmap_health_cache().latest.lock().ok()?;
+    let (_, key, status, pinned) = cache.as_ref()?;
+    if !pinned
+        || !status.can_start
+        || key.path != path
+        || colmap_health_key(path, &key.root) != *key
+    {
+        return None;
+    }
+    let lock: serde_json::Value =
+        serde_json::from_str(include_str!("../../../engines/colmap-runtime.json")).ok()?;
+    (lock["releaseTag"] == "colmap-4.2.1-runtime.2")
+        .then_some(crate::pipeline::run_observation::EngineRelease::Colmap421Runtime2)
 }
 
 #[derive(Debug, Clone)]
@@ -316,7 +345,10 @@ impl EnginePaths {
         if cfg!(debug_assertions) {
             if let Some(override_path) = std::env::var_os("OOOSPLAT_BRUSH")
                 .map(PathBuf::from)
-                .filter(|p| crate::pipeline::geometry_supervision::local_brush_support(p))
+                .filter(|p| {
+                    super::brush::is_pinned_runtime(p)
+                        || crate::pipeline::geometry_supervision::local_brush_support(p)
+                })
             {
                 return Self {
                     brush: override_path,
@@ -555,7 +587,7 @@ async fn check_brush(path: &Path) -> EngineStatus {
     }
     if status.version.as_deref() != Some("brush-cli 1.0.0") {
         status.can_start = false;
-        status.detail = "需要 OOOBrush ooo-v1.0.0 的无界面 brush-cli；请重新准备 Brush".into();
+        status.detail = "需要 OOOBrush ooo-v1.1.0 的无界面 brush-cli；请重新准备 Brush".into();
         return status;
     }
     let manager = ProcessManager::new();
@@ -578,7 +610,15 @@ async fn check_brush(path: &Path) -> EngineStatus {
                 .collect();
             status.can_start = output.success && missing.is_empty();
             status.detail = if status.can_start {
-                "OOOBrush ooo-v1.0.0 无界面 CLI 可启动；GPU 训练将在任务中验证".into()
+                let executable = path.to_owned();
+                if tokio::task::spawn_blocking(move || super::brush::is_pinned_runtime(&executable))
+                    .await
+                    .unwrap_or(false)
+                {
+                    "OOOBrush ooo-v1.1.0 无界面 CLI 可启动；GPU 训练将在任务中验证".into()
+                } else {
+                    "Brush 无界面 CLI 可启动；GPU 训练将在任务中验证".into()
+                }
             } else {
                 format!(
                     "OOOBrush CLI 参数检查失败，缺失参数：{}，退出码：{:?}",
@@ -625,7 +665,7 @@ async fn check_colmap_with_cache(
             return Some(status);
         }
     }
-    let status = check_colmap_uncached(path, engines_root, probe_policy).await;
+    let (status, pinned) = check_colmap_uncached(path, engines_root, probe_policy).await;
     if let Some(acceleration) = status.acceleration.as_ref() {
         append_acceleration_diagnostic(
             ProbeDiagnosticKind::Outcome,
@@ -642,7 +682,7 @@ async fn check_colmap_with_cache(
     }
     if key == colmap_health_key(path, engines_root) {
         *cache.latest.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some((Instant::now(), key, status.clone()));
+            Some((Instant::now(), key, status.clone(), pinned));
     }
     Some(status)
 }
@@ -651,7 +691,7 @@ async fn check_colmap_uncached(
     path: &Path,
     engines_root: &Path,
     probe_policy: ProbePolicy,
-) -> EngineStatus {
+) -> (EngineStatus, bool) {
     if !path.is_file() {
         let mut status = missing(EngineKind::Colmap, path);
         status.acceleration = Some(cpu_status(
@@ -660,7 +700,7 @@ async fn check_colmap_uncached(
             None,
             requirements_or_default(engines_root),
         ));
-        return status;
+        return (status, false);
     }
     let manager = ProcessManager::new();
     let mut help = String::new();
@@ -698,29 +738,38 @@ async fn check_colmap_uncached(
                 help.push_str(&command_help);
             }
             Err(error) => {
-                return EngineStatus {
-                    kind: EngineKind::Colmap,
-                    path: path.to_path_buf(),
-                    exists: true,
-                    can_start: false,
-                    version: None,
-                    cpu_only: None,
-                    acceleration: Some(cpu_status(
-                        AccelerationReasonCode::ColmapUnavailable,
-                        format!("COLMAP 无法启动：{error}"),
-                        None,
-                        requirements_or_default(engines_root),
-                    )),
-                    colmap_cli_family: None,
-                    geometry_model: None,
-                    detail: error.to_string(),
-                }
+                return (
+                    EngineStatus {
+                        kind: EngineKind::Colmap,
+                        path: path.to_path_buf(),
+                        exists: true,
+                        can_start: false,
+                        version: None,
+                        cpu_only: None,
+                        acceleration: Some(cpu_status(
+                            AccelerationReasonCode::ColmapUnavailable,
+                            format!("COLMAP 无法启动：{error}"),
+                            None,
+                            requirements_or_default(engines_root),
+                        )),
+                        colmap_cli_family: None,
+                        geometry_model: None,
+                        detail: error.to_string(),
+                    },
+                    false,
+                )
             }
         }
     }
 
     let cli_family = detect_cli_family(&feature_help, &matching_help);
-    let locked_build = super::colmap::is_locked_build(&feature_help);
+    // runtime.1 and runtime.2 print the same COLMAP version and source commit.
+    // A release build must not silently use the old PNG metadata reader.
+    let locked_build = super::colmap::is_locked_build(&feature_help)
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(pinned_colmap_release);
     successful &= colmap_identity_accepted(locked_build);
     successful &= cli_family.is_some();
     #[cfg(target_os = "macos")]
@@ -803,22 +852,59 @@ async fn check_colmap_uncached(
     } else {
         format!("{detail}；{}", ba.detail)
     };
-    EngineStatus {
-        kind: EngineKind::Colmap,
-        path: path.to_path_buf(),
-        exists: true,
-        can_start: successful,
-        version: first_line,
-        cpu_only,
-        acceleration: Some(acceleration),
-        colmap_cli_family: cli_family,
-        geometry_model: None,
-        detail,
-    }
+    (
+        EngineStatus {
+            kind: EngineKind::Colmap,
+            path: path.to_path_buf(),
+            exists: true,
+            can_start: successful,
+            version: first_line,
+            cpu_only,
+            acceleration: Some(acceleration),
+            colmap_cli_family: cli_family,
+            geometry_model: None,
+            detail,
+        },
+        locked_build,
+    )
 }
 
 fn colmap_identity_accepted(locked_build: bool) -> bool {
     locked_build || cfg!(feature = "local-colmap")
+}
+
+pub(crate) fn pinned_colmap_release(dir: &Path) -> bool {
+    static LOCK: OnceLock<serde_json::Value> = OnceLock::new();
+    let lock = LOCK.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../engines/colmap-runtime.json"))
+            .expect("packaged COLMAP release lock must be valid JSON")
+    });
+    let platform = &lock["platforms"][std::env::consts::OS];
+    matches_release_file(
+        &dir.join("BUILD-INFO.json"),
+        platform["buildInfoSha256"].as_str(),
+    ) && matches_release_file(
+        &dir.join("SHA256SUMS"),
+        platform["integritySha256"].as_str(),
+    )
+}
+
+// Installation verifies the full payload. Runtime discovery need only check the
+// small, pinned release identities; do not hash the engine tree on each poll.
+fn matches_release_file(path: &Path, expected: Option<&str>) -> bool {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let Some(expected) = expected else {
+        return false;
+    };
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    const LIMIT: u64 = 1024 * 1024;
+    file.take(LIMIT + 1).read_to_end(&mut bytes).is_ok()
+        && bytes.len() as u64 <= LIMIT
+        && format!("{:x}", Sha256::digest(bytes)) == expected
 }
 
 fn colmap_command_has_required_options(command: &str, help: &str) -> bool {
@@ -1856,6 +1942,27 @@ mod tests {
     #[test]
     fn locked_colmap_identity_is_always_accepted() {
         assert!(colmap_identity_accepted(true));
+    }
+
+    #[test]
+    fn release_metadata_is_required_and_refreshes_the_probe_identity() {
+        use sha2::{Digest, Sha256};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("colmap");
+        let exe = dir.join("bin").join("colmap");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let before = colmap_health_key(&exe, root.path());
+        let info = dir.join("BUILD-INFO.json");
+        let old = br#"{"colmapVersion":"4.2.1","runtimeRevision":1}"#;
+        let new = br#"{"colmapVersion":"4.2.1","runtimeRevision":2}"#;
+        let pin = format!("{:x}", Sha256::digest(new));
+        assert!(!matches_release_file(&info, Some(&pin)));
+        std::fs::write(&info, old).unwrap();
+        assert_ne!(before, colmap_health_key(&exe, root.path()));
+        assert!(!matches_release_file(&info, Some(&pin)));
+        std::fs::write(&info, new).unwrap();
+        assert!(matches_release_file(&info, Some(&pin)));
+        assert!(!pinned_colmap_release(&dir));
     }
 
     #[test]

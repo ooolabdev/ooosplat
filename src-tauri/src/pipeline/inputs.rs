@@ -74,20 +74,14 @@ pub struct InputCheckpoint {
     pub reference_image: Option<String>,
     #[serde(default)]
     pub init_sh_degree: Option<u32>,
-    /// Temporary per-camera-group PNG/XMP initialization policy. Missing on
-    /// old checkpoints; normal projects remain unchanged when no group needs
-    /// the narrowly-scoped workaround.
+    /// Historical evidence only; never supplies parameters to a new camera.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) temporary_png_focal_records: Option<Vec<super::focal_preflight::FocalRecord>>,
+    pub(crate) temporary_png_focal_records: Option<Vec<super::legacy_focal_cache::FocalRecord>>,
     /// Durable intent: archive and base-model restoration may be interrupted
     /// before the replacement initialization policy can be committed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) temporary_png_focal_pending_records:
-        Option<Vec<super::focal_preflight::FocalRecord>>,
-    /// Only this preflight's verified applicability may affect a new camera.
-    /// Saved audit records alone must not override an inapplicable runtime.
-    #[serde(skip)]
-    pub(crate) temporary_png_focal_active_records: Option<Vec<super::focal_preflight::FocalRecord>>,
+        Option<Vec<super::legacy_focal_cache::FocalRecord>>,
 }
 impl InputCheckpoint {
     pub fn new(request: GenerationInputs) -> Self {
@@ -112,7 +106,6 @@ impl InputCheckpoint {
             init_sh_degree: None,
             temporary_png_focal_records: None,
             temporary_png_focal_pending_records: None,
-            temporary_png_focal_active_records: None,
         }
     }
 

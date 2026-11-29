@@ -178,6 +178,7 @@ pub fn resolve_panorama_training_preset(
     })
 }
 
+#[cfg(test)]
 pub(super) fn downgrade_panorama_after_oom(
     mut resolved: ResolvedBrushTrainingPreset,
     initial_points: u64,

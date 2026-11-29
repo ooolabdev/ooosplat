@@ -2,6 +2,7 @@
 //! existing shared generation work order.
 use super::*;
 use crate::pipeline::geometry_supervision as supervision;
+use crate::pipeline::run_observation::{Fact, GeometryMode};
 use crate::reconstruction::{
     geometry,
     splat_transform::geometry_culling::{self, GeometryPublication},
@@ -101,6 +102,8 @@ impl PipelineRunner {
             .generation_policy
             .and_then(|policy| policy.geometry_assistance_enabled);
         if choice == Some(false) {
+            self.process_manager
+                .observe_fact(Fact::Mode(GeometryMode::Off, None));
             // Nothing from MoGe is needed to choose the regular dataset. The
             // shared Brush startup will bind an explicit off flag if supported.
             return Ok(None);
@@ -122,11 +125,7 @@ impl PipelineRunner {
             };
             state.brush_training.geometry = {
                 let requested = if let Some(alpha) = alpha {
-                    let config = supervision::assistance_config(requested).map_err(|error| {
-                        SplatError::Process(format!(
-                            "Saved geometry assistance is unavailable: {error}"
-                        ))
-                    })?;
+                    let config = supervision::assistance_config(requested)?;
                     // Admission already verified resources. Resolve and prepare
                     // revalidate the actual runtime with this run's cancellation
                     // token; do not start a separate, uncancellable probe here.
@@ -144,7 +143,9 @@ impl PipelineRunner {
                 .await?;
                 if let Some(alpha) = alpha {
                     let geometry = resolved.as_mut().filter(|g| g.active()).ok_or_else(|| {
-                        SplatError::Process("Saved geometry assistance is unavailable".into())
+                        SplatError::GeometryUnavailable {
+                            detail: "Saved geometry assistance is unavailable".into(),
+                        }
                     })?;
                     geometry.alpha_channel_restricted = Some(alpha);
                     if alpha {
@@ -161,8 +162,14 @@ impl PipelineRunner {
                 .await?;
         }
         let Some(mut checkpoint) = state.brush_training.geometry.clone() else {
+            self.process_manager
+                .observe_fact(Fact::Mode(GeometryMode::Off, None));
             return Ok(None);
         };
+        self.process_manager.observe_fact(Fact::Mode(
+            checkpoint.effective.into(),
+            checkpoint.alpha_channel_restricted,
+        ));
         if !checkpoint.active() {
             return Ok(None);
         }
@@ -189,6 +196,10 @@ impl PipelineRunner {
             }
             checkpoint.effective = checkpoint.effective.disabled();
             checkpoint.reason = Some("unsupported_training_camera".into());
+            self.process_manager.observe_fact(Fact::Mode(
+                GeometryMode::Off,
+                checkpoint.alpha_channel_restricted,
+            ));
             state.brush_training.geometry = Some(checkpoint);
             manager
                 .write_state_for_training(&paths.state, state)
@@ -236,6 +247,10 @@ impl PipelineRunner {
             }
             checkpoint.effective = checkpoint.effective.disabled();
             checkpoint.reason = Some("unsupported_derived_camera".into());
+            self.process_manager.observe_fact(Fact::Mode(
+                GeometryMode::Off,
+                checkpoint.alpha_channel_restricted,
+            ));
             state.brush_training.geometry = Some(checkpoint);
             manager
                 .write_state_for_training(&paths.state, state)
@@ -871,6 +886,7 @@ mod real_smoke {
             &dataset,
             &raw_dir,
             brush::BrushTrainingOptions {
+                oom_retry: false,
                 geometry: checkpoint.cli(),
                 init_sh_degree: None,
                 alpha_mode: None,

@@ -380,6 +380,7 @@ mod tests {
                         None,
                         None,
                         command.terminal_save_context.as_deref(),
+                        None,
                     )
                     .await;
                 let report = service.captured_report_for_test(id).unwrap();

@@ -125,6 +125,11 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cargo test --manifest-path src-tauri/Cargo.toml
 
+      - name: Verify native focal calibration on prepared RGB and masked PNG
+        env:
+          OOOSPLAT_TEST_COLMAP: ${{ github.workspace }}/engines/colmap/bin/colmap.exe
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib native_prepared_png_focal_without_camera_override -- --ignored
+
       - name: Rust clippy
         shell: pwsh
         run: |

@@ -103,7 +103,7 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 
 > 当前交付为未签名、未公证的 `.app`/`.dmg` Alpha，仅支持 M1 或更新的 Apple Silicon Mac，不支持 Intel Mac 或 Universal Binary。
 
-- 内置原生 arm64 FFmpeg 8.1.2、独立 FFprobe、COLMAP 4.2.1 Ceres CPU CLI-only 和 OOOBrush ooo-v1.0.0 CLI。
+- 内置原生 arm64 FFmpeg 8.1.2、独立 FFprobe、COLMAP 4.2.1 Ceres CPU CLI-only 和 OOOBrush ooo-v1.1.0 CLI。
 - 用户不需要安装 Homebrew，也不会回退到 Homebrew 或系统 `PATH` 中的同名程序。
 - COLMAP 固定使用 CPU；Brush 独立选择可用的 Metal 图形后端，界面会明确显示该原因。
 - 首次打开未签名版本时，macOS Gatekeeper 可能阻止启动。确认应用来自可信来源且未被修改后，可按 [Apple 官方打开说明](https://support.apple.com/zh-cn/102445)，在“系统设置 → 隐私与安全性”中选择“仍要打开”；[macOS 15 及以上不再支持右键绕过该提示](https://developer.apple.com/news/?id=saqachfa)。
@@ -116,7 +116,7 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 - Brush 支持的图形后端和对应驱动；Brush 官方支持 AMD、Intel 和 NVIDIA GPU。当前端到端验证使用 NVIDIA GPU，CPU-only 软件图形后端尚未验证，但不会被启动检查人为阻止。
 - 从源码构建需要 Node.js 22.12+、Rust stable 和 Tauri 2 的 WebKitGTK 开发依赖；安装 `.deb` 的用户不需要这些开发工具。
 - Ubuntu 24.04 系统 `ffmpeg`、`ffprobe`；COLMAP 4.2.1 使用校验后随应用分发的自编译版本，不使用 apt/PATH COLMAP。
-- OOOBrush ooo-v1.0.0 Linux x86_64 CLI，由 `npm run setup:engines` 下载并校验。
+- OOOBrush ooo-v1.1.0 Linux x86_64 CLI，由 `npm run setup:engines` 下载并校验。
 
 Ubuntu 依赖安装：
 
@@ -175,7 +175,7 @@ sudo apt install ./OOOSplat-0.8.1-x64-linux.deb
 
 短视频会尽量保留至少 30 张画面；源帧不足时使用全部可用画面。因此实际初始和候选采样率可能高于表中的目标值，但不会超过源帧率或源素材帧数。
 
-精细档训练分辨率不再按显存分档。开启“自动重试”后，三个档位在明确 GPU OOM 时均可最多重试一次，上限取失败进程最后可信点数的80%，不降低分辨率；没有可信计数、无法实际降低或低于初始化点数时直接报错。兼容后端回退及自动补帧不受此开关控制。
+精细档训练分辨率不再按显存分档。开启“自动重试”后，三个档位在明确 GPU OOM 时均可最多重试一次，上限取 Brush 在本次失败时确认的点数的80%，不降低分辨率；没有可信计数、无法实际降低或低于初始化点数时直接报错。兼容后端回退及自动补帧不受此开关控制。
 
 失败、取消和中断统一通过“继续生成”处理，校验并复用有效成果，保留原策略、实际参数、补拍路线及已消耗的自动补救次数，不因再次继续而升级配方或重置额度。已有有效训练候选时只恢复发布；未完成训练不属于优化器断点续训。原素材、已发布模型和编辑结果保持不变。
 
@@ -254,7 +254,7 @@ OOOSplat 默认开启匿名使用统计，用于了解稳定性和各阶段耗�
 | --- | --- | --- |
 | FFmpeg / FFprobe | Windows x64 8.1 系列 LGPL shared 月末锁定构建（n8.1.3-9-g29e619e767）；macOS arm64 8.1.2 LGPL shared；Ubuntu 系统包 | 视频分析与抽帧 |
 | COLMAP | 4.2.1 同一 commit；Windows/Linux CUDA + Caspar/Ceres；macOS Ceres CPU | 特征、匹配和相机重建 |
-| Brush | OOOBrush ooo-v1.0.0；Windows/Linux x64、macOS arm64 | 无界面 Gaussian Splatting 训练与 PLY 导出 |
+| Brush | OOOBrush ooo-v1.1.0；Windows/Linux x64、macOS arm64 | 无界面 Gaussian Splatting 训练与 PLY 导出 |
 
 Windows、Ubuntu 和 macOS 的来源与校验策略分别记录在 [`engines/manifest.json`](engines/manifest.json)、[`engines/manifest.linux.json`](engines/manifest.linux.json) 和 [`engines/manifest.macos.json`](engines/manifest.macos.json)。大型引擎文件不会提交到 Git；开发者通过 `npm run setup:engines` 恢复本地运行时。Release 打包前会校验来源、哈希、架构、动态库闭包和 Brush CLI 参数。
 

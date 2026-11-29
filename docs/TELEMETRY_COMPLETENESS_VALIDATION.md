@@ -1,5 +1,22 @@
 # 埋点与实际 GPU 快照验证
 
+## 2026-11-29：0.8.1 之后的运行记录
+
+这次不增加匿名事件或服务端字段。单次运行的新增信息在本地任务记录的 `runs[].run_observations`；只有用户预览并同意上传错误报告后，同一运行的有界摘要才会出现在已有的 `detail` 中（`run_observations_v1=…`）。旧记录没有该字段代表未知，不回扫项目。仅靠匿名数据无法统计下列新功能的使用率或效果。
+
+| 项目 | 记录口径 |
+| --- | --- |
+| 深度／法线辅助 | 用户请求与实际配方分开：关闭、仅法线、完整或自定义；是否受 Alpha 限制取自解析后的配方。推理与自由空间计算分别记录实际启动、已验证的 CPU／WebGPU、耗时、回退原因和复用。选了显卡或找到了模型均不能证明有 GPU 计算。耗时是本次执行的墙钟时间，不是 GPU 内核耗时。 |
+| SfM 加速 | 从实际启动 Mapper 的参数读取全局 BA 后端和增长比例；未显式传入的值留空。区分检索索引重建与命中、扩大匹配后保留已有模型与实际重跑 Mapper。引擎版本只记录已验证的随包版本。 |
+| Brush 训练与 OOM | 区分进程启动、失败进程确认的点数、失败时的上限、已保存的重试上限和真正启动的重试。旧版没有终态点数时保持未知，不拿进度或配方上限代替。复用已发布结果不新增训练／重建次数；上一运行用过的重试也不记入本次运行。 |
+| 失败归因 | MoGe／自由空间准备或几何发布失败不算作 Brush OOM。沿用已有的磁盘、I/O、引擎不可用或未知分类；诊断可以查看安全的操作原因，实际 Brush 设备无法证明时为空。 |
+
+不采集预览操作、剔除阈值、剔除数量或效果；摘要不含图片、逐图记录、路径、GPS、文件摘要或显卡唯一标识。匿名开关、诊断确认及上传幂等性不变。验收使用本地录制传输、模拟持久化服务和 Windows 原生窗口＋模拟引擎，不代表在线部署、实际训练速度或画质已验收。
+
+本轮验证：Rust 全目标测试（库 1,178 通过、59 忽略；CLI 1 通过、1 忽略），前端完整测试、生产构建、8 项诊断协议测试、Rust fmt、Clippy 以及差异格式检查通过。16 个相关 Windows 原生 E2E 用例通过，覆盖透明素材仅法线、自由空间 GPU→CPU、Mapper 实际参数、索引复用、可信／未知 OOM 点数、纯发布恢复，以及取消后复用深度图但重新执行未完成的自由空间计算。最初 4 项符号链接测试受 OS1314 限制；在具备权限的环境中全部通过。没有故意制造硬件 OOM，没有真实训练或线上上传。
+
+English: New run facts stay local unless the user previews and sends a diagnostic. They distinguish requested settings and cache reuse from verified compute, Mapper launches and confirmed Brush OOM counts. Anonymous analytics and their wire/database schemas are unchanged; preview interactions and culling results are not collected.
+
 ## 2026-11-11：统一流水线统计与诊断可靠性修复
 
 本轮在本地 `main` 工作区实施，不修改数据库、上传 DTO、事件名称、统计版本、训练配方或项目 schema 版本；不提交、不推送、不向线上发送测试数据。以下为当前实现，后面的 2026-10-27 记录保留为历史验证。

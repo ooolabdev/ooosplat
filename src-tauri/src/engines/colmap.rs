@@ -238,7 +238,20 @@ pub(crate) async fn run_colmap(
         crate::failure::EngineFailureEvidence::default(),
     ));
     let observed_evidence = evidence.clone();
+    let facts = manager.clone();
+    let mapper = crate::pipeline::run_observation::MapperSettings::from_args(&args);
+    let runtime = executable.to_owned();
     let combined_observer: ProcessObserver = std::sync::Arc::new(move |update| {
+        if facts.observes_run_facts()
+            && matches!(update, crate::process::ProcessUpdate::Started { .. })
+        {
+            if let Some(mapper) = mapper {
+                facts.observe_fact(crate::pipeline::run_observation::Fact::Mapper(mapper));
+            }
+            if let Some(release) = super::health::observed_colmap_release(&runtime) {
+                facts.observe_fact(crate::pipeline::run_observation::Fact::Release(release));
+            }
+        }
         if let crate::process::ProcessUpdate::Line { line, .. } = &update {
             observed_evidence
                 .lock()
@@ -1709,65 +1722,13 @@ pub struct ReshootFeatureOptions<'a> {
     pub masks: Option<&'a Path>,
     pub panorama_dimensions: Option<(u32, u32)>,
     pub existing_camera_id: Option<u32>,
-    /// Explicit initialization wins over the narrow legacy compatibility hook.
+    /// Explicit caller calibration for a newly created ordinary camera only.
     pub camera_params: Option<&'a str>,
-    /// Actual ordinary photo input, never inferred from a missing ERP flag.
-    pub ordinary_images: bool,
     pub max_size: u32,
     pub max_features: u32,
 }
 
 pub async fn extract_reshoot_group(
-    executable: &Path,
-    database: &Path,
-    options: ReshootFeatureOptions<'_>,
-    log: PathBuf,
-    manager: &ProcessManager,
-    observer: Option<ProcessObserver>,
-    gpu: Option<u32>,
-) -> Result<()> {
-    let focal = if options.ordinary_images
-        && options.camera_params.is_none()
-        && options.panorama_dimensions.is_none()
-        && options.existing_camera_id.is_none()
-    {
-        crate::video::temporary_png_focal_workaround::detect(
-            executable,
-            manager,
-            crate::video::temporary_png_focal_workaround::Request {
-                images: options.images,
-                image_list: Some(options.list),
-                ordinary_images: options.ordinary_images,
-                camera_model: "SIMPLE_RADIAL",
-                single_camera: true,
-                explicit_params: None,
-                existing_camera_id: None,
-                calibrated: false,
-            },
-        )
-        .await
-    } else {
-        None
-    };
-    let detected_params = focal.as_ref().map(|f| f.camera_params());
-    extract_preflighted_group(
-        executable,
-        database,
-        ReshootFeatureOptions {
-            camera_params: options.camera_params.or(detected_params.as_deref()),
-            ..options
-        },
-        log,
-        manager,
-        observer,
-        gpu,
-    )
-    .await
-}
-
-/// Collection work orders have already checked the temporary focal policy
-/// before accepting cached features. Never repeat detection during execution.
-pub async fn extract_preflighted_group(
     executable: &Path,
     database: &Path,
     options: ReshootFeatureOptions<'_>,
@@ -2216,6 +2177,10 @@ async fn retrieve_restricted_pairs(
         .await;
     }
     run_colmap(executable, args, directory, log, manager, Some(collector)).await?;
+    // Without an on-disk cache the retriever builds an ephemeral index too.
+    manager.observe_fact(crate::pipeline::run_observation::Fact::Index {
+        reused: cache.as_ref().is_some_and(|c| c.output().is_none()),
+    });
     let result = std::mem::take(&mut pairs.lock().expect("retrieval collector").2);
     if result.is_empty() && !new_names.is_empty() && !old_names.is_empty() {
         return Err(SplatError::Process(
@@ -2746,7 +2711,7 @@ mod tests {
         for masked in [false, true] {
             let database = root.join(if masked { "skipped.db" } else { "valid.db" });
             let log = root.join(if masked { "skipped.log" } else { "valid.log" });
-            let result = extract_preflighted_group(
+            let result = extract_reshoot_group(
                 &executable,
                 &database,
                 ReshootFeatureOptions {
@@ -2756,7 +2721,6 @@ mod tests {
                     panorama_dimensions: Some(dimensions),
                     existing_camera_id: None,
                     camera_params: None,
-                    ordinary_images: false,
                     max_size: first.width.min(1200),
                     max_features: 256,
                 },
@@ -3239,7 +3203,6 @@ mod tests {
                     panorama_dimensions: None,
                     existing_camera_id: if index == 1 { camera_id } else { None },
                     camera_params: None,
-                    ordinary_images: true,
                     max_size: 800,
                     max_features: 1024,
                 },

@@ -72,6 +72,11 @@ fn safe_file(root: &Path, relative: &Path) -> Result<PathBuf> {
 }
 
 impl GeometryPublication {
+    /// A single vote is a manual preview choice, never a publication default.
+    pub(crate) fn allows_edit_threshold(&self, threshold: u32) -> bool {
+        (1..=self.maximum_threshold).contains(&threshold)
+    }
+
     pub fn verify(&self, root: &Path, cancel: &CancellationToken) -> Result<(PathBuf, PathBuf)> {
         if !matches!(self.version, VERSION | 2)
             || self.raw_count == 0
@@ -96,7 +101,7 @@ impl GeometryPublication {
         Ok((raw, votes))
     }
     pub fn mask(&self, root: &Path, threshold: u32, cancel: &CancellationToken) -> Result<Vec<u8>> {
-        if !(2..=self.maximum_threshold).contains(&threshold) {
+        if !self.allows_edit_threshold(threshold) {
             return Err(geometry::invalid("Invalid geometry culling threshold"));
         }
         let (_, votes) = self.verify(root, cancel)?;
@@ -120,7 +125,7 @@ pub fn mask_from_versioned_votes(
     version: u32,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>> {
-    if threshold < 2 || count.checked_mul(RECORD_BYTES as u64) != Some(votes.metadata()?.len()) {
+    if threshold == 0 || count.checked_mul(RECORD_BYTES as u64) != Some(votes.metadata()?.len()) {
         return Err(geometry::invalid("Invalid geometry vote cache"));
     }
     let mut reader = BufReader::new(File::open(votes)?);
@@ -136,7 +141,14 @@ pub fn mask_from_versioned_votes(
         }
         reader.read_exact(&mut bytes)?;
         let (vote, checked) = Votes::guarded(bytes, version)?;
-        if checked && vote.eligible(threshold) {
+        // Only the manually selected endpoint trusts the views already sampled.
+        // A known surface veto still wins, even when other views were not checked.
+        let remove = if threshold == 1 {
+            vote.empty > 0 && vote.surface == 0
+        } else {
+            checked && vote.eligible(threshold)
+        };
+        if remove {
             mask[(i / 8) as usize] |= 1 << (i % 8);
         }
     }
@@ -222,7 +234,7 @@ pub fn filter_saved_edits(
 mod tests {
     use super::*;
     #[test]
-    fn an_unfinished_large_scene_guard_is_never_a_preview_or_publish_deletion() {
+    fn only_the_manual_one_vote_endpoint_can_include_an_unfinished_guard() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("votes.bin");
         let eligible = Votes {
@@ -233,19 +245,29 @@ mod tests {
         .encode();
         let mut incomplete = eligible;
         incomplete[8] |= 2;
-        std::fs::write(&file, [eligible, incomplete].concat()).unwrap();
+        let mut vetoed = incomplete;
+        vetoed[4..8].copy_from_slice(&1u32.to_le_bytes());
+        std::fs::write(&file, [eligible, incomplete, vetoed].concat()).unwrap();
         let cancel = CancellationToken::new();
+        assert_eq!(
+            mask_from_versioned_votes(&file, 3, 1, 2, &cancel).unwrap(),
+            vec![3]
+        );
         for threshold in 2..=5 {
             assert_eq!(
-                mask_from_versioned_votes(&file, 2, threshold, 2, &cancel).unwrap(),
+                mask_from_versioned_votes(&file, 3, threshold, 2, &cancel).unwrap(),
                 vec![1]
             );
         }
         assert_eq!(
-            mask_from_versioned_votes(&file, 2, 6, 2, &cancel).unwrap(),
+            mask_from_versioned_votes(&file, 3, 6, 2, &cancel).unwrap(),
             vec![0]
         );
-        assert!(mask_from_versioned_votes(&file, 2, 2, 1, &cancel).is_err());
+        for threshold in [1, 2] {
+            assert!(mask_from_versioned_votes(&file, 3, threshold, 1, &cancel).is_err());
+        }
+        assert!(mask_from_versioned_votes(&file, 3, 0, 2, &cancel).is_err());
+        assert!(mask_from_versioned_votes(&file, 4, 1, 2, &cancel).is_err());
         std::fs::write(&file, eligible).unwrap();
         assert_eq!(
             mask_from_versioned_votes(&file, 1, 2, 1, &cancel).unwrap(),
@@ -306,11 +328,23 @@ mod tests {
         ] {
             f.write_all(&v.encode()).unwrap();
         }
+        for (empty, surface) in [(1, 0), (1, 1), (0, 0)] {
+            f.write_all(
+                &Votes {
+                    empty,
+                    surface,
+                    independent: false,
+                }
+                .encode(),
+            )
+            .unwrap();
+        }
         drop(f);
         let token = CancellationToken::new();
-        assert_eq!(mask_from_votes(&path, 4, 2, &token).unwrap(), [3]);
-        assert_eq!(mask_from_votes(&path, 4, 3, &token).unwrap(), [2]);
-        assert_eq!(mask_from_votes(&path, 4, 6, &token).unwrap(), [0]);
+        assert_eq!(mask_from_votes(&path, 7, 1, &token).unwrap(), [0b0001_1011]);
+        assert_eq!(mask_from_votes(&path, 7, 2, &token).unwrap(), [3]);
+        assert_eq!(mask_from_votes(&path, 7, 3, &token).unwrap(), [2]);
+        assert_eq!(mask_from_votes(&path, 7, 6, &token).unwrap(), [0]);
     }
 
     #[test]
@@ -390,6 +424,7 @@ mod tests {
         let repeated = root.join("repeated.bin");
         compute_votes(&raw, root, &views[..2], &cal, &repeated, &token, |_, _| {}).unwrap();
         assert_eq!(mask_from_votes(&repeated, 2, 2, &token).unwrap(), [0]);
+        assert_eq!(mask_from_votes(&repeated, 2, 1, &token).unwrap(), [1]);
         let independent = root.join("independent.bin");
         compute_votes(
             &raw,
@@ -413,11 +448,66 @@ mod tests {
         let supported = root.join("supported.bin");
         compute_votes(&raw, root, &views, &cal, &supported, &token, |_, _| {}).unwrap();
         assert_eq!(mask_from_votes(&supported, 2, 2, &token).unwrap(), [0]);
+        assert_eq!(mask_from_votes(&supported, 2, 1, &token).unwrap(), [0]);
         token.cancel();
         assert!(matches!(
             mask_from_votes(&supported, 2, 2, &token),
             Err(SplatError::Cancelled)
         ));
+    }
+
+    #[test]
+    #[ignore = "read-only replay of the 226,389-splat reference project"]
+    fn real_published_one_vote_preview_replay() {
+        let root = PathBuf::from(
+            std::env::var_os("OOOSPLAT_CULLING_REFERENCE_PROJECT").expect("reference project"),
+        );
+        let g = crate::project::catalog::geometry_publication(&root)
+            .unwrap()
+            .expect("committed geometry");
+        assert_eq!(
+            (
+                g.raw_count,
+                g.default_threshold,
+                g.maximum_threshold,
+                g.version
+            ),
+            (226_389, 2, 31, 1)
+        );
+        assert_eq!(
+            g.votes_sha256,
+            "bb6ad9474f49bb22387fe54636f9ff546506b0bf3eb7dc9ef8ca4cc684d8d7c5"
+        );
+        let cancel = CancellationToken::new();
+        let (_, path) = g.verify(&root, &cancel).unwrap();
+        let records = std::fs::read(&path).unwrap();
+        let mask = |threshold| {
+            mask_from_versioned_votes(&path, g.raw_count, threshold, g.version, &cancel).unwrap()
+        };
+        let count = |bits: &[u8]| bits.iter().map(|byte| byte.count_ones()).sum::<u32>();
+        let strong = g.mask(&root, 1, &cancel).unwrap();
+        let original = mask(2);
+        assert_eq!((count(&original), count(&strong)), (12_307, 15_342));
+        assert!(original
+            .iter()
+            .zip(&strong)
+            .all(|(old, new)| old & !new == 0));
+        for threshold in 2..=g.maximum_threshold {
+            // The exact pre-change mask, on every original index including padding.
+            let mut legacy = vec![0u8; original.len()];
+            for (index, r) in records.as_chunks::<RECORD_BYTES>().0.iter().enumerate() {
+                if Votes::decode(*r).unwrap().eligible(threshold) {
+                    legacy[index / 8] |= 1 << (index % 8);
+                }
+            }
+            assert!(mask(threshold) == legacy, "legacy threshold {threshold}");
+        }
+        assert!(mask(2) == original);
+        assert_eq!(
+            crate::video::panorama::fingerprint_cancellable(&root.join("final.ply"), &cancel)
+                .unwrap(),
+            g.filtered_sha256
+        );
     }
 
     #[test]

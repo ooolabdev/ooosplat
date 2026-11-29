@@ -51,5 +51,5 @@ The default all-target suites retain these pre-existing ignores (48 library + 1 
 | `video::image_sequence::tests::real_ordinary_sfm_derivatives_match_historical_success_pixels` | requires explicit source/reference folders; reads two real photos and writes only its temporary derivatives |
 | `video::panorama::tests::native_ordinary_rotated_mov_is_not_a_panorama_error` | Read-only IMG_8023.MOV regression; requires the local phone video and bundled FFprobe |
 | `video::panorama::tests::native_resolution_density_diagnostic_cache` | Requires an existing real panorama image project; writes isolated cache only |
-| `video::temporary_png_focal_workaround::tests::bundled_png_focal_regression` | Read-only original JPG/PNG + bundled COLMAP; writes new isolated diagnostic files only |
+| `video::image_sequence::tests::native_prepared_png_focal_without_camera_override` | Needs the native release via `OOOSPLAT_TEST_COLMAP`; uses isolated prepared RGB/Alpha PNGs and real CPU feature extraction. Run explicitly by the Windows, Ubuntu and macOS workflows. |
 | `input_admission_tests::real_original_ordinary_alpha_fast_validation_continue` | Requires the original 90-photo Fast validation project, pinned native engines and GPU; continues only its isolated task |

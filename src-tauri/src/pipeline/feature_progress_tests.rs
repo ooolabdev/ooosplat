@@ -234,7 +234,7 @@ fn silent_validated_groups_advance_but_success_exit_error_and_cancel_do_not_fill
             .current,
         Some(0)
     );
-    // Production calls this only after extract_preflighted_group's existing
+    // Production calls this only after extract_reshoot_group's existing
     // per-group database validation has returned successfully.
     runner.complete_feature_group(PipelineStage::ExtractingFeatures, &scope, "cached".into());
     let next =

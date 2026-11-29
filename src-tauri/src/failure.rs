@@ -35,6 +35,7 @@ pub struct FailureClassification {
 /// IPC. A new accumulator is required for every engine invocation.
 #[derive(Debug, Clone, Default)]
 pub struct EngineFailureEvidence {
+    brush_terminal_count: TerminalSplatCount,
     oom: Vec<String>,
     resource_limit: Vec<String>,
     device_lost: Vec<String>,
@@ -52,7 +53,80 @@ pub struct EngineFailureEvidence {
     brush_numeric_divergence: Vec<String>,
 }
 
+/// Only the terminal stderr record of this invocation is a count at failure.
+/// Unknown, malformed and contradictory reports cannot be repaired by stdout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TerminalSplatCount {
+    #[default]
+    Missing,
+    Confirmed(BrushFailureSnapshot),
+    Unusable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BrushFailureSnapshot {
+    stage: &'static str,
+    iteration: Option<u32>,
+    confirmed: u32,
+    target: Option<u32>,
+}
+
+impl TerminalSplatCount {
+    fn observe(&mut self, line: &str) {
+        let Some(fields) = line.trim().strip_prefix("Training failed:") else {
+            return;
+        };
+        fn number(s: &str) -> Option<u32> {
+            (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok())?
+        }
+        let parse = || {
+            let mut fields = fields.split_ascii_whitespace().peekable();
+            let reported_stage = fields.next()?.strip_prefix("stage=")?;
+            let stage = [
+                "loading",
+                "initialization",
+                "preparation",
+                "training",
+                "refine",
+                "evaluation",
+                "export",
+                "lod-export",
+                "lod-decimation",
+                "training-stats",
+            ]
+            .into_iter()
+            .find(|s| *s == reported_stage)?;
+            let iteration = match fields.next_if(|field| field.starts_with("iteration=")) {
+                Some(iter) => Some(number(iter.strip_prefix("iteration=")?)?),
+                None => None,
+            };
+            let confirmed = number(fields.next()?.strip_prefix("confirmed_splats=")?)?;
+            let target = match fields.next() {
+                Some(target) => Some(number(target.strip_prefix("target_splats=")?)?),
+                None => None,
+            };
+            (confirmed > 0 && fields.next().is_none()).then_some(BrushFailureSnapshot {
+                stage,
+                iteration,
+                confirmed,
+                target,
+            })
+        };
+        *self = match (*self, parse()) {
+            (Self::Missing, Some(n)) => Self::Confirmed(n),
+            (Self::Confirmed(prior), Some(n)) if prior == n => Self::Confirmed(n),
+            _ => Self::Unusable,
+        };
+    }
+}
+
 impl EngineFailureEvidence {
+    pub(crate) fn observe_brush_line(&mut self, stream: crate::process::ProcessStream, line: &str) {
+        if matches!(stream, crate::process::ProcessStream::Stderr) {
+            self.brush_terminal_count.observe(line);
+        }
+        self.observe(line);
+    }
     /// The export contract belongs to this invocation, never to a previous
     /// log file or a guessed last progress line.
     pub fn brush_training(final_iteration: u64) -> Self {
@@ -131,7 +205,7 @@ pub enum BrushFailureReason {
 
 #[derive(Debug, Clone)]
 pub struct EngineProcessFailure {
-    pub last_splat_count: Option<u64>,
+    pub confirmed_failure_splats: Option<u64>,
     pub engine: PipelineEngine,
     pub operation: String,
     pub termination: ProcessTermination,
@@ -273,10 +347,32 @@ impl EngineProcessFailure {
                 detail.push_str("\nexecution_phase=gpu_initialization");
             }
         }
+        let confirmed_failure_splats = match evidence.brush_terminal_count {
+            TerminalSplatCount::Confirmed(report)
+                if engine == PipelineEngine::Brush
+                    && operation == "train"
+                    && !matches!(report.stage, "export" | "lod-export")
+                    && !output.success
+                    && !output.termination.abnormal()
+                    && matches!(output.termination.exit_code, Some(1 | 101))
+                    && !evidence.brush_any_export_failure
+                    && evidence.storage.is_empty()
+                    && evidence.resource_limit.is_empty()
+                    && evidence.device_lost.is_empty()
+                    && evidence.unsupported_feature.is_empty() =>
+            {
+                Some(u64::from(report.confirmed))
+            }
+            _ => None,
+        };
+        if kind == Some("brush_out_of_memory") {
+            detail.push_str(&format!(
+                "\nbrush_failure_confirmed_splats={}",
+                confirmed_failure_splats.map_or_else(|| "unavailable".into(), |n| n.to_string())
+            ));
+        }
         Self {
-            // Brush fills this from its per-process observer, which preserves
-            // cross-stream arrival order and survives bounded output capture.
-            last_splat_count: None,
+            confirmed_failure_splats,
             engine,
             operation: operation.into(),
             termination: output.termination.clone(),
@@ -329,8 +425,15 @@ impl std::fmt::Display for EngineProcessFailure {
 }
 
 pub fn classify(stage: Option<PipelineStage>, error: &SplatError) -> FailureClassification {
-    if let SplatError::Diagnostic { source, .. } = error {
-        return classify(stage, source);
+    if let SplatError::Diagnostic { source, detail } = error {
+        return classify(
+            if crate::error::geometry_operation(detail) {
+                None
+            } else {
+                stage
+            },
+            source,
+        );
     }
     if let SplatError::EngineProcess(failure) = error {
         return failure.classification;
@@ -677,6 +780,81 @@ fn mapper_source(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brush_failure_count_only_comes_from_this_process_terminal_stderr() {
+        use crate::process::ProcessStream::{Stderr, Stdout};
+        let terminal =
+            "Training failed: stage=refine iteration=9 confirmed_splats=417 target_splats=435";
+        let mut ev = EngineFailureEvidence::brush_training(100);
+        for line in [
+            "Refine iter 8, 333 splats.",
+            "Initial splats initialized in 1ms: 260",
+            "Training splats: stage=refine confirmed_splats=400",
+            "GPU out of memory",
+        ] {
+            ev.observe_brush_line(Stderr, line);
+        }
+        ev.observe_brush_line(Stdout, terminal);
+        let mut out = ProcessOutput {
+            success: false,
+            exit_code: Some(1),
+            termination: ProcessTermination {
+                exit_code: Some(1),
+                ..Default::default()
+            },
+            stdout: "late progress".into(),
+            stderr: "tail no longer includes the failure record".into(),
+        };
+        let count = |ev: &EngineFailureEvidence, out: &ProcessOutput| {
+            EngineProcessFailure::from_output_with_evidence(PipelineEngine::Brush, "train", out, ev)
+                .confirmed_failure_splats
+        };
+        assert_eq!(count(&ev, &out), None);
+        ev.observe_brush_line(Stderr, terminal);
+        ev.observe_brush_line(Stderr, terminal);
+        assert_eq!(count(&ev, &out), Some(417));
+        assert_eq!(
+            count(&EngineFailureEvidence::brush_training(100), &out),
+            None
+        );
+        for invalid in [
+            "unknown",
+            "0",
+            "-1",
+            "4294967296",
+            "417.5",
+            "417 confirmed_splats=417",
+            "418",
+        ] {
+            let mut conflicting = ev.clone();
+            conflicting.observe_brush_line(
+                Stderr,
+                &format!("Training failed: stage=training confirmed_splats={invalid}"),
+            );
+            conflicting.observe_brush_line(Stderr, terminal);
+            assert_eq!(count(&conflicting, &out), None, "{invalid}");
+        }
+        let mut missing_optional = EngineFailureEvidence::default();
+        missing_optional.observe_brush_line(
+            Stderr,
+            "Training failed: stage=lod-decimation confirmed_splats=417",
+        );
+        assert_eq!(count(&missing_optional, &out), Some(417));
+        for record in [
+            "Training failed: stage=export confirmed_splats=417",
+            "Training failed: stage=lod-export confirmed_splats=417",
+            "Training failed: stage=unrecognized confirmed_splats=417",
+            "Training failed: stage=refine iteration=-1 confirmed_splats=417",
+            "Training failed: stage=refine confirmed_splats=417 target_splats=unknown",
+        ] {
+            let mut ev = EngineFailureEvidence::default();
+            ev.observe_brush_line(Stderr, record);
+            assert_eq!(count(&ev, &out), None, "{record}");
+        }
+        out.termination.signal = Some(9);
+        assert_eq!(count(&ev, &out), None);
+    }
 
     fn failure(
         engine: PipelineEngine,

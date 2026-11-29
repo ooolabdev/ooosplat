@@ -37,13 +37,15 @@ pub(super) fn geometry_compute(h: &Harness, args: &[String]) -> Result<String> {
         .map_err(invalid)?;
     Ok(messages)
 }
+pub(super) const BRUSH_FIXTURE: &[u8] = b"E2E placeholder, never executable";
+
 pub(super) fn prepare_inputs(h: &Harness) -> Result<()> {
     std::fs::create_dir_all(h.root.join("fixtures"))?;
     let paths = crate::engines::EnginePaths::from_root(h.root.join("engines"));
     for path in [&paths.ffmpeg, &paths.ffprobe, &paths.colmap, &paths.brush] {
         std::fs::create_dir_all(path.parent().unwrap())?;
         if !path.exists() {
-            std::fs::write(path, b"E2E placeholder, never executable")?;
+            std::fs::write(path, BRUSH_FIXTURE)?;
         }
     }
     if h.scenario.geometry {

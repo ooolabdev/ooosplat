@@ -13,7 +13,7 @@ export interface Media {
 export interface Scenario {
   name: string; inputs: Media[]; allowedOperations?: string[]; multipleGpus?: boolean; cpuColmap?: boolean; sharedJsonReaders?: boolean;
   geometry?: boolean; geometryWebgpu?: boolean; geometryCompute?: boolean;
-  faults?: { operation: string; occurrence: number; outcome: 'success' | 'geometry' | 'oom' | 'export' | 'crash' | 'io' | 'zero' | 'webgpu_incompatible' | 'geometry_incompatible' | 'geometry_oom'; gate?: string; registered?: number; task?: number; source?: string; registeredBySource?: Record<string, number> }[];
+  faults?: { operation: string; occurrence: number; outcome: 'success' | 'geometry' | 'oom' | 'oom_unknown' | 'oom_legacy' | 'export' | 'crash' | 'io' | 'zero' | 'webgpu_incompatible' | 'geometry_incompatible' | 'geometry_oom'; gate?: string; registered?: number; task?: number; source?: string; registeredBySource?: Record<string, number> }[];
   barriers?: BarrierRule[];
   lateEvent?: { id: string; task: number; operation: string };
 }
@@ -42,6 +42,10 @@ const operations = [
   'colmap:matches_importer', 'colmap:vocab_tree_matcher', 'colmap:vocab_tree_retriever', 'colmap:mapper', 'colmap:pose_prior_mapper', 'brush:train',
 ];
 const workspace = path.resolve('.');
+// Launch the binaries built by this invocation, including when Cargo uses a
+// shared target directory. A stale executable can otherwise pass recipe tests.
+export const e2eExecutable = (name: 'ooo-splat-e2e' | 'splatstudio-e2e') =>
+  path.resolve(workspace, process.env.CARGO_TARGET_DIR || 'src-tauri/target', 'debug', `${name}.exe`);
 async function freePort() {
   const server = net.createServer();
   await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
@@ -60,7 +64,7 @@ export class NativeApp {
   constructor(public root: string, private token: string, private playwright: typeof import('@playwright/test').chromium, private geometryAvailable = false) {}
   async start() {
     const port = await freePort();
-    this.process = spawn(path.join(workspace, 'src-tauri/target/debug/ooo-splat-e2e.exe'), [], {
+    this.process = spawn(e2eExecutable('ooo-splat-e2e'), [], {
       cwd: workspace, windowsHide: true, env: {
         ...process.env, OOOSPLAT_E2E_ROOT: this.root, OOOSPLAT_E2E_TOKEN: this.token,
         OOOSPLAT_E2E_CDP_PORT: String(port),

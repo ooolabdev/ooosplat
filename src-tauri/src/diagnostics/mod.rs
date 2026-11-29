@@ -173,6 +173,7 @@ impl DiagnosticService {
             None,
             true,
             terminal,
+            None,
         )
     }
 
@@ -199,7 +200,7 @@ impl DiagnosticService {
         current: Option<usize>,
     ) -> Uuid {
         self.capture_with_execution_log(
-            stage, engine, kind, message, project_id, paths, executions, current, None, None,
+            stage, engine, kind, message, project_id, paths, executions, current, None, None, None,
         )
         .await
     }
@@ -217,6 +218,7 @@ impl DiagnosticService {
         current: Option<usize>,
         log: Option<logs::FrozenLog>,
         terminal: Option<&crate::pipeline::runner::TerminalSaveContext>,
+        observations: Option<&crate::pipeline::run_observation::RunObservations>,
     ) -> Uuid {
         let message = terminal.map_or(message, |context| context.original_message());
         let mut private_paths = paths.to_vec();
@@ -244,6 +246,7 @@ impl DiagnosticService {
             current,
             false,
             terminal,
+            observations,
         )
     }
 
@@ -261,6 +264,7 @@ impl DiagnosticService {
         current: Option<usize>,
         preparation_text_is_safe: bool,
         terminal: Option<&crate::pipeline::runner::TerminalSaveContext>,
+        observations: Option<&crate::pipeline::run_observation::RunObservations>,
     ) -> Uuid {
         let id = Uuid::new_v4();
         let actual_device = current
@@ -272,7 +276,7 @@ impl DiagnosticService {
         let mut detail = if preparation_text_is_safe {
             message.to_owned()
         } else {
-            redact::sanitize(message, &private)
+            redact::report_text(message, &private)
         };
         // The structured error starts with the final failure's root cause.
         // Keep its beginning, reserving separate space for the most recent attempts.
@@ -287,9 +291,14 @@ impl DiagnosticService {
         let safe_terminal = terminal
             .map(|context| redact::bounded(context.safe_details(), 2 * 1024))
             .filter(|details| !details.is_empty());
-        let reserved = safe_terminal
-            .as_ref()
-            .map_or(0, |details| details.len() + 1);
+        let facts = observations
+            .map(|o| o.diagnostic_summary())
+            .filter(|s| !s.is_empty() && s.len() <= 2 * 1024)
+            .map(|s| format!("\nrun_observations_v1={s}"));
+        let reserved = facts.as_ref().map_or(0, String::len)
+            + safe_terminal
+                .as_ref()
+                .map_or(0, |details| details.len() + 1);
         let mut detail_budget = (detail_limit - reserved).min(detail.len());
         while !detail.is_char_boundary(detail_budget) {
             detail_budget -= 1;
@@ -298,6 +307,9 @@ impl DiagnosticService {
         if let Some(safe_terminal) = safe_terminal {
             detail.push('\n');
             detail.push_str(&safe_terminal);
+        }
+        if let Some(facts) = facts {
+            detail.push_str(&facts);
         }
         if !executions.is_empty() {
             let mut summaries = Vec::new();
@@ -334,7 +346,7 @@ impl DiagnosticService {
             log_tail: if preparation_text_is_safe {
                 redact::bounded(log, LOG_BYTES)
             } else {
-                redact::bounded(&redact::sanitize(log, &private), LOG_BYTES)
+                redact::bounded(&redact::report_text(log, &private), LOG_BYTES)
             },
             logs_truncated,
             environment: blank_environment(),
@@ -564,6 +576,61 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn geometry_snapshot_is_frozen_only_in_existing_preview_detail_with_root_cause_first() {
+        use crate::pipeline::run_observation::{
+            Backend, Fact, GeometryMode, RunObservations, Work,
+        };
+        let service = DiagnosticService::default();
+        let mut facts = RunObservations::default();
+        for f in [
+            Fact::Requested(true),
+            Fact::Mode(GeometryMode::NormalsOnly, Some(true)),
+            Fact::WorkStarted(Work::Inference),
+            Fact::Verified(Work::Inference, Backend::Cpu),
+            Fact::WorkTime(Work::Inference, 17),
+        ] {
+            facts.apply(f);
+        }
+        let id = service
+            .capture_with_execution_log(
+                Some(PipelineStage::TrainingSplats),
+                Some(PipelineEngine::System),
+                None,
+                &format!("root cause {}", "x ".repeat(15000)),
+                None,
+                &[],
+                &[],
+                None,
+                None,
+                None,
+                Some(&facts),
+            )
+            .await;
+        facts.apply(Fact::Mode(GeometryMode::Off, None));
+        assert!(service.reports.lock().unwrap().drafts.is_empty());
+        let draft = service
+            .prepare_with(id, || async { blank_environment() })
+            .await
+            .unwrap();
+        assert!(draft.report.detail.starts_with("root cause "));
+        assert!(draft.report.detail.len() <= 16 * 1024);
+        let (_, line) = draft
+            .report
+            .detail
+            .split_once("\nrun_observations_v1=")
+            .unwrap();
+        let summary: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(summary["geometryMode"], "normals_only");
+        assert_eq!(summary["inference"]["cpuMs"], 17);
+        assert!(draft.report.environment.actual_device.is_none());
+        assert!(summary.get("votes").is_none());
+        assert!(serde_json::to_value(&draft.report)
+            .unwrap()
+            .get("runObservations")
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn frozen_operation_log_is_redacted_once_and_preview_never_reloads_it() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("gps.log");
@@ -588,6 +655,7 @@ mod tests {
                 &[],
                 None,
                 Some(logs::FrozenLog { text, truncated }),
+                None,
                 None,
             )
             .await;

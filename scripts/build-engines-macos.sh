@@ -88,7 +88,7 @@ node "$workspace/scripts/brush-runtime.mjs" prepare macos --destination "$stage"
 # separately from the locked ooosplat-colmap Release.
 find "$stage/bin" -maxdepth 1 -type f ! -name ffmpeg ! -name ffprobe ! -name brush_app -delete
 
-bundle_macos_runtime
+bundle_macos_runtime --preserve-signed-brush
 
 node -e '
 const fs=require("fs");

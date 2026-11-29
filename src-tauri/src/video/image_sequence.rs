@@ -1346,6 +1346,163 @@ mod tests {
         chunk
     }
 
+    // Use the application's actual grouped extraction path with a fresh DB.
+    // Feeding it precomputed camera parameters would hide an OpenImageIO regression.
+    #[tokio::test]
+    #[ignore = "Requires a native COLMAP runtime via OOOSPLAT_TEST_COLMAP"]
+    async fn native_prepared_png_focal_without_camera_override() {
+        async fn extract(
+            binary: &Path,
+            dir: &Path,
+            name: &str,
+            masks: Option<&Path>,
+            explicit: Option<&str>,
+        ) {
+            use crate::engines::colmap::{extract_reshoot_group, ReshootFeatureOptions};
+            let list = dir.join("group.txt");
+            std::fs::write(&list, format!("{name}\n")).unwrap();
+            extract_reshoot_group(
+                binary,
+                &dir.join("database.db"),
+                ReshootFeatureOptions {
+                    images: &dir.join("images"),
+                    list: &list,
+                    masks,
+                    panorama_dimensions: None,
+                    existing_camera_id: None,
+                    camera_params: explicit,
+                    max_size: 800,
+                    max_features: 1024,
+                },
+                dir.join("colmap.log"),
+                &crate::process::ProcessManager::default(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let binary =
+            std::fs::canonicalize(std::env::var_os("OOOSPLAT_TEST_COLMAP").unwrap()).unwrap();
+        assert!(crate::engines::health::pinned_colmap_release(
+            binary.parent().unwrap().parent().unwrap()
+        ));
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let source = dir.join("source");
+        let frames = dir.join("frames");
+        let images = dir.join("images");
+        let masks = dir.join("masks");
+        std::fs::create_dir(&source).unwrap();
+        let pixels = image::load_from_memory(include_bytes!("../../icons/128x128.png")).unwrap();
+        let xmp = br#"XML:com.adobe.xmp"#;
+        let mut packet = xmp.to_vec();
+        packet.extend([0; 5]);
+        packet.extend(br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:FocalLength="100/1" exif:FocalPlaneXResolution="8192000/1419" exif:FocalPlaneResolutionUnit="2" exif:PixelXDimension="128" exif:PixelYDimension="128"/></rdf:RDF></x:xmpmeta>"#);
+        let mut rgba = pixels.to_rgba8();
+        rgba.get_pixel_mut(0, 0)[3] = 127;
+        for (index, picture) in [
+            DynamicImage::ImageRgb8(pixels.to_rgb8()),
+            DynamicImage::ImageRgba8(rgba),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let file = source.join(format!("{index}.png"));
+            picture.save(&file).unwrap();
+            let mut encoded = std::fs::read(&file).unwrap();
+            encoded.splice(33..33, png_chunk(b"iTXt", &packet));
+            std::fs::write(file, encoded).unwrap();
+        }
+        let prepared = prepare_scanned_image_sequence_with_preparation(
+            scan_image_sequence(&source, None).unwrap(),
+            &frames,
+            &images,
+            &masks,
+            ImageSequenceNaming::Primary,
+            None,
+            None,
+            Some(crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION),
+        )
+        .unwrap();
+        assert!(prepared.has_alpha);
+        assert_eq!(prepared.mask_count, 2);
+        let derived = image::open(images.join("frame_000002.png")).unwrap();
+        assert_eq!(derived.color(), ColorType::Rgb8);
+        assert_eq!(
+            image::open(masks.join("frame_000002.png.png"))
+                .unwrap()
+                .to_luma8()
+                .get_pixel(0, 0)[0],
+            127
+        );
+        for name in ["frame_000001.png", "frame_000002.png"] {
+            extract(&binary, dir, name, Some(&masks), None).await;
+        }
+        let db = rusqlite::Connection::open_with_flags(
+            dir.join("database.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let mut cameras = db.prepare("SELECT c.model,c.width,c.height,c.prior_focal_length,c.params,k.rows FROM cameras c JOIN images i USING(camera_id) JOIN keypoints k USING(image_id) ORDER BY i.name").unwrap();
+        let mut rows = cameras.query([]).unwrap();
+        for _ in 0..2 {
+            let row = rows.next().unwrap().unwrap();
+            let get = |i| row.get::<_, u32>(i).unwrap();
+            assert_eq!((get(0), get(1), get(2), get(3)), (2, 128, 128, 1));
+            let blob: Vec<u8> = row.get(4).unwrap();
+            let params: Vec<_> = blob
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .copied()
+                .map(f64::from_le_bytes)
+                .collect();
+            assert!(
+                (params[0] - 22_728.659_802_534_45).abs() < 0.01,
+                "{params:?}"
+            );
+            assert_eq!(params[1..], [64., 64., 0.]);
+            assert!(get(5) > 0);
+        }
+        assert!(rows.next().unwrap().is_none());
+
+        // Invalid metadata must not manufacture a prior. Conversely a real
+        // calibration supplied by the caller still takes precedence over XMP.
+        for (label, denominator, explicit, expected, prior) in [
+            ("invalid", "0", None, 1.2 * 128.0, false),
+            ("calibrated", "1419", Some("320,64,64,0"), 320.0, true),
+        ] {
+            let dir = root.path().join(label);
+            let images = dir.join("images");
+            std::fs::create_dir_all(&images).unwrap();
+            let png = images.join("photo.png");
+            pixels.to_rgb8().save(&png).unwrap();
+            let mut bytes = std::fs::read(&png).unwrap();
+            let packet = String::from_utf8(packet.clone())
+                .unwrap()
+                .replace("8192000/1419", &format!("8192000/{denominator}"));
+            bytes.splice(33..33, png_chunk(b"iTXt", packet.as_bytes()));
+            std::fs::write(png, bytes).unwrap();
+            extract(&binary, &dir, "photo.png", None, explicit).await;
+            let db = rusqlite::Connection::open_with_flags(
+                dir.join("database.db"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let (blob, actual_prior): (Vec<u8>, bool) = db
+                .query_row("SELECT params,prior_focal_length FROM cameras", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert!(
+                (f64::from_le_bytes(blob[..8].try_into().unwrap()) - expected).abs() < 0.01,
+                "{label}"
+            );
+            assert_eq!(actual_prior, prior, "{label}");
+        }
+    }
+
     #[test]
     fn lightweight_dimensions_preserve_encoded_pixels_for_exif_rotations() {
         let dir = tempfile::tempdir().unwrap();

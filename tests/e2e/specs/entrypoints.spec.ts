@@ -1,4 +1,4 @@
-import { test, expect, type NativeApp } from '../fixtures/native';
+import { test, expect, e2eExecutable, type NativeApp } from '../fixtures/native';
 import { McpClient } from '../fixtures/mcp';
 import { ordinary, flags } from '../expected/recipes';
 import { spawn } from 'node:child_process';
@@ -36,7 +36,7 @@ async function cliFast(app: NativeApp, assistance: boolean | 'default' = false) 
   const token = await readFile(path.join(app.root, '.owner'), 'utf8');
   const result = await new Promise<{code:number|null;output:string}>((resolve,reject) => {
     const assistanceArgs = assistance === 'default' ? [] : ['--geometry-assistance', String(assistance)];
-    const child=spawn(path.resolve('src-tauri/target/debug/splatstudio-e2e.exe'), ['generate', input, '--quality','fast',...assistanceArgs,'--gpu','e2e-gpu-0','--projects-root',path.join(app.root,'cli-projects')], {
+    const child=spawn(e2eExecutable('splatstudio-e2e'), ['generate', input, '--quality','fast',...assistanceArgs,'--gpu','e2e-gpu-0','--projects-root',path.join(app.root,'cli-projects')], {
       cwd:path.resolve('.'), windowsHide:true,env:{...process.env,OOOSPLAT_E2E_ROOT:app.root,OOOSPLAT_E2E_TOKEN:token,TEMP:path.join(app.root,'temp'),TMP:path.join(app.root,'temp')},stdio:['ignore','pipe','pipe'],
     });
     let output='';child.stdout.on('data',data=>output+=data);child.stderr.on('data',data=>output+=data);

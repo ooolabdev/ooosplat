@@ -2,16 +2,60 @@ import { test, expect, type NativeApp, type Media, type Snapshot } from '../fixt
 import { flags } from '../expected/recipes';
 import { readFile, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 
 const photos: Media = { name: 'photos', kind: 'images', width: 256, height: 256, count: 30 };
 const alpha: Media = { ...photos, name: 'alpha', alpha: true, transparent: true };
 const switchFor = (app: NativeApp) => app.page.getByRole('switch', { name: '深度与法线辅助', exact: true });
 const trains = (snapshot: Snapshot) => snapshot.calls.filter(c => c.engine === 'brush' && c.operation === 'train');
 
+test.describe('upgrading the Brush executable only', () => {
+  test.use({ scenario: { name: 'geometry-runtime-upgrade', geometry: true, inputs: [alpha],
+    faults: [{ operation: 'brush:train', occurrence: 1, outcome: 'success', gate: 'before-upgrade' }] } });
+  test('old normals-only task keeps its recipe, inference assets and initializer on the new runtime', async ({ app }) => {
+    await app.chooseInputs(); await app.quality('fast'); await app.generate();
+    await expect.poll(async () => (await app.snapshot()).pending).toContain('before-upgrade');
+    await app.cancelTask(); const before = await app.waitTerminal('cancelled');
+    const project = app.project(before);
+    const statePath = path.join(project.path, 'state.json');
+    await app.stop();
+    const state = JSON.parse(await readFile(statePath, 'utf8'));
+    const saved = state.brushTraining.geometry;
+    const official = saved.brushSha256;
+    const old = createHash('sha256').update('retired local Brush (no executable installed)').digest('hex');
+    const manifest = JSON.parse(await readFile(saved.resourceManifest, 'utf8'));
+    manifest.brushSha256 = old;
+    const oldBytes = JSON.stringify(manifest);
+    saved.brushSha256 = old;
+    saved.resourceManifest = path.join(path.dirname(saved.resourceManifest), 'saved-resources-v1.json');
+    saved.resourceSha256 = createHash('sha256').update(oldBytes).digest('hex');
+    await writeFile(saved.resourceManifest, oldBytes, { flag: 'wx' });
+    await writeFile(statePath, JSON.stringify(state));
+    await app.start(); await app.continueTask();
+    const after = await app.waitTerminal(); const current = app.project(after).state.brushTraining;
+    expect(trains(after)).toHaveLength(2);
+    expect(flags(trains(after)[1].args)).toEqual(flags(trains(before)[0].args));
+    expect(current.resolved).toEqual(state.brushTraining.resolved);
+    expect(current.oomRetryUsed).toBe(false);
+    expect(current.geometry).toMatchObject({ brushSha256: official, effective: saved.effective,
+      alphaChannelRestricted: true, resourceManifest: saved.resourceManifest, resourceSha256: saved.resourceSha256,
+      device: saved.device, prepared: saved.prepared });
+    expect(await readFile(saved.resourceManifest, 'utf8')).toBe(oldBytes);
+  });
+});
+
 async function assertMode(app: NativeApp, snapshot: Snapshot, mode: 'off' | 'normals' | 'full', taskId = app.taskId) {
   const project = app.project(snapshot, taskId);
   const state = project.state;
   const checkpoint = state.brushTraining.geometry;
+  const facts = app.task(snapshot, taskId).runs.at(-1).run_observations;
+  expect(facts.geometryRequested).toBe(mode !== 'off');
+  expect(facts.geometryMode).toBe(mode === 'normals' ? 'normals_only' : mode);
+  if (mode === 'off') expect(facts.inference).toBeNull();
+  if (mode === 'normals') {
+    expect(facts.alphaRestricted).toBe(true);
+    expect(facts.freeSpace).toBeNull();
+  }
   expect(state.generationPolicy.geometryAssistanceEnabled).toBe(mode !== 'off');
   expect(app.task(snapshot, taskId).generation_policy.geometryAssistanceEnabled).toBe(mode !== 'off');
   expect(checkpoint.effective).toMatchObject({

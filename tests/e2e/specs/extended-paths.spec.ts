@@ -54,6 +54,12 @@ for (const outcome of ['geometry', 'io'] as const) {
       await app.chooseInputs(); await app.quality('fast'); await app.generate();
       const s = await app.waitTerminal(outcome === 'geometry' ? 'completed' : 'failed');
       const mappers = s.calls.filter(c => c.operation === 'mapper');
+      const observed = app.task(s).runs.at(-1).run_observations.sfm;
+      expect(observed.mapperStarts).toBe(mappers.length);
+      const final = mappers.at(-1)!.args;
+      for (const [arg, field] of [['--Mapper.ba_global_frames_ratio','globalFramesRatio'], ['--Mapper.ba_global_points_ratio','globalPointsRatio']]) {
+        expect(observed.lastMapper[field]).toBe(final.includes(arg) ? Number(final[final.indexOf(arg) + 1]) : null);
+      }
       if (outcome === 'geometry') {
         expect(mappers.length).toBeGreaterThan(1); expect(mappers.length).toBeLessThanOrEqual(4);
         expect(mappers[1].args).toContain('--Mapper.init_image_id1');

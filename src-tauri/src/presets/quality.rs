@@ -94,6 +94,7 @@ impl PlannerResolutionPlan {
 }
 
 impl ResolvedBrushTrainingPreset {
+    #[cfg(test)] // Reconstruct historical profile-based retry fixtures only.
     pub fn downgrade_after_oom(self, initial_sfm_points: u64) -> Option<Self> {
         if self.panorama.is_some() {
             return super::panorama_training::downgrade_panorama_after_oom(

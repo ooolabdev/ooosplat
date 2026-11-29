@@ -5,8 +5,8 @@ import { workspace, buildLock, runtimeLock, assertHashPin } from "./colmap-runti
 assertHashPin(buildLock.sourceSha256, "COLMAP source");
 if (buildLock.version !== runtimeLock.colmapVersion || buildLock.commit !== runtimeLock.sourceCommit) throw new Error("Builder and published runtime source locks differ");
 if (buildLock.cudaVersion !== runtimeLock.cudaRelease || JSON.stringify(buildLock.cudaArchitectures) !== JSON.stringify(runtimeLock.gpuArchitectures)) throw new Error("Builder and published CUDA policies differ");
-if (runtimeLock.repository !== "ooolabdev/ooosplat-colmap" || runtimeLock.releaseTag !== "colmap-4.2.1-runtime.1" || runtimeLock.runtimeRevision !== 1) throw new Error("Unexpected COLMAP runtime Release");
-if (runtimeLock.scriptCommit !== "4c9b2bf412a2af4225b4ec9f3ffb9f2392c66aa1") throw new Error("Unexpected COLMAP runtime build-script commit");
+if (runtimeLock.repository !== "ooolabdev/ooosplat-colmap" || runtimeLock.releaseTag !== "colmap-4.2.1-runtime.2" || runtimeLock.runtimeRevision !== 2) throw new Error("Unexpected COLMAP runtime Release");
+if (runtimeLock.scriptCommit !== "f5438334e18f011d4c8e8525fb697dcfd3bc34da") throw new Error("Unexpected COLMAP runtime build-script commit");
 
 const manifests = ["manifest.json", "manifest.linux.json", "manifest.macos.json"].map(name => JSON.parse(fs.readFileSync(path.join(workspace, "engines", name), "utf8")));
 const entries = [manifests[0].engines.find(entry => entry.name === "COLMAP"), manifests[1].colmap, manifests[2].engines.find(entry => entry.name === "COLMAP")];

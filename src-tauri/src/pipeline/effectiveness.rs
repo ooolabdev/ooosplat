@@ -320,19 +320,16 @@ impl PlannerEffectivenessTracker {
             if brush.initial_profile.is_none() {
                 brush.initial_profile = initial.map(|v| v.profile);
             }
-            if brush.final_profile.is_none() {
-                if let Some(resolved) = resolved {
-                    let first = brush.initial_profile;
-                    brush.update(resolved, oom_retry_used);
-                    brush.initial_profile = first;
-                    brush.final_profile = None;
-                }
-            }
+            // No executed resolution, cap, or OOM retry until ProcessUpdate::Started.
         });
     }
 
     pub fn brush_started(&self) {
-        let pending = *self.pending_brush.lock().unwrap_or_else(|p| p.into_inner());
+        let pending = self
+            .pending_brush
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
         if let Some((resolved, oom)) = pending {
             self.update(|snapshot| {
                 let brush = snapshot.brush.get_or_insert_with(Default::default);
@@ -387,7 +384,6 @@ impl PlannerEffectivenessTracker {
         &self,
         initial: Option<ResolvedBrushTrainingPreset>,
         resolved: Option<ResolvedBrushTrainingPreset>,
-        oom_retry_used: bool,
     ) {
         if initial.is_none() && resolved.is_none() {
             return;
@@ -395,7 +391,12 @@ impl PlannerEffectivenessTracker {
         self.update(|snapshot| {
             let mut brush = PlannerBrushMetrics::default();
             if let Some(resolved) = resolved.or(initial) {
-                brush.update(resolved, oom_retry_used);
+                // A validated candidate proves the recipe, not a new OOM retry
+                // in the run which only reconciles its publication.
+                brush.update(
+                    resolved,
+                    snapshot.brush.as_ref().is_some_and(|b| b.oom_retry_used),
+                );
             }
             // Old OOM checkpoints can contain only the final profile. Keep the
             // unknown initial profile null instead of reporting the fallback as initial.
@@ -575,13 +576,13 @@ mod tests {
             3840,
             1000,
         );
-        tracker.restore_brush(None, Some(resolved), true);
+        tracker.restore_brush(None, Some(resolved));
         let brush = tracker.snapshot().brush.unwrap();
         assert_eq!(brush.initial_profile, None);
         assert_eq!(brush.final_profile, Some(resolved.profile));
-        assert!(brush.oom_retry_used);
+        assert!(!brush.oom_retry_used);
         // Absence of an OOM flag does not prove an older reshoot never fell back.
-        tracker.restore_brush(None, Some(resolved), false);
+        tracker.restore_brush(None, Some(resolved));
         assert_eq!(tracker.snapshot().brush.unwrap().initial_profile, None);
     }
 }

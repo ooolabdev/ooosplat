@@ -5,11 +5,13 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 export const workspace = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-export const brushCommit = "866a7d65b4d6a591ba0d52a88f8b20ea3465c1e5";
-export const brushTag = "ooo-v1.0.0";
+export const brushCommit = "262406cdce65afd80dd95749587c1a6bfdedbd58";
+export const brushTag = "ooo-v1.1.0";
 export const brushVersion = "brush-cli 1.0.0";
 export const requiredBrushFlags = ["--total-train-iters", "--max-resolution", "--refine-every", "--max-splats",
-  "--growth-grad-threshold", "--growth-select-fraction", "--growth-stop-iter", "--growth-start-iter", "--sh-degree", "--export-every", "--export-path", "--export-name"];
+  "--growth-grad-threshold", "--growth-select-fraction", "--growth-stop-iter", "--growth-start-iter", "--sh-degree", "--export-every", "--export-path", "--export-name",
+  "--geometry-supervision", "--geometry-orientation", "--geometry-free-space", "--geometry-depth-distortion",
+  "--geometry-orientation-weight", "--geometry-free-space-weight", "--geometry-depth-distortion-weight"];
 const metadataFiles = ["LICENSE", "BUILDINFO.json", "UPSTREAM-SHA256SUMS", "UPSTREAM-README.md", "INSTALL-INFO.json"];
 const platforms = {
   windows: { host: "win32", arch: "x64", target: "x86_64-pc-windows-msvc", sourceBinary: "brush-cli.exe", viewer: "brush.exe",
@@ -33,7 +35,7 @@ export function brushLock(platform, base = workspace) {
   const manifest = JSON.parse(fs.readFileSync(path.join(base, details.manifest), "utf8"));
   const entry = platform === "linux" ? manifest.brush : manifest.engines.find(engine => engine.name === "Brush");
   const lock = { ...details, ...entry, archiveSha256: entry.archiveSha256 ?? entry.sourceSha256 };
-  if (lock.version !== "1.0.0" || lock.releaseTag !== brushTag || lock.commit !== brushCommit || lock.target !== details.target) {
+  if (lock.version !== "1.1.0" || lock.releaseTag !== brushTag || lock.commit !== brushCommit || lock.target !== details.target) {
     throw new Error(`Invalid pinned OOOBrush identity in ${details.manifest}`);
   }
   for (const key of ["archiveSha256", "binarySha256", "runtimeBinarySha256", "buildInfoSha256", "licenseSha256"]) {
@@ -80,6 +82,7 @@ export function verifyBrushCli(binary, lock, run = runCommand) {
     const dependencies = run("ldd", [binary]);
     if (/not found/.test(dependencies)) throw new Error(`OOOBrush runtime dependency missing:\n${dependencies}`);
   } else if (lock.host === "darwin") {
+    run("codesign", ["--verify", "--strict", binary]);
     const dependencies = run("otool", ["-L", binary]).split("\n").slice(1).filter(line => line.trim());
     if (dependencies.some(line => !/^\s*(\/System\/Library\/|\/usr\/lib\/)/.test(line))) {
       throw new Error(`OOOBrush requires unbundled private libraries:\n${dependencies.join("\n")}`);
@@ -108,7 +111,8 @@ export function verifyBrushRuntime(root, lock, { run = runCommand, transformed =
     if (!fs.lstatSync(path.join(metadata, relative)).isFile()) throw new Error(`Missing Brush metadata: ${relative}`);
   }
   const installed = JSON.parse(fs.readFileSync(path.join(metadata, "INSTALL-INFO.json"), "utf8"));
-  if (installed.commit !== brushCommit || installed.sourceArchiveSha256 !== lock.archiveSha256.toLowerCase()
+  if (installed.releaseTag !== brushTag || installed.version !== lock.version || installed.commit !== brushCommit
+      || installed.binarySha256 !== lock.binarySha256.toLowerCase() || installed.sourceArchiveSha256 !== lock.archiveSha256.toLowerCase()
       || installed.target !== lock.target || installed.sourceBinary !== lock.sourceBinary || installed.installedBinary !== lock.binary
       || installed.runtimeBinarySha256 !== lock.runtimeBinarySha256.toLowerCase()
       || JSON.stringify(installed.nativeColmapModelIds) !== JSON.stringify(lock.nativeColmapModelIds)) {
@@ -203,12 +207,13 @@ export function prepareBrush(platform, { base = workspace, destination, cacheDir
     throw new Error("Brush may replace only its managed runtime or a workspace .cache staging directory");
   }
   for (const relative of [lock.binary, lock.metadata]) assertSafeTarget(base, path.resolve(runtime, relative));
-  const cache = path.resolve(base, cacheDirectory ?? ".cache/engines/ooobrush");
+  const cacheRoot = path.resolve(base, cacheDirectory ?? ".cache/engines/ooobrush");
+  const cache = path.join(cacheRoot, brushTag);
   assertSafeTarget(base, cache);
   fs.mkdirSync(path.dirname(runtime), { recursive: true });
   fs.mkdirSync(cache, { recursive: true });
   // A cache-local lock excludes parallel setup/local invocations on this host.
-  const guard = path.join(cache, `${platform}.install.lock`);
+  const guard = path.join(cacheRoot, `${platform}.install.lock`);
   let descriptor;
   try { descriptor = fs.openSync(guard, "wx"); }
   catch (error) { throw new Error(`Cannot acquire Brush setup lock ${guard}: ${error.message}. Another setup may be running; do not remove a live lock.`); }
@@ -239,7 +244,7 @@ export function prepareBrush(platform, { base = workspace, destination, cacheDir
       fs.copyFileSync(path.join(extracted, source), path.join(metadata, target));
     }
     fs.writeFileSync(path.join(metadata, "INSTALL-INFO.json"), JSON.stringify({ schemaVersion: 1, name: "OOOBrush", releaseTag: brushTag,
-      version: "1.0.0", commit: brushCommit, target: lock.target, sourceUrl: lock.sourceUrl, sourceArchiveSha256: lock.archiveSha256.toLowerCase(),
+      version: lock.version, commit: brushCommit, target: lock.target, sourceUrl: lock.sourceUrl, sourceArchiveSha256: lock.archiveSha256.toLowerCase(),
       sourceBinary: lock.sourceBinary, installedBinary: lock.binary, binarySha256: lock.binarySha256.toLowerCase(),
       runtimeBinarySha256: lock.runtimeBinarySha256.toLowerCase(), nativeColmapModelIds: lock.nativeColmapModelIds,
       note: "Headless brush-cli installed under the compatible OOOSplat name; viewer excluded. GPU training acceptance is separate." }, null, 2) + "\n");

@@ -2,6 +2,7 @@
 //! computation. It changes only the implementation of a deterministic
 //! geometry algorithm, not the checkpoint/recipe/auto-retry identities.
 use super::geometry_supervision as supervision;
+use super::run_observation::{Backend, Fact, FallbackReason, Work, WorkTimer};
 use crate::{
     engines::{
         gpu_selection::{self, ResolvedHardwarePlan},
@@ -271,19 +272,27 @@ async fn try_gpu(
     let cancel = process.child_token();
     let log = logs.join("geometry.log");
     let op = operation.name();
+    let use_cpu = |reason: &str| {
+        if op == "free_space" {
+            if let Some(fallback) = FallbackReason::from_code(reason) {
+                process.observe_fact(Fact::Fallback(Work::FreeSpace, fallback));
+            }
+        }
+        cpu_path(&log, op, reason, activity.as_deref());
+    };
     geometry::cancelled(&cancel)?;
     let Some(adapter) = context.adapter.clone() else {
-        cpu_path(&log, op, "adapter_unconfirmed", activity.as_deref());
+        use_cpu("adapter_unconfirmed");
         return Ok(None);
     };
     // Native Windows/Vulkan is the initial acceptance target. Other backends
     // retain the reference until their native parity/performance is verified.
     if !cfg!(windows) || adapter.backend != "Vulkan" {
-        cpu_path(&log, op, "backend_not_validated", activity.as_deref());
+        use_cpu("backend_not_validated");
         return Ok(None);
     }
     let Some(manifest) = supervision::local_manifest() else {
-        cpu_path(&log, op, "worker_unavailable", activity.as_deref());
+        use_cpu("worker_unavailable");
         return Ok(None);
     };
     let manifest_copy = manifest.clone();
@@ -311,12 +320,12 @@ async fn try_gpu(
     })
     .await?;
     let Some(worker) = resource else {
-        cpu_path(&log, op, "worker_protocol_unavailable", activity.as_deref());
+        use_cpu("worker_protocol_unavailable");
         return Ok(None);
     };
     let budget = budget(context.memory_mb);
     if budget < job::MIN_BUDGET {
-        cpu_path(&log, op, "insufficient_buffer_budget", activity.as_deref());
+        use_cpu("insufficient_buffer_budget");
         return Ok(None);
     }
     if cal
@@ -325,7 +334,7 @@ async fn try_gpu(
         .count()
         < 2
     {
-        cpu_path(&log, op, "insufficient_reliable_views", activity.as_deref());
+        use_cpu("insufficient_reliable_views");
         return Ok(None);
     }
     let resource_sha256 = supervision::hash(&manifest, &cancel).await?;
@@ -388,7 +397,7 @@ async fn try_gpu(
         if serde_json::from_slice::<FallbackRecord>(&bytes)
             .is_ok_and(|r| r.version == job::VERSION && r.identity == identity)
         {
-            cpu_path(&log, op, "saved_compute_fallback", activity.as_deref());
+            use_cpu("saved_compute_fallback");
             return Ok(None);
         }
     }
@@ -406,6 +415,11 @@ async fn try_gpu(
         tokio::fs::create_dir(&directory).await?;
         let path = directory.join("request.json");
         crate::project::manager::atomic_write_json(&path, &request).await?;
+        let timer = (op == "free_space").then(|| WorkTimer::new(process, Work::FreeSpace));
+        let mut observe = observer(request.job_id.clone(), total, activity.clone());
+        if let Some(t) = &timer {
+            observe = t.observer(observe);
+        }
         let output = process
             .clone()
             .with_output_capture_limit(64 * 1024)
@@ -414,7 +428,7 @@ async fn try_gpu(
                 args: vec!["--geometry-request".into(), path.into_os_string()],
                 working_directory: Some(directory.clone()),
                 log_path: Some(logs.join("geometry-compute.log")),
-                observer: Some(observer(request.job_id.clone(), total, activity.clone())),
+                observer: Some(observe),
             })
             .await?;
         geometry::cancelled(&cancel)?;
@@ -426,6 +440,9 @@ async fn try_gpu(
                 receipt.adapter,receipt.stats.elapsed_ms,receipt.stats.pairs,receipt.stats.corrected_pairs,
                 receipt.stats.independent_corrections,receipt.stats.peak_buffer_bytes,receipt.stats.dispatches));
             if receipt.stats.dispatches > 0 {
+                if op == "free_space" {
+                    process.observe_fact(Fact::Verified(Work::FreeSpace, Backend::WebGpu));
+                }
                 if let Some(a) = &activity {
                     a.log(
                         if op == "free_space" {
@@ -485,7 +502,7 @@ async fn try_gpu(
     // This is an optimisation decision, not a completed artifact or a retry
     // budget. Its optional diagnostic persistence must not mask the main error.
     let _ = crate::project::manager::atomic_write_json(&fallback_path, &record).await;
-    cpu_path(&log, op, &format!("{last_reason:?}"), activity.as_deref());
+    use_cpu(&format!("{last_reason:?}"));
     Ok(None)
 }
 
@@ -553,7 +570,12 @@ pub(super) async fn free_space(
     let log = logs.join("geometry.log");
     let token = cancel.clone();
     let policy = context.policy;
+    let timer = WorkTimer::new(process, Work::FreeSpace);
+    let begin = timer.starter();
+    let facts = process.clone();
     let plan = supervision::blocking(move || {
+        begin();
+        facts.observe_fact(Fact::Verified(Work::FreeSpace, Backend::Cpu));
         let mut stats = job::Stats::default();
         inference::geometry_schedule::free(
             &inference::geometry_schedule::Scene {
@@ -589,6 +611,7 @@ pub(super) async fn free_space(
         Ok(stats.plan_sha256)
     })
     .await?;
+    drop(timer); // Installing the derived files is not CPU compute time.
     install_free_space(root, dataset, &directory, &cancel).await?;
     Ok(plan)
 }

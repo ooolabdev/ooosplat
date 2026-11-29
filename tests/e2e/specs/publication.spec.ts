@@ -23,6 +23,11 @@ for (const phase of ['prepared', 'committed'] as const) {
         s = await app.waitTerminal();
       }
       expect(s.calls.filter(c => c.engine !== 'publication')).toEqual(before.calls.filter(c => c.engine !== 'publication'));
+      if (app.task(s).run_id !== app.task(before).run_id) {
+        expect(app.task(s).runs.at(-1).run_observations).toMatchObject({
+          brushStarts:0,oomRetryStarts:0,publicationReused:true,inference:null,freeSpace:null,sfm:null,
+        });
+      }
       expect(app.project(s).metadata.output.splatCount).toBe(64);
     });
   });

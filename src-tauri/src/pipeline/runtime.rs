@@ -172,28 +172,12 @@ impl RuntimeTracker {
             self.set_phase("finishing");
         }
 
-        if line.contains("Refine iter ") {
-            if let Some((_, rest)) = line.split_once("Refine iter ") {
-                let count = rest
-                    .split_once(',')
-                    .and_then(|(_, count)| count.split_whitespace().next())
-                    .and_then(|value| value.parse().ok());
-                self.snapshot
-                    .training
-                    .get_or_insert_with(Default::default)
-                    .splat_count = count;
-            }
-        }
-        if line.contains("Initial splats initialized in") {
-            if let Some((_, count)) = line.rsplit_once(": ") {
-                self.snapshot
-                    .training
-                    .get_or_insert_with(Default::default)
-                    .splat_count = count
-                    .split_whitespace()
-                    .next()
-                    .and_then(|value| value.parse().ok());
-            }
+        // Progress is useful to the monitor, but never evidence for an OOM retry.
+        if let Some(count) = brush_splat_count(line) {
+            self.snapshot
+                .training
+                .get_or_insert_with(Default::default)
+                .splat_count = Some(count);
         }
         if let Some((_, rest)) = line.split_once("PSNR ") {
             if let Some((psnr, ssim)) = rest.split_once(", ssim ") {

@@ -332,6 +332,7 @@ pub struct ProcessManager {
     output_capture_limit: Option<usize>,
     complete_stdout_limit: Option<usize>,
     lifecycle: Option<ProcessObserver>,
+    facts: Option<Arc<dyn Fn(crate::pipeline::run_observation::Fact) + Send + Sync>>,
     cancellation: CancellationToken,
     active_runs: Arc<AtomicUsize>,
 }
@@ -358,6 +359,7 @@ impl ProcessManager {
             complete_stdout_limit: None,
             cancellation: CancellationToken::new(),
             lifecycle: None,
+            facts: None,
             active_runs: Arc::default(),
         }
     }
@@ -365,6 +367,24 @@ impl ProcessManager {
     pub fn with_lifecycle(mut self, observer: ProcessObserver) -> Self {
         self.lifecycle = Some(observer);
         self
+    }
+
+    pub(crate) fn with_run_facts(
+        mut self,
+        sink: impl Fn(crate::pipeline::run_observation::Fact) + Send + Sync + 'static,
+    ) -> Self {
+        self.facts = Some(Arc::new(sink));
+        self
+    }
+
+    pub(crate) fn observes_run_facts(&self) -> bool {
+        self.facts.is_some()
+    }
+
+    pub(crate) fn observe_fact(&self, fact: crate::pipeline::run_observation::Fact) {
+        if let Some(sink) = &self.facts {
+            sink(fact);
+        }
     }
 
     /// Streaming probes consume every observer event but retain only a bounded

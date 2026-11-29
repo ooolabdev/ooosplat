@@ -3,6 +3,82 @@
 use super::*;
 
 impl PipelineRunner {
+    /// Only interrupted pre-runtime.2 tasks can have this intent. Do not queue
+    /// another archive when its last item has already been moved.
+    pub(super) async fn reconcile_legacy_focal_cache(
+        &self,
+        manager: &ProjectManager,
+        paths: &ProjectPaths,
+        state: &mut PipelineStateFile,
+    ) -> Result<()> {
+        if crate::pipeline::legacy_focal_cache::pending_archive(state) {
+            // The old writer invalidated every downstream stage in the same
+            // atomic write as this intent. Contradictory records are not safe
+            // authority to move caches or mark any stage complete.
+            if state.features_complete
+                || state.matching_complete
+                || state.reconstruction_complete
+                || state.brush_complete
+                || state.validated_output.is_some()
+            {
+                return Err(SplatError::Process(
+                    "Inconsistent historical focal cache archive barrier".into(),
+                ));
+            }
+            self.validate_database_rebuild_base(paths, state).await?;
+            self.prepare_continuation(manager, paths, state).await?;
+            if self.process_manager.child_token().is_cancelled() {
+                return Err(SplatError::Cancelled);
+            }
+            tokio::fs::create_dir_all(&paths.colmap).await?;
+            tokio::fs::create_dir_all(&paths.brush).await?;
+            self.restore_collection_database_base(paths, state).await?;
+            let c = state.inputs.as_mut().expect("saved collection intent");
+            c.temporary_png_focal_records = c.temporary_png_focal_pending_records.take();
+            return self
+                .retry_preparation_step(
+                    paths,
+                    RetryPreparationOperation::WriteRetryArchiveProgress,
+                    "project_state",
+                    Some("colmap"),
+                    manager.write_state_for_preparation(&paths.state, state),
+                )
+                .await;
+        }
+        if !state.features_complete
+            || (state.temporary_png_focal.is_none()
+                && !state.inputs.as_ref().is_some_and(|c| {
+                    c.temporary_png_focal_records
+                        .as_ref()
+                        .is_some_and(|r| !r.is_empty())
+                }))
+        {
+            return Ok(());
+        }
+        let saved = Box::new(state.clone());
+        let owned = paths.clone();
+        let cancel = self.process_manager.child_token();
+        use crate::pipeline::legacy_focal_cache::Evidence;
+        let evidence = crate::presets::spawn_pipeline_blocking(move || {
+            let result =
+                crate::pipeline::legacy_focal_cache::confirmed_mismatch(&owned, &saved, &cancel);
+            // Missing or structurally invalid inputs still go through the normal
+            // artifact validator. Operational errors and cancellation propagate.
+            crate::pipeline::artifacts::usable_validation(result.map(Some), &cancel)
+                .map(Option::unwrap_or_default)
+        })
+        .await
+        .map_err(|error| SplatError::Process(error.to_string()))??;
+        match evidence {
+            Evidence::NoMismatch => Ok(()),
+            Evidence::WorkImageChanged => Err(SplatError::Process("INPUT_CHANGED".into())),
+            Evidence::WrongFocal => {
+                self.begin_database_rebuild(manager, paths, state, "legacy_png_focal_mismatch")
+                    .await
+            }
+        }
+    }
+
     pub(super) async fn recover_work_order_database(
         &self,
         manager: &ProjectManager,
@@ -168,7 +244,7 @@ impl PipelineRunner {
         let mut restored = Box::new(state.clone());
         let cancel = self.process_manager.child_token();
         let restored = crate::presets::spawn_pipeline_blocking(move || {
-            crate::pipeline::artifacts::rebind_restored_focal_base(
+            crate::pipeline::artifacts::rebind_restored_database_base(
                 &owned_paths,
                 &mut restored,
                 &cancel,

@@ -1,6 +1,12 @@
 use std::path::PathBuf;
 
 pub(crate) const RETRY_PREPARATION_MARKER: &str = "retry_preparation_operation=";
+pub(crate) const GEOMETRY_PREPARATION: &str = "geometry_operation=prepare_training_data";
+pub(crate) const GEOMETRY_PUBLICATION: &str = "geometry_operation=prepare_publication";
+
+pub(crate) fn geometry_operation(detail: &str) -> bool {
+    matches!(detail, GEOMETRY_PREPARATION | GEOMETRY_PUBLICATION)
+}
 
 /// Typed rejection of a new input. Existing execution failures retain their
 /// historical string IPC representation.
@@ -64,6 +70,27 @@ pub enum SplatError {
 pub type Result<T> = std::result::Result<T, SplatError>;
 
 impl SplatError {
+    pub(crate) fn is_geometry_execution(&self) -> bool {
+        matches!(self, Self::Diagnostic {source, detail} if geometry_operation(detail) || source.is_geometry_execution())
+    }
+    pub(crate) fn in_geometry_operation(self, operation: &'static str) -> Self {
+        if matches!(self, Self::Cancelled) {
+            return self;
+        }
+        let source = if let Self::GeometryUnavailable { detail } = &self {
+            let detail = detail.clone();
+            Self::Diagnostic {
+                source: Box::new(self),
+                detail,
+            }
+        } else {
+            self
+        };
+        Self::Diagnostic {
+            source: Box::new(source),
+            detail: operation.into(),
+        }
+    }
     /// Returns the original I/O error through diagnostic wrappers. Callers use
     /// this to add semantic context without losing `raw_os_error()`.
     pub(crate) fn io_error(&self) -> Option<&std::io::Error> {

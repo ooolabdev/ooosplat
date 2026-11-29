@@ -20,6 +20,17 @@ test("existing report fields retain execution summaries and runtime GPU without 
   assert.equal(validateDiagnosticReport(unknown), unknown);
 });
 
+test("opt-in run observations round-trip inside detail only, without a new wire or SQL field", async () => {
+  const report = { ...fixture(), environment: { ...fixture().environment, actualDevice: null, gpus: [] } };
+  const facts = { geometryRequested: true, geometryMode: "normals_only", inference: { executions: 1, backend: "webgpu" }, freeSpace: null, brushStarts: 0 };
+  report.detail = "Training data preparation failed\nrun_observations_v1=" + JSON.stringify(facts);
+  let saved: unknown;
+  const handler = createDiagnosticReportHandler({ query: async (_sql, params) => { saved = JSON.parse(params[6] as string); } }, () => true);
+  assert.equal((await handler(request(report), "test-only")).status, 200);
+  assert.deepEqual(saved, report);
+  assert.throws(() => validateDiagnosticReport({ ...report, runObservations: facts }));
+});
+
 test("strict allowlist excludes identifiers and hardware command extras", () => {
   assert.doesNotThrow(() => validateDiagnosticReport(fixture()));
   assert.throws(() => validateDiagnosticReport({ ...fixture(), installId: "private" }));

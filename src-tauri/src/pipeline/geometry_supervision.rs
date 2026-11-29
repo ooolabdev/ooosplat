@@ -1,4 +1,5 @@
 //! Durable geometry recipe and its independently validated inference assets.
+use super::run_observation::{Backend, Fact, FallbackReason, Work, WorkTimer};
 use crate::{
     error::{Result, SplatError},
     pipeline::{
@@ -76,8 +77,8 @@ pub fn local_manifest() -> Option<PathBuf> {
     if crate::testing::enabled() {
         return crate::testing::geometry_manifest();
     }
-    // Until official assets are released, only an explicit debug resource
-    // manifest can opt into the new engine. Existing release locks stay intact.
+    // The Brush CLI is bundled, but MoGe/ORT weights and providers are a
+    // separate, explicitly configured development resource pack.
     if cfg!(debug_assertions) {
         std::env::var_os("OOOSPLAT_INFERENCE_RESOURCES").map(PathBuf::from)
     } else {
@@ -354,17 +355,9 @@ async fn verify_geometry_cli(
         })
         .await?;
     if !help.success
-        || [
-            "--geometry-supervision",
-            "--geometry-orientation",
-            "--geometry-free-space",
-            "--geometry-depth-distortion",
-            "--geometry-orientation-weight",
-            "--geometry-free-space-weight",
-            "--geometry-depth-distortion-weight",
-        ]
-        .iter()
-        .any(|flag| !help.stdout.contains(flag))
+        || crate::engines::brush::GEOMETRY_CLI_FLAGS
+            .iter()
+            .any(|flag| !help.stdout.contains(flag))
     {
         return Err(geometry::invalid(
             "Verified Brush does not support the geometry CLI contract",
@@ -472,10 +465,13 @@ fn inference_image_progress(line: &str, job_id: &str, total: u64) -> Option<u64>
 fn inference_observer(
     job: String,
     total: u64,
-    activity: Arc<ApplicationActivity>,
+    activity: Option<Arc<ApplicationActivity>>,
     expected_adapter: Option<String>,
+    cpu_first_missing: Option<u64>,
+    process: ProcessManager,
 ) -> ProcessObserver {
     let last = Mutex::new(0);
+    let verified = std::sync::atomic::AtomicBool::new(false);
     Arc::new(move |update| {
         if let ProcessUpdate::Line {
             stream: ProcessStream::Stdout,
@@ -491,17 +487,28 @@ fn inference_observer(
                             && msg["jobId"] == job
                             && msg["adapter"] == expected
                             && msg["gpuComputeNodes"].as_u64().is_some_and(|n| n > 0)
+                            && !verified.swap(true, std::sync::atomic::Ordering::Relaxed)
                         {
-                            activity.log(format!("MoGe-2：WebGPU · {expected}"));
+                            process.observe_fact(Fact::Verified(Work::Inference, Backend::WebGpu));
+                            if let Some(activity) = &activity {
+                                activity.log(format!("MoGe-2：WebGPU · {expected}"));
+                            }
                         }
                     }
                 }
             }
             if let Some(current) = inference_image_progress(&line, &job, total) {
+                if cpu_first_missing == Some(current)
+                    && !verified.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    process.observe_fact(Fact::Verified(Work::Inference, Backend::Cpu));
+                }
                 let mut last = last.lock().unwrap_or_else(|p| p.into_inner());
                 if current > *last {
                     *last = current;
-                    activity.update(current, total);
+                    if let Some(activity) = &activity {
+                        activity.update(current, total);
+                    }
                 }
             }
         }
@@ -554,7 +561,29 @@ impl GeometryCheckpoint {
     pub fn active(&self) -> bool {
         self.effective.training_enabled() || self.effective.post_cull
     }
-    pub async fn verify_engine(&self, exe: &Path, cancel: &CancellationToken) -> Result<()> {
+    pub async fn verify_same_retry_engine(
+        &self,
+        exe: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if let Some(expected) = &self.brush_sha256 {
+            if !hash(exe, cancel).await?.eq_ignore_ascii_case(expected) {
+                return Err(geometry::invalid(
+                    "Brush runtime changed between training attempts",
+                ));
+            }
+        }
+        Ok(())
+    }
+    /// Only the launch path calls this, after dataset/seed validation. Keep
+    /// inference and recipe identities unchanged; never relabel existing output.
+    pub async fn bind_engine_for_launch(
+        &mut self,
+        exe: &Path,
+        process: &ProcessManager,
+        logs: &Path,
+    ) -> Result<bool> {
+        let cancel = process.child_token();
         self.effective.validate().map_err(SplatError::Process)?;
         if self.active()
             && (self.brush_sha256.is_none()
@@ -565,51 +594,65 @@ impl GeometryCheckpoint {
                 "Saved active geometry recipe is missing its resource identity",
             ));
         }
+        let actual = hash(exe, &cancel).await?;
         if let Some(expected) = &self.brush_sha256 {
-            if hash(exe, cancel).await? != *expected {
+            if actual.eq_ignore_ascii_case(expected) {
+                return Ok(false);
+            }
+            if self.raw.is_some()
+                || expected.len() != 64
+                || !expected.bytes().all(|b| b.is_ascii_hexdigit())
+                || !crate::engines::brush::pinned_sha256(&actual)
+            {
                 return Err(geometry::invalid("Saved geometry Brush identity changed"));
             }
+            if self.active() {
+                let manifest = self.resource_manifest.as_ref().expect("validated above");
+                if self.resource_sha256.as_deref() != Some(&hash(manifest, &cancel).await?)
+                    || !inference::Resources::read(manifest)
+                        .map_err(inference_error)?
+                        .brush_sha256
+                        .eq_ignore_ascii_case(expected)
+                {
+                    return Err(geometry::invalid(
+                        "Saved geometry resource manifest changed",
+                    ));
+                }
+            }
+        } else if self.raw.is_some() {
+            return Err(geometry::invalid("Cannot rebind an existing Brush output"));
+        } else if !crate::engines::brush::pinned_sha256(&actual)
+            && !local_manifest()
+                .and_then(|path| inference::Resources::read(&path).ok())
+                .is_some_and(|r| r.brush_sha256 == actual)
+        {
+            // Unverified legacy CLI has no qualified geometry switches.
+            return Ok(false);
         }
-        Ok(())
+        verify_geometry_cli(exe, process, Some(logs.join("geometry-capabilities.log"))).await?;
+        self.brush_sha256 = Some(actual);
+        Ok(true)
     }
 }
 
 /// Explicit RGB-only work must not depend on model weights or the inference
 /// runtime. Only a manifest-bound Brush is allowed to receive geometry flags;
 /// the locked historical executable continues to receive its original CLI.
-pub(super) async fn resolve_disabled(
+pub(super) fn rgb_checkpoint(
     requested: Option<GeometryConfig>,
-    brush: &Path,
-    process: &ProcessManager,
-    logs: &Path,
-) -> Result<Option<Box<GeometryCheckpoint>>> {
-    let mut result = GeometryCheckpoint {
+    explicitly_disabled: bool,
+) -> Box<GeometryCheckpoint> {
+    Box::new(GeometryCheckpoint {
         effective: requested.unwrap_or_default().disabled(),
         alpha_channel_restricted: None,
-        reason: Some("user_disabled".into()),
+        reason: explicitly_disabled.then(|| "user_disabled".into()),
         resource_manifest: None,
         resource_sha256: None,
         brush_sha256: None,
         device: inference::Device::Cpu,
         prepared: None,
         raw: None,
-    };
-    result.effective.validate().map_err(SplatError::Process)?;
-    if let Some(resources) =
-        local_manifest().and_then(|path| inference::Resources::read(&path).ok())
-    {
-        let actual = hash(brush, &process.child_token()).await?;
-        if actual == resources.brush_sha256 {
-            verify_geometry_cli(brush, process, Some(logs.join("geometry-capabilities.log")))
-                .await?;
-            result.brush_sha256 = Some(actual);
-        }
-    }
-    log(
-        &logs.join("geometry.log"),
-        "geometry disabled: user selection",
-    );
-    Ok(Some(Box::new(result)))
+    })
 }
 
 pub async fn resolve(
@@ -875,6 +918,12 @@ pub(super) async fn prepare(
                 .await
             {
                 Ok(_) => {
+                    if checkpoint.effective.needs_depth() {
+                        process.observe_fact(Fact::Reused(Work::Inference));
+                    }
+                    if checkpoint.effective.free_space {
+                        process.observe_fact(Fact::Reused(Work::FreeSpace));
+                    }
                     if let Some(activity) = &checking {
                         activity.log("复用已完成的几何训练数据".into());
                     }
@@ -974,13 +1023,14 @@ pub(super) async fn prepare(
                 normals: effective.orientation,
             },
         });
-        let mut needs_run = false;
-        for image in &images {
+        let mut first_missing = None;
+        for (i, image) in images.iter().enumerate() {
             geometry::cancelled(&cancel)?;
             if !check_cached_map(root, &request, image, effective.orientation).await? {
-                needs_run = true;
+                first_missing.get_or_insert(i as u64 + 1);
             }
         }
+        let needs_run = first_missing.is_some();
         let inference_activity = if needs_run {
             drop(checking.take());
             begin_preparation_activity(
@@ -999,6 +1049,13 @@ pub(super) async fn prepare(
                     .as_deref()
                     .is_some_and(|s| s.starts_with("webgpu_"))
             {
+                if let Some(reason) = checkpoint
+                    .reason
+                    .as_deref()
+                    .and_then(FallbackReason::from_code)
+                {
+                    process.observe_fact(Fact::Fallback(Work::Inference, reason));
+                }
                 if let Some(activity) = &inference_activity {
                     activity.log(
                         match checkpoint.reason.as_deref() {
@@ -1042,6 +1099,7 @@ pub(super) async fn prepare(
                 loader_var.into(),
                 std::env::join_paths(path_entries).map_err(wrap)?,
             )];
+            let timer = WorkTimer::new(process, Work::Inference);
             let output = process
                 .clone()
                 .with_output_capture_limit(64 * 1024)
@@ -1051,20 +1109,28 @@ pub(super) async fn prepare(
                         args: vec!["--request".into(), job.into_os_string()],
                         working_directory: Some(cache),
                         log_path: Some(logs.join("geometry-inference.log")),
-                        observer: inference_activity.as_ref().map(|activity| {
-                            inference_observer(
-                                request.job_id.clone(),
-                                images.len() as u64,
-                                activity.clone(),
-                                adapter_name.clone(),
-                            )
-                        }),
+                        observer: Some(timer.observer(inference_observer(
+                            request.job_id.clone(),
+                            images.len() as u64,
+                            inference_activity.clone(),
+                            adapter_name,
+                            if matches!(request.device, inference::Device::Cpu) {
+                                first_missing
+                            } else {
+                                None
+                            },
+                            process.clone(),
+                        ))),
                     },
                     &environment,
                 )
                 .await?;
+            drop(timer);
             if !output.success {
                 if let Some(reason) = compatibility_exit(request.device, &output) {
+                    if let Some(reason) = FallbackReason::from_code(&reason.to_string()) {
+                        process.observe_fact(Fact::Fallback(Work::Inference, reason));
+                    }
                     return Ok(Preparation::CpuRequired(reason));
                 }
                 return Err(geometry::invalid(&format!(
@@ -1073,6 +1139,8 @@ pub(super) async fn prepare(
                     output.failure_detail()
                 )));
             }
+        } else {
+            process.observe_fact(Fact::Reused(Work::Inference));
         }
         for image in &images {
             geometry::cancelled(&cancel)?;
@@ -1413,6 +1481,82 @@ mod tests {
             inference_image_progress(&"x".repeat(4097), "current", 17),
             None
         );
+    }
+
+    #[test]
+    fn worker_observations_require_current_job_verified_dispatch_or_real_cpu_image() {
+        use crate::pipeline::run_observation::RunObservations;
+        let facts = Arc::new(Mutex::new(RunObservations::default()));
+        let target = facts.clone();
+        let pm = ProcessManager::new().with_run_facts(move |f| target.lock().unwrap().apply(f));
+        let event = |v: serde_json::Value| ProcessUpdate::Line {
+            stream: ProcessStream::Stdout,
+            line: v.to_string(),
+        };
+        {
+            let timer = WorkTimer::new(&pm, Work::Inference);
+            let watch = timer.observer(inference_observer(
+                "job".into(),
+                3,
+                None,
+                Some("private GPU".into()),
+                None,
+                pm.clone(),
+            ));
+            watch(ProcessUpdate::Started { process_id: 19 });
+            let mut msg = serde_json::json!({"event":"backendVerified","version":inference::PROTOCOL_VERSION,
+                "provider":"WebGPU","adapter":"private GPU","jobId":"other","gpuComputeNodes":3});
+            watch(event(msg.clone()));
+            msg["jobId"] = "job".into();
+            msg["gpuComputeNodes"] = 0.into();
+            watch(event(msg.clone()));
+            msg["gpuComputeNodes"] = 3.into();
+            msg["adapter"] = "other".into();
+            watch(event(msg.clone()));
+            assert!(facts
+                .lock()
+                .unwrap()
+                .inference
+                .as_ref()
+                .unwrap()
+                .backend
+                .is_none());
+            msg["adapter"] = "private GPU".into();
+            watch(event(msg));
+        }
+        let summary = facts.lock().unwrap().inference.clone().unwrap();
+        assert_eq!(summary.backend, Some(Backend::WebGpu));
+        assert!(summary.webgpu_ms.is_some());
+        assert!(summary.cpu_ms.is_none());
+        let timer = WorkTimer::new(&pm, Work::Inference);
+        let cpu = timer.observer(inference_observer(
+            "next".into(),
+            3,
+            None,
+            None,
+            Some(2),
+            pm,
+        ));
+        cpu(ProcessUpdate::Started { process_id: 20 });
+        let mut msg = serde_json::json!({"version":inference::PROTOCOL_VERSION,"jobId":"next","event":"imageComplete","current":1,"total":3});
+        cpu(event(msg.clone()));
+        assert!(facts
+            .lock()
+            .unwrap()
+            .inference
+            .as_ref()
+            .unwrap()
+            .backend
+            .is_none());
+        msg["current"] = 2.into();
+        cpu(event(msg));
+        drop(timer);
+        let facts = facts.lock().unwrap();
+        let summary = facts.inference.as_ref().unwrap();
+        assert_eq!(summary.executions, 2);
+        assert!(summary.cpu_ms.is_some());
+        assert_eq!(summary.backend, Some(Backend::Cpu));
+        assert!(!facts.diagnostic_summary().contains("private GPU"));
     }
 
     #[test]

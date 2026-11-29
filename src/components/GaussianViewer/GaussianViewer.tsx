@@ -1156,7 +1156,7 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
     if (dragging) gizmoFocusRef.current = beginFocusReturn();
     else { gizmoFocusRef.current?.(); gizmoFocusRef.current = null; }
     setGizmoDragging(dragging);
-    if (cancelled) void persistenceRef.current?.flush().catch(() => undefined);
+    if (cancelled) void persistenceRef.current?.flush(false, { saveCulling: false }).catch(() => undefined);
   }, [beginFocusReturn]);
 
   useEffect(() => {

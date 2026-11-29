@@ -1334,7 +1334,13 @@ async fn sfm_speed_covered_joint_expansion_and_resume_do_not_launch_an_engine() 
     )
     .await
     .unwrap();
-    let runner = PipelineRunner::new(engines, |_| {});
+    let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = observed.clone();
+    let runner = PipelineRunner::new(engines, |_| {}).with_lifecycle_observer(move |event| {
+        if let crate::pipeline::runner::RunnerUpdate::Observation(fact) = event {
+            sink.lock().unwrap().push(fact);
+        }
+    });
     runner
         .collection_reconcile_after_bridge(
             &manager,
@@ -1363,6 +1369,12 @@ async fn sfm_speed_covered_joint_expansion_and_resume_do_not_launch_an_engine() 
         .await
         .unwrap();
     assert!(!paths.colmap.join("sparse-attempt-0").exists());
+    // The completed expansion is not reported a second time on continuation.
+    use crate::pipeline::run_observation::{Expansion, Fact};
+    assert!(matches!(
+        observed.lock().unwrap().as_slice(),
+        [Fact::Expansion(Expansion::AlreadyCovered)]
+    ));
 }
 
 #[tokio::test]
@@ -1486,51 +1498,41 @@ async fn a_validated_candidate_continues_to_publication_without_engines_or_dispo
     assert_eq!(restored.splat_count, result.splat_count);
 }
 
-fn collection_focal_record() -> crate::pipeline::focal_preflight::FocalRecord {
-    crate::pipeline::focal_preflight::FocalRecord {
-        source_id: "photos".into(),
-        group_index: 0,
-        checkpoint: crate::video::temporary_png_focal_workaround::Checkpoint {
-            version: 1,
-            image_name: "first.png".into(),
-            sha256: "a".repeat(64),
-            width: 8192,
-            height: 5464,
-            camera_params: [22728.65980253445, 4096., 2732., 0.],
-        },
-        raw_focal_length: "100/1".into(),
-        raw_x_resolution: "8192000/1419".into(),
-        unit: 2,
-    }
-}
-
-#[tokio::test]
-async fn collection_focal_policy_archives_old_database_without_resetting_saved_recipe_or_pixels() {
-    let root = tempfile::tempdir().unwrap();
-    let manager = ProjectManager::for_diagnostics(root.path().to_path_buf());
-    let paths = ProjectPaths::existing(uuid::Uuid::new_v4(), root.path().join("project"));
-    for path in [
+fn legacy_focal_fixture(paths: &ProjectPaths, initial_f: f64) -> PipelineStateFile {
+    for dir in [
         &paths.colmap,
-        &paths.brush,
-        &paths.frames,
         &paths.colmap_frames,
+        &paths.frames,
         &paths.masks,
+        &paths.brush,
     ] {
-        std::fs::create_dir_all(path).unwrap();
-        std::fs::write(path.join("marker"), b"original").unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("marker"), b"original").unwrap();
     }
     std::fs::write(paths.project.join("final.ply"), b"published").unwrap();
+    let file = paths.colmap_frames.join("first.png");
+    image::RgbImage::new(8, 6).save(&file).unwrap();
+    let db = rusqlite::Connection::open(paths.colmap.join("database.db")).unwrap();
+    db.execute_batch("CREATE TABLE images(name TEXT, camera_id INTEGER); CREATE TABLE cameras(camera_id INTEGER,model INTEGER,width INTEGER,height INTEGER,prior_focal_length INTEGER,params BLOB); INSERT INTO images VALUES ('first.png',7);").unwrap();
+    let bytes: Vec<u8> = [initial_f, 4.0, 3.0, 0.0]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    db.execute("INSERT INTO cameras VALUES(7,2,8,6,1,?1)", [bytes])
+        .unwrap();
     let mut state = PipelineStateFile::created(Quality::Balanced);
-    state.inputs = Some(InputCheckpoint::new(GenerationInputs::Materials {
-        items: vec![],
-    }));
-    state.inputs.as_mut().unwrap().prepared = true;
-    state.inputs.as_mut().unwrap().bridge_used = true;
-    state.inputs.as_mut().unwrap().expanded_matching = true;
+    state.temporary_png_focal = Some(crate::pipeline::legacy_focal_cache::Checkpoint {
+        version: 1,
+        image_name: "first.png".into(),
+        sha256: crate::video::panorama::fingerprint(&file).unwrap(),
+        width: 8,
+        height: 6,
+        camera_params: [22.0, 4.0, 3.0, 0.0],
+    });
     state.features_complete = true;
     state.matching_complete = true;
-    state.reconstruction_complete = true;
-    state.brush_complete = true;
+    state.brush_training.oom_retry_used = true;
+    state.brush_training.oom_retry_source_count = Some(500_000);
     state.brush_training.resolved = Some(resolve_brush_training_preset(
         Quality::Balanced,
         true,
@@ -1538,158 +1540,151 @@ async fn collection_focal_policy_archives_old_database_without_resetting_saved_r
         1920,
         1024,
     ));
-    state.brush_training.oom_retry_started = true;
-    state.brush_training.oom_retry_used = true;
-    state.brush_training.oom_retry_source_count = Some(500_000);
-    let recipe = serde_json::to_value(&state.brush_training).unwrap();
-    let runner = PipelineRunner::new(default_engine_paths(None), |_| {});
-    let records = vec![collection_focal_record()];
-    runner
-        .persist_collection_focal_update(&manager, &paths, &mut state, records.clone())
-        .await
-        .unwrap();
-    let checkpoint = state.inputs.as_ref().unwrap();
-    assert!(checkpoint.prepared && checkpoint.bridge_used && checkpoint.expanded_matching);
-    assert_eq!(checkpoint.temporary_png_focal_records, Some(records));
-    assert!(checkpoint.temporary_png_focal_pending_records.is_none());
-    assert!(
-        !state.features_complete
-            && !state.matching_complete
-            && !state.reconstruction_complete
-            && !state.brush_complete
-    );
-    assert_eq!(serde_json::to_value(&state.brush_training).unwrap(), recipe);
-    assert!(state.retry_cache_pending.is_empty());
-    for path in [&paths.frames, &paths.colmap_frames, &paths.masks] {
-        assert_eq!(std::fs::read(path.join("marker")).unwrap(), b"original");
-    }
-    assert_eq!(
-        std::fs::read(paths.project.join("final.ply")).unwrap(),
-        b"published"
-    );
-    let archive = std::fs::read_dir(paths.work.join("cache-archive"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    for name in ["colmap", "brush"] {
-        assert_eq!(
-            std::fs::read(archive.join(name).join("marker")).unwrap(),
-            b"original"
-        );
-    }
-    let saved = serde_json::to_value(&state).unwrap();
-    runner
-        .apply_collection_focal_preflight(&manager, &paths, &mut state)
-        .await
-        .unwrap();
-    assert_eq!(serde_json::to_value(&state).unwrap(), saved);
+    state
 }
 
 #[tokio::test]
-async fn focal_preparation_barrier_failure_has_atomic_context_and_moves_no_cache() {
+async fn legacy_focal_cache_archives_only_a_proven_mismatch_without_changing_recipe_or_pixels() {
+    for (f, changed_pixels, archive) in [
+        (22.0, false, false),
+        (22.000001, false, false),
+        (22.25, false, false),
+        (31218.0, true, false),
+        (31218.0, false, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let manager = ProjectManager::for_diagnostics(root.path().into());
+        let paths = ProjectPaths::existing(uuid::Uuid::new_v4(), root.path().join("project"));
+        let mut state = legacy_focal_fixture(&paths, f);
+        if changed_pixels {
+            image::RgbImage::new(8, 5)
+                .save(paths.colmap_frames.join("first.png"))
+                .unwrap();
+        }
+        let recipe = serde_json::to_value(&state.brush_training).unwrap();
+        let runner = PipelineRunner::new(default_engine_paths(None), |_| {});
+        let result = runner
+            .reconcile_legacy_focal_cache(&manager, &paths, &mut state)
+            .await;
+        if changed_pixels {
+            assert!(result.unwrap_err().to_string().contains("INPUT_CHANGED"));
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(paths.work.join("cache-archive").exists(), archive);
+        assert_eq!(state.features_complete, !archive);
+        assert_eq!(state.matching_complete, !archive);
+        assert_eq!(serde_json::to_value(&state.brush_training).unwrap(), recipe);
+        assert!(state.retry_cache_pending.is_empty());
+        for dir in [&paths.frames, &paths.colmap_frames, &paths.masks] {
+            assert_eq!(std::fs::read(dir.join("marker")).unwrap(), b"original");
+        }
+        assert_eq!(
+            std::fs::read(paths.project.join("final.ply")).unwrap(),
+            b"published"
+        );
+        if archive {
+            let logdir = std::fs::read_dir(paths.work.join("cache-archive"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert!(logdir.join("colmap/database.db").is_file());
+            assert!(logdir.join("brush/marker").is_file());
+            assert!(!paths.colmap.join("database.db").exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_focal_rebuild_cannot_move_cache_before_durable_barrier() {
     let root = tempfile::tempdir().unwrap();
     let manager = ProjectManager::for_diagnostics(root.path().into());
     let paths = ProjectPaths::existing(uuid::Uuid::new_v4(), root.path().join("project"));
-    for cache in [&paths.colmap, &paths.brush] {
-        std::fs::create_dir_all(cache).unwrap();
-        std::fs::write(cache.join("marker"), b"original").unwrap();
-    }
-    // Replacing a directory with the state file must fail. No fault injected
-    // into an engine, real project, or globally shared filesystem hook.
+    let mut state = legacy_focal_fixture(&paths, 31218.0);
     std::fs::create_dir(&paths.state).unwrap();
-    let mut state = PipelineStateFile::created(Quality::Balanced);
-    state.inputs = Some(InputCheckpoint::new(GenerationInputs::Materials {
-        items: vec![],
-    }));
     let runner = PipelineRunner::new(default_engine_paths(None), |_| {});
-    let error = runner
-        .persist_collection_focal_update(
-            &manager,
-            &paths,
-            &mut state,
-            vec![collection_focal_record()],
-        )
+    let err = runner
+        .reconcile_legacy_focal_cache(&manager, &paths, &mut state)
         .await
         .unwrap_err();
-    assert!(error.io_error().is_some());
-    assert!(error
+    assert!(err.io_error().is_some());
+    assert!(err
         .to_string()
         .contains("retry_preparation_operation=write_retry_reuse_barrier"));
-    assert!(error.to_string().contains("io_substep=replace_state"));
-    assert_eq!(
-        runner
-            .preparation_diagnostic_context()
-            .unwrap()
-            .safe_details()["ioSubstep"],
-        "replace_state"
-    );
+    assert!(paths.colmap.join("database.db").is_file());
     assert!(!paths.work.join("cache-archive").exists());
-    for cache in [&paths.colmap, &paths.brush] {
-        assert_eq!(std::fs::read(cache.join("marker")).unwrap(), b"original");
-    }
 }
 
 #[tokio::test]
-async fn collection_focal_policy_resumes_a_failed_archive_from_its_durable_intent() {
-    let root = tempfile::tempdir().unwrap();
-    let manager = ProjectManager::for_diagnostics(root.path().to_path_buf());
-    let paths = ProjectPaths::existing(uuid::Uuid::new_v4(), root.path().join("project"));
-    std::fs::create_dir_all(&paths.colmap).unwrap();
-    std::fs::write(paths.colmap.join("database.db"), b"old camera").unwrap();
-    std::fs::write(paths.work.join("cache-archive"), b"blocked directory").unwrap();
-    let mut state = PipelineStateFile::created(Quality::Balanced);
-    state.inputs = Some(InputCheckpoint::new(GenerationInputs::Materials {
-        items: vec![],
-    }));
-    state.inputs.as_mut().unwrap().prepared = true;
-    state.features_complete = true;
-    let runner = PipelineRunner::new(default_engine_paths(None), |_| {});
-    let records = vec![collection_focal_record()];
-    assert!(runner
-        .persist_collection_focal_update(&manager, &paths, &mut state, records.clone())
-        .await
-        .is_err());
-    let mut restored = manager.read_state(&paths.state).await.unwrap();
-    assert!(!restored.features_complete);
-    assert!(!restored.retry_cache_pending.is_empty());
-    assert_eq!(
-        restored
-            .inputs
-            .as_ref()
-            .unwrap()
-            .temporary_png_focal_pending_records,
-        Some(records.clone())
-    );
-    assert!(restored
-        .inputs
-        .as_ref()
-        .unwrap()
-        .temporary_png_focal_records
-        .is_none());
-    std::fs::remove_file(paths.work.join("cache-archive")).unwrap();
-    // No engine is installed. Recovery must use the committed policy intent,
-    // not re-run a detector that may now be missing its archived base files.
-    runner
-        .apply_collection_focal_preflight(&manager, &paths, &mut restored)
-        .await
-        .unwrap();
-    assert!(restored.retry_cache_pending.is_empty());
-    assert_eq!(
-        restored
-            .inputs
-            .as_ref()
-            .unwrap()
-            .temporary_png_focal_records,
-        Some(records)
-    );
-    assert!(restored
-        .inputs
-        .as_ref()
-        .unwrap()
-        .temporary_png_focal_pending_records
-        .is_none());
+async fn legacy_focal_pending_archive_resumes_once_even_after_the_last_move() {
+    for remaining in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let manager = ProjectManager::for_diagnostics(root.path().into());
+        let paths = ProjectPaths::existing(uuid::Uuid::new_v4(), root.path().join("project"));
+        let mut state = legacy_focal_fixture(&paths, 31218.0);
+        let saved = state.temporary_png_focal.take().unwrap();
+        let inputs = InputCheckpoint::new(GenerationInputs::Materials { items: vec![] });
+        let mut json = serde_json::to_value(inputs).unwrap();
+        json["temporaryPngFocalPendingRecords"] = serde_json::json!([{
+            "sourceId":"photos","groupIndex":0,"checkpoint":saved,"rawFocalLength":"100/1","rawXResolution":"8192000/1419","unit":2
+        }]);
+        state.inputs = Some(serde_json::from_value(json).unwrap());
+        state.features_complete = false;
+        state.matching_complete = false;
+        if remaining {
+            state.retry_cache_pending = vec!["brush".into(), "colmap".into()];
+        } else {
+            let old = paths.work.join("cache-archive").join("previous");
+            std::fs::create_dir_all(&old).unwrap();
+            for dir in [&paths.brush, &paths.colmap] {
+                std::fs::rename(dir, old.join(dir.file_name().unwrap())).unwrap();
+            }
+        }
+        let runner = PipelineRunner::new(default_engine_paths(None), |_| {});
+        manager
+            .write_state_for_preparation(&paths.state, &state)
+            .await
+            .unwrap();
+        if remaining {
+            std::fs::write(paths.work.join("cache-archive"), b"blocked directory").unwrap();
+            assert!(runner
+                .reconcile_legacy_focal_cache(&manager, &paths, &mut state)
+                .await
+                .is_err());
+            assert!(manager
+                .read_state(&paths.state)
+                .await
+                .unwrap()
+                .inputs
+                .unwrap()
+                .temporary_png_focal_pending_records
+                .is_some());
+            std::fs::remove_file(paths.work.join("cache-archive")).unwrap();
+        }
+        let mut restored = manager.read_state(&paths.state).await.unwrap();
+        runner
+            .reconcile_legacy_focal_cache(&manager, &paths, &mut restored)
+            .await
+            .unwrap();
+        let c = restored.inputs.as_ref().unwrap();
+        assert!(c.temporary_png_focal_pending_records.is_none());
+        assert_eq!(c.temporary_png_focal_records.as_ref().unwrap().len(), 1);
+        assert!(restored.retry_cache_pending.is_empty());
+        assert!(restored.brush_training.oom_retry_used);
+        runner
+            .reconcile_legacy_focal_cache(&manager, &paths, &mut restored)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_dir(paths.work.join("cache-archive"))
+                .unwrap()
+                .count(),
+            1
+        );
+        assert!(!paths.colmap.join("database.db").exists());
+    }
 }
 
 #[tokio::test]

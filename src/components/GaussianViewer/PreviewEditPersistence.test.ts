@@ -45,21 +45,49 @@ describe("preview edit persistence", () => {
     expect(state().deletedMask).toEqual(new Uint8Array([4]));
   });
 
-  it("persists a culling threshold without ever baking automatic bits into the manual mask", async () => {
+  it("saves a trial one-vote threshold only at a save barrier, separately from manual deletions", async () => {
     writer.destroy();
     state().load({ ...state().descriptor!, culling: { token: "session", defaultThreshold: 2, maximumThreshold: 5 } });
     state().setInitialDeletedMask(new Uint8Array([4]));
     state().setInitialCulling("session", new Uint8Array([3]), new Uint8Array([3]));
     writer = new PreviewEditPersistence("project");
-    vi.mocked(commitGaussianEditSave).mockResolvedValue({ crop: null, revision: 1, sourceSplatCount: 8, deletedCount: 1, cullingThreshold: 4 });
-    state().previewCulling("session", new Uint8Array([2]));
+    vi.mocked(commitGaussianEditSave)
+      .mockResolvedValueOnce({ crop: null, revision: 1, sourceSplatCount: 8, deletedCount: 2, cullingThreshold: 2 })
+      .mockResolvedValueOnce({ crop: null, revision: 2, sourceSplatCount: 8, deletedCount: 2, cullingThreshold: 1 });
+    state().previewCulling("session", new Uint8Array([7]));
     expect(beginGaussianEditSave).not.toHaveBeenCalled();
-    state().commitCulling("session", 4, new Uint8Array([2]));
+    state().commitCulling("session", 1, new Uint8Array([7]));
+    await writer.flush(false, {saveCulling: false});
+    expect(saveGaussianTransform).not.toHaveBeenCalled();
+    expect(state().saveState).toBe("dirty");
+    state().undo(); state().redo();
+    await writer.flush(false, {saveCulling: false});
+    expect(beginGaussianEditSave).not.toHaveBeenCalled();
+    state().setSelectionMask(new Uint8Array([8])); state().deleteSelection();
+    await writer.flush(false, {saveCulling: false});
+    expect(beginGaussianEditSave).toHaveBeenCalledExactlyOnceWith("project", null, 0, 2);
+    expect(state().editing.cullingThreshold).toBe(1);
+    expect(state().saveState).toBe("dirty");
     await writer.flush();
-    expect(beginGaussianEditSave).toHaveBeenCalledWith("project", null, 0, 4);
-    expect(commitGaussianEditSave).toHaveBeenCalledWith("save", new Uint8Array([4]));
-    expect(state().editing.cullingThreshold).toBe(4);
-    expect(state().automaticMask).toEqual(new Uint8Array([2]));
+    expect(beginGaussianEditSave).toHaveBeenLastCalledWith("project", null, 1, 1);
+    expect(commitGaussianEditSave).toHaveBeenLastCalledWith("save", new Uint8Array([12]));
+    expect(state().saveState).toBe("saved");
+    expect(state().automaticMask).toEqual(new Uint8Array([7]));
+  });
+
+  it("Reset All also restores an explicitly saved one-vote threshold on disk", async () => {
+    writer.destroy();
+    const descriptor = state().descriptor!;
+    state().load({ ...descriptor, editing: { ...state().editing, cullingThreshold: 1 },
+      culling: { token: "session", defaultThreshold: 2, maximumThreshold: 5 } });
+    state().setInitialCulling("session", new Uint8Array([7]), new Uint8Array([3]));
+    writer = new PreviewEditPersistence("project");
+    vi.mocked(commitGaussianEditSave).mockResolvedValue({ crop: null, revision: 1, sourceSplatCount: 8, deletedCount: 0, cullingThreshold: 2 });
+    state().resetAll();
+    await writer.flush(false, {saveCulling: false});
+    expect(beginGaussianEditSave).toHaveBeenCalledExactlyOnceWith("project", null, 0, 2);
+    expect(state().automaticMask).toEqual(new Uint8Array([3]));
+    expect(state().saveState).toBe("saved");
   });
 
   it("serializes revisions and does not let an old writer update another project", async () => {

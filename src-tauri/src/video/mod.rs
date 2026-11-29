@@ -6,7 +6,6 @@ pub mod image_sequence;
 pub mod panorama;
 mod png_camera_metadata;
 pub mod probe;
-pub(crate) mod temporary_png_focal_workaround;
 
 pub use frame_plan::{
     minimum_selected_frames, FramePlan, FrameSelectionStrategy, PlannedFrame,

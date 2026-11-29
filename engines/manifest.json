@@ -23,16 +23,16 @@
     },
     {
       "name": "COLMAP",
-      "releaseTag": "colmap-4.2.1-runtime.1",
+      "releaseTag": "colmap-4.2.1-runtime.2",
       "version": "4.2.1",
       "commit": "bd1fcf654d2dd8fefa1466999c190a246f83f4b9",
       "actualVersion": "4.2.1, commit bd1fcf654d2dd8fefa1466999c190a246f83f4b9, with CUDA and Caspar",
-      "sourceUrl": "https://github.com/ooolabdev/ooosplat-colmap/releases/download/colmap-4.2.1-runtime.1/colmap-4.2.1-runtime.1-windows-x64-4c9b2bf4-run37156867846-attempt1.zip",
-      "archiveSha256": "6EA29A37F5ACE05CF4003DD97143A5FE9E9D01B315F52405D0E38B8970B95D00",
-      "integritySha256": "79EEA38B9F9A4D55FE79C2FAE8DCBEBE4873D2DAB8A20DEBB0DFE596301A8C87",
-      "buildInfoSha256": "7902452CB0EDBA1074C98EEF49B3ED83F9B0966C75DB0118DFD5DFE59A552CF3",
-      "runtimeRevision": 1,
-      "buildScriptCommit": "4c9b2bf412a2af4225b4ec9f3ffb9f2392c66aa1",
+      "sourceUrl": "https://github.com/ooolabdev/ooosplat-colmap/releases/download/colmap-4.2.1-runtime.2/colmap-4.2.1-runtime.2-windows-x64-f5438334-run46248639027-attempt1.zip",
+      "archiveSha256": "7F9E850FEE97808A9298C1A442202BA56E4AC4C51E4A587C1C0E9C4B356E650C",
+      "integritySha256": "0E166FA65831AB0A2CAB1A46E5F6AD9BF2AE1BCD6D6D1778B65D7A1BB5C71D0C",
+      "buildInfoSha256": "4487933802DD627C3B7782AD8D2C9BAD1FD41E7D037EC44185054919988F2642",
+      "runtimeRevision": 2,
+      "buildScriptCommit": "f5438334e18f011d4c8e8525fb697dcfd3bc34da",
       "integrityFile": "SHA256SUMS",
       "license": "BSD-3-Clause",
       "licenseFiles": [
@@ -46,7 +46,7 @@
         "minimumComputeCapability": "7.5"
       },
       "install": {
-        "archiveName": "colmap-4.2.1-runtime.1-windows-x64-4c9b2bf4-run37156867846-attempt1.zip",
+        "archiveName": "colmap-4.2.1-runtime.2-windows-x64-f5438334-run46248639027-attempt1.zip",
         "destination": "engines/colmap",
         "anchorFile": "colmap.exe",
         "rootFromAnchorParent": 1
@@ -54,17 +54,17 @@
     },
     {
       "name": "Brush",
-      "version": "1.0.0",
-      "releaseTag": "ooo-v1.0.0",
-      "commit": "866a7d65b4d6a591ba0d52a88f8b20ea3465c1e5",
+      "version": "1.1.0",
+      "releaseTag": "ooo-v1.1.0",
+      "commit": "262406cdce65afd80dd95749587c1a6bfdedbd58",
       "target": "x86_64-pc-windows-msvc",
-      "sourceUrl": "https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.0.0/OOOBrush-x86_64-pc-windows-msvc.zip",
+      "sourceUrl": "https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.1.0/OOOBrush-x86_64-pc-windows-msvc.zip",
       "archiveName": "OOOBrush-x86_64-pc-windows-msvc.zip",
-      "archiveSha256": "2D02EDD7BFE1F7A4B665B34B73C4DFB80A5464C543195C0380980754103B5301",
-      "binarySha256": "F65BBA1C7FCBDBB13E9299897ECB885F90F30555BEE9452A526E372EACF338DF",
-      "runtimeBinarySha256": "F65BBA1C7FCBDBB13E9299897ECB885F90F30555BEE9452A526E372EACF338DF",
+      "archiveSha256": "A00A633C723D9CB8AF77F855FC8945A443D02C3B7DAF29AFFA924673A9CE896F",
+      "binarySha256": "799CAFCFC6B5FA8181520194977326C6A71C3BBA927625830B87BE31B2A373E7",
+      "runtimeBinarySha256": "799CAFCFC6B5FA8181520194977326C6A71C3BBA927625830B87BE31B2A373E7",
       "nativeColmapModelIds": [0, 1, 2, 3, 4, 6],
-      "buildInfoSha256": "027497F81686533FEBEF62BE5063E390B0897689D3BB8E91D2928746125AFF82",
+      "buildInfoSha256": "0F615B2DEDB02245B047BFF0496058546E024FC3DBA7D7436775630080ACE9D9",
       "licenseSha256": "3DDF9BE5C28FE27DAD143A5DC76EEA25222AD1DD68934A047064E56ED2FA40C5",
       "buildPolicy": "Pinned OOOBrush headless brush-cli.exe renamed brush_app.exe; viewer excluded",
       "license": "Apache-2.0",
@@ -89,7 +89,7 @@
     { "path": "engines/ffmpeg/avutil-60.dll", "sha256": "481620C7B5CD8E831A50762FAE55699C821091E96C42226D04FEE725A4AAE2F5" },
     { "path": "engines/ffmpeg/swresample-6.dll", "sha256": "3BAAD8AC0C8F0050CFD5742F5104603A27127397521409BF7D1742E6D02F955B" },
     { "path": "engines/ffmpeg/swscale-9.dll", "sha256": "D217A08BCD92B3A4B7ECB02E841724460A5C94A103D957370CFE75E892AC3DC2" },
-    { "path": "engines/colmap/SHA256SUMS", "sha256": "79EEA38B9F9A4D55FE79C2FAE8DCBEBE4873D2DAB8A20DEBB0DFE596301A8C87" },
-    { "path": "engines/brush/brush_app.exe", "sha256": "F65BBA1C7FCBDBB13E9299897ECB885F90F30555BEE9452A526E372EACF338DF" }
+    { "path": "engines/colmap/SHA256SUMS", "sha256": "0E166FA65831AB0A2CAB1A46E5F6AD9BF2AE1BCD6D6D1778B65D7A1BB5C71D0C" },
+    { "path": "engines/brush/brush_app.exe", "sha256": "799CAFCFC6B5FA8181520194977326C6A71C3BBA927625830B87BE31B2A373E7" }
   ]
 }

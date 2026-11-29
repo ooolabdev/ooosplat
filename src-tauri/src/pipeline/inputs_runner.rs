@@ -1721,15 +1721,6 @@ impl PipelineRunner {
                     manager.write_state(&paths.state, &state).await?;
                 }
                 GenerationAction::ExtractFeatures => {
-                    // New work has no pixels at the executor entry preflight.
-                    // Re-run it now that the exact COLMAP groups exist, before
-                    // either extracting features or trusting a saved DB.
-                    state.inputs = Some(checkpoint.clone());
-                    self.apply_collection_focal_preflight(manager, paths, &mut state)
-                        .await?;
-                    checkpoint = state.inputs.clone().ok_or_else(|| {
-                        SplatError::Process("Missing input checkpoint after focal preflight".into())
-                    })?;
                     self.collection_features(
                         manager,
                         paths,
@@ -2042,7 +2033,8 @@ impl PipelineRunner {
                             &records,
                             &names,
                         ))
-                        .await?
+                        .await
+                        .map_err(|e| e.in_geometry_operation(crate::error::GEOMETRY_PREPARATION))?
                     };
                     let dataset = geometry_dataset.as_ref().unwrap_or(base_dataset);
                     let registered_resolution = policy.uses_registered_training_resolution();
@@ -2093,7 +2085,10 @@ impl PipelineRunner {
                                 saved_max_resolution,
                                 false,
                             ))
-                            .await?;
+                            .await
+                            .map_err(|e| {
+                                e.in_geometry_operation(crate::error::GEOMETRY_PREPARATION)
+                            })?;
                         }
                     }
                     let mut geometry_pending = registered_resolution && geometry_dataset.is_some();
@@ -2383,7 +2378,10 @@ impl PipelineRunner {
                                 resolved.preset.max_resolution,
                                 had_saved_budget,
                             ))
-                            .await?;
+                            .await
+                            .map_err(|e| {
+                                e.in_geometry_operation(crate::error::GEOMETRY_PREPARATION)
+                            })?;
                             geometry_pending = false;
                         }
                         let mut attempt = paths.clone();
@@ -2486,7 +2484,10 @@ impl PipelineRunner {
                                 Box::pin(self.freeze_geometry_raw(
                                     manager, paths, &mut state, &path, &output,
                                 ))
-                                .await?;
+                                .await
+                                .map_err(|e| {
+                                    e.in_geometry_operation(crate::error::GEOMETRY_PUBLICATION)
+                                })?;
                                 state.validated_output = Some(output);
                                 self.record_collection_artifacts(paths, &mut state).await?;
                                 manager
@@ -2741,131 +2742,6 @@ impl PipelineRunner {
         manager.write_state(&paths.state, state).await?;
         Ok(result)
     }
-    /// Policy checks precede feature-cache reuse, not only feature execution.
-    /// The pending policy and shared archive barrier survive every interruption.
-    pub(super) async fn apply_collection_focal_preflight(
-        &self,
-        manager: &ProjectManager,
-        paths: &ProjectPaths,
-        state: &mut PipelineStateFile,
-    ) -> Result<()> {
-        let activity = self.observed_activity("正在检查图片焦距信息");
-        let pending = state
-            .inputs
-            .as_ref()
-            .and_then(|checkpoint| checkpoint.temporary_png_focal_pending_records.clone());
-        let recovering = pending.is_some();
-        if let Some(checkpoint) = state.inputs.as_mut() {
-            checkpoint.temporary_png_focal_active_records = None;
-        }
-        let records = match pending {
-            Some(records) => records,
-            None => match crate::pipeline::focal_preflight::inspect_collection_focal(
-                &self.engines.colmap,
-                &self.process_manager,
-                paths,
-                state,
-            )
-            .await?
-            {
-                Some(records) => records,
-                None => {
-                    activity.finish();
-                    return Ok(());
-                }
-            },
-        };
-        if state.inputs.as_ref().is_some_and(|checkpoint| {
-            checkpoint.temporary_png_focal_pending_records.is_none()
-                && checkpoint.temporary_png_focal_records.as_ref() == Some(&records)
-        }) {
-            state
-                .inputs
-                .as_mut()
-                .unwrap()
-                .temporary_png_focal_active_records = Some(records);
-            activity.finish();
-            return Ok(());
-        }
-        self.persist_collection_focal_update(manager, paths, state, records)
-            .await?;
-        if recovering {
-            // Reconfirm runtime applicability after an interrupted archive
-            // rebuilt its local base; saved audit records are not new approval.
-            let active = crate::pipeline::focal_preflight::inspect_collection_focal(
-                &self.engines.colmap,
-                &self.process_manager,
-                paths,
-                state,
-            )
-            .await?;
-            state
-                .inputs
-                .as_mut()
-                .unwrap()
-                .temporary_png_focal_active_records = active;
-        }
-        activity.finish();
-        Ok(())
-    }
-
-    async fn persist_collection_focal_update(
-        &self,
-        manager: &ProjectManager,
-        paths: &ProjectPaths,
-        state: &mut PipelineStateFile,
-        records: Vec<crate::pipeline::focal_preflight::FocalRecord>,
-    ) -> Result<()> {
-        if crate::pipeline::focal_preflight::begin_collection_focal_update(state, &records) {
-            // Commit both the requested policy and prohibition on reuse before
-            // a single cached byte is moved. Normal image/mask assets stay put.
-            self.retry_preparation_step(
-                paths,
-                RetryPreparationOperation::WriteRetryReuseBarrier,
-                "project_state",
-                None,
-                manager.write_state_for_preparation(&paths.state, state),
-            )
-            .await?;
-        }
-        self.prepare_continuation(manager, paths, state).await?;
-        if self.process_manager.child_token().is_cancelled() {
-            return Err(SplatError::Cancelled);
-        }
-        tokio::fs::create_dir_all(&paths.colmap).await?;
-        tokio::fs::create_dir_all(&paths.brush).await?;
-        self.restore_collection_database_base(paths, state).await?;
-        let checkpoint = state.inputs.as_mut().ok_or_else(|| {
-            SplatError::Process("Missing prepared inputs for focal policy".into())
-        })?;
-        checkpoint.temporary_png_focal_records = Some(records.clone());
-        checkpoint.temporary_png_focal_pending_records = None;
-        checkpoint.temporary_png_focal_active_records = Some(records.clone());
-        self.retry_preparation_step(
-            paths,
-            RetryPreparationOperation::WriteRetryArchiveProgress,
-            "project_state",
-            None,
-            manager.write_state_for_preparation(&paths.state, state),
-        )
-        .await?;
-        for record in records {
-            self.events.send(
-                PipelineStage::Created,
-                Some(PipelineEngine::System),
-                EventKind::Log,
-                EventLevel::Info,
-                None,
-                true,
-                format!("{} cacheInvalidated=true", record.log_summary()),
-                None,
-                None,
-                None,
-            );
-        }
-        Ok(())
-    }
-
     async fn collection_features(
         &self,
         manager: &ProjectManager,
@@ -2904,7 +2780,7 @@ impl PipelineRunner {
                 if source.id == "__source" {
                     Ok(None)
                 } else {
-                    crate::pipeline::focal_preflight::collection_feature_groups(paths, c, source)
+                    crate::pipeline::camera_groups::collection_feature_groups(paths, c, source)
                         .map(Some)
                 }
             })
@@ -2925,23 +2801,6 @@ impl PipelineRunner {
             }
         }
         let feature_progress = FeatureProgressScope::new(display_groups);
-        let focal_records = c
-            .temporary_png_focal_active_records
-            .clone()
-            .unwrap_or_default();
-        let ordinary_image_sources = match &c.request {
-            GenerationInputs::Materials { items } => items
-                .iter()
-                .filter(|item| {
-                    matches!(
-                        item.source,
-                        InputSource::ImageFolder { .. } | InputSource::Images { .. }
-                    )
-                })
-                .map(|item| item.id.clone())
-                .collect::<HashSet<_>>(),
-            GenerationInputs::Colmap { .. } => HashSet::new(),
-        };
         for (si, (s, grouping)) in c.sources.iter_mut().zip(groupings).enumerate() {
             if s.id == "__source" {
                 continue;
@@ -2970,18 +2829,8 @@ impl PipelineRunner {
                 } else {
                     None
                 };
-                let ordinary_images =
-                    ordinary_image_sources.contains(&s.id) && s.video.is_none() && dims.is_none();
                 let (max_size, max_features) =
                     collection_feature_limits(quality, dims.map(|(width, _)| width));
-                let camera_params = if ordinary_images && reused.is_none() {
-                    focal_records
-                        .iter()
-                        .find(|record| record.source_id == s.id && record.group_index == gi)
-                        .map(crate::pipeline::focal_preflight::FocalRecord::camera_params)
-                } else {
-                    None
-                };
                 let masks = feature_masks_for_group(
                     paths,
                     group,
@@ -2989,7 +2838,7 @@ impl PipelineRunner {
                     self.process_manager.child_token(),
                 )
                 .await?;
-                colmap::extract_preflighted_group(
+                colmap::extract_reshoot_group(
                     &self.engines.colmap,
                     &db,
                     colmap::ReshootFeatureOptions {
@@ -2998,8 +2847,7 @@ impl PipelineRunner {
                         masks: masks.as_deref(),
                         panorama_dimensions: dims,
                         existing_camera_id: reused,
-                        camera_params: camera_params.as_deref(),
-                        ordinary_images,
+                        camera_params: None,
                         max_size,
                         max_features,
                     },
@@ -3533,6 +3381,11 @@ impl PipelineRunner {
                         manager.write_state(&paths.state, state).await?;
                         colmap::append_explanation(&paths.logs.join("colmap.log"),"[OOOSplat] expansion already covered by completed matching; retained the validated Mapper result\n").await;
                         tracing::info!("SfM expansion covered by completed matcher; keeping authoritative model");
+                        self.process_manager.observe_fact(
+                            crate::pipeline::run_observation::Fact::Expansion(
+                                crate::pipeline::run_observation::Expansion::AlreadyCovered,
+                            ),
+                        );
                         continue;
                     }
                     expansion::Plan::Match(pairs, graph) => Some((pairs, graph)),
@@ -3594,6 +3447,21 @@ impl PipelineRunner {
                 state.inputs = Some(checkpoint.clone());
                 self.record_collection_artifacts(paths, state).await?;
                 manager.write_state(&paths.state, state).await?;
+                use crate::pipeline::run_observation::{Expansion, Fact};
+                let decision = if !rerun_mapper {
+                    Expansion::NoChangedGeometry
+                } else if !previous.0 {
+                    Expansion::UnverifiedModel
+                } else {
+                    match change {
+                        expansion::Change::Verified(ref pairs) if !pairs.is_empty() => {
+                            Expansion::ChangedGeometry
+                        }
+                        expansion::Change::Unknown => Expansion::UnverifiedMatches,
+                        _ => Expansion::UnverifiedModel,
+                    }
+                };
+                self.process_manager.observe_fact(Fact::Expansion(decision));
                 continue;
             }
 

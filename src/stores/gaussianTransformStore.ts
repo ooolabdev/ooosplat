@@ -3,6 +3,7 @@ import { getCurrentLocale, translate } from "../i18n";
 import type { GaussianCrop, GaussianEditState, GaussianEditorTool, GaussianPreviewDescriptor, GaussianTransform } from "../types/pipeline";
 
 export const IDENTITY_TRANSFORM: GaussianTransform = { position: [0, 0, 0], rotation: [0, 0, 0], scale: 1 };
+export const MIN_PREVIEW_CULLING_VOTES = 1;
 const HISTORY_LIMIT = 100;
 const HISTORY_BYTES_LIMIT = 64 * 1024 * 1024;
 
@@ -215,7 +216,7 @@ export const useGaussianTransformStore = create<GaussianTransformState>((set, ge
   commitCulling: (token, threshold, mask) => {
     const state = get(); const culling = state.descriptor?.culling;
     if (!culling || culling.token !== token || !state.cullingReady || state.cullingBusyToken !== token) return;
-    if (!Number.isInteger(threshold) || threshold < 2 || threshold > culling.maximumThreshold || mask.length !== state.deletedMask.length) throw new Error(translate(getCurrentLocale(), "viewer.deletedMaskCount"));
+    if (!Number.isInteger(threshold) || threshold < MIN_PREVIEW_CULLING_VOTES || threshold > culling.maximumThreshold || mask.length !== state.deletedMask.length) throw new Error(translate(getCurrentLocale(), "viewer.deletedMaskCount"));
     const before = state.editing.cullingThreshold ?? culling.defaultThreshold;
     if (before === threshold) { set({ cullingBusyToken: null, cullingPreviewMask: null }); return; }
     const delta = xorMask(state.automaticMask, mask);

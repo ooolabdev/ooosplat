@@ -487,7 +487,15 @@ pub async fn execute(
                 stderr="{\"event\":\"webgpuIncompatible\",\"reason\":\"no_gpu_compute\"}\n".into();String::new()
             },
             "geometry"=>{code=1;stderr="No good initial image pair found.\nFailed to create any sparse model\n".into();String::new()},
-            "oom"=>{code=1;stderr="GPU out of memory: failed to allocate device memory\n".into();"Refine iter 200, 1000 splats.\n".into()},
+            "oom" | "oom_unknown" | "oom_legacy" if engine=="brush" && operation=="train" => {
+                code=1; stderr="GPU out of memory: failed to allocate device memory\n".into();
+                match outcome {
+                    "oom" => stderr.push_str("Training failed: stage=refine iteration=200 confirmed_splats=1000 target_splats=1500\n"),
+                    "oom_unknown" => stderr.push_str("Training failed: stage=refine iteration=200 confirmed_splats=unknown target_splats=1500\n"),
+                    _ => {}
+                }
+                "Refine iter 180, 900 splats.\nTraining splats: stage=refine iteration=200 confirmed_splats=980 target_splats=1500\n".into()
+            },
             "export"=>{stderr=format!("Export at iteration {} failed: Export failed: final.ply.tmp: native storage error (os error 112)\n",argument(&args,"--total-train-iters")?);String::new()},
             "zero"=>{
                 let path=PathBuf::from(argument(&args,"--export-path")?).join(argument(&args,"--export-name")?);

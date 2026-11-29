@@ -454,8 +454,41 @@ fn pipeline_stage_from_telemetry(stage: TelemetryStage) -> Option<PipelineStage>
     }
 }
 
+fn geometry_error_code(error: &SplatError) -> TelemetryErrorCode {
+    match error {
+        SplatError::Diagnostic { source, .. } => geometry_error_code(source),
+        // The inference protocol uses InvalidData without an OS code for
+        // semantic/receipt validation. It is not a disk or permissions error.
+        SplatError::Io(e)
+            if e.raw_os_error().is_none() && e.kind() == std::io::ErrorKind::InvalidData =>
+        {
+            TelemetryErrorCode::Unknown
+        }
+        SplatError::Io(_)
+        | SplatError::EngineMissing(_)
+        | SplatError::GeometryUnavailable { .. }
+        | SplatError::UnsupportedEngine(_)
+        | SplatError::EngineStart { .. } => safe_error_code(error, None),
+        // A worker message can contain the word OOM. It is never Brush evidence.
+        SplatError::Process(message)
+            if {
+                let msg = message.to_ascii_lowercase();
+                msg.contains("no space left on device") || msg.contains("disk full")
+            } =>
+        {
+            TelemetryErrorCode::DiskSpaceLow
+        }
+        _ => TelemetryErrorCode::Unknown,
+    }
+}
+
 fn safe_error_code(error: &SplatError, stage: Option<TelemetryStage>) -> TelemetryErrorCode {
     match error {
+        // Geometry shares the training timeline, not the Brush process. A CPU
+        // or WebGPU worker failure must never inflate the Brush/OOM bucket.
+        SplatError::Diagnostic { source, detail } if crate::error::geometry_operation(detail) => {
+            geometry_error_code(source)
+        }
         SplatError::Diagnostic { source, .. } => safe_error_code(source, stage),
         SplatError::EngineMissing(_)
         | SplatError::EngineStart { .. }
@@ -465,7 +498,9 @@ fn safe_error_code(error: &SplatError, stage: Option<TelemetryStage>) -> Telemet
         | SplatError::InvalidVideo(_)
         | SplatError::InvalidPath(_) => TelemetryErrorCode::InvalidInput,
         SplatError::Io(io_error) => {
-            if io_error.raw_os_error() == Some(112) {
+            if io_error.raw_os_error() == Some(112)
+                || io_error.kind() == std::io::ErrorKind::StorageFull
+            {
                 TelemetryErrorCode::DiskSpaceLow
             } else {
                 TelemetryErrorCode::IoFailed
@@ -631,6 +666,103 @@ mod tests {
                 safe_error_code(&error, Some(TelemetryStage::TrainingSplats)),
                 expected
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn geometry_execution_uses_existing_anonymous_codes_without_sending_run_facts() {
+        let root = tempfile::tempdir().unwrap();
+        let (service, wire) = TelemetryService::recording(root.path().join("preferences.json"));
+        service.enable_for_test().await;
+        let make_session = || {
+            PipelineTelemetrySession::new_with_planner_evaluation(
+                service.clone(),
+                Quality::Fast,
+                TelemetryInputType::Images,
+                TelemetryRunKind::New,
+                true,
+                Default::default(),
+            )
+        };
+        make_session().generation_failed(&SplatError::GeometryUnavailable {
+            detail: "admission".into(),
+        });
+        for (error, expected) in [
+            (
+                SplatError::Process("MoGe worker VK_ERROR_OUT_OF_DEVICE_MEMORY".into()),
+                TelemetryErrorCode::Unknown,
+            ),
+            (
+                SplatError::Io(std::io::Error::from_raw_os_error(112)),
+                TelemetryErrorCode::DiskSpaceLow,
+            ),
+            (
+                SplatError::Io(std::io::Error::from_raw_os_error(5)),
+                TelemetryErrorCode::IoFailed,
+            ),
+            (
+                SplatError::GeometryUnavailable {
+                    detail: "missing model resource".into(),
+                },
+                TelemetryErrorCode::EngineUnavailable,
+            ),
+        ] {
+            let session = make_session();
+            let e = error.in_geometry_operation(crate::error::GEOMETRY_PREPARATION);
+            assert_eq!(
+                safe_error_code(&e, Some(TelemetryStage::TrainingSplats)),
+                expected
+            );
+            let report = crate::failure::classify(Some(PipelineStage::TrainingSplats), &e);
+            assert_eq!(report.engine, Some(PipelineEngine::System));
+            session.observe(&stage_event(PipelineStage::TrainingSplats, 0.));
+            session.generation_failed(&e);
+            session.generation_failed(&e);
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                {
+                    let events = wire.lock().unwrap();
+                    if ["planner_evaluation", "generation_failed"]
+                        .iter()
+                        .all(|kind| events.iter().filter(|e| e["event"] == *kind).count() == 4)
+                    {
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let events = wire.lock().unwrap();
+        for kind in ["planner_evaluation", "generation_failed"] {
+            let mut codes: Vec<_> = events
+                .iter()
+                .filter(|e| e["event"] == kind)
+                .map(|e| e["properties"]["errorCode"].as_str().unwrap())
+                .collect();
+            codes.sort();
+            assert_eq!(
+                codes,
+                [
+                    "disk_space_low",
+                    "engine_unavailable",
+                    "io_failed",
+                    "unknown"
+                ]
+            );
+        }
+        let bytes = serde_json::to_string(&*events).unwrap();
+        for forbidden in [
+            "MoGe",
+            "geometry",
+            "run_observations",
+            "freeSpace",
+            "confirmedFailureSplats",
+            "webgpu",
+        ] {
+            assert!(!bytes.contains(forbidden), "{forbidden}");
         }
     }
 

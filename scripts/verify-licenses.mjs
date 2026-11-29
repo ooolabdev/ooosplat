@@ -146,7 +146,7 @@ const expectedEngines = new Map([
 const manifest = JSON.parse(readText("engines/manifest.json"));
 const colmapRuntime = JSON.parse(readText("engines/colmap-runtime.json"));
 assert(colmapRuntime.repository === "ooolabdev/ooosplat-colmap", "COLMAP runtime repository is incorrect.");
-assert(colmapRuntime.releaseTag === "colmap-4.2.1-runtime.1", "COLMAP runtime release tag is incorrect.");
+assert(colmapRuntime.releaseTag === "colmap-4.2.1-runtime.2", "COLMAP runtime release tag is incorrect.");
 assert(colmapRuntime.sourceCommit === "bd1fcf654d2dd8fefa1466999c190a246f83f4b9", "COLMAP source commit is incorrect.");
 for (const [platform, runtime] of Object.entries(colmapRuntime.platforms ?? {})) {
   for (const [name, value] of Object.entries({ archive: runtime.archiveSha256, inventory: runtime.integritySha256, buildInfo: runtime.buildInfoSha256 })) {
@@ -193,10 +193,10 @@ assertContains(thirdParty, windowsFfmpeg.sourceUrl, "THIRD_PARTY_NOTICES.txt");
 
 const linuxManifest = JSON.parse(readText("engines/manifest.linux.json"));
 assert(linuxManifest.schemaVersion >= 2, "Linux engine manifest schemaVersion must include license mappings.");
-assert(linuxManifest.brush?.version === "1.0.0", "Linux Brush version is incorrect.");
+assert(linuxManifest.brush?.version === "1.1.0", "Linux Brush version is incorrect.");
 assert(
   linuxManifest.brush?.sourceUrl ===
-    "https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.0.0/OOOBrush-x86_64-unknown-linux-gnu.tar.gz",
+    "https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.1.0/OOOBrush-x86_64-unknown-linux-gnu.tar.gz",
   "Linux Brush release archive is incorrect.",
 );
 assert(linuxManifest.brush?.license === "Apache-2.0", "Linux Brush license identifier is incorrect.");

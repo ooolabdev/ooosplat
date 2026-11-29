@@ -136,6 +136,7 @@ fs.writeFileSync(process.argv[2],JSON.stringify(output,null,2)+"\n");
 }
 
 bundle_macos_runtime() {
+local preserve_brush="${1:-}"
 brew_root="$(brew --prefix 2>/dev/null || true)"
 resolve_rpath_dependency() {
   local name="$1"
@@ -152,6 +153,12 @@ while ((${#queue[@]})); do
   [[ -f "$target" ]] || continue
   grep -Fqx "$target" "$processed_list" && continue
   printf '%s\n' "$target" >> "$processed_list"
+  if [[ "$preserve_brush" == --preserve-signed-brush && "$target" == "$stage/bin/brush_app" ]]; then
+    # prepareBrush verified the upstream hash, signature and system-only dependencies.
+    # Re-signing this independent executable would invalidate its runtime identity.
+    codesign --verify --strict "$target"
+    continue
+  fi
 
   while IFS= read -r old_dependency; do
     [[ -n "$old_dependency" ]] || continue
@@ -206,6 +213,10 @@ collect_macos_runtime_component_notices
 
 node "$workspace/scripts/materialize-runtime-links.mjs" "$stage"
 while IFS= read -r macho; do
+  if [[ "$preserve_brush" == --preserve-signed-brush && "$macho" == "$stage/bin/brush_app" ]]; then
+    codesign --verify --strict "$macho"
+    continue
+  fi
   codesign --force --sign - "$macho"
 done < <(find "$stage/bin" "$stage/lib" -type f -print)
 }

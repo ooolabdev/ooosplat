@@ -1,73 +1,15 @@
-//! Read-only collection preflight for the temporary PNG/XMP focal workaround.
-//!
-//! Keep the group selection shared with feature extraction: a cached database
-//! cannot skip policy checks, and preflight must inspect the actual first work
-//! image of each newly initialized shared camera, never an arbitrary original.
-
-use std::path::Path;
-
-use serde::{Deserialize, Serialize};
-
-use crate::{
-    error::{Result, SplatError},
-    process::ProcessManager,
-    project::{PipelineStateFile, ProjectPaths},
-    reconstruction::{colmap_model::read_cameras, direct_input::open_immutable_database},
-    video::{
-        panorama::VideoProjection,
-        temporary_png_focal_workaround::{self as workaround, Checkpoint, FocalOverride, Request},
-    },
-};
-
+//! Group actual working images by the camera policy saved with the task.
 use super::{
     execution_plan::MatchPlan,
-    inputs::{GenerationInputs, InputCheckpoint, InputSource, SourceCheckpoint},
+    inputs::{GenerationInputs, InputCheckpoint, SourceCheckpoint},
     reshoot::CameraRelation,
 };
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct FocalRecord {
-    pub source_id: String,
-    pub group_index: usize,
-    pub checkpoint: Checkpoint,
-    pub raw_focal_length: String,
-    pub raw_x_resolution: String,
-    pub unit: u32,
-}
-
-impl FocalRecord {
-    fn detected(source_id: &str, group_index: usize, focal: FocalOverride) -> Self {
-        Self {
-            source_id: source_id.into(),
-            group_index,
-            checkpoint: focal.checkpoint,
-            raw_focal_length: focal.raw_focal_length,
-            raw_x_resolution: focal.raw_x_resolution,
-            unit: focal.unit,
-        }
-    }
-
-    pub fn camera_params(&self) -> String {
-        self.checkpoint
-            .camera_params
-            .map(|value| value.to_string())
-            .join(",")
-    }
-
-    pub fn log_summary(&self) -> String {
-        format!(
-            "[TemporaryPngFocal] enabled=true source={} group={} first={} focal={} xres={} unit={} camera_params={}",
-            self.source_id,
-            self.group_index,
-            self.checkpoint.image_name,
-            self.raw_focal_length,
-            self.raw_x_resolution,
-            self.unit,
-            self.camera_params(),
-        )
-    }
-}
+use crate::{
+    error::{Result, SplatError},
+    project::ProjectPaths,
+    reconstruction::{colmap_model::read_cameras, direct_input::open_immutable_database},
+    video::panorama::VideoProjection,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FeatureGroups {
@@ -75,45 +17,7 @@ pub(crate) struct FeatureGroups {
     pub groups: Vec<Vec<String>>,
 }
 
-/// Record the replacement policy before moving either cache. Keep the saved
-/// training recipe and consumed rescue allowances: an incompatible recipe is
-/// an executor error, not permission to silently adopt a new one.
-pub(crate) fn begin_collection_focal_update(
-    state: &mut PipelineStateFile,
-    records: &[FocalRecord],
-) -> bool {
-    let Some(checkpoint) = state.inputs.as_mut() else {
-        return false;
-    };
-    if checkpoint.temporary_png_focal_pending_records.is_some()
-        || checkpoint.temporary_png_focal_records.as_deref() == Some(records)
-    {
-        return false;
-    }
-    checkpoint.temporary_png_focal_pending_records = Some(records.to_vec());
-    checkpoint.reference_image = None;
-    state.features_complete = false;
-    state.matching_complete = false;
-    state.reconstruction_complete = false;
-    state.brush_complete = false;
-    state.validated_output = None;
-    state.stage = super::PipelineStage::ExtractingFeatures;
-    state
-        .artifact_manifests
-        .entries
-        .retain(|stage, _| stage == "prepared");
-    for cache in ["brush", "colmap"] {
-        if !state.retry_cache_pending.iter().any(|name| name == cache) {
-            state.retry_cache_pending.push(cache.into());
-        }
-    }
-    true
-}
-
-/// Shared by policy preflight and the actual COLMAP extraction call. The saved
-/// policy keeps old photo tasks independent. New photo tasks share a camera
-/// within each source only after checking the actual prepared pixel dimensions;
-/// videos, ERP and explicit compatible old-camera reuse keep their own rules.
+/// Use the saved policy and actual working pixels; reuse a calibrated camera only if compatible.
 pub(crate) fn collection_feature_groups(
     paths: &ProjectPaths,
     checkpoint: &InputCheckpoint,
@@ -250,95 +154,10 @@ fn shared_source_groups(
     Ok(groups.into_values().collect())
 }
 
-fn ordinary_image_source(checkpoint: &InputCheckpoint, source: &SourceCheckpoint) -> bool {
-    source.id != "__source"
-        && source.video.is_none()
-        && source.projection == VideoProjection::Perspective
-        && matches!(&checkpoint.request, GenerationInputs::Materials { items }
-            if items.iter().any(|item| item.id == source.id
-                && matches!(&item.source, InputSource::ImageFolder { .. } | InputSource::Images { .. })))
-}
-
-/// Run before deciding whether completed feature/database checkpoints may be
-/// reused. `Some` contains only groups demonstrably affected by the original
-/// workaround; `None` never asks the caller to invalidate a normal project.
-/// This function does not mutate state, emit image-list files or archive data.
-pub(crate) async fn inspect_collection_focal(
-    executable: &Path,
-    manager: &ProcessManager,
-    paths: &ProjectPaths,
-    state: &PipelineStateFile,
-) -> Result<Option<Vec<FocalRecord>>> {
-    let Some(checkpoint) = state.inputs.as_ref() else {
-        return Ok(None);
-    };
-    if !checkpoint.prepared || checkpoint.imported_reconstruction {
-        return Ok(None);
-    }
-    let mut records = Vec::new();
-    for source in &checkpoint.sources {
-        if manager.child_token().is_cancelled() {
-            return Err(SplatError::Cancelled);
-        }
-        if !ordinary_image_source(checkpoint, source) {
-            continue;
-        }
-        if source
-            .camera_assignment
-            .as_ref()
-            .is_some_and(|assignment| assignment.reused_camera_id.is_some())
-        {
-            // That extraction used existing_camera_id, not camera_params. Do
-            // not reinterpret a saved calibration as a new PNG initialization.
-            continue;
-        }
-        let groups = collection_feature_groups(paths, checkpoint, source)?;
-        if groups.existing_camera_id.is_some() {
-            continue;
-        }
-        for (index, names) in groups.groups.iter().enumerate() {
-            if manager.child_token().is_cancelled() {
-                return Err(SplatError::Cancelled);
-            }
-            let request = Request {
-                images: &paths.colmap_frames,
-                image_list: None,
-                ordinary_images: true,
-                camera_model: "SIMPLE_RADIAL",
-                single_camera: true,
-                explicit_params: None,
-                existing_camera_id: None,
-                calibrated: false,
-            };
-            let focal = match source.ordinary_image_preparation_version {
-                Some(version) => {
-                    workaround::detect_derived_image_names(
-                        executable,
-                        manager,
-                        request,
-                        names,
-                        &paths.frames,
-                        &paths.masks,
-                        version,
-                    )
-                    .await
-                }
-                None => workaround::detect_image_names(executable, manager, request, names).await,
-            };
-            if manager.child_token().is_cancelled() {
-                return Err(SplatError::Cancelled);
-            }
-            if let Some(focal) = focal {
-                records.push(FocalRecord::detected(&source.id, index, focal));
-            }
-        }
-    }
-    Ok((!records.is_empty()).then_some(records))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{pipeline::inputs::InputSource, project::PipelineStateFile};
     use crate::{
         pipeline::inputs::MaterialInput, presets::Quality, project::ImageMatchingStrategy,
     };
@@ -401,7 +220,6 @@ mod tests {
             groups.groups,
             vec![vec!["source_2.png"], vec!["source_10.png"]]
         );
-        assert!(ordinary_image_source(checkpoint, &checkpoint.sources[0]));
         state.features_complete = false;
         let checkpoint = state.inputs.as_ref().unwrap();
         assert_eq!(
@@ -638,63 +456,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn videos_erp_and_imported_sources_never_enter_the_workaround() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = ProjectPaths::existing(Uuid::new_v4(), root.path().into());
-        let manager = ProcessManager::new();
-        for (source, projection) in [
-            (
-                InputSource::Video {
-                    path: "clip.mov".into(),
-                },
-                VideoProjection::Perspective,
-            ),
-            (
-                InputSource::ImageFolder { path: "erp".into() },
-                VideoProjection::Equirectangular,
-            ),
-        ] {
-            let state = state(source, projection);
-            assert!(!ordinary_image_source(
-                state.inputs.as_ref().unwrap(),
-                &state.inputs.as_ref().unwrap().sources[0]
-            ));
-            assert!(inspect_collection_focal(
-                Path::new("missing-engine"),
-                &manager,
-                &paths,
-                &state
-            )
-            .await
-            .unwrap()
-            .is_none());
-        }
-        let mut state = state(
-            InputSource::Images {
-                paths: vec!["a.png".into(), "b.png".into()],
-            },
-            VideoProjection::Perspective,
-        );
-        state.inputs.as_mut().unwrap().imported_reconstruction = true;
-        assert!(
-            inspect_collection_focal(Path::new("missing-engine"), &manager, &paths, &state)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        state.inputs.as_mut().unwrap().imported_reconstruction = false;
-        state.inputs.as_mut().unwrap().sources[0].id = "__source".into();
-        assert!(
-            inspect_collection_focal(Path::new("missing-engine"), &manager, &paths, &state)
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn explicitly_reused_camera_skips_png_override_and_checks_real_work_pixels() {
+    #[test]
+    fn explicitly_reused_camera_checks_real_work_pixels() {
         let root = tempfile::tempdir().unwrap();
         let paths = ProjectPaths::existing(Uuid::new_v4(), root.path().into());
         std::fs::create_dir_all(paths.colmap.join("base-model")).unwrap();
@@ -736,15 +499,6 @@ mod tests {
             collection_feature_groups(&paths, &shared_checkpoint, &shared_checkpoint.sources[0])
                 .unwrap(),
         );
-        assert!(inspect_collection_focal(
-            Path::new("missing-engine"),
-            &ProcessManager::new(),
-            &paths,
-            &state,
-        )
-        .await
-        .unwrap()
-        .is_none());
         image::RgbaImage::from_pixel(5, 4, image::Rgba([1, 2, 3, 255]))
             .save(paths.colmap_frames.join("source_2.png"))
             .unwrap();
@@ -805,42 +559,5 @@ mod tests {
         assert_eq!(groups.existing_camera_id, None);
         assert_eq!(groups.groups.len(), 2);
         assert_eq!(groups.groups.iter().map(Vec::len).sum::<usize>(), 2);
-    }
-
-    #[test]
-    fn records_bind_the_actual_group_image_and_round_trip_optionally() {
-        let mut state = state(
-            InputSource::ImageFolder {
-                path: "images".into(),
-            },
-            VideoProjection::Perspective,
-        );
-        let record = FocalRecord::detected(
-            "images",
-            1,
-            FocalOverride {
-                checkpoint: Checkpoint {
-                    version: 1,
-                    image_name: "source_10.png".into(),
-                    sha256: "a".repeat(64),
-                    width: 8192,
-                    height: 5464,
-                    camera_params: [22728.65980253445, 4096., 2732., 0.],
-                },
-                raw_focal_length: "100/1".into(),
-                raw_x_resolution: "8192000/1419".into(),
-                unit: 2,
-            },
-        );
-        assert_eq!(record.camera_params(), "22728.65980253445,4096,2732,0");
-        let old = serde_json::to_value(&state).unwrap();
-        assert!(old["inputs"].get("temporaryPngFocalRecords").is_none());
-        state.inputs.as_mut().unwrap().temporary_png_focal_records = Some(vec![record.clone()]);
-        let restored: PipelineStateFile =
-            serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
-        assert_eq!(
-            restored.inputs.unwrap().temporary_png_focal_records,
-            Some(vec![record])
-        );
     }
 }

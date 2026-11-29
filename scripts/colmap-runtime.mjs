@@ -98,6 +98,20 @@ function verifyReleaseMetadata(root, platform, covered, lock) {
 
   const inventory = JSON.parse(fs.readFileSync(path.join(root, "BUNDLED-COMPONENTS.json"), "utf8"));
   if (inventory.schemaVersion !== 1 || !Array.isArray(inventory.components) || inventory.components.length === 0) throw new Error("Missing component/license inventory");
+  // runtime.1 and runtime.2 have the same COLMAP --help and upstream commit.
+  // Check the linked dependency and the actual archive's CPU acceptance.
+  const patch = lock.openImageIOPatchSha256;
+  assertHashPin(patch, "OpenImageIO focal fix");
+  const oiio = inventory.components.find(component => component.name.toLowerCase() === "openimageio");
+  const validation = info.cpuValidation;
+  if (info.profileId !== "4.2.1-runtime.2" || info.compatibilityAdapter !== "colmap_4_2"
+    || info.openImageIOPatch?.patchSha256 !== patch || oiio?.openImageIOPatch?.patchSha256 !== patch
+    || validation?.passed !== true || !validation.checks?.includes("xmp-rational-focal-length")
+    || validation.xmpFocalLength?.passed !== true
+    || !["binary-exif-jpeg", "rational", "zero-denominator", "explicit-precedence"].every(name =>
+      validation.xmpFocalLength.cases?.some(test => test.name === name && test.passed === true))) {
+    throw new Error("COLMAP runtime lacks verified native XMP focal support");
+  }
   const runtimeFiles = new Set();
   for (const component of inventory.components) {
     if (!component.name || !Array.isArray(component.licenseFiles) || !Array.isArray(component.runtimeFiles)) throw new Error("Malformed component/license inventory");

@@ -37,6 +37,12 @@ function releaseFixture(t, platform = "linux") {
     scriptCommit: lock.scriptCommit,
     repository: lock.repository,
     runtimeRevision: lock.runtimeRevision,
+    profileId: "4.2.1-runtime.2",
+    compatibilityAdapter: "colmap_4_2",
+    openImageIOPatch: { patchSha256: lock.openImageIOPatchSha256 },
+    cpuValidation: { passed: true, checks: ["xmp-rational-focal-length"], xmpFocalLength: {
+      passed: true, cases: ["binary-exif-jpeg", "rational", "zero-denominator", "explicit-precedence"].map(name => ({ name, passed: true })),
+    } },
     colmapVersion: lock.colmapVersion,
     features: {
       ...Object.fromEntries(lock.disabledFeatures.map(feature => [feature, false])),
@@ -54,6 +60,7 @@ function releaseFixture(t, platform = "linux") {
   };
   const runtimeFiles = [binary, shared, vocabulary, ...models];
   const inventory = { schemaVersion: 1, components: [{ name: "COLMAP", licenseFiles: ["licenses/COLMAP/0-COPYING.txt"], runtimeFiles }] };
+  inventory.components.push({ name: "openimageio", openImageIOPatch: { ...info.openImageIOPatch }, licenseFiles: [], runtimeFiles: [] });
   const writeMetadata = () => {
     write("BUILD-INFO.json", `${JSON.stringify(info)}\n`);
     lock.platforms[platform].buildInfoSha256 = fileHash(path.join(root, "BUILD-INFO.json"));
@@ -69,17 +76,17 @@ function releaseFixture(t, platform = "linux") {
 
 test("published runtime lock pins the requested immutable asset identities", () => {
   assert.equal(runtimeLock.repository, "ooolabdev/ooosplat-colmap");
-  assert.equal(runtimeLock.releaseTag, "colmap-4.2.1-runtime.1");
+  assert.equal(runtimeLock.releaseTag, "colmap-4.2.1-runtime.2");
   assert.equal(runtimeLock.sourceCommit, "bd1fcf654d2dd8fefa1466999c190a246f83f4b9");
   const expected = {
-    windows: "6ea29a37f5ace05cf4003dd97143a5fe9e9d01b315f52405d0e38b8970b95d00",
-    linux: "99d3e586b554069ff8fc524430924886608505ba8337751783682fae9eadf88d",
-    macos: "fd7ac276a2b858e10f2bddd7febfac139c0d6f18b07d84c869c0363eb814530e",
+    windows: "7f9e850fee97808a9298c1a442202ba56e4ac4c51e4a587c1c0e9c4b356e650c",
+    linux: "3a4f3c3196e0884d4051e04230407a35765de106eb8c95d18bad8f6662b630e5",
+    macos: "b8941b0573d4f00e0523dedc92ab5b93759d92266b65918d8ea5bdbbb3b075e7",
   };
   for (const [platform, hash] of Object.entries(expected)) {
     assert.equal(runtimeLock.platforms[platform].archiveSha256, hash);
     assertHashPin(runtimeLock.platforms[platform].integritySha256, `${platform} inventory`);
-    assert.match(runtimeLock.platforms[platform].sourceUrl, /github\.com\/ooolabdev\/ooosplat-colmap\/releases\/download\/colmap-4\.2\.1-runtime\.1\//);
+    assert.match(runtimeLock.platforms[platform].sourceUrl, /github\.com\/ooolabdev\/ooosplat-colmap\/releases\/download\/colmap-4\.2\.1-runtime\.2\//);
   }
 });
 
@@ -107,6 +114,19 @@ test("identity, feature, platform and vocabulary drift are rejected", t => {
     const fixture = releaseFixture(t);
     mutate(fixture);
     assert.throws(() => verifyColmap(fixture.root, "linux", fixture.reseal(), { run: false, requireRelease: true, releaseLock: fixture.lock }), /identity|feature|architecture|vocabulary/i);
+  }
+});
+
+test("unchanged COLMAP banner cannot admit runtime.1, a missing OIIO fix or failed focal acceptance", t => {
+  for (const mutate of [
+    f => { f.info.runtimeRevision = 1; },
+    f => { delete f.info.openImageIOPatch; },
+    f => { f.inventory.components[1].openImageIOPatch.patchSha256 = "0".repeat(64); },
+    f => { f.info.cpuValidation.xmpFocalLength.cases[1].passed = false; },
+  ]) {
+    const f = releaseFixture(t);
+    mutate(f);
+    assert.throws(() => verifyColmap(f.root, "linux", f.reseal(), { run: false, requireRelease: true, releaseLock: f.lock }), /identity|focal/i);
   }
 });
 

@@ -4,6 +4,13 @@
 
 现有分支 `test/playwright-recipe-e2e`，本地 `main`/HEAD 基线 `5f1df30fd67e22f5869cee92eed0a34e59c50463`。按后续指示未使用新分支。原有 44 例保留，扩展至 268 例；[覆盖矩阵](LIFECYCLE_MATRIX.md)、[缺陷证据](ISSUES.md)、[既有忽略测试及原因](IGNORED_TESTS.md)。不提交、不推送、不更新远端、不安装打包、不运行真实生成引擎或 GPU 探测，不上传数据。
 
+## COLMAP 4.2.1-runtime.2 / PNG 焦距 — 2026-11-29
+
+- Windows x64 真引擎、CPU 特征提取、新数据库：原始 `003A9246.JPG` 和 `003A9246.png` 在未指定相机参数时均得到 `22728.65980253445 px`、`prior_focal_length=1`。原文件 SHA-256 前后不变；包括无元数据、分数、压缩 XMP、零／非法分母和显式标定优先级在内的 11 例全部通过。
+- 应用准备得到的普通 RGB 与透明素材预乘 RGB 经实际分组特征提取，焦距均为 `22728.659803 px`；灰度 Mask 的半透明像素为 127。零分母回到无先验（128 像素样图为 153.6 px），显式指定 320 px 时以标定值为准。原始照片不随仓库发布；可分发的合成夹具已接入三个平台的 CI。
+- Windows、Linux x64 和 macOS arm64 官方资产的归档摘要、完整文件清单、构建记录及 OpenImageIO 修复身份已核对。Windows 实际运行过 CPU SIFT；本地未执行 Linux/macOS 二进制、完整重建训练或安装包验收。
+- 本地回归：Rust 默认套件 1,175 项通过、60 项按原条件忽略；上述真实特征提取测试另行显式通过。前端 1,007 项通过，生产构建、Windows 调试客户端构建、Rust 格式检查和 Clippy 通过。引擎脚本 84 项通过、9 项因平台条件跳过。
+
 ## 独立深度与法线辅助（Beta）— 2026-11-28
 
 当前实验分支 `feat/moge2-geometry-culling`，基线 `6e1dfe3`，保留原有未提交内容。新增默认开启的任务选择；关闭时使用普通训练路径，开启且任一原始或补拍来源有 Alpha 通道时仅使用法线。实际有效配方、选择及继承的 Alpha 信息由现有状态和源快照保存。剔除滑轨只改变显示映射（0 表示无自动剔除），不改变保存、撤销、位图和导出使用的原始阈值。
@@ -314,9 +321,13 @@ The sixth real Fast benchmark (“同一场景多段素材”) was **stopped on 
 | Real 32-view project, capped/native rasters, 226,389 original Gaussian records | Output hashes, vote counts and maximum threshold matched all three frozen exhaustive outputs exactly. This covers raw-record ordering and the inputs consumed by preview/publish. |
 | 1,804-view voting stress fixture | Real 226,389-row PLY in its own coordinate frame, with its reliable depth maps and poses repeated under different view IDs. Each reliable view decoded/uploaded once; 12,597,462 omitted pairs checked, 372 real surface vetoes, zero unverified in this fixture. A separate deliberately tiny guard budget left unsupported certificates unverified (never deleted). **Not** a reconstruction or a real trained model of the sixth scene. |
 
-Native CPU/GPU differential fixtures exercise both exhaustive and bounded policies; compare the output hashes, candidate-plan identity, veto and unverified counts. Existing work orders without a view policy remain exhaustive. A v2 worker receipt missing a candidate identity, exceeding 64 primary cameras or reporting the wrong decode count is refused. The Gaussian mask reader enforces the same unverified bit at every preview and publication threshold. Linux/macOS native acceleration, real sixth-scene post-training results, visual quality and PSNR were not measured.
+Native CPU/GPU differential fixtures exercise both exhaustive and bounded policies; compare the output hashes, candidate-plan identity, veto and unverified counts. Existing work orders without a view policy remain exhaustive. A v2 worker receipt missing a candidate identity, exceeding 64 primary cameras or reporting the wrong decode count is refused. The unverified bit is enforced at publication and all preview thresholds covered by that run (two or more votes). The opt-in one-vote preview endpoint is a separate rule. Linux/macOS native acceleration, real sixth-scene post-training results, visual quality and PSNR were not measured.
 
 After the other tests finished, a back-to-back 32-view replay of the previous and final worker produced identical outputs: capped-resolution maps **1.203 → 0.984 s**, native-resolution maps **10.610 → 10.250 s**, and votes **0.829 → 0.891 s** wall time. These are individual timings, not a general speedup claim. The final 1,804-view synthetic vote replay took **25.14 s** wall.
+
+**Manual one-vote preview (2026-11-29).** A read-only Rust replay of the published 226,389-splat project above removed 12,307 splats at its original default (strength 29, two votes) and 15,342 at the new strength 30 (one vote). All 30 original settings produced bit-identical masks, and the published `final.ply` retained its recorded SHA-256. To rerun, set `OOOSPLAT_CULLING_REFERENCE_PROJECT` to the matching project and run the ignored `real_published_one_vote_preview_replay` test.
+
+The Windows/WebView2 `manual one-vote preview` scenario used 70 fixture views, moved its own depth directory offline after publication, then read the default/strong/off masks, saved one manual deletion at the strongest level, reopened, and exported. The exported count matched the union of both masks; no extra engine call occurred. All three targeted native scenarios passed, including ordinary Fast publication and normal-only Alpha. The frontend suite (1,007 tests), diagnostics (7), frontend build, E2E typecheck, routine Rust workspace tests (1,200 passed; opt-in tests excluded), rustfmt and Clippy passed. This checks edit behavior, not the visual quality of the more aggressive setting.
 
 Local checks: 1,176 application Rust unit tests plus one CLI test, 15 worker unit tests and three explicitly invoked native comparison tests passed. The two geometry Playwright specs passed **19/19** with simulated external engines (including CPU fallback, cancellation/continue, publication recovery, Warm reshoot, Alpha-only restrictions and the persisted candidate identities). Frontend tests (1,004), diagnostics tests (7), frontend production build, normal desktop/CLI debug builds, E2E TypeScript, rustfmt and ordinary/E2E/worker Clippy passed. Unrelated ignored tests remain ignored.
 
@@ -363,3 +374,10 @@ Final Rust application tests: 1171 library passes, 53 ignored, four previously k
 - No real COLMAP, Brush, FFmpeg, GPU compatibility, registration quality, rendering quality, PSNR, VRAM usage or online success-rate certification.
 - Old-strategy permutations, GPU disappearance, queue/late-event race combinations, Bridge-mid-restart combinations and every historical snapshot are still principally covered by the existing Rust/Vitest suites, not exhaustively repeated through native windows.
 - The native toolchain is Windows-only. No Linux/macOS native E2E result is claimed.
+
+## OOOBrush ooo-v1.1.0 — Windows recipe and release checks (2026-11-29)
+
+- Final native run `20261129115140691-9a6261dc-29d8-4883-9682-16e5b0c7a8e2`: 18/18 targeted cases passed without test retries. The launcher uses the same Cargo target directory as the build. Rust: 1,185 library tests and one integration test passed; existing ignored tests were not run. Both Clippy configurations, formatting, 1,007 frontend tests, the production frontend build and 18 runtime installer tests passed.
+- The failed Brush invocation reported 1,000 confirmed splats, a growth target of 1,500, and an earlier progress count of 900. The actual second training command kept the first command's flags except for `--max-splats 800`. Unknown or absent terminal counts and disabled retry produced one invocation, not two. A spent retry kept its saved ceiling on continuation.
+- A simulated old normals-only task continued on the new executable without installing its old binary. The recipe, initialized dataset, inference-resource identity and saved device were unchanged. Candidate/Commit recovery and frozen raw postprocessing did not retrain. These are real Windows WebView2 actions with simulated engines, not a hardware OOM or quality benchmark.
+- Release archives and their headless executables, BUILDINFO and licenses were independently hashed for all three platforms. The real Windows CLI passed version/help and provenance checks. macOS packaging verifies the upstream signature and the final bundled runtime; macOS/Linux binaries were not executed on Windows. No real training or deliberate OOM was run.

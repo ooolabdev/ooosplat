@@ -50,14 +50,14 @@ configure string can be inspected with `ffmpeg.exe -buildconf`.
 
 COLMAP
 ------
-Release: colmap-4.2.1-runtime.1, prebuilt for Windows, Linux and macOS
+Release: colmap-4.2.1-runtime.2, prebuilt for Windows, Linux and macOS
 Source commit: bd1fcf654d2dd8fefa1466999c190a246f83f4b9
 License: BSD 3-Clause License
 SPDX identifier: BSD-3-Clause
 License text: licenses/COLMAP-LICENSE.txt
 Release source: https://github.com/colmap/colmap/releases/tag/4.2.1
 Commit source: https://github.com/colmap/colmap/tree/bd1fcf654d2dd8fefa1466999c190a246f83f4b9
-Runtime release: https://github.com/ooolabdev/ooosplat-colmap/releases/tag/colmap-4.2.1-runtime.1
+Runtime release: https://github.com/ooolabdev/ooosplat-colmap/releases/tag/colmap-4.2.1-runtime.2
 Windows/Linux include Caspar f32 (Symforce-Caspar, Apache-2.0) and Ceres.
 Caspar and dependency notices are packaged under runtime licenses/ and
 listed in BUNDLED-COMPONENTS.json. GUI, OpenGL, MVS, ONNX, CGAL, LSD,
@@ -81,16 +81,16 @@ Upstream source: https://docs.nvidia.com/cuda/eula/index.html
 
 Brush
 -----
-Version: OOOBrush ooo-v1.0.0 (headless brush-cli 1.0.0)
-Source commit: 866a7d65b4d6a591ba0d52a88f8b20ea3465c1e5
+Version: OOOBrush ooo-v1.1.0 (headless brush-cli 1.0.0)
+Source commit: 262406cdce65afd80dd95749587c1a6bfdedbd58
 License: Apache License 2.0
 SPDX identifier: Apache-2.0
 License text: licenses/Brush-LICENSE.txt
-Fork source: https://github.com/ooolabdev/OOOBrush/tree/866a7d65b4d6a591ba0d52a88f8b20ea3465c1e5
+Fork source: https://github.com/ooolabdev/OOOBrush/tree/262406cdce65afd80dd95749587c1a6bfdedbd58
 Original upstream and attribution: https://github.com/ArthurBrussee/brush
-Windows x64 release archive: https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.0.0/OOOBrush-x86_64-pc-windows-msvc.zip
-Ubuntu 24.04 Alpha, Linux x86_64 release archive: https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.0.0/OOOBrush-x86_64-unknown-linux-gnu.tar.gz
-macOS 15+ Apple Silicon arm64 release archive: https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.0.0/OOOBrush-aarch64-apple-darwin.tar.gz
+Windows x64 release archive: https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.1.0/OOOBrush-x86_64-pc-windows-msvc.zip
+Ubuntu 24.04 Alpha, Linux x86_64 release archive: https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.1.0/OOOBrush-x86_64-unknown-linux-gnu.tar.gz
+macOS 15+ Apple Silicon arm64 release archive: https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.1.0/OOOBrush-aarch64-apple-darwin.tar.gz
 Only brush-cli is installed, aliased to brush_app(.exe) for path compatibility.
 The viewer executable is excluded. Each runtime retains the release LICENSE,
 BUILDINFO.json, UPSTREAM-README.md, UPSTREAM-SHA256SUMS (source archive only),

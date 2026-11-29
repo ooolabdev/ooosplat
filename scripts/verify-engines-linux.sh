@@ -38,4 +38,4 @@ for flag in --total-train-iters --max-resolution --export-every --export-path --
   grep -q -- "$flag" <<<"$brush_help" || { echo "Brush is missing $flag" >&2; exit 1; }
 done
 
-echo "Verified system FFmpeg/FFprobe, pinned bundled COLMAP 4.2.1 (Caspar + Ceres), and OOOBrush ooo-v1.0.0 CLI."
+echo "Verified system FFmpeg/FFprobe, pinned bundled COLMAP 4.2.1 (Caspar + Ceres), and OOOBrush ooo-v1.1.0 CLI."

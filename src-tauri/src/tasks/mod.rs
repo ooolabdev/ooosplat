@@ -104,6 +104,8 @@ pub struct TaskRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_brush_execution: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_observations: Option<Box<crate::pipeline::run_observation::RunObservations>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_hardware: Option<crate::engines::gpu_selection::ResolvedHardwarePlan>,
 }
 
@@ -1487,6 +1489,7 @@ impl TaskService {
                     error: None,
                     brush_executions: Vec::new(),
                     current_brush_execution: None,
+                    run_observations: None,
                     resolved_hardware: checkpoint.resolved_hardware.clone(),
                 }],
                 client_request_id: None,
@@ -1536,7 +1539,7 @@ impl TaskService {
         error: crate::commands::PipelineCommandError,
         paths: &[PathBuf],
     ) -> crate::commands::PipelineCommandError {
-        self.capture_failure_with_executions(error, paths, &[], None, None)
+        self.capture_failure_with_executions(error, paths, &[], None, None, None)
             .await
     }
 
@@ -1547,6 +1550,7 @@ impl TaskService {
         executions: &[crate::pipeline::brush_execution::BrushExecutionSnapshot],
         current: Option<usize>,
         log: Option<crate::diagnostics::logs::FrozenLog>,
+        observations: Option<&crate::pipeline::run_observation::RunObservations>,
     ) -> crate::commands::PipelineCommandError {
         if error.code != "cancelled" {
             let project = error
@@ -1566,6 +1570,7 @@ impl TaskService {
                         current,
                         log,
                         error.terminal_save_context.as_deref(),
+                        observations,
                     )
                     .await,
             ));
@@ -2236,6 +2241,12 @@ impl TaskService {
                 error: None,
                 brush_executions: Vec::new(),
                 current_brush_execution: None,
+                run_observations: policy.and_then(|p| p.geometry_assistance_enabled).map(|v| {
+                    Box::new(crate::pipeline::run_observation::RunObservations {
+                        geometry_requested: Some(v),
+                        ..Default::default()
+                    })
+                }),
                 resolved_hardware: None,
             });
             t.clone()
@@ -2548,6 +2559,14 @@ impl TaskService {
                 return;
             }
             match update {
+                RunnerUpdate::Observation(fact) => {
+                    if let Some(current) = t.runs.last_mut().filter(|r| r.run_id == run) {
+                        current
+                            .run_observations
+                            .get_or_insert_with(Default::default)
+                            .apply(fact);
+                    }
+                }
                 RunnerUpdate::BrushPreparation => {
                     if let Some(execution) = t.runs.last_mut() {
                         execution.current_brush_execution = None;
@@ -2624,7 +2643,7 @@ impl TaskService {
         let _gate = self.gate.lock().await;
         let context = runner.failure_context();
         let resolved_hardware = runner.resolved_hardware();
-        let (executions, current_execution) = {
+        let (executions, current_execution, observations) = {
             let mut registry = self.records();
             let Some(task) = registry
                 .tasks
@@ -2641,7 +2660,11 @@ impl TaskService {
                     for execution in &mut v.brush_executions {
                         execution.finish(None);
                     }
-                    (v.brush_executions.clone(), v.current_brush_execution)
+                    (
+                        v.brush_executions.clone(),
+                        v.current_brush_execution,
+                        v.run_observations.clone(),
+                    )
                 })
                 .unwrap_or_default()
         };
@@ -2668,8 +2691,9 @@ impl TaskService {
                         error,
                         &[input],
                         &executions,
-                        current_execution,
+                        current_execution.filter(|_| !e.is_geometry_execution()),
                         log,
+                        observations.as_deref(),
                     )
                     .await
                 })

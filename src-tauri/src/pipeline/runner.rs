@@ -642,6 +642,7 @@ struct ActiveProjectContext {
 
 #[derive(Debug, Clone)]
 pub enum RunnerUpdate {
+    Observation(super::run_observation::Fact),
     /// Telemetry-only boundary: a new attempt must not borrow the previous GPU.
     BrushPreparation,
     /// A quality/algorithm-changing retry actually started in this run.
@@ -1006,28 +1007,34 @@ impl PipelineRunner {
     ) -> Self {
         let observer: Arc<dyn Fn(RunnerUpdate) + Send + Sync> = Arc::new(observer);
         let observe = observer.clone();
-        self.process_manager =
-            self.process_manager
-                .with_lifecycle(Arc::new(move |update| match update {
-                    ProcessUpdate::LogOpened { path, offset } => {
-                        observe(RunnerUpdate::LogOpened { path, offset })
-                    }
-                    ProcessUpdate::Exited {
-                        executable,
-                        exit_code,
-                    } => {
-                        let name = executable.file_stem().unwrap_or_default().to_string_lossy();
-                        let engine = if name.contains("brush") {
-                            PipelineEngine::Brush
-                        } else if name.contains("colmap") {
-                            PipelineEngine::Colmap
-                        } else {
-                            PipelineEngine::Ffmpeg
-                        };
-                        observe(RunnerUpdate::ProcessExited { engine, exit_code });
-                    }
-                    _ => {}
-                }));
+        let facts = observer.clone();
+        self.process_manager = self
+            .process_manager
+            .with_run_facts(move |fact| facts(RunnerUpdate::Observation(fact)))
+            .with_lifecycle(Arc::new(move |update| match update {
+                ProcessUpdate::LogOpened { path, offset } => {
+                    observe(RunnerUpdate::LogOpened { path, offset })
+                }
+                ProcessUpdate::Exited {
+                    executable,
+                    exit_code,
+                } => {
+                    let name = executable.file_stem().unwrap_or_default().to_string_lossy();
+                    let engine = if name.contains("inference") {
+                        PipelineEngine::System
+                    } else if name.contains("brush") {
+                        PipelineEngine::Brush
+                    } else if name.contains("colmap") {
+                        PipelineEngine::Colmap
+                    } else if name.contains("ffmpeg") || name.contains("ffprobe") {
+                        PipelineEngine::Ffmpeg
+                    } else {
+                        PipelineEngine::System
+                    };
+                    observe(RunnerUpdate::ProcessExited { engine, exit_code });
+                }
+                _ => {}
+            }));
         self.lifecycle = Some(observer);
         self
     }
@@ -1377,7 +1384,6 @@ impl PipelineRunner {
             tracker.restore_brush(
                 state.brush_training.initial_resolved,
                 state.brush_training.resolved,
-                state.brush_training.oom_retry_used,
             );
         }
     }
@@ -1390,7 +1396,7 @@ impl PipelineRunner {
             tracker.prepare_brush(
                 state.brush_training.initial_resolved,
                 state.brush_training.resolved,
-                state.brush_training.oom_retry_used,
+                state.brush_training.oom_retry_used && !state.brush_training.oom_retry_started,
             );
         }
     }
@@ -3042,8 +3048,9 @@ impl PipelineRunner {
             // Geometry work owns its own operation and quiet notices. Rebind
             // the publication activity once that work has really finished.
             drop(activity);
-            let result =
-                Box::pin(self.finish_geometry(manager, paths, state, candidate, output)).await?;
+            let result = Box::pin(self.finish_geometry(manager, paths, state, candidate, output))
+                .await
+                .map_err(|e| e.in_geometry_operation(crate::error::GEOMETRY_PUBLICATION))?;
             activity = self.application_activity(
                 PipelineStage::Exporting,
                 "正在校验并发布 final.ply",
@@ -3366,6 +3373,20 @@ impl PipelineRunner {
         acceleration: Option<&crate::engines::ColmapAccelerationStatus>,
     ) -> Result<PipelineResult> {
         self.restore_source_metrics(&state);
+        if let Some(requested) = state
+            .generation_policy
+            .and_then(|p| p.geometry_assistance_enabled)
+        {
+            self.process_manager
+                .observe_fact(super::run_observation::Fact::Requested(requested));
+        }
+        if let Some(g) = state.brush_training.geometry.as_deref() {
+            self.process_manager
+                .observe_fact(super::run_observation::Fact::Mode(
+                    g.effective.into(),
+                    g.alpha_channel_restricted,
+                ));
+        }
         if state.brush_complete {
             self.record_brush_metrics(&state);
         }
@@ -3377,6 +3398,8 @@ impl PipelineRunner {
             .reconcile_publish_transaction(&project_manager, &paths, metadata, &mut state)
             .await?
         {
+            self.process_manager
+                .observe_fact(super::run_observation::Fact::PublicationReused);
             return Ok(result);
         }
         let previous_duration = metadata.duration_ms.unwrap_or(0);
@@ -3391,6 +3414,8 @@ impl PipelineRunner {
         )
         .await?
         {
+            self.process_manager
+                .observe_fact(super::run_observation::Fact::PublicationReused);
             let output = state.validated_output.clone().ok_or_else(|| {
                 SplatError::Process(legacy_work_order::UNRESTORABLE_RECIPE.into())
             })?;
@@ -3419,6 +3444,8 @@ impl PipelineRunner {
         )
         .await?
         {
+            self.process_manager
+                .observe_fact(super::run_observation::Fact::PublicationReused);
             let output = state.validated_output.clone().ok_or_else(|| {
                 SplatError::Process(legacy_work_order::UNRESTORABLE_RECIPE.into())
             })?;
@@ -3457,6 +3484,10 @@ impl PipelineRunner {
             .await?;
             legacy_bridge_recovery::acknowledge_rollback(&paths).await?;
         }
+        if crate::pipeline::legacy_focal_cache::pending_archive(&state) {
+            self.reconcile_legacy_focal_cache(&project_manager, &paths, &mut state)
+                .await?;
+        }
         self.prepare_continuation(&project_manager, &paths, &mut state)
             .await?;
         if self
@@ -3474,10 +3505,8 @@ impl PipelineRunner {
         }
         self.recover_work_order_database(&project_manager, &paths, &mut state)
             .await?;
-        if state.inputs.is_some() {
-            self.apply_collection_focal_preflight(&project_manager, &paths, &mut state)
-                .await?;
-        }
+        self.reconcile_legacy_focal_cache(&project_manager, &paths, &mut state)
+            .await?;
         let normalization_activity = self.observed_activity("正在检查可复用结果");
         let artifacts_changed = if state.inputs.is_some() {
             crate::pipeline::artifacts::normalize_collection_cancellable(
@@ -4420,58 +4449,6 @@ impl PipelineRunner {
         .await
     }
 
-    async fn temporary_png_focal_preflight(
-        &self,
-        project_manager: &ProjectManager,
-        paths: &ProjectPaths,
-        state: &mut PipelineStateFile,
-    ) -> Result<Option<crate::video::temporary_png_focal_workaround::FocalOverride>> {
-        use crate::video::temporary_png_focal_workaround::{detect, Request};
-        let focal = detect(
-            &self.engines.colmap,
-            &self.process_manager,
-            Request {
-                images: &paths.colmap_frames,
-                image_list: None,
-                ordinary_images: true,
-                camera_model: "SIMPLE_RADIAL",
-                single_camera: true,
-                explicit_params: None,
-                existing_camera_id: None,
-                calibrated: false,
-            },
-        )
-        .await;
-        let message = if let Some(focal) = &focal {
-            let invalidated = apply_temporary_png_focal_checkpoint(
-                project_manager,
-                paths,
-                state,
-                &focal.checkpoint,
-            )
-            .await?;
-            format!("[TemporaryPngFocal] enabled=true image={} focalLength={} xResolution={} unit={} cameraParams={} cacheInvalidated={invalidated}",
-                focal.checkpoint.image_name, focal.raw_focal_length, focal.raw_x_resolution,
-                focal.unit, focal.camera_params())
-        } else {
-            "[TemporaryPngFocal] enabled=false (input/runtime not confirmed applicable)".to_owned()
-        };
-        self.events.send(
-            // A preflight log must not advance progress before a lifecycle stage.
-            PipelineStage::Created,
-            Some(PipelineEngine::System),
-            EventKind::Log,
-            EventLevel::Info,
-            None,
-            true,
-            message,
-            None,
-            None,
-            None,
-        );
-        Ok(focal)
-    }
-
     async fn run_project(
         &self,
         project_manager: &ProjectManager,
@@ -4587,24 +4564,6 @@ impl PipelineRunner {
             ));
         }
         archive_incompatible_colmap_input_cache(paths, &state).await?;
-        // Temporary #73 preflight MUST precede checkpoint/database reuse.
-        let ordinary_images = metadata.input_type == ProjectInputType::Images
-            && metadata.imported.is_none()
-            && metadata.reshoot.is_none()
-            && state.panorama.is_none();
-        let mut focal_checked = false;
-        let mut focal_override = None;
-        if ordinary_images
-            && state.frames.as_ref().is_some_and(|frames| {
-                frames.colmap_input_version == Some(COLMAP_INPUT_VERSION)
-                    && frames.extracted_frames.is_some_and(|count| count > 0)
-            })
-        {
-            focal_override = self
-                .temporary_png_focal_preflight(project_manager, paths, &mut state)
-                .await?;
-            focal_checked = true;
-        }
         recover_interrupted_publish(paths, &state).await?;
         normalize_checkpoints(paths, &mut state).await?;
         project_manager.write_state(&paths.state, &state).await?;
@@ -4654,8 +4613,6 @@ impl PipelineRunner {
                 );
                 prepared
             } else {
-                focal_checked = false;
-                focal_override = None;
                 reset_directory(&paths.frames).await?;
                 reset_directory(&paths.colmap_frames).await?;
                 reset_directory(&paths.masks).await?;
@@ -4735,12 +4692,6 @@ impl PipelineRunner {
                 project_manager.write_state(&paths.state, &state).await?;
                 prepared
             };
-        if ordinary_images && !focal_checked {
-            focal_override = self
-                .temporary_png_focal_preflight(project_manager, paths, &mut state)
-                .await?;
-        }
-        let camera_params = focal_override.as_ref().map(|focal| focal.camera_params());
         let source_duration_seconds = prepared.video.as_ref().map(|video| video.duration);
         self.record_frame_metrics(&state, prepared.extracted_frames, Some(&prepared.plan));
 
@@ -4858,7 +4809,7 @@ impl PipelineRunner {
                     &self.process_manager,
                     observer,
                     gpu_index,
-                    camera_params.as_deref(),
+                    None,
                 )
                 .await?;
             } else {
@@ -4873,7 +4824,7 @@ impl PipelineRunner {
                     &self.process_manager,
                     observer,
                     gpu_index,
-                    camera_params.as_deref(),
+                    None,
                 )
                 .await?;
             }
@@ -5274,43 +5225,15 @@ impl PipelineRunner {
         let choice = state
             .generation_policy
             .and_then(|policy| policy.geometry_assistance_enabled);
-        if choice == Some(false)
-            && state
-                .brush_training
-                .geometry
-                .as_ref()
-                .is_none_or(|g| !g.active() && g.brush_sha256.is_none())
-        {
+        let geometry_failure =
+            |e: SplatError| e.in_geometry_operation(crate::error::GEOMETRY_PREPARATION);
+        let new_rgb = choice != Some(true) && state.brush_training.geometry.is_none();
+        if new_rgb {
             state.brush_training.geometry =
-                crate::pipeline::geometry_supervision::resolve_disabled(
+                Some(crate::pipeline::geometry_supervision::rgb_checkpoint(
                     state.configuration.as_ref().and_then(|c| c.geometry),
-                    &self.engines.brush,
-                    &self.process_manager,
-                    &paths.logs,
-                )
-                .await?;
-            project_manager
-                .write_state_for_training(&paths.state, state)
-                .await?;
-        } else if choice.is_none()
-            && state
-                .brush_training
-                .geometry
-                .as_ref()
-                .is_none_or(|g| !g.active() && g.brush_sha256.is_none())
-            && crate::pipeline::geometry_supervision::local_manifest().is_some()
-        {
-            state.brush_training.geometry = crate::pipeline::geometry_supervision::resolve(
-                None,
-                &self.engines.brush,
-                state.resolved_hardware.as_ref(),
-                &self.process_manager,
-                &paths.logs,
-            )
-            .await?;
-            project_manager
-                .write_state_for_training(&paths.state, state)
-                .await?;
+                    choice == Some(false),
+                ));
         }
         if choice == Some(true)
             && !state
@@ -5319,9 +5242,9 @@ impl PipelineRunner {
                 .as_ref()
                 .is_some_and(|g| g.active() && g.alpha_channel_restricted.is_some())
         {
-            return Err(SplatError::Process(
+            return Err(geometry_failure(SplatError::Process(
                 "Missing saved geometry assistance recipe".into(),
-            ));
+            )));
         }
         if let Some(geometry) = &state.brush_training.geometry {
             if (choice == Some(false) && geometry.active())
@@ -5330,18 +5253,14 @@ impl PipelineRunner {
                         || geometry.effective.depth_distortion
                         || geometry.effective.post_cull))
             {
-                return Err(SplatError::Process(
+                return Err(geometry_failure(SplatError::Process(
                     "Saved geometry assistance recipe does not match the input contract".into(),
-                ));
+                )));
             }
-            geometry
-                .verify_engine(&self.engines.brush, &self.process_manager.child_token())
-                .await?;
             if geometry.active() {
-                let prepared = geometry
-                    .prepared
-                    .as_ref()
-                    .ok_or_else(|| SplatError::Process("Missing geometry training data".into()))?;
+                let prepared = geometry.prepared.as_ref().ok_or_else(|| {
+                    geometry_failure(SplatError::Process("Missing geometry training data".into()))
+                })?;
                 if prepared.max_resolution != resolved.preset.max_resolution
                     || prepared
                         .verify_async(
@@ -5352,35 +5271,29 @@ impl PipelineRunner {
                                 .generation_policy
                                 .is_some_and(|p| p.uses_registered_training_resolution()),
                         )
-                        .await?
-                        != dataset.canonicalize()?
+                        .await
+                        .map_err(geometry_failure)?
+                        != dataset
+                            .canonicalize()
+                            .map_err(|e| geometry_failure(e.into()))?
                 {
-                    return Err(SplatError::Process(
+                    return Err(geometry_failure(SplatError::Process(
                         "Geometry training dataset changed".into(),
-                    ));
+                    )));
                 }
             }
         }
-        let mut resolved = resolved;
-        if state.generation_policy.is_some() && state.brush_training.oom_retry_used {
-            if let Some(count) = state.brush_training.oom_retry_source_count {
-                let cap = count
-                    .checked_mul(4)
-                    .map(|n| n / 5)
-                    .and_then(|n| u32::try_from(n).ok())
-                    .filter(|cap| *cap > 0 && u64::from(*cap) >= initial_sfm_points)
-                    .ok_or_else(|| {
-                        SplatError::Process(
-                            "Initialization exceeds the saved OOM retry budget".into(),
-                        )
-                    })?;
-                resolved.preset.max_splats =
-                    Some(resolved.preset.max_splats.map_or(cap, |old| old.min(cap)));
-                state.brush_training.resolved = Some(resolved);
-                project_manager
-                    .write_state_for_training(&paths.state, state)
-                    .await?;
-            }
+        // An already authorized retry has its effective recipe persisted before
+        // launching. Historical progress counts are not terminal evidence.
+        if state.brush_training.oom_retry_used
+            && resolved
+                .preset
+                .max_splats
+                .is_some_and(|cap| u64::from(cap) < initial_sfm_points)
+        {
+            return Err(SplatError::Process(
+                "Initialization exceeds the saved OOM retry budget".into(),
+            ));
         }
         self.prepare_brush_observation(state);
         self.log_brush_profile("BrushProfile", &resolved, EventLevel::Info);
@@ -5431,11 +5344,37 @@ impl PipelineRunner {
             &self.process_manager.child_token(),
         )
         .await?;
+        if let Some(geometry) = &mut state.brush_training.geometry {
+            if geometry
+                .bind_engine_for_launch(&self.engines.brush, &self.process_manager, &paths.logs)
+                .await
+                .map_err(geometry_failure)?
+                || new_rgb
+            {
+                project_manager
+                    .write_state_for_training(&paths.state, state)
+                    .await?;
+            }
+            if new_rgb {
+                crate::pipeline::geometry_supervision::log(
+                    &paths.logs.join("geometry.log"),
+                    if choice == Some(false) {
+                        "geometry disabled: user selection"
+                    } else {
+                        "geometry disabled: saved RGB recipe"
+                    },
+                );
+            }
+        }
         let first = brush::train(
             &self.engines.brush,
             dataset,
             &paths.brush,
             brush::BrushTrainingOptions {
+                // Continuing a previously launched, reduced-cap recipe is not
+                // another automatic retry in this run.
+                oom_retry: state.brush_training.oom_retry_used
+                    && !state.brush_training.oom_retry_started,
                 geometry: state.brush_training.geometry.as_ref().and_then(|g| g.cli()),
                 init_sh_degree: state.inputs.as_ref().and_then(|i| i.init_sh_degree),
                 alpha_mode,
@@ -5477,11 +5416,11 @@ impl PipelineRunner {
                     )
                     && !state.brush_training.oom_retry_used =>
             {
+                let count = match &error {
+                    SplatError::EngineProcess(f) => f.confirmed_failure_splats,
+                    _ => None,
+                };
                 let fallback = if let Some(policy) = state.generation_policy {
-                    let count = match &error {
-                        SplatError::EngineProcess(f) => f.last_splat_count,
-                        _ => None,
-                    };
                     policy.oom_retry(
                         resolved,
                         state.brush_training.oom_retry_used,
@@ -5494,28 +5433,15 @@ impl PipelineRunner {
                         state.planner_enabled,
                         state.brush_training.oom_retry_used,
                         resolved,
+                        count,
                         initial_sfm_points,
                     )
                 };
-                let Some(mut downgraded) = fallback else {
+                let Some(downgraded) = fallback else {
                     return Err(error);
                 };
-                if warm.is_some() && state.generation_policy.is_none() {
-                    downgraded.preset.total_steps = resolved.preset.total_steps;
-                    downgraded.preset.densification = resolved.preset.densification;
-                    downgraded.preset.max_splats = Some(
-                        downgraded
-                            .preset
-                            .max_splats
-                            .unwrap_or(10_000_000)
-                            .max(initial_sfm_points.min(u32::MAX as u64) as u32),
-                    );
-                }
                 state.brush_training.oom_retry_used = true;
-                state.brush_training.oom_retry_source_count = match &error {
-                    SplatError::EngineProcess(f) => f.last_splat_count,
-                    _ => None,
-                };
+                state.brush_training.oom_retry_source_count = count;
                 state.brush_training.resolved = Some(downgraded);
                 if let Err(write_error) = project_manager
                     .write_state_for_training(&paths.state, state)
@@ -5523,6 +5449,10 @@ impl PipelineRunner {
                 {
                     return Err(write_error.with_previous_attempt(error));
                 }
+                self.process_manager
+                    .observe_fact(super::run_observation::Fact::RetryBudget(
+                        downgraded.preset.max_splats,
+                    ));
                 self.events.send(
                     PipelineStage::TrainingSplats,
                     Some(PipelineEngine::Brush),
@@ -5531,7 +5461,7 @@ impl PipelineRunner {
                     None,
                     true,
                     format!(
-                        "[BrushRetry] reason=OutOfMemory from={} to={} lastReportedSplats={:?} maxSplats={:?}，复用现有 SfM 和训练数据重试一次",
+                        "[BrushRetry] reason=OutOfMemory from={} to={} confirmedFailureSplats={:?} maxSplats={:?}，复用现有 SfM 和训练数据重试一次",
                         resolved.profile.label(),
                         downgraded.profile.label(),
                         state.brush_training.oom_retry_source_count,
@@ -5559,11 +5489,23 @@ impl PipelineRunner {
                 {
                     return Err(check_error.with_previous_attempt(error));
                 }
+                if let Some(geometry) = &state.brush_training.geometry {
+                    if let Err(check_error) = geometry
+                        .verify_same_retry_engine(
+                            &self.engines.brush,
+                            &self.process_manager.child_token(),
+                        )
+                        .await
+                    {
+                        return Err(geometry_failure(check_error).with_previous_attempt(error));
+                    }
+                }
                 let retried = brush::train(
                     &self.engines.brush,
                     dataset,
                     &paths.brush,
                     brush::BrushTrainingOptions {
+                        oom_retry: true,
                         geometry: state.brush_training.geometry.as_ref().and_then(|g| g.cli()),
                         init_sh_degree: state.inputs.as_ref().and_then(|i| i.init_sh_degree),
                         alpha_mode,
@@ -7255,11 +7197,31 @@ fn brush_oom_fallback(
     planner_enabled: bool,
     retry_used: bool,
     resolved: ResolvedBrushTrainingPreset,
+    confirmed: Option<u64>,
     initial_sfm_points: u64,
 ) -> Option<ResolvedBrushTrainingPreset> {
-    ((quality == Quality::High || resolved.panorama.is_some()) && planner_enabled && !retry_used)
-        .then(|| resolved.downgrade_after_oom(initial_sfm_points))
-        .flatten()
+    if !planner_enabled || retry_used {
+        return None;
+    }
+    let initial = if let Some(panorama) = resolved.panorama {
+        if !panorama.automatic_optimization {
+            return None;
+        }
+        initial_sfm_points.max(panorama.initial_points)
+    } else {
+        if quality != Quality::High
+            || resolved.profile == crate::presets::BrushTrainingProfile::Legacy
+            || crate::presets::pipeline_optimization_config()
+                .brush_profiles
+                .get(resolved.profile)
+                .oom_fallback
+                .is_none()
+        {
+            return None;
+        }
+        initial_sfm_points
+    };
+    crate::pipeline::generation_policy::oom_retry_preset(resolved, confirmed, initial)
 }
 
 fn track_process_start(observer: ProcessObserver) -> (ProcessObserver, Arc<AtomicBool>) {
@@ -7602,76 +7564,6 @@ async fn validate_image_dimensions(
     })
     .await
     .map_err(|error| SplatError::Process(format!("补拍画面校验失败：{error}")))?
-}
-
-/// Temporary #73 hook. Never archive the (potentially hard-linked) pictures,
-/// masks, final.ply or edits. Persist the reuse barrier BEFORE moving caches.
-async fn apply_temporary_png_focal_checkpoint(
-    manager: &ProjectManager,
-    paths: &ProjectPaths,
-    state: &mut PipelineStateFile,
-    checkpoint: &crate::video::temporary_png_focal_workaround::Checkpoint,
-) -> Result<bool> {
-    if state.temporary_png_focal.as_ref() == Some(checkpoint) {
-        return Ok(false);
-    }
-    let mut caches = Vec::new();
-    for (path, name) in [(&paths.colmap, "colmap"), (&paths.brush, "brush")] {
-        if path.exists() {
-            if tokio::fs::symlink_metadata(path)
-                .await?
-                .file_type()
-                .is_symlink()
-            {
-                return Err(SplatError::InvalidPath(path.clone()));
-            }
-            if tokio::fs::read_dir(path)
-                .await?
-                .next_entry()
-                .await?
-                .is_some()
-            {
-                caches.push((path.clone(), name));
-            }
-        }
-    }
-    let invalidated = !caches.is_empty()
-        || state.features_complete
-        || state.matching_complete
-        || state.reconstruction_complete
-        || state.brush_complete;
-    state.features_complete = false;
-    state.matching_complete = false;
-    state.reconstruction_complete = false;
-    state.brush_complete = false;
-    state.validated_output = None;
-    state.stage = PipelineStage::ExtractingFrames;
-    state.temporary_png_focal = None;
-    manager.write_state(&paths.state, state).await?;
-    if !caches.is_empty() {
-        let archive = paths
-            .work
-            .join("cache-archive")
-            .join(format!("temporary-png-focal-v1-{}", uuid::Uuid::new_v4()));
-        tokio::fs::create_dir_all(&archive).await?;
-        let mut moved = Vec::new();
-        for (source, name) in caches {
-            let destination = archive.join(name);
-            if let Err(error) = tokio::fs::rename(&source, &destination).await {
-                for (original, saved) in moved.into_iter().rev() {
-                    // State stays non-reusable even if rollback itself fails.
-                    let _ = tokio::fs::rename(saved, original).await;
-                }
-                return Err(SplatError::Process(format!(
-                    "Cannot archive temporary PNG focal cache: {error}"
-                )));
-            }
-            moved.push((source, destination));
-        }
-    }
-    state.temporary_png_focal = Some(checkpoint.clone());
-    manager.write_state(&paths.state, state).await?;
-    Ok(invalidated)
 }
 
 async fn archive_incompatible_colmap_input_cache(
@@ -11080,160 +10972,6 @@ mod tests {
         );
     }
 
-    fn png_focal_checkpoint_fixture() -> crate::video::temporary_png_focal_workaround::Checkpoint {
-        crate::video::temporary_png_focal_workaround::Checkpoint {
-            version: 1,
-            image_name: "frame_000001.png".into(),
-            sha256: "fixture".into(),
-            width: 8192,
-            height: 5464,
-            camera_params: [22728.66, 4096.0, 2732.0, 0.0],
-        }
-    }
-
-    #[tokio::test]
-    async fn temporary_png_focal_cache_barrier_preserves_images_and_published_files() {
-        let temp = tempfile::tempdir().unwrap();
-        let paths = ProjectPaths::existing(uuid::Uuid::nil(), temp.path().to_path_buf());
-        let manager = ProjectManager::for_diagnostics(temp.path().to_path_buf());
-        for dir in [
-            &paths.frames,
-            &paths.colmap_frames,
-            &paths.masks,
-            &paths.colmap,
-            &paths.brush,
-        ] {
-            tokio::fs::create_dir_all(dir).await.unwrap();
-            tokio::fs::write(dir.join("sentinel"), b"original")
-                .await
-                .unwrap();
-        }
-        for name in ["final.ply", "edit.ply", "editing.json"] {
-            tokio::fs::write(paths.project.join(name), b"published")
-                .await
-                .unwrap();
-        }
-        let mut state = PipelineStateFile::created_for(Quality::Balanced, ProjectInputType::Images);
-        state.frames = Some(FrameState {
-            extracted_frames: Some(2),
-            ..FrameState::default()
-        });
-        state.features_complete = true;
-        state.matching_complete = true;
-        state.reconstruction_complete = true;
-        state.brush_complete = true;
-        state.brush_training.oom_retry_used = true;
-        state.bridge_backfill.status = BridgeBackfillStatus::Completed;
-        let saved_recipe = state.brush_training.clone();
-        let saved_bridge = serde_json::to_value(&state.bridge_backfill).unwrap();
-        let checkpoint = png_focal_checkpoint_fixture();
-        assert!(
-            apply_temporary_png_focal_checkpoint(&manager, &paths, &mut state, &checkpoint)
-                .await
-                .unwrap()
-        );
-        let saved = manager.read_state(&paths.state).await.unwrap();
-        assert!(
-            !saved.features_complete
-                && !saved.matching_complete
-                && !saved.reconstruction_complete
-                && !saved.brush_complete
-        );
-        assert_eq!(saved.temporary_png_focal.as_ref(), Some(&checkpoint));
-        assert_eq!(saved.brush_training, saved_recipe);
-        assert_eq!(
-            serde_json::to_value(&saved.bridge_backfill).unwrap(),
-            saved_bridge
-        );
-        assert_eq!(saved.frames.unwrap().extracted_frames, Some(2));
-        assert!(!paths.colmap.exists() && !paths.brush.exists());
-        for dir in [&paths.frames, &paths.colmap_frames, &paths.masks] {
-            assert_eq!(
-                tokio::fs::read(dir.join("sentinel")).await.unwrap(),
-                b"original"
-            );
-        }
-        for name in ["final.ply", "edit.ply", "editing.json"] {
-            assert_eq!(
-                tokio::fs::read(paths.project.join(name)).await.unwrap(),
-                b"published"
-            );
-        }
-        let mut archives = tokio::fs::read_dir(paths.work.join("cache-archive"))
-            .await
-            .unwrap();
-        let archive = archives.next_entry().await.unwrap().unwrap().path();
-        assert!(archives.next_entry().await.unwrap().is_none());
-        for dir in ["colmap", "brush"] {
-            assert_eq!(
-                tokio::fs::read(archive.join(dir).join("sentinel"))
-                    .await
-                    .unwrap(),
-                b"original"
-            );
-        }
-        // Identical policy/input/params is a true no-op, even with new cached features.
-        tokio::fs::create_dir_all(&paths.colmap).await.unwrap();
-        tokio::fs::write(paths.colmap.join("database.db"), b"new correct database")
-            .await
-            .unwrap();
-        state.features_complete = true;
-        assert!(
-            !apply_temporary_png_focal_checkpoint(&manager, &paths, &mut state, &checkpoint)
-                .await
-                .unwrap()
-        );
-        assert!(state.features_complete && paths.colmap.join("database.db").exists());
-        let mut changed = checkpoint.clone();
-        changed.sha256 = "changed".into();
-        assert!(
-            apply_temporary_png_focal_checkpoint(&manager, &paths, &mut state, &changed)
-                .await
-                .unwrap()
-        );
-        assert!(!state.features_complete);
-    }
-
-    #[tokio::test]
-    async fn temporary_png_focal_archive_failure_keeps_a_durable_reuse_barrier() {
-        let temp = tempfile::tempdir().unwrap();
-        let paths = ProjectPaths::existing(uuid::Uuid::nil(), temp.path().to_path_buf());
-        let manager = ProjectManager::for_diagnostics(temp.path().to_path_buf());
-        tokio::fs::create_dir_all(&paths.colmap).await.unwrap();
-        tokio::fs::write(paths.colmap.join("database.db"), b"old wrong database")
-            .await
-            .unwrap();
-        // A file where the archive directory should be forces a safe failure.
-        tokio::fs::write(paths.work.join("cache-archive"), b"blocked")
-            .await
-            .unwrap();
-        let mut state = PipelineStateFile::created_for(Quality::High, ProjectInputType::Images);
-        state.features_complete = true;
-        state.brush_complete = true;
-        let checkpoint = png_focal_checkpoint_fixture();
-        assert!(
-            apply_temporary_png_focal_checkpoint(&manager, &paths, &mut state, &checkpoint)
-                .await
-                .is_err()
-        );
-        let mut saved = manager.read_state(&paths.state).await.unwrap();
-        assert!(
-            !saved.features_complete
-                && !saved.brush_complete
-                && saved.temporary_png_focal.is_none()
-        );
-        assert!(paths.colmap.join("database.db").exists());
-        tokio::fs::remove_file(paths.work.join("cache-archive"))
-            .await
-            .unwrap();
-        // Retrying after the interruption cannot certify the old database.
-        apply_temporary_png_focal_checkpoint(&manager, &paths, &mut saved, &checkpoint)
-            .await
-            .unwrap();
-        assert!(!paths.colmap.join("database.db").exists());
-        assert_eq!(saved.temporary_png_focal, Some(checkpoint));
-    }
-
     #[tokio::test]
     async fn legacy_colmap_input_cache_is_archived_without_touching_published_output() {
         let temporary = tempfile::tempdir().unwrap();
@@ -12834,14 +12572,18 @@ mod tests {
     fn brush_oom_fallback_is_high_only_and_can_be_used_once() {
         let resolved =
             resolve_brush_training_preset(Quality::High, true, Some(12_288), 7_680, 60_000);
-        let fallback = brush_oom_fallback(Quality::High, true, false, resolved, 60_000).unwrap();
-        assert_eq!(
-            fallback.profile,
-            crate::presets::BrushTrainingProfile::HighStandard
+        let count = Some(100_003);
+        let fallback =
+            brush_oom_fallback(Quality::High, true, false, resolved, count, 60_000).unwrap();
+        let mut expected = resolved;
+        expected.preset.max_splats = Some(80_002);
+        assert_eq!(fallback, expected);
+        assert!(brush_oom_fallback(Quality::High, true, false, resolved, None, 60_000).is_none());
+        assert!(brush_oom_fallback(Quality::High, true, true, fallback, count, 60_000).is_none());
+        assert!(
+            brush_oom_fallback(Quality::Balanced, true, false, resolved, count, 60_000).is_none()
         );
-        assert!(brush_oom_fallback(Quality::High, true, true, fallback, 60_000).is_none());
-        assert!(brush_oom_fallback(Quality::Balanced, true, false, resolved, 60_000).is_none());
-        assert!(brush_oom_fallback(Quality::High, false, false, resolved, 60_000).is_none());
+        assert!(brush_oom_fallback(Quality::High, false, false, resolved, count, 60_000).is_none());
     }
 
     #[test]
@@ -12849,13 +12591,16 @@ mod tests {
         for quality in [Quality::Fast, Quality::Balanced, Quality::High] {
             let r =
                 resolve_panorama_training_preset(quality, true, Some(8192), 512, 10_192).unwrap();
-            let retry = brush_oom_fallback(quality, true, false, r, 10_192).unwrap();
-            assert_eq!(retry.preset.max_splats, r.preset.max_splats.map(|n| n / 2));
-            assert!(brush_oom_fallback(quality, true, true, retry, 10_192).is_none());
-            assert!(brush_oom_fallback(quality, false, false, r, 10_192).is_none());
+            let count = Some(20_003);
+            let retry = brush_oom_fallback(quality, true, false, r, count, 10_192).unwrap();
+            let mut expected = r;
+            expected.preset.max_splats = Some(16_002);
+            assert_eq!(retry, expected);
+            assert!(brush_oom_fallback(quality, true, true, retry, count, 10_192).is_none());
+            assert!(brush_oom_fallback(quality, false, false, r, count, 10_192).is_none());
             let fixed =
                 resolve_panorama_training_preset(quality, false, Some(8192), 512, 10_192).unwrap();
-            assert!(brush_oom_fallback(quality, true, false, fixed, 10_192).is_none());
+            assert!(brush_oom_fallback(quality, true, false, fixed, count, 10_192).is_none());
         }
     }
 

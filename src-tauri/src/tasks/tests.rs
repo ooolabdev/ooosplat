@@ -1574,6 +1574,7 @@ fn notification_run(service: &TaskService, id: Uuid) -> Uuid {
         error: None,
         brush_executions: Vec::new(),
         current_brush_execution: None,
+        run_observations: None,
         resolved_hardware: None,
     });
     run
@@ -3463,6 +3464,7 @@ async fn logs_are_bounded_incremental_and_detect_rewrite_and_wrong_execution() {
         error: None,
         brush_executions: Vec::new(),
         current_brush_execution: None,
+        run_observations: None,
         resolved_hardware: None,
     });
     let request = logs::LogRequest {
@@ -3549,6 +3551,7 @@ async fn cursors_do_not_leak_redacted_text_and_reject_cross_task_access() {
         error: None,
         brush_executions: Vec::new(),
         current_brush_execution: None,
+        run_observations: None,
         resolved_hardware: None,
     });
     let request = logs::LogRequest {
@@ -3972,7 +3975,8 @@ async fn task_start_reports_runner_metrics_for_generation_resume_and_reshoot() {
         );
         assert_eq!(p["initialReconstruction"]["points3d"], selected * 100);
         assert!(!p["brush"]["finalProfile"].is_null());
-        assert_eq!(p["brush"]["oomRetryUsed"], resume && enabled);
+        // This harness restores a validated checkpoint, not a new Brush invocation.
+        assert_eq!(p["brush"]["oomRetryUsed"], false);
         if resume && enabled {
             assert_ne!(p["brush"]["initialProfile"], p["brush"]["finalProfile"]);
         }
@@ -4076,6 +4080,7 @@ async fn log_cursor_authentication_rotation_and_global_line_limit_are_enforced()
         last_exit_code: None,
         brush_executions: Vec::new(),
         current_brush_execution: None,
+        run_observations: None,
         resolved_hardware: None,
     });
     let request = logs::LogRequest {

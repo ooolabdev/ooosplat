@@ -1778,8 +1778,6 @@ impl PipelineRunner {
                         panorama_dimensions: dims,
                         existing_camera_id: reused_camera_id,
                         camera_params: None,
-                        ordinary_images: metadata.input_type == ProjectInputType::Images
-                            && !is_panorama,
                         max_size: if state.planner_enabled {
                             state
                                 .resolution_plan

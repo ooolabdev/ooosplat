@@ -169,8 +169,8 @@ Assert-Contains $thirdParty $windowsFfmpeg[0].sourceUrl "THIRD_PARTY_NOTICES.txt
 
 $linuxManifest = (Read-Utf8Text "engines/manifest.linux.json") | ConvertFrom-Json
 Assert-True ($linuxManifest.schemaVersion -ge 2) "Linux engine manifest schemaVersion must include license mappings."
-Assert-True ($linuxManifest.brush.version -eq "1.0.0") "Linux Brush version is incorrect."
-Assert-True ($linuxManifest.brush.sourceUrl -eq "https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.0.0/OOOBrush-x86_64-unknown-linux-gnu.tar.gz") "Linux Brush release archive is incorrect."
+Assert-True ($linuxManifest.brush.version -eq "1.1.0") "Linux Brush version is incorrect."
+Assert-True ($linuxManifest.brush.sourceUrl -eq "https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.1.0/OOOBrush-x86_64-unknown-linux-gnu.tar.gz") "Linux Brush release archive is incorrect."
 Assert-True ($linuxManifest.brush.license -eq "Apache-2.0") "Linux Brush license identifier is incorrect."
 Assert-True (@($linuxManifest.brush.licenseFiles).Count -eq 1) "Linux Brush must map to one direct license file."
 Assert-True ($linuxManifest.brush.licenseFiles[0] -eq "licenses/Brush-LICENSE.txt") "Linux Brush license file mapping is incorrect."

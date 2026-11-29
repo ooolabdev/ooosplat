@@ -20,20 +20,23 @@ New v8 work orders use the actual registered training views to resolve one Brush
 - 仅有可信几何剔除结果的预览可调剔除强度；显示值为最大原始阈值减原始阈值，0 不自动剔除，越大删除越多。手动删除、保存、撤销和导出继续使用原始阈值和现有位图。
 - 几何辅助的多视角自由空间图与训练后空域投票，由独立推理进程的 WGPU 计算模式执行；深度尺度校准和最终 PLY 筛选仍在 CPU 完成。计算进程不加载 ONNX Runtime；自由空间进程先退出再启动 Brush，投票进程在 Brush 退出后才启动。当前仅启用已进行原生验证的 Windows/Vulkan 路径，其他平台和无法确认适配器的情况使用 CPU 参考算法。
 - GPU 只接受整个数值区间能确定的分类，像素边界、角度、深度及退化椭圆等不确定结果交由原 f64 算法精确复核。网格、相机与单次观测的判断阈值不变。显存分配失败时最多缩小批次三次，仍不可用则整阶段回退到**同一视角策略**的 CPU 算法；不消耗自动重试次数。崩溃、设备丢失、I/O 错误和取消不触发兼容回退。
-- 新任务在可靠视角不超过 64 个时仍检查全部；超过 64 个时，每张图、每组最多 4,096 个邻近 Gaussian 各选至多 64 个主视角。训练前的自由空间图是近似结果，不保证等价于逐相机穷举。训练后，只有满足原剔除条件、且已排除遗漏视角的表面证据才允许删除；每次投票最多复核 `min(64 × 原始点数, 256,000,000)` 对，查不完的点保留。在首次发布、调整预览强度和导出时均如此。缺少该策略字段的历史任务仍使用全部可靠视角，旧版投票记录仍可读取。
+- 新任务在可靠视角不超过 64 个时仍检查全部；超过 64 个时，每张图、每组最多 4,096 个邻近 Gaussian 各选至多 64 个主视角。训练前的自由空间图是近似结果，不保证等价于逐相机穷举。首次发布和原有预览档位（至少 2 票）仍要求独立视角支持、排除遗漏视角的表面证据；每次投票最多复核 `min(64 × 原始点数, 256,000,000)` 对，查不完的点保留。
+- 仅当用户把预览强度拉到最右端时，已有记录中至少 1 票判为空域、且没有已知表面证据的点就会被剔除，不再复核遗漏视角，可能剔除真实细节。向左调可以恢复，0 档关闭自动剔除；导出采用已保存的档位和手动删除，不改写原始模型。缺少上述视角策略字段的历史任务仍使用全部可靠视角，已有投票文件无需迁移。
 
 New generation and reshoot drafts enable assistance by default, independently of quality and Automatic retry. Turning it off skips MoGe-2, geometry-derived training data, free-space processing and post-culling. A verified compatible Brush receives an explicit off flag; older binaries retain their original CLI. Enabled new tasks are admitted only after resource and capability checks pass. Any source Alpha channel, including fully opaque RGBA and frozen prior reshoot sources, restricts the whole task to normal assistance. Derived RGBA views do not count as source Alpha. Continued work retains the saved choice and effective recipe. Historical snapshots without the choice retain their previous behavior. Preview strength increases the number of automatically removed splats; zero restores all automatically culled splats without restoring manual deletions. The underlying threshold, saved edits and export format are unchanged.
 
 Free-space maps and post-training votes run in an independent WGPU worker, before and after Brush respectively. Depth calibration and final PLY filtering stay on the CPU. Compute does not load ONNX Runtime. Windows/Vulkan is enabled on verified adapters; otherwise the CPU follows the **same camera policy**. Ambiguous GPU classifications are checked with the original f64 reference. Verified allocation failures allow at most three smaller-batch attempts before falling back; cancellation, device loss, crashes and I/O errors do not trigger fallback.
 
-New tasks still use every reliable view up to 64. Above that, each source image or spatial group of up to 4,096 Gaussians uses at most 64 primary cameras. Large-scene training maps are approximate, not exhaustive. A post-training deletion additionally requires ruling out surface evidence in the omitted views. The guard checks at most `min(64 × original splat count, 256,000,000)` pairs; unresolved splats survive every preview strength and export. Existing work orders without this policy remain exhaustive and their original vote files remain readable.
+New tasks still use every reliable view up to 64. Above that, each source image or spatial group of up to 4,096 Gaussians uses at most 64 primary cameras. Large-scene training maps are approximate, not exhaustive. Initial publication and the previous preview levels (two votes or more) still require independent views and rule out surface evidence in omitted views. The guard checks at most `min(64 × original splat count, 256,000,000)` pairs; unresolved splats are kept at those levels.
+
+Only the rightmost preview setting removes a splat on a single recorded empty-space vote with no known surface evidence. It does not recheck omitted views and may remove real detail. Move the slider back to restore points; zero turns automatic culling off. Export uses the saved setting together with manual deletions, leaving the original model untouched. Existing work orders without a view policy remain exhaustive; their vote files need no migration.
 
 ## SfM 与 0.7.1 对齐及初始化保护（2026-11-11）
 
 - 基线为 `0.7.1`（`663de39a76b9672f33449922ccaaa823002ea1ea`）。普通单来源恢复原生 `exhaustive_matcher`／`sequential_matcher`；顺序匹配沿用窗口10、原生指数邻距及每10张查询的闭环规则。多来源批内采用相同候选规则，跨来源仍使用已有有界检索，不把不同视频当作连续序列；不承诺显式图片对与原生命令的RANSAC执行顺序逐字节相同。
 - 普通三档 SfM 长边／特征上限为 `1200/4096`、`1600/8192`、`3200/16384`；ERP 的特征长边恢复为不超过 `2048/3072/4096`，Bridge 共用同一规则，不放大小图。训练分辨率、增密和Splat预算不变。
 - 保留独立的 Alpha 预乘 RGB 与8位灰度 Alpha Mask，原始RGBA供训练。它有意不同于0.7.1直接使用RGBA及二值Mask，因此不承诺特征或最终模型逐字节相同。已完成且验证有效的旧资产不强制重算；新旧任务仍保留自己的相机分组、配方、增量约束、GPS先验及已消耗补救次数。
-- 未改变像素坐标的普通PNG派生图同时原样保留`eXIf`与标准XMP `iTXt`相机元数据，防止正常焦距先验因RGB重编码而丢失；旋转规范化后不套用原坐标标定。按文件span使用64KiB固定缓冲校验CRC并在一次RGB编码中注入，不限制元数据总大小、不解压XMP、不复制ICC或任意文本、不重读IDAT像素载荷。原图和Mask不改。临时PNG分数补丁仍限定已确认的运行库和字段优先级，不因此变成一般焦距推断系统。
+- 未改变像素坐标的普通 PNG 派生图保留 `eXIf` 与标准 XMP `iTXt`；旋转规范化后不套用原坐标标定。按文件 span 使用 64 KiB 缓冲校验 CRC，在 RGB 编码时注入元数据，不解压 XMP、不复制 ICC 或任意文本、不重读 IDAT。原图和灰度 Mask 不变。焦距由 COLMAP `4.2.1-runtime.2` 原生读取，OOOSplat 不再对 PNG 分数焦距生成覆盖参数。显式标定和已有相机复用规则不变。
 - 普通冷启动 Mapper 只有同时出现低于80%注册率和异常内参时，才进行应用侧有界初始化恢复。最多三个首图候选由已验证匹配图确定：先验／总对应数优先，然后贪心覆盖不同闭邻域，以稳定ID处理并列；不硬编码素材、相机、焦距或图片编号。每次只固定首图和随机种子，不固定第二张，不限制全程BA线程，不放宽内参或几何安全阈值。
 - 只接纳内参有效且注册更多的模型，原始和替代结果均保留；仍无有效改进则停止，不把异常小模型送入Brush。这是对已确认失败模式的应用侧兼容处理，并非重编修复COLMAP底层并发实现，也不保证所有低注册任务都会提高注册率。
 - 已有输入模型、固定相机／位姿、显式起点、ERP和GPS位置先验执行不改成冷启动；普通全量补拍的`fix_existing_frames=0`不误判为固定约束。取消、进程崩溃、OOM、启动和I/O错误保持原分类，不伪装成几何失败。Caspar一旦回退Ceres，后续起点继续保持Ceres。
@@ -88,8 +91,8 @@ New tasks freeze BA policy v5: both global growth ratios are 1.30 across Mapper 
 
 ## 自动重试与兼容
 
-- 明确 GPU OOM 后，保存的执行链最多自动重试一次，上限为当前失败进程最后一次可信点数的 `floor(N×4/5)`。不使用配置上限或历史进程点数猜测；再次点击继续生成不重新获得额度。
-- 没有计数、无法降低、或新上限低于初始化点数时不重试。分辨率、训练步数、学习率及增密参数不变，从原初始化重新训练，不恢复旧优化器。
+- 明确 GPU OOM 后，保存的执行链最多自动重试一次，上限为本次 Brush 标准错误终态记录中已确认点数（`confirmed_splats`）的 `floor(N×4/5)`。不使用配置上限或历史进程点数猜测；再次点击继续生成不重新获得额度。
+- 仅使用失败进程自身的 `Training failed:` 记录；不使用训练进度行或计划增密数 `target_splats`。未报告、计数冲突、无法降低、或新上限低于初始化点数时不消耗重试机会。分辨率、训练步数、学习率及增密参数不变，从原初始化重新训练，不恢复旧优化器。
 - 补拍的全量重建／重新训练回退也受此开关约束，保留明确原因和各类一次的原限制。OOM不触发算法回退；取消、崩溃、DeviceLost、资源限制和文件错误不冒充 OOM。
 - 完成详情仅在实际执行了受控重试时显示“已自动重试”；只有勾选或发生 Caspar→Ceres 兼容回退不显示。
 - 草稿保存独立重试开关和比例；任务保存策略、抽帧、真实参数和重试消耗。失败、取消和中断统一为“继续生成”：新增 `continue` 运行记录，但保留原策略、实际路线和配方、OOM降低后的上限及各项已消耗次数，不恢复初始方案、不自动升级。旧 `resume`／`retry` 历史不改写。
@@ -111,7 +114,7 @@ Detailed uses source-resolution training, including native ERP and width/4 cubem
 
 Policy v7 extends the same ordinary-media formula to Fast and Balanced with coefficients 0.2 and 0.4; Detailed remains at 0.5. Fast/Balanced count positive-alpha pixels at the actual Brush load dimensions without changing resolution, steps, learning rates or densification. Panorama and ERP-containing mixed datasets retain their separate budgets. Existing v1–6 Fast/Balanced tasks and saved resolved recipes are not upgraded by Continue generation.
 
-Only verified GPU OOM may retry once at 80% of the failed process's last trustworthy reported count. Missing counts, ineffective reductions, or ceilings below initialization fail without guessing. Other training settings remain unchanged. Reshoot algorithm fallbacks also require this switch; compatibility fallbacks and backfill remain standard. Continuing preserves consumed allowances instead of renewing them. Completed details mark actual controlled retries, not permission alone.
+Only verified GPU OOM may retry once at 80% of the confirmed splat count in that invocation’s terminal stderr report (never a progress line or the attempted growth target). Missing counts, ineffective reductions, or ceilings below initialization fail without guessing. Other training settings remain unchanged. Reshoot algorithm fallbacks also require this switch; compatibility fallbacks and backfill remain standard. Continuing preserves consumed allowances instead of renewing them. Completed details mark actual controlled retries, not permission alone.
 
 Failed, cancelled and interrupted tasks use one Continue generation flow and a new `continue` run record, preserving the saved policy, actual route, training parameters, OOM-lowered cap and consumed remedy allowances. Historical `resume`/`retry` records are unchanged. Zero remaining allowances do not prevent an explicit continuation of unfinished work; they prevent further automatic quality/route changes. Valid candidates recover publication without training again, and incomplete training restarts from its recorded initialization rather than restoring optimizer state. Restarting the app does not automatically continue a task.
 

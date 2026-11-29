@@ -11,8 +11,8 @@ vi.mock("../../lib/backend", () => ({ readGaussianCullingMask: vi.fn() }));
 
 const state = useGaussianTransformStore.getState;
 let container: HTMLDivElement, root: Root;
-const load = (token?: string) => {
-  state().load({ projectId: "project", modelPath: "raw.ply", assetPath: "preview.ply", assetUrl: "asset://preview", format: "ply", fileSize: 1, splatCount: 8, transform: IDENTITY_TRANSFORM, editing: { crop: null, revision: 0, sourceSplatCount: 8, deletedCount: 0 }, editMaskAssetPath: null, editMaskAssetUrl: null, ...(token ? { culling: { token, defaultThreshold: 2, maximumThreshold: 5 } } : {}) });
+const load = (token?: string, maximumThreshold = 5) => {
+  state().load({ projectId: "project", modelPath: "raw.ply", assetPath: "preview.ply", assetUrl: "asset://preview", format: "ply", fileSize: 1, splatCount: 8, transform: IDENTITY_TRANSFORM, editing: { crop: null, revision: 0, sourceSplatCount: 8, deletedCount: 0 }, editMaskAssetPath: null, editMaskAssetUrl: null, ...(token ? { culling: { token, defaultThreshold: 2, maximumThreshold } } : {}) });
   if (token) state().setInitialCulling(token, new Uint8Array([3]), new Uint8Array([3]));
 };
 beforeEach(() => {
@@ -36,9 +36,32 @@ async function input(slider: HTMLInputElement, value: number) {
 it("shows zero-based monotonically increasing strength without changing the saved raw threshold", async () => {
   const { slider } = await render();
   expect(container.textContent).toContain("Floater removal strength");
-  expect([slider.min, slider.max, slider.step, slider.value, slider.getAttribute("aria-valuetext")]).toEqual(["0", "3", "1", "3", "3"]);
+  expect([slider.min, slider.max, slider.step, slider.value, slider.getAttribute("aria-valuetext")]).toEqual(["0", "4", "1", "3", "3"]);
   expect(container.querySelector("output")?.textContent).toBe("3");
+  expect(slider.getAttribute("aria-description")).toContain("may remove real details");
   await act(async () => load()); expect(container.querySelector("input")).toBeNull();
+});
+it("adds exactly one keyboard-selectable endpoint and restores the previous mask on undo", async () => {
+  load("one", 31);
+  vi.mocked(readGaussianCullingMask).mockResolvedValue(new Uint8Array([7]));
+  const { slider } = await render();
+  expect([slider.value, slider.max]).toEqual(["29", "30"]);
+  await input(slider, 30);
+  expect(readGaussianCullingMask).toHaveBeenCalledExactlyOnceWith("project", "one", 1);
+  expect(state().history).toHaveLength(0);
+  await act(async () => slider.dispatchEvent(new KeyboardEvent("keyup", { key: "End", bubbles: true })));
+  expect(state().editing.cullingThreshold).toBe(1);
+  expect(slider.style.getPropertyValue("--geometry-culling-progress")).toBe("100%");
+  await act(async () => state().undo());
+  expect([slider.value, state().editing.cullingThreshold]).toEqual(["29", 2]);
+  expect(state().automaticMask).toEqual(new Uint8Array([3]));
+  await act(async () => state().redo());
+  expect([slider.value, state().editing.cullingThreshold]).toEqual(["30", 1]);
+});
+it("offers off and one vote even when the old slider had no selectable range", async () => {
+  load("one", 2);
+  const { slider } = await render();
+  expect([slider.min, slider.max, slider.value]).toEqual(["0", "1", "0"]);
 });
 it("coalesces rapid drags and commits the final completed mask as one history entry", async () => {
   const resolves: ((mask: Uint8Array) => void)[] = [];

@@ -654,7 +654,7 @@ pub fn culling_threshold(root: &Path, requested: Option<u32>) -> Result<Option<u
     match geometry_publication(root)? {
         Some(g) => {
             let value = requested.unwrap_or(g.default_threshold);
-            if !(2..=g.maximum_threshold).contains(&value) {
+            if !g.allows_edit_threshold(value) {
                 return Err(SplatError::Process(
                     "Invalid geometry culling threshold".into(),
                 ));

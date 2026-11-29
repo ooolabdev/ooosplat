@@ -234,13 +234,13 @@ impl GenerationPolicy {
         self,
         resolved: ResolvedBrushTrainingPreset,
         consumed: bool,
-        last_count: Option<u64>,
+        confirmed_failure_count: Option<u64>,
         initial: u64,
     ) -> Option<ResolvedBrushTrainingPreset> {
         if !self.auto_retry_enabled || consumed {
             return None;
         }
-        oom_retry_preset(resolved, last_count, initial)
+        oom_retry_preset(resolved, confirmed_failure_count, initial)
     }
     pub fn validate(self) -> Result<Self> {
         if !(1..=VERSION).contains(&self.version)
@@ -503,11 +503,11 @@ fn apply_budget(
 /// No guessing from a configured ceiling, other process, or historical count.
 pub fn oom_retry_preset(
     resolved: ResolvedBrushTrainingPreset,
-    last_count: Option<u64>,
+    confirmed_failure_count: Option<u64>,
     initial: u64,
 ) -> Option<ResolvedBrushTrainingPreset> {
-    let last = last_count?;
-    let cap = u32::try_from(last.checked_mul(4)? / 5).ok()?;
+    let confirmed = u32::try_from(confirmed_failure_count?).ok()?;
+    let cap = u32::try_from(u64::from(confirmed) * 4 / 5).ok()?;
     if cap == 0
         || u64::from(cap) < initial
         || resolved.preset.max_splats.is_some_and(|old| cap >= old)
@@ -1306,6 +1306,15 @@ mod tests {
             )
             .unwrap();
         assert!(oom_retry_preset(t, None, 1).is_none());
+        assert!(oom_retry_preset(t, Some(u64::from(u32::MAX) + 1), 1).is_none());
+        assert!(oom_retry_preset(t, Some(417), 334).is_none());
+        assert_eq!(
+            oom_retry_preset(t, Some(417), 333)
+                .unwrap()
+                .preset
+                .max_splats,
+            Some(333)
+        );
         assert!(oom_retry_preset(t, Some(100_000), 100_000).is_none());
         let retry = oom_retry_preset(t, Some(1_000_001), 100_000).unwrap();
         assert_eq!(retry.preset.max_splats, Some(800_000));

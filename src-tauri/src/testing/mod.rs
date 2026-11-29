@@ -295,6 +295,12 @@ pub fn geometry_manifest() -> Option<PathBuf> {
         .filter(|h| h.scenario.geometry)
         .map(|h| h.root.join("engines/geometry/resources.json"))
 }
+/// Stand-in for the distributable release hash only inside the native E2E host.
+pub fn pinned_geometry_brush_digest(sha: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    geometry_manifest().is_some()
+        && sha == format!("{:x}", Sha256::digest(artifacts::BRUSH_FIXTURE))
+}
 pub fn validate_path(root: &Path, path: &Path) -> Result<()> {
     safe_path(root, path).map(|_| ())
 }

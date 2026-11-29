@@ -1,5 +1,7 @@
 import { test, expect } from '../fixtures/native';
 import { flags } from '../expected/recipes';
+import { readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
 
 test.describe('OOM retries', () => {
   test.use({ scenario: { name: 'oom', inputs: [{ name: 'photos', kind: 'images' }], faults: [{ operation: 'brush:train', occurrence: 1, outcome: 'oom' }] } });
@@ -9,6 +11,10 @@ test.describe('OOM retries', () => {
     const runs = s.calls.filter(c => c.operation === 'train'); expect(runs).toHaveLength(2);
     const first = flags(runs[0].args), second = flags(runs[1].args);
     expect(second['--max-splats']).toBe('800');
+    expect(app.project(s).state.brushTraining.oomRetrySourceCount).toBe(1000);
+    expect(app.task(s).runs.at(-1).run_observations).toMatchObject({
+      brushStarts:2,oomRetryStarts:1,oom:[{attempt:1,confirmedFailureSplats:1000,failedCap:Number(first['--max-splats']),retryCap:800,retryStarted:true}],
+    });
     delete first['--max-splats']; delete second['--max-splats'];
     expect(first).toEqual(second);
     expect(app.task(s).automatically_retried).toBe(true);
@@ -19,6 +25,50 @@ test.describe('OOM retries', () => {
     const s = await app.waitTerminal('failed');
     expect(s.calls.filter(c => c.operation === 'train')).toHaveLength(1);
     expect(app.project(s).state.brushTraining.oomRetryUsed).toBe(false);
+    expect(app.task(s).runs.at(-1).run_observations).toMatchObject({
+      brushStarts:1,oomRetryStarts:0,oom:[{confirmedFailureSplats:1000,retryStarted:false,retryCap:null}],
+    });
+  });
+});
+for (const outcome of ['oom_unknown', 'oom_legacy'] as const) {
+  test.describe(outcome, () => {
+    test.use({ scenario: { name: outcome, inputs: [{ name: 'photos', kind: 'images' }], faults: [{ operation: 'brush:train', occurrence: 1, outcome }] } });
+    test('OOM without a terminal confirmed count neither relaunches nor consumes a retry', async ({ app }) => {
+      await app.chooseInputs(); await app.quality('fast'); await app.generate();
+      const s = await app.waitTerminal('failed');
+      expect(s.calls.filter(c => c.operation === 'train')).toHaveLength(1);
+      const checkpoint = app.project(s).state.brushTraining;
+      expect(checkpoint.oomRetryUsed).toBe(false);
+      expect(checkpoint.oomRetrySourceCount ?? null).toBeNull();
+      expect(app.task(s).runs.at(-1).run_observations.oom).toMatchObject([{confirmedFailureSplats:null,retryStarted:false}]);
+    });
+  });
+}
+test.describe('spent OOM retry', () => {
+  test.use({ scenario: { name: 'spent-oom', inputs: [{ name: 'photos', kind: 'images' }], faults: [
+    { operation: 'brush:train', occurrence: 1, outcome: 'oom' },
+    { operation: 'brush:train', occurrence: 2, outcome: 'oom' },
+  ] } });
+  test('continuing a historical retry uses its saved ceiling, not a new estimate or allowance', async ({ app }) => {
+    await app.chooseInputs(); await app.quality('fast'); await app.generate();
+    const failed = await app.waitTerminal('failed');
+    expect(failed.calls.filter(c => c.operation === 'train')).toHaveLength(2);
+    const project = app.project(failed);
+    const statePath = path.join(project.path, 'state.json');
+    await app.stop();
+    // Historical observation and effective recipe may differ (legacy profile rules).
+    const state = JSON.parse(await readFile(statePath, 'utf8'));
+    expect(state.brushTraining.oomRetryUsed).toBe(true);
+    state.brushTraining.oomRetrySourceCount = 700;
+    await writeFile(statePath, JSON.stringify(state));
+    await app.start(); await app.continueTask();
+    const done = await app.waitTerminal();
+    const attempts = done.calls.filter(c => c.operation === 'train');
+    expect(attempts).toHaveLength(3);
+    expect(flags(attempts[2].args)).toEqual(flags(attempts[1].args));
+    expect(flags(attempts[2].args)['--max-splats']).toBe('800');
+    expect(app.project(done).state.brushTraining.oomRetrySourceCount).toBe(700);
+    expect(app.task(done).runs.at(-1).run_observations).toMatchObject({brushStarts:1,oomRetryStarts:0});
   });
 });
 test.describe('cancel and restart', () => {

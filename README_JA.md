@@ -103,7 +103,7 @@ Videos or image sets
 
 > 現在の配布物は、M1 以降の Apple Silicon の Mac 向けの、署名も公証もされていない `.app`/`.dmg` の Alpha です。Intel の Mac と Universal Binary には対応していません。
 
-- ネイティブの arm64 の FFmpeg 8.1.2、本物のスタンドアロンの FFprobe、COLMAP 4.2.1 の Ceres CPU の CLI 専用版、OOOBrush ooo-v1.0.0 の CLI を同梱しています。
+- ネイティブの arm64 の FFmpeg 8.1.2、本物のスタンドアロンの FFprobe、COLMAP 4.2.1 の Ceres CPU の CLI 専用版、OOOBrush ooo-v1.1.0 の CLI を同梱しています。
 - ユーザーが Homebrew をインストールする必要はなく、OOOSplat が Homebrew やシステムの `PATH` にあるエンジンにフォールバックすることもありません。
 - この Alpha では、COLMAP は常に CPU を使います。Brush は利用できる Metal のグラフィックスバックエンドを独自に選び、UI がこの違いを説明します。
 - 初回起動時に、署名のない Alpha が Gatekeeper にブロックされることがあります。アプリの入手元と完全性を確認したうえで、[Apple の開き方の説明](https://support.apple.com/en-us/102445)に従い、システム設定 → プライバシーとセキュリティの「このまま開く」を使ってください。[macOS 15 以降では、Control キーを押しながらクリックして開く方法は使えなくなりました](https://developer.apple.com/news/?id=saqachfa)。
@@ -116,7 +116,7 @@ Videos or image sets
 - Brush が対応しているグラフィックスバックエンドとドライバー。Brush は公式に AMD、Intel、NVIDIA の GPU に対応しています。現在のエンドツーエンドの検証には NVIDIA を使いました。CPU のみのソフトウェアのグラフィックスバックエンドは未検証ですが、起動時のチェックで人為的にブロックしてはいません。
 - ソースからのビルドには、Node.js 22.12+、Rust stable、Tauri 2 の WebKitGTK の開発用依存関係が必要です。`.deb` のユーザーはこれらの開発ツールを必要としません。
 - Ubuntu のシステムの `ffmpeg`/`ffprobe`。自前でビルドしハッシュで固定した COLMAP 4.2.1 を同梱しており、apt や PATH から選ばれることはありません。
-- OOOBrush ooo-v1.0.0 の Linux x86_64 の CLI。`npm run setup:engines` でインストールと検証を行います。
+- OOOBrush ooo-v1.1.0 の Linux x86_64 の CLI。`npm run setup:engines` でインストールと検証を行います。
 
 Ubuntu の依存関係は次のコマンドでインストールします：
 
@@ -173,7 +173,7 @@ sudo apt install ./OOOSplat-0.8.1-x64-linux.deb
 
 短い動画では、元の素材に十分なフレームがあれば、選ぶフレームの最小値を 30 とします。そのため、初期と候補のサンプリングレートが表の目標を超えることがありますが、元の FPS やフレーム数を超えることはありません。
 
-Detailed の学習解像度は、VRAM による段階分けを使わなくなりました。Automatic retry を有効にすると、3 つのプリセットのいずれでも、明示的な GPU の OOM のあとに、失敗したプロセスの最後の信頼できるスプラット数の 80% で、解像度を下げずに 1 回リトライすることがあります。数がわからない場合、実際には減らない場合、予算が初期化を下回る場合は、そのまま失敗します。バックエンドの互換性のためのフォールバックとフレームの補完は、それぞれ独立して有効のままです。
+Detailed の学習解像度は、VRAM による段階分けを使わなくなりました。Automatic retry を有効にすると、3 つのプリセットのいずれでも、明示的な GPU の OOM のあとに、Brush がその失敗時に確認したスプラット数の 80% で、解像度を下げずに 1 回リトライすることがあります。数がわからない場合、実際には減らない場合、予算が初期化を下回る場合は、そのまま失敗します。バックエンドの互換性のためのフォールバックとフレームの補完は、それぞれ独立して有効のままです。
 
 失敗、キャンセル、中断したタスクは、いずれも Continue generation で処理します。完了した作業を検証して再利用し、保存済みの方針、実際のパラメーター、再撮影の処理経路、消費済みの自動対処回数を維持します。続行してもレシピを更新したり、回数の上限をリセットしたりすることはありません。有効な学習結果の候補があれば公開処理だけを再開し、未完了の学習ではオプティマイザーの状態を復元しません。元のファイル、公開済みのモデル、編集は保持されます。
 
@@ -252,7 +252,7 @@ OOOSplat は、安定性と段階ごとの所要時間を把握するため、�
 | --- | --- | --- |
 | FFmpeg / FFprobe | Windows x64 は固定した 8.1 系の LGPL の共有ライブラリ版の月末ビルド（n8.1.3-9-g29e619e767）、macOS arm64 は 8.1.2 の LGPL の共有ライブラリ版、Ubuntu はシステムのパッケージ | 動画の解析とフレームの抽出 |
 | COLMAP | 4.2.1 の同じコミット。Windows/Linux は CUDA + Caspar/Ceres、macOS は Ceres CPU | 特徴点の抽出、マッチング、カメラの再構成 |
-| Brush | OOOBrush ooo-v1.0.0。Windows/Linux x64、macOS arm64 | ヘッドレスの Gaussian Splatting の学習と PLY の書き出し |
+| Brush | OOOBrush ooo-v1.1.0。Windows/Linux x64、macOS arm64 | ヘッドレスの Gaussian Splatting の学習と PLY の書き出し |
 
 Windows、Ubuntu、macOS の入手元と完全性の方針は、[`engines/manifest.json`](engines/manifest.json)、[`engines/manifest.linux.json`](engines/manifest.linux.json)、[`engines/manifest.macos.json`](engines/manifest.macos.json) に記録されています。大きなエンジンのファイルは Git にコミットされておらず、開発者は `npm run setup:engines` で復元します。リリースのビルドでは、入手元、ハッシュ、アーキテクチャ、動的ライブラリの依存関係の閉包、Brush の CLI の互換性を検証します。
 

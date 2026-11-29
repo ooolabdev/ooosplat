@@ -142,6 +142,11 @@ jobs:
           fi
           exit "$status"
 
+      - name: Verify native focal calibration on prepared RGB and masked PNG
+        env:
+          OOOSPLAT_TEST_COLMAP: ${{ github.workspace }}/engines/linux/colmap/bin/colmap
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib native_prepared_png_focal_without_camera_override -- --ignored
+
       - name: Rust clippy
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
