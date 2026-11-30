@@ -66,6 +66,7 @@ pub(super) fn prepare_inputs(h: &Harness) -> Result<()> {
         };
         let resources = inference::Resources {
             version: inference::PROTOCOL_VERSION,
+            bundled: false,
             platform: std::env::consts::OS.into(),
             architecture: std::env::consts::ARCH.into(),
             worker: placeholder("ooo-splat-inference.exe")?,
@@ -96,6 +97,8 @@ pub(super) fn prepare_inputs(h: &Harness) -> Result<()> {
                 Some(inference::WebGpuResources {
                     plugin: placeholder("test-webgpu.dll")?,
                     adapters: BTreeMap::from([(3, "E2E GPU 0".into())]),
+                    auto_bind: false,
+                    dawn_backend: None,
                 })
             } else {
                 None

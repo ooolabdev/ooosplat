@@ -291,7 +291,7 @@ impl Request {
         ) {
             return Err(Fallback::AdapterUnavailable.into());
         }
-        let worker = crate::verified_asset(
+        let worker = resources.verify_asset(
             self.resource_manifest
                 .parent()
                 .ok_or_else(|| error("Missing resource root"))?,

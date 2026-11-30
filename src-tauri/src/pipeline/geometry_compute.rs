@@ -28,6 +28,7 @@ use std::{
 #[derive(Clone, Default)]
 pub(crate) struct Context {
     pub(super) policy: Option<inference::geometry_schedule::Policy>,
+    pub(super) resource_manifest: Option<PathBuf>,
     adapter: Option<AdapterBinding>,
     memory_mb: Option<u64>,
 }
@@ -54,8 +55,12 @@ impl Context {
         hardware: Option<ResolvedHardwarePlan>,
         root: &Path,
     ) -> Self {
+        let resource_manifest = supervision::local_manifest(&engines.brush);
         let Some(plan) = hardware else {
-            return Self::default();
+            return Self {
+                resource_manifest,
+                ..Self::default()
+            };
         };
         let mut adapter = gpu_selection::geometry_adapter(engines, &plan).await;
         // Publish-only continuation deliberately skips Brush/COLMAP probing.
@@ -94,6 +99,7 @@ impl Context {
         }
         Self {
             policy: None,
+            resource_manifest,
             adapter,
             memory_mb: if plan.selection_confidence == gpu_selection::SelectionConfidence::Ordered {
                 None
@@ -291,7 +297,7 @@ async fn try_gpu(
         use_cpu("backend_not_validated");
         return Ok(None);
     }
-    let Some(manifest) = supervision::local_manifest() else {
+    let Some(manifest) = context.resource_manifest.clone() else {
         use_cpu("worker_unavailable");
         return Ok(None);
     };
@@ -299,7 +305,7 @@ async fn try_gpu(
     let policy = context.policy;
     let erp = cal.values().any(|c| c.erp_parent.is_some());
     let resource = supervision::blocking(move || {
-        let resources = match inference::Resources::read(&manifest_copy) {
+        let resources = match supervision::read_resource_manifest(&manifest_copy) {
             Ok(r) => r,
             Err(e) if unavailable_resource(&*e) => return Ok(None),
             Err(e) => return Err(error(e)),
@@ -310,7 +316,7 @@ async fn try_gpu(
         let root = manifest_copy
             .parent()
             .ok_or_else(|| geometry::invalid("Missing geometry compute resources"))?;
-        let worker = match inference::verified_asset(root, &resources.worker) {
+        let worker = match resources.verify_asset(root, &resources.worker) {
             Ok(p) => p,
             Err(e) if unavailable_resource(&*e) => return Ok(None),
             Err(e) => return Err(error(e)),

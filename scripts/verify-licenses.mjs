@@ -49,6 +49,7 @@ const requiredFiles = [
   "engines/manifest.json",
   "engines/manifest.linux.json",
   "engines/manifest.macos.json",
+  "engines/inference-runtime.json",
 ];
 
 for (const relativePath of requiredFiles) {
@@ -97,6 +98,7 @@ for (const resource of [
   "../licenses/PlayCanvas-MIT.txt",
   "../licenses/Niantic-SPZ-MIT.txt",
   "../licenses/Mediabunny-MPL-2.0.txt",
+  "../engines/inference/",
 ]) {
   assert(Object.hasOwn(tauri.bundle?.resources ?? {}, resource), `Tauri resources are missing ${resource}.`);
 }
@@ -158,6 +160,12 @@ assert(manifest.schemaVersion >= 2, "Engine manifest schemaVersion must include 
 assert(manifest.engines?.length === 3, "License verification expects exactly the three direct native engines.");
 
 const thirdParty = readText("licenses/THIRD_PARTY_NOTICES.txt");
+const inferenceLock = JSON.parse(readText("engines/inference-runtime.json"));
+assert(inferenceLock.model.originalWeights.license === "MIT", "The original MoGe-2 weight license must be recorded.");
+assert(inferenceLock.model.provenance.length === 3 && inferenceLock.model.provenance.every(file => /^[a-f0-9]{64}$/.test(file.sha256)), "MoGe-2 distribution provenance must be hash-locked.");
+for (const marker of ["MoGe-2", "ONNX Runtime 1.24.4", "WebGPU EP 0.6.0", "engines/inference-runtime.json", "engines/inference/bundle/licenses/"]) {
+  assertContains(thirdParty, marker, "THIRD_PARTY_NOTICES.txt");
+}
 assert(!thirdParty.includes("OOOSplat 0.2.0"), "Third-party notices still contain the obsolete 0.2.0 heading.");
 assert(!existsSync(workspacePath("licenses/FFmpeg-LICENSE.txt")), "The obsolete LGPLv3 FFmpeg-LICENSE.txt file must not exist.");
 

@@ -4,6 +4,7 @@ use ort::{ep, session::Session};
 use std::io::Write;
 
 mod moge2;
+mod probe;
 mod webgpu;
 
 pub struct Runtime {
@@ -17,10 +18,16 @@ impl Runtime {
             .resource_manifest
             .parent()
             .ok_or_else(|| error("Missing resource root"))?;
-        for asset in &resources.runtime_libraries {
-            verified_asset(root, asset)?;
+        if resources.bundled
+            && resources.verify_asset(root, &resources.worker)?
+                != std::env::current_exe()?.canonicalize()?
+        {
+            return Err(error("Installed inference worker identity mismatch"));
         }
-        let runtime = verified_asset(root, &resources.runtime)?;
+        for asset in &resources.runtime_libraries {
+            resources.verify_asset(root, asset)?;
+        }
+        let runtime = resources.verify_asset(root, &resources.runtime)?;
         let backend = webgpu::initialize(request, resources, root, &runtime)?;
         match request.device {
             Device::Cuda { .. } if !resources.cuda => {
@@ -71,7 +78,7 @@ impl Runtime {
 
 /// A single job owns one runtime and can open any number of locked graphs.
 /// New models get their own typed requests and adapter, not a second process manager.
-pub fn run(path: &Path) -> Result<()> {
+fn read_request(path: &Path) -> Result<Request> {
     if path.metadata()?.len() > 64 * 1024 * 1024 {
         return Err(error("Oversized inference request"));
     }
@@ -86,7 +93,13 @@ pub fn run(path: &Path) -> Result<()> {
     {
         return Err(error("Invalid inference request identity"));
     }
+    Ok(request)
+}
+
+pub fn run(path: &Path) -> Result<()> {
+    let request = read_request(path)?;
     let resources = Resources::read(&request.resource_manifest)?;
+    resources.expected_adapter(&request)?;
     let resource_root = request
         .resource_manifest
         .parent()
@@ -103,6 +116,42 @@ pub fn run(path: &Path) -> Result<()> {
     }
     let runtime = Runtime::new(&request, &resources)?;
     let result = run_model(&request, &graphs, &input_root, &output_root, &runtime);
+    finish(runtime, result)
+}
+
+/// A tiny native MatMul qualifies the Dawn index without constructing a
+/// 419 MB MoGe session on each candidate GPU. A real MoGe job still verifies
+/// the chosen physical adapter and its first uncached image independently.
+pub fn probe_webgpu(path: &Path) -> Result<()> {
+    let request = read_request(path)?;
+    let resources = Resources::read(&request.resource_manifest)?;
+    let Device::WebGpu { index } = request.device else {
+        return Err(error("Invalid WebGPU probe device"));
+    };
+    if !resources.bundled
+        || !resources.webgpu.as_ref().is_some_and(|p| p.auto_bind)
+        || request.model_id != MOGE2_MODEL_ID
+        || !matches!(&request.model, ModelRequest::Moge2 { images, .. } if images.is_empty())
+    {
+        return Err(error("Invalid bundled WebGPU probe request"));
+    }
+    let expected = resources
+        .expected_adapter(&request)?
+        .ok_or(GpuCompatibility::AdapterUnconfirmed)?;
+    std::fs::create_dir_all(&request.output_root)?;
+    let runtime = Runtime::new(&request, &resources)?;
+    let result = probe::run(&request, &runtime);
+    finish(runtime, result)?;
+    println!(
+        "{}",
+        serde_json::json!({"version": PROTOCOL_VERSION, "jobId": request.job_id,
+        "event": "adapterQualified", "index": index, "adapter": expected})
+    );
+    io::stdout().flush()?;
+    Ok(())
+}
+
+fn finish(runtime: Runtime, result: Result<()>) -> Result<()> {
     // Release every session before unregistering the plugin (particularly on
     // Windows, where waiting for DLL_PROCESS_DETACH can race Dawn teardown).
     if let Some(backend) = runtime.webgpu {

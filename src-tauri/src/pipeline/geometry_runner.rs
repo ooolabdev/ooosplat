@@ -289,6 +289,12 @@ impl PipelineRunner {
             &paths.project,
         )
         .await;
+        checkpoint
+            .relocate_manifest(
+                compute.resource_manifest.as_deref(),
+                &self.process_manager.child_token(),
+            )
+            .await?;
         compute.policy = state.generation_policy.and_then(|p| p.geometry_view_policy);
         self.events.training_substage("trainingPreparation");
         let prepared = loop {
@@ -325,6 +331,7 @@ impl PipelineRunner {
                     }
                     geometry::cancelled(&self.process_manager.child_token())?;
                     checkpoint.device = ooo_splat_inference::Device::Cpu;
+                    checkpoint.expected_adapter = None;
                     checkpoint.prepared = None;
                     checkpoint.reason = Some(format!("webgpu_{reason}"));
                     state.brush_training.geometry = Some(checkpoint.clone());

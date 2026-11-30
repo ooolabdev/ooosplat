@@ -364,6 +364,7 @@ fn native_worker_without_ort() {
     let manifest = root.join(format!("compute-only-resources-{replay}.json"));
     let resources = Resources {
         version: ooo_splat_inference::PROTOCOL_VERSION,
+        bundled: false,
         platform: std::env::consts::OS.into(),
         architecture: std::env::consts::ARCH.into(),
         worker: Asset {

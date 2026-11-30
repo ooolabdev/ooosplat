@@ -37,6 +37,10 @@ pub struct Asset {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Resources {
     pub version: u32,
+    /// An installer resource pack is relocatable and may not reference any
+    /// model, executable or native library outside its own directory.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bundled: bool,
     pub platform: String,
     pub architecture: String,
     pub worker: Asset,
@@ -64,7 +68,18 @@ pub struct Resources {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WebGpuResources {
     pub plugin: Asset,
+    #[serde(default)]
     pub adapters: BTreeMap<u32, String>,
+    /// Release packs never contain a developer machine's Dawn indices.
+    /// A device must be qualified in a separate native worker at job time.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_bind: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dawn_backend: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 pub const GPU_INCOMPATIBLE_EXIT: i32 = 78;
@@ -198,6 +213,10 @@ pub struct Request {
     pub resource_sha256: String,
     pub model_id: String,
     pub device: Device,
+    /// Only used by installed packs; legacy development bindings remain in
+    /// the resource manifest so their saved map identities do not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_adapter: Option<String>,
     pub input_root: PathBuf,
     pub output_root: PathBuf,
     pub model: ModelRequest,
@@ -275,6 +294,40 @@ pub fn verified_asset(root: &Path, asset: &Asset) -> Result<PathBuf> {
     Ok(canonical)
 }
 
+/// Check every component, not just the canonical leaf: an installed DLL or
+/// model cannot be substituted with a symlink/junction out of the package.
+fn bundled_path(root: &Path, relative: &Path) -> Result<PathBuf> {
+    let portable = relative
+        .to_str()
+        .ok_or_else(|| error("Invalid bundled inference resource path"))?;
+    relative_name(portable)?;
+    let root = root.canonicalize()?;
+    let mut path = root.clone();
+    for part in relative.components() {
+        path.push(part);
+        let metadata = std::fs::symlink_metadata(&path)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                return Err(error("Redirected bundled inference resource"));
+            }
+        }
+        if metadata.file_type().is_symlink() {
+            return Err(error("Redirected bundled inference resource"));
+        }
+    }
+    let path = path.canonicalize()?;
+    if !path.starts_with(root) || !path.is_file() {
+        return Err(error("Bundled inference resource is not an owned file"));
+    }
+    Ok(path)
+}
+
+fn valid_adapter_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= 160 && !name.chars().any(char::is_control)
+}
+
 impl Resources {
     pub fn read(path: &Path) -> Result<Self> {
         if path.metadata()?.len() > 1024 * 1024 {
@@ -292,16 +345,92 @@ impl Resources {
             if value.cuda
                 || value.directml
                 || value.runtime_version != "1.24.4"
-                || pack.adapters.is_empty()
                 || pack.adapters.len() > 32
-                || pack.adapters.values().any(|n| {
-                    n.trim().is_empty() || n.len() > 160 || n.chars().any(char::is_control)
-                })
+                || pack.adapters.values().any(|n| !valid_adapter_name(n))
+                || if value.bundled {
+                    let native = if cfg!(target_os = "macos") {
+                        "Metal"
+                    } else if cfg!(windows) {
+                        "D3D12"
+                    } else {
+                        "Vulkan"
+                    };
+                    !pack.adapters.is_empty() || pack.dawn_backend.as_deref() != Some(native)
+                } else {
+                    pack.adapters.is_empty() || pack.auto_bind || pack.dawn_backend.is_some()
+                }
             {
                 return Err(error("Invalid WebGPU resource binding"));
             }
         }
+        if value.bundled {
+            if value.cuda || value.directml || value.runtime_version != "1.24.4" {
+                return Err(error("Invalid bundled inference runtime"));
+            }
+            let root = path
+                .parent()
+                .ok_or_else(|| error("Missing resource root"))?;
+            for asset in value.assets() {
+                bundled_path(root, &asset.path)?;
+                if asset.sha256.len() != 64 || !asset.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(error("Invalid bundled inference resource identity"));
+                }
+            }
+        }
         Ok(value)
+    }
+
+    pub fn assets(&self) -> impl Iterator<Item = &Asset> {
+        std::iter::once(&self.worker)
+            .chain(std::iter::once(&self.runtime))
+            .chain(self.runtime_libraries.iter())
+            .chain(self.webgpu.iter().map(|provider| &provider.plugin))
+            .chain(
+                self.models
+                    .values()
+                    .flat_map(|model| model.graphs.values().chain(model.auxiliary.iter())),
+            )
+    }
+
+    pub fn verify_asset(&self, root: &Path, asset: &Asset) -> Result<PathBuf> {
+        if self.bundled {
+            let path = bundled_path(root, &asset.path)?;
+            if sha256(&path)? != asset.sha256.to_ascii_lowercase() {
+                return Err(error("Inference resource identity mismatch"));
+            }
+            Ok(path)
+        } else {
+            verified_asset(root, asset)
+        }
+    }
+
+    pub fn expected_adapter(&self, request: &Request) -> Result<Option<String>> {
+        match request.device {
+            Device::WebGpu { index } => {
+                let pack = self
+                    .webgpu
+                    .as_ref()
+                    .ok_or_else(|| error("WebGPU not configured"))?;
+                let expected = if self.bundled && pack.auto_bind {
+                    request
+                        .expected_adapter
+                        .as_ref()
+                        .filter(|n| valid_adapter_name(n))
+                } else if !self.bundled && request.expected_adapter.is_none() {
+                    pack.adapters.get(&index)
+                } else {
+                    None
+                };
+                Ok(Some(
+                    expected
+                        .ok_or(GpuCompatibility::AdapterUnconfirmed)?
+                        .clone(),
+                ))
+            }
+            _ if request.expected_adapter.is_some() => Err(error("Unexpected GPU binding")),
+            _ => Ok(None),
+        }
     }
 
     pub fn verify_model(&self, root: &Path, model: &str) -> Result<BTreeMap<String, PathBuf>> {
@@ -319,18 +448,18 @@ impl Resources {
             return Err(error("Unexpected MoGe-2 graph identity"));
         }
         for asset in &resources.auxiliary {
-            verified_asset(root, asset)?;
+            self.verify_asset(root, asset)?;
         }
         resources
             .graphs
             .iter()
-            .map(|(key, asset)| Ok((key.clone(), verified_asset(root, asset)?)))
+            .map(|(key, asset)| Ok((key.clone(), self.verify_asset(root, asset)?)))
             .collect()
     }
 }
 
 pub fn image_identity(request: &Request, image: &ImageInput, normals: bool) -> Result<String> {
-    identity(&(
+    let legacy = (
         PROTOCOL_VERSION,
         MOGE2_ENCODING_VERSION,
         &request.resource_sha256,
@@ -340,7 +469,12 @@ pub fn image_identity(request: &Request, image: &ImageInput, normals: bool) -> R
         normals,
         MOGE2_MAX_EDGE,
         MOGE2_TOKENS,
-    ))
+    );
+    // Do not change the hash of existing development/CPU map receipts.
+    match &request.expected_adapter {
+        Some(name) => identity(&(legacy, name)),
+        None => identity(&legacy),
+    }
 }
 
 pub fn receipt_dir(request: &Request, image: &ImageInput, normals: bool) -> Result<PathBuf> {
@@ -393,6 +527,121 @@ pub mod worker;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_assets_are_relative_and_content_bound() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("native.bin"), b"locked").unwrap();
+        let asset = Asset {
+            path: "native.bin".into(),
+            sha256: sha256(&root.path().join("native.bin")).unwrap(),
+        };
+        let manifest = root.path().join("resources.json");
+        let mut resources = Resources {
+            version: PROTOCOL_VERSION,
+            bundled: true,
+            platform: std::env::consts::OS.into(),
+            architecture: std::env::consts::ARCH.into(),
+            worker: asset.clone(),
+            runtime: asset.clone(),
+            runtime_version: "1.24.4".into(),
+            brush_sha256: asset.sha256.clone(),
+            models: BTreeMap::new(),
+            runtime_libraries: vec![],
+            cuda: false,
+            directml: false,
+            webgpu: Some(WebGpuResources {
+                plugin: asset.clone(),
+                adapters: BTreeMap::new(),
+                auto_bind: true,
+                dawn_backend: Some(
+                    if cfg!(windows) {
+                        "D3D12"
+                    } else if cfg!(target_os = "macos") {
+                        "Metal"
+                    } else {
+                        "Vulkan"
+                    }
+                    .into(),
+                ),
+            }),
+            geometry_compute_protocol: Some(3),
+        };
+        let write = |resources: &Resources| {
+            std::fs::write(&manifest, serde_json::to_vec(resources).unwrap()).unwrap()
+        };
+        write(&resources);
+        let valid = Resources::read(&manifest).unwrap();
+        assert_eq!(valid, resources);
+        assert!(valid.verify_asset(root.path(), &asset).is_ok());
+        std::fs::write(root.path().join("native.bin"), b"changed").unwrap();
+        assert!(valid.verify_asset(root.path(), &asset).is_err());
+        resources.worker.path = root.path().join("native.bin");
+        write(&resources);
+        assert!(Resources::read(&manifest).is_err());
+        resources.worker.path = "../native.bin".into();
+        write(&resources);
+        assert!(Resources::read(&manifest).is_err());
+        resources.worker = asset;
+        resources
+            .webgpu
+            .as_mut()
+            .unwrap()
+            .adapters
+            .insert(0, "developer GPU".into());
+        write(&resources);
+        assert!(Resources::read(&manifest).is_err());
+    }
+
+    #[test]
+    fn automatic_adapter_is_part_of_identity_without_rewriting_legacy_receipts() {
+        let view = ImageInput {
+            name: "a.png".into(),
+            sha256: "pixels".into(),
+            camera: Pinhole {
+                width: 64,
+                height: 64,
+                fx: 64.,
+                fy: 64.,
+                cx: 32.,
+                cy: 32.,
+            },
+        };
+        let mut request = Request {
+            version: PROTOCOL_VERSION,
+            job_id: "test".into(),
+            resource_manifest: "resources.json".into(),
+            resource_sha256: "manifest-hash".into(),
+            model_id: MOGE2_MODEL_ID.into(),
+            device: Device::WebGpu { index: 0 },
+            expected_adapter: None,
+            input_root: "images".into(),
+            output_root: "maps".into(),
+            model: ModelRequest::Moge2 {
+                images: vec![view.clone()],
+                normals: true,
+            },
+        };
+        let legacy = identity(&(
+            PROTOCOL_VERSION,
+            MOGE2_ENCODING_VERSION,
+            &request.resource_sha256,
+            &request.model_id,
+            request.device,
+            &view,
+            true,
+            MOGE2_MAX_EDGE,
+            MOGE2_TOKENS,
+        ))
+        .unwrap();
+        assert_eq!(image_identity(&request, &view, true).unwrap(), legacy);
+        request.expected_adapter = Some("GPU A".into());
+        let a = image_identity(&request, &view, true).unwrap();
+        request.expected_adapter = Some("GPU B".into());
+        let b = image_identity(&request, &view, true).unwrap();
+        assert_ne!(a, legacy);
+        assert_ne!(a, b);
+    }
     #[test]
     fn portable_names_do_not_allow_escape() {
         assert!(relative_name("camera/a.jpg").is_ok());

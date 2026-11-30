@@ -32,6 +32,8 @@ pub struct GeometryCheckpoint {
     pub resource_sha256: Option<String>,
     pub brush_sha256: Option<String>,
     pub device: inference::Device,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_adapter: Option<String>,
     pub prepared: Option<PreparedGeometry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<FrozenRaw>,
@@ -72,18 +74,82 @@ impl PartialEq for FrozenRaw {
     }
 }
 
-pub fn local_manifest() -> Option<PathBuf> {
-    #[cfg(feature = "e2e")]
-    if crate::testing::enabled() {
-        return crate::testing::geometry_manifest();
+const BUNDLED_MANIFEST: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/bundled-inference-manifest.json"));
+
+fn bundled_manifest_path(brush: &Path) -> Option<PathBuf> {
+    // All three platform layouts place inference alongside the engines
+    // directory, not relative to the current directory or project.
+    let suffix = if cfg!(windows) {
+        Path::new("brush/brush_app.exe")
+    } else if cfg!(target_os = "macos") {
+        Path::new("macos/arm64/bin/brush_app")
+    } else {
+        Path::new("linux/brush/brush_app")
+    };
+    if !brush.ends_with(suffix) {
+        return None;
     }
-    // The Brush CLI is bundled, but MoGe/ORT weights and providers are a
-    // separate, explicitly configured development resource pack.
+    let root = brush.ancestors().nth(suffix.components().count())?;
+    Some(root.join("inference/bundle/resources.json"))
+}
+
+fn development_manifest() -> Option<PathBuf> {
     if cfg!(debug_assertions) {
         std::env::var_os("OOOSPLAT_INFERENCE_RESOURCES").map(PathBuf::from)
     } else {
         None
     }
+}
+
+pub fn bundled_resources(brush: &Path) -> bool {
+    #[cfg(feature = "e2e")]
+    if crate::testing::enabled() {
+        return false;
+    }
+    !cfg!(test)
+        && !BUNDLED_MANIFEST.is_empty()
+        && development_manifest().is_none()
+        && bundled_manifest_path(brush).is_some()
+}
+
+pub fn local_manifest(brush: &Path) -> Option<PathBuf> {
+    #[cfg(feature = "e2e")]
+    if crate::testing::enabled() {
+        return crate::testing::geometry_manifest();
+    }
+    development_manifest().or_else(|| {
+        bundled_resources(brush)
+            .then(|| bundled_manifest_path(brush))
+            .flatten()
+    })
+}
+
+/// A production executable accepts only its build-time manifest. Merely
+/// marking a relocated or developer-supplied JSON as bundled is not enough.
+pub(super) fn read_resource_manifest(manifest: &Path) -> inference::Result<inference::Resources> {
+    let resources = inference::Resources::read(manifest)?;
+    #[cfg(feature = "e2e")]
+    if crate::testing::enabled() {
+        return Ok(resources);
+    }
+    let explicit_development = development_manifest()
+        .and_then(|p| p.canonicalize().ok())
+        .is_some_and(|p| manifest.canonicalize().is_ok_and(|m| m == p));
+    if resources.bundled {
+        if !explicit_development
+            && (BUNDLED_MANIFEST.is_empty() || std::fs::read(manifest)? != BUNDLED_MANIFEST)
+        {
+            return Err(inference::error(
+                "Installed inference manifest does not match this application",
+            ));
+        }
+    } else if !cfg!(debug_assertions) {
+        return Err(inference::error(
+            "Development inference resources are unavailable in release builds",
+        ));
+    }
+    Ok(resources)
 }
 
 fn wrap(e: impl std::fmt::Display) -> SplatError {
@@ -111,8 +177,8 @@ pub async fn hash(path: &Path, cancel: &CancellationToken) -> Result<String> {
 }
 
 pub fn local_brush_support(executable: &Path) -> bool {
-    local_manifest()
-        .and_then(|path| inference::Resources::read(&path).ok())
+    local_manifest(executable)
+        .and_then(|path| read_resource_manifest(&path).ok())
         .is_some_and(|resources| {
             inference::sha256(executable).is_ok_and(|sha| sha == resources.brush_sha256)
         })
@@ -151,7 +217,7 @@ fn model_health_for_manifest(manifest: &Path, brush: &Path) -> GeometryModelHeal
         let root = manifest
             .parent()
             .ok_or_else(|| inference::error("Missing resource root"))?;
-        let resources = inference::Resources::read(&manifest)?;
+        let resources = read_resource_manifest(&manifest)?;
         if let Some(graph) = resources
             .models
             .get(inference::MOGE2_MODEL_ID)
@@ -164,13 +230,13 @@ fn model_health_for_manifest(manifest: &Path, brush: &Path) -> GeometryModelHeal
             .get("geometry")
             .ok_or_else(|| inference::error("Missing MoGe-2 graph"))?
             .clone();
-        inference::verified_asset(root, &resources.worker)?;
-        inference::verified_asset(root, &resources.runtime)?;
+        resources.verify_asset(root, &resources.worker)?;
+        resources.verify_asset(root, &resources.runtime)?;
         if let Some(pack) = &resources.webgpu {
-            inference::verified_asset(root, &pack.plugin)?;
+            resources.verify_asset(root, &pack.plugin)?;
         }
         for asset in &resources.runtime_libraries {
-            inference::verified_asset(root, asset)?;
+            resources.verify_asset(root, asset)?;
         }
         if inference::sha256(brush)? != resources.brush_sha256 {
             return Err(inference::error(
@@ -224,7 +290,7 @@ struct AdmissionIdentity {
 
 fn admission_identity(manifest: &Path, brush: &Path) -> Result<AdmissionIdentity> {
     let manifest = manifest.canonicalize()?;
-    let resources = inference::Resources::read(&manifest).map_err(inference_error)?;
+    let resources = read_resource_manifest(&manifest).map_err(inference_error)?;
     let root = manifest
         .parent()
         .ok_or_else(|| geometry::invalid("Missing resource directory"))?;
@@ -313,7 +379,7 @@ fn invalid_health(path: Option<PathBuf>, error: impl std::fmt::Display) -> Geome
 }
 
 async fn request_model_health(brush: &Path) -> ModelHealthPoll {
-    let Some(manifest) = local_manifest() else {
+    let Some(manifest) = local_manifest(brush) else {
         return ModelHealthPoll::Checked(GeometryModelHealth {
             state: GeometryModelState::NotConfigured,
             path: None,
@@ -410,7 +476,7 @@ pub(crate) async fn require_admission(
     }
     assistance_config(config)?;
     let manifest =
-        local_manifest().ok_or_else(|| unavailable("MoGe-2 resources not configured"))?;
+        local_manifest(brush).ok_or_else(|| unavailable("MoGe-2 resources not configured"))?;
     static CHECKED: OnceLock<tokio::sync::Mutex<Option<(Instant, AdmissionIdentity)>>> =
         OnceLock::new();
     let mut checked = CHECKED.get_or_init(Default::default).lock().await;
@@ -672,6 +738,32 @@ pub fn owned(root: &Path, relative: &Path) -> Result<PathBuf> {
 }
 
 impl GeometryCheckpoint {
+    /// A moved installation changes only the location, never the recipe or
+    /// per-image receipt identity. A different pack is not interchangeable.
+    pub(super) async fn relocate_manifest(
+        &mut self,
+        current: Option<&Path>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let (Some(current), Some(expected)) = (current, self.resource_sha256.as_deref()) else {
+            return Ok(());
+        };
+        if self.resource_manifest.as_deref() == Some(current) {
+            return Ok(());
+        }
+        match hash(current, cancel).await {
+            Ok(actual) if actual == expected => {
+                self.resource_manifest = Some(current.canonicalize()?)
+            }
+            Ok(_) => {}
+            // Cache-only recovery must not depend on an installed model.
+            // If inference is actually required, prepare() validates the
+            // configured manifest again and preserves any real I/O error.
+            Err(SplatError::Io(_)) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
     pub fn cli(&self) -> Option<GeometryConfig> {
         self.brush_sha256.as_ref().map(|_| self.effective)
     }
@@ -739,8 +831,8 @@ impl GeometryCheckpoint {
         } else if self.raw.is_some() {
             return Err(geometry::invalid("Cannot rebind an existing Brush output"));
         } else if !crate::engines::brush::pinned_sha256(&actual)
-            && !local_manifest()
-                .and_then(|path| inference::Resources::read(&path).ok())
+            && !local_manifest(exe)
+                .and_then(|path| read_resource_manifest(&path).ok())
                 .is_some_and(|r| r.brush_sha256 == actual)
         {
             // Unverified legacy CLI has no qualified geometry switches.
@@ -767,6 +859,7 @@ pub(super) fn rgb_checkpoint(
         resource_sha256: None,
         brush_sha256: None,
         device: inference::Device::Cpu,
+        expected_adapter: None,
         prepared: None,
         raw: None,
     })
@@ -779,7 +872,7 @@ pub async fn resolve(
     process: &ProcessManager,
     logs: &Path,
 ) -> Result<Option<Box<GeometryCheckpoint>>> {
-    if requested.is_none() && local_manifest().is_none() {
+    if requested.is_none() {
         return Ok(None);
     }
     let effective = requested
@@ -794,10 +887,14 @@ pub async fn resolve(
         resource_sha256: None,
         brush_sha256: None,
         device: inference::Device::Cpu,
+        expected_adapter: None,
         prepared: None,
         raw: None,
     };
-    let Some(manifest) = local_manifest() else {
+    if !result.active() {
+        return Ok(Some(Box::new(result)));
+    }
+    let Some(manifest) = local_manifest(brush) else {
         result.effective = effective.disabled();
         result.reason = Some("legacy_or_unverified_runtime".into());
         log(
@@ -807,7 +904,7 @@ pub async fn resolve(
         return Ok(Some(Box::new(result)));
     };
     let manifest = manifest.canonicalize()?;
-    let resources = inference::Resources::read(&manifest).map_err(inference_error)?;
+    let resources = read_resource_manifest(&manifest).map_err(inference_error)?;
     let actual = hash(brush, &process.child_token()).await?;
     if actual != resources.brush_sha256 {
         return Err(geometry::invalid(
@@ -817,11 +914,42 @@ pub async fn resolve(
     verify_geometry_cli(brush, process, Some(logs.join("geometry-capabilities.log"))).await?;
     result.brush_sha256 = Some(actual);
     result.resource_sha256 = Some(hash(&manifest, &process.child_token()).await?);
-    result.resource_manifest = Some(manifest);
+    result.resource_manifest = Some(manifest.clone());
     // CUDA ordinals come from the existing selected-device mapping, never a
     // guessed WGPU/DXGI order. DirectML is supported in the worker but only
     // admitted by a proven adapter binding (not available in the current plan).
     if let Some(pack) = resources.webgpu.as_ref() {
+        if resources.bundled {
+            if pack.auto_bind {
+                if let Some(hardware) = hardware.filter(|h| {
+                    h.selection_confidence
+                        != crate::engines::gpu_selection::SelectionConfidence::Ordered
+                }) {
+                    match qualify_bundled_adapter(
+                        &manifest,
+                        &resources,
+                        &hardware.device_name,
+                        process,
+                        logs,
+                    )
+                    .await?
+                    {
+                        Ok(index) => {
+                            result.device = inference::Device::WebGpu { index };
+                            result.expected_adapter = Some(hardware.device_name.clone());
+                        }
+                        Err(reason) => result.reason = Some(format!("webgpu_{reason}")),
+                    }
+                } else {
+                    result.reason = Some("webgpu_adapter_unconfirmed".into());
+                }
+            } else {
+                // This is a deliberately CPU-only platform policy, not a
+                // failed or silently downgraded GPU execution.
+                result.reason = Some("platform_gpu_not_validated".into());
+            }
+            return Ok(Some(Box::new(result)));
+        }
         let binding = hardware
             .filter(|h| {
                 h.selection_confidence
@@ -852,6 +980,156 @@ pub async fn resolve(
         }
     }
     Ok(Some(Box::new(result)))
+}
+
+fn inference_environment(
+    runtime: &Path,
+    plugin: Option<PathBuf>,
+    bundled: bool,
+) -> Result<[(std::ffi::OsString, std::ffi::OsString); 1]> {
+    let mut entries = vec![runtime
+        .parent()
+        .ok_or_else(|| geometry::invalid("Missing inference runtime directory"))?
+        .to_owned()];
+    entries.extend(plugin);
+    let loader = if cfg!(target_os = "macos") {
+        "DYLD_LIBRARY_PATH"
+    } else if cfg!(target_os = "linux") {
+        "LD_LIBRARY_PATH"
+    } else {
+        "PATH"
+    };
+    if !bundled {
+        if let Some(paths) = std::env::var_os(loader) {
+            entries.extend(std::env::split_paths(&paths));
+        }
+    } else if cfg!(windows) {
+        // Do not resolve an installed provider's dependencies from arbitrary
+        // user PATH entries. Only the packaged native libraries and system
+        // directories are needed.
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let root = PathBuf::from(root);
+            entries.push(root.join("System32"));
+            entries.push(root);
+        }
+    }
+    Ok([(loader.into(), std::env::join_paths(entries).map_err(wrap)?)])
+}
+
+// Dawn and CubeCL enumerate independently. A small isolated session can
+// identify a secondary GPU without loading the full model on the wrong card.
+// Each candidate owns a process, and only explicit incompatibility may move
+// to another candidate or to CPU. No probing occurs during UI status polling.
+async fn qualify_bundled_adapter(
+    manifest: &Path,
+    resources: &inference::Resources,
+    name: &str,
+    process: &ProcessManager,
+    logs: &Path,
+) -> Result<std::result::Result<u32, inference::GpuCompatibility>> {
+    use inference::GpuCompatibility as Compatibility;
+    if name.trim().is_empty() || name.len() > 160 || name.chars().any(char::is_control) {
+        return Ok(Err(Compatibility::AdapterUnconfirmed));
+    }
+    let manifest = manifest.to_owned();
+    let copy = manifest.clone();
+    let resources = resources.clone();
+    let (worker, runtime, plugin, resource_sha256) = blocking(move || {
+        let root = copy
+            .parent()
+            .ok_or_else(|| geometry::invalid("Missing resource root"))?;
+        let worker = resources
+            .verify_asset(root, &resources.worker)
+            .map_err(inference_error)?;
+        let runtime = resources
+            .verify_asset(root, &resources.runtime)
+            .map_err(inference_error)?;
+        let plugin = resources
+            .webgpu
+            .as_ref()
+            .ok_or_else(|| geometry::invalid("Missing WebGPU provider"))?;
+        let plugin = root.join(&plugin.plugin.path).parent().map(Path::to_owned);
+        Ok((
+            worker,
+            runtime,
+            plugin,
+            inference::sha256(&copy).map_err(inference_error)?,
+        ))
+    })
+    .await?;
+    let environment = inference_environment(&runtime, plugin, true)?;
+    let cancel = process.child_token();
+    let probe_root = logs.join("geometry-adapter-probe");
+    tokio::fs::create_dir_all(&probe_root).await?;
+    let probe_root = probe_root.canonicalize()?;
+    for index in 0..16 {
+        geometry::cancelled(&cancel)?;
+        let request = inference::Request {
+            version: inference::PROTOCOL_VERSION,
+            job_id: uuid::Uuid::new_v4().to_string(),
+            resource_manifest: manifest.clone(),
+            resource_sha256: resource_sha256.clone(),
+            model_id: inference::MOGE2_MODEL_ID.into(),
+            device: inference::Device::WebGpu { index },
+            expected_adapter: Some(name.into()),
+            input_root: probe_root.clone(),
+            output_root: probe_root.join("sessions"),
+            model: inference::ModelRequest::Moge2 {
+                images: Vec::new(),
+                normals: true,
+            },
+        };
+        let job = probe_root.join(format!("{}.json", request.job_id));
+        crate::project::manager::atomic_write_json(&job, &request).await?;
+        let output = process
+            .clone()
+            .with_output_capture_limit(64 * 1024)
+            .run_with_environment(
+                ProcessSpec {
+                    executable: worker.clone(),
+                    args: vec!["--probe-webgpu".into(), job.into_os_string()],
+                    working_directory: worker.parent().map(Path::to_owned),
+                    log_path: Some(logs.join("geometry-adapter-probe.log")),
+                    observer: None,
+                },
+                &environment,
+            )
+            .await?;
+        if output.success {
+            if output
+                .stdout
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .any(|msg| {
+                    msg["version"] == inference::PROTOCOL_VERSION
+                        && msg["event"] == "adapterQualified"
+                        && msg["jobId"] == request.job_id
+                        && msg["index"] == index
+                        && msg["adapter"] == name
+                })
+            {
+                return Ok(Ok(index));
+            }
+            return Err(geometry::invalid(
+                "WebGPU adapter probe did not confirm its device",
+            ));
+        }
+        match compatibility_exit(request.device, &output) {
+            Some(Compatibility::AdapterUnconfirmed)
+                if output.stderr.contains(&format!(
+                    "WebGPU EP selected physical adapter index {index} of "
+                )) => {}
+            Some(reason) => return Ok(Err(reason)),
+            None => {
+                return Err(geometry::invalid(&format!(
+                    "WebGPU adapter probe failed ({}): {}",
+                    output.termination,
+                    output.failure_detail()
+                )))
+            }
+        }
+    }
+    Ok(Err(Compatibility::AdapterUnconfirmed))
 }
 
 impl PreparedGeometry {
@@ -1078,24 +1356,39 @@ pub(super) async fn prepare(
     let effective = checkpoint.effective;
     let mut files = BTreeMap::new();
     let started = std::time::Instant::now();
-    let manifest = checkpoint
+    let saved_manifest = checkpoint
         .resource_manifest
         .as_ref()
         .ok_or_else(|| geometry::invalid("Missing geometry runtime manifest"))?;
-    if hash(manifest, &cancel).await? != checkpoint.resource_sha256.clone().unwrap_or_default() {
+    // Release builds do not execute a worker referenced by an arbitrary
+    // project JSON. A valid already-prepared dataset took the early return
+    // above. Incomplete inference must use the installed, identical pack.
+    let manifest = if cfg!(debug_assertions) {
+        saved_manifest.clone()
+    } else {
+        compute
+            .resource_manifest
+            .clone()
+            .ok_or_else(|| unavailable("The saved geometry resources are not installed"))?
+    }
+    .canonicalize()?;
+    if hash(&manifest, &cancel).await? != checkpoint.resource_sha256.clone().unwrap_or_default() {
         return Err(geometry::invalid("Geometry resource manifest has changed"));
     }
     if effective.needs_depth() {
         let manifest_copy = manifest.clone();
         let requested_device = checkpoint.device;
-        let (worker, runtime, plugin_dir, adapter_name) = blocking(move || {
-            let resources = inference::Resources::read(&manifest_copy).map_err(inference_error)?;
+        let saved_adapter = checkpoint.expected_adapter.clone();
+        let (worker, runtime, plugin_dir, adapter_name, bundled) = blocking(move || {
+            let resources = read_resource_manifest(&manifest_copy).map_err(inference_error)?;
             let resource_root = manifest_copy
                 .parent()
                 .ok_or_else(|| geometry::invalid("Missing resource root"))?;
-            let worker = inference::verified_asset(resource_root, &resources.worker)
+            let worker = resources
+                .verify_asset(resource_root, &resources.worker)
                 .map_err(inference_error)?;
-            let runtime = inference::verified_asset(resource_root, &resources.runtime)
+            let runtime = resources
+                .verify_asset(resource_root, &resources.runtime)
                 .map_err(inference_error)?;
             // Model and provider assets are verified again by the isolated worker
             // before ORT loads them; the host does not need to hash them twice.
@@ -1105,14 +1398,20 @@ pub(super) async fn prepare(
                 .map(|p| resource_root.join(&p.plugin.path))
                 .and_then(|p| p.parent().map(Path::to_owned));
             let adapter_name = match requested_device {
-                inference::Device::WebGpu { index } => resources
-                    .webgpu
-                    .as_ref()
-                    .and_then(|p| p.adapters.get(&index))
-                    .cloned(),
+                inference::Device::WebGpu { index } => {
+                    if resources.bundled {
+                        saved_adapter
+                    } else {
+                        resources
+                            .webgpu
+                            .as_ref()
+                            .and_then(|p| p.adapters.get(&index))
+                            .cloned()
+                    }
+                }
                 _ => None,
             };
-            Ok((worker, runtime, plugin_dir, adapter_name))
+            Ok((worker, runtime, plugin_dir, adapter_name, resources.bundled))
         })
         .await?;
         let mut images = Vec::with_capacity(views.len());
@@ -1141,6 +1440,7 @@ pub(super) async fn prepare(
             resource_sha256: checkpoint.resource_sha256.clone().unwrap_or_default(),
             model_id: inference::MOGE2_MODEL_ID.into(),
             device: checkpoint.device,
+            expected_adapter: checkpoint.expected_adapter.clone(),
             input_root: dataset.join("images"),
             output_root: cache.join("maps"),
             model: inference::ModelRequest::Moge2 {
@@ -1208,22 +1508,7 @@ pub(super) async fn prepare(
             }
             let job = cache.join(format!("request-{}.json", request.job_id));
             crate::project::manager::atomic_write_json(&job, request.as_ref()).await?;
-            let mut path_entries = vec![runtime.parent().unwrap().to_path_buf()];
-            path_entries.extend(plugin_dir);
-            let loader_var = if cfg!(target_os = "macos") {
-                "DYLD_LIBRARY_PATH"
-            } else if cfg!(target_os = "linux") {
-                "LD_LIBRARY_PATH"
-            } else {
-                "PATH"
-            };
-            if let Some(paths) = std::env::var_os(loader_var) {
-                path_entries.extend(std::env::split_paths(&paths));
-            }
-            let environment = [(
-                loader_var.into(),
-                std::env::join_paths(path_entries).map_err(wrap)?,
-            )];
+            let environment = inference_environment(&runtime, plugin_dir, bundled)?;
             let timer = WorkTimer::new(process, Work::Inference);
             let output = process
                 .clone()
@@ -1232,7 +1517,11 @@ pub(super) async fn prepare(
                     ProcessSpec {
                         executable: worker,
                         args: vec!["--request".into(), job.into_os_string()],
-                        working_directory: Some(cache),
+                        working_directory: if bundled {
+                            runtime.parent().map(Path::to_owned)
+                        } else {
+                            Some(cache)
+                        },
                         log_path: Some(logs.join("geometry-inference.log")),
                         observer: Some(timer.observer(inference_observer(
                             request.job_id.clone(),
@@ -1777,6 +2066,7 @@ mod tests {
         };
         let resources = inference::Resources {
             version: inference::PROTOCOL_VERSION,
+            bundled: false,
             platform: std::env::consts::OS.into(),
             architecture: std::env::consts::ARCH.into(),
             worker: asset.clone(),
@@ -1805,6 +2095,75 @@ mod tests {
             model_health_for_manifest(&manifest, &brush).state,
             GeometryModelState::Invalid
         );
+    }
+
+    #[test]
+    fn installed_manifest_is_relative_to_the_actual_brush_layout() {
+        let root = PathBuf::from("custom installation").join("engines");
+        let brush = root.join(if cfg!(windows) {
+            "brush/brush_app.exe"
+        } else if cfg!(target_os = "macos") {
+            "macos/arm64/bin/brush_app"
+        } else {
+            "linux/brush/brush_app"
+        });
+        assert_eq!(
+            bundled_manifest_path(&brush),
+            Some(root.join("inference/bundle/resources.json"))
+        );
+        assert!(bundled_manifest_path(&root.join("unexpected/custom-brush")).is_none());
+    }
+
+    #[tokio::test]
+    async fn relocation_preserves_the_saved_recipe_and_refuses_a_different_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp.path().join("old/resources.json");
+        let new = temp.path().join("new/resources.json");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::write(&new, b"same bundled resource manifest").unwrap();
+        let mut checkpoint = rgb_checkpoint(None, true);
+        checkpoint.resource_manifest = Some(old);
+        checkpoint.resource_sha256 = Some(inference::sha256(&new).unwrap());
+        let before = checkpoint.clone();
+        checkpoint
+            .relocate_manifest(Some(&new), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            checkpoint.resource_manifest.as_ref().unwrap(),
+            &new.canonicalize().unwrap()
+        );
+        assert_eq!(checkpoint.resource_sha256, before.resource_sha256);
+        let saved = checkpoint.clone();
+        let other = temp.path().join("different.json");
+        std::fs::write(&other, b"different model pack").unwrap();
+        checkpoint
+            .relocate_manifest(Some(&other), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(checkpoint, saved);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a prepared native inference pack and a real GPU"]
+    async fn packaged_webgpu_host_qualifies_a_real_device() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../engines/inference/bundle/resources.json")
+            .canonicalize()
+            .unwrap();
+        let resources = inference::Resources::read(&manifest).unwrap();
+        let name = std::env::var("OOOSPLAT_TEST_INFERENCE_GPU").unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let result = qualify_bundled_adapter(
+            &manifest,
+            &resources,
+            &name,
+            &ProcessManager::new(),
+            logs.path(),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[tokio::test]

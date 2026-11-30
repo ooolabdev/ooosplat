@@ -67,6 +67,7 @@ $requiredFiles = @(
     "licenses/PlayCanvas-MIT.txt",
     "licenses/Mediabunny-MPL-2.0.txt",
     "engines/manifest.json",
+    "engines/inference-runtime.json",
     "engines/manifest.linux.json",
     "engines/manifest.macos.json"
 )
@@ -93,7 +94,7 @@ $tauri = (Read-Utf8Text "src-tauri/tauri.conf.json") | ConvertFrom-Json
 Assert-True ($tauri.bundle.license -eq "Apache-2.0") "Tauri bundle license must be Apache-2.0."
 Assert-True ($tauri.bundle.licenseFile -eq "../LICENSE") "Tauri bundle licenseFile must point to ../LICENSE."
 $resourceNames = @($tauri.bundle.resources.PSObject.Properties.Name)
-foreach ($resource in "../LICENSE", "../NOTICE", "../TRADEMARK_POLICY.md", "../GENERATED_OUTPUTS.md", "../licenses/THIRD_PARTY_NOTICES.txt", "../licenses/FFmpeg-LGPL-2.1.txt", "../licenses/COLMAP-LICENSE.txt", "../licenses/NVIDIA-CUDA-Runtime.txt", "../licenses/Brush-LICENSE.txt", "../licenses/PlayCanvas-MIT.txt", "../licenses/Mediabunny-MPL-2.0.txt") {
+foreach ($resource in "../LICENSE", "../NOTICE", "../TRADEMARK_POLICY.md", "../GENERATED_OUTPUTS.md", "../licenses/THIRD_PARTY_NOTICES.txt", "../licenses/FFmpeg-LGPL-2.1.txt", "../licenses/COLMAP-LICENSE.txt", "../licenses/NVIDIA-CUDA-Runtime.txt", "../licenses/Brush-LICENSE.txt", "../licenses/PlayCanvas-MIT.txt", "../licenses/Mediabunny-MPL-2.0.txt", "../engines/inference/") {
     Assert-True ($resourceNames -contains $resource) "Tauri resources are missing $resource."
 }
 
@@ -141,6 +142,11 @@ $expectedEngines = @{
 }
 
 $thirdParty = Read-Utf8Text "licenses/THIRD_PARTY_NOTICES.txt"
+$inferenceLock = (Read-Utf8Text "engines/inference-runtime.json") | ConvertFrom-Json
+Assert-True ($inferenceLock.model.originalWeights.license -eq "MIT") "MoGe-2 original model license must be recorded."
+foreach ($marker in "MoGe-2", "ONNX Runtime 1.24.4", "WebGPU EP 0.6.0", "engines/inference-runtime.json", "engines/inference/bundle/licenses/") {
+    Assert-Contains $thirdParty $marker "THIRD_PARTY_NOTICES.txt"
+}
 Assert-True (-not $thirdParty.Contains("OOOSplat 0.2.0")) "Third-party notices still contain the obsolete 0.2.0 heading."
 Assert-True (-not (Test-Path -LiteralPath (Resolve-WorkspacePath "licenses/FFmpeg-LICENSE.txt"))) "The obsolete LGPLv3 FFmpeg-LICENSE.txt file must not exist."
 

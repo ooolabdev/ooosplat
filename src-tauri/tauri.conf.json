@@ -44,6 +44,7 @@
     "license": "Apache-2.0",
     "licenseFile": "../LICENSE",
     "resources": {
+      "../engines/inference/": "engines/inference/",
       "../.cache/html-viewer/runtime.js": "html-viewer/runtime.js",
       "../licenses/THIRD_PARTY_NOTICES.txt": "licenses/THIRD_PARTY_NOTICES.txt",
       "../licenses/Kamadak-Exif-BSD-2-Clause.txt": "licenses/Kamadak-Exif-BSD-2-Clause.txt",

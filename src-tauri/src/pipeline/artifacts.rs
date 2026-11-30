@@ -2305,18 +2305,23 @@ pub(super) fn candidate_recipe_identity(state: &PipelineStateFile) -> Result<Str
     let identity =
         bind_ordinary_preparation_identity(&identity, state.ordinary_image_preparation_version)?;
     if let Some(geometry) = state.brush_training.geometry.as_ref() {
-        return Ok(format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&(
-                "geometry-candidate-v1",
-                identity,
-                &geometry.effective,
-                &geometry.resource_sha256,
-                &geometry.brush_sha256,
-                geometry.device,
-                &geometry.prepared,
-            ))?)
-        ));
+        let recipe = (
+            "geometry-candidate-v1",
+            identity,
+            &geometry.effective,
+            &geometry.resource_sha256,
+            &geometry.brush_sha256,
+            geometry.device,
+            &geometry.prepared,
+        );
+        // An installed pack has no machine-specific binding in its
+        // manifest, so bind the independently qualified GPU here. Old
+        // candidates retain their exact historical identity.
+        let bytes = match &geometry.expected_adapter {
+            Some(name) => serde_json::to_vec(&(recipe, name))?,
+            None => serde_json::to_vec(&recipe)?,
+        };
+        return Ok(format!("{:x}", Sha256::digest(bytes)));
     }
     Ok(identity)
 }

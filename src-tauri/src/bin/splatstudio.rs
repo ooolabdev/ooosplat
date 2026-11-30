@@ -51,7 +51,7 @@ impl PolicyArgs {
 // Clap constructs this one command value once; boxing its path flags is not useful.
 #[allow(clippy::large_enum_variant)]
 enum Commands {
-    /// Validate FFmpeg, FFprobe, CPU COLMAP and Brush.
+    /// Validate FFmpeg, FFprobe, COLMAP, Brush and installed MoGe-2 resources.
     Health,
     /// Read video metadata or image-sequence information.
     Probe { input: PathBuf },
@@ -132,10 +132,17 @@ async fn execute(cli: Cli) -> Result<()> {
     let engines = default_engine_paths(cli.engine_dir);
     match cli.command {
         Commands::Health => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&engines.check_all().await)?
+            let (mut statuses, model) = tokio::join!(
+                engines.check_all(),
+                ooo_splat::pipeline::geometry_supervision::check_model_health(&engines.brush)
             );
+            if let Some(brush) = statuses
+                .iter_mut()
+                .find(|engine| engine.kind == ooo_splat::engines::EngineKind::Brush)
+            {
+                brush.geometry_model = Some(model);
+            }
+            println!("{}", serde_json::to_string_pretty(&statuses)?);
         }
         Commands::Probe { input } => {
             if input.is_dir() {

@@ -5,14 +5,33 @@ ONNX Runtime session/provider creation, and model-specific preprocessing from th
 desktop generation process. The host depends only on the protocol library; the
 `worker` feature builds the independent `ooo-splat-inference-webgpu` executable. It
 dynamically loads the explicitly supplied ONNX Runtime 1.24 library. Building
-the ordinary application does not download a model or load ORT.
+the ordinary application does not load ORT or download a model at runtime.
+
+## Installer resources
+
+Formal Windows x64, Ubuntu x64 and Apple Silicon macOS packages stage the
+complete model and native runtime using `engines/inference-runtime.json` and
+`scripts/inference-bundle.py`. The resource pack is relative to the installed
+`engines/inference/bundle/` directory and bound to the compiled application.
+No end-user environment variable, Python installation or model download is
+required. `npm run prepare:inference` prepares the pack at build time; an exact
+local ONNX can also seed the verified cache with `--model-file`.
+
+Windows packages use the ordinary system D3D12 backend with no preview Agility
+SDK files. The selected GPU's Dawn index is qualified by a small isolated
+session, then the first uncached MoGe image independently verifies real GPU
+compute. Linux and Apple Silicon include the native libraries for offline CPU
+inference; automatic WebGPU binding remains disabled until native GPU acceptance.
+Free-space computation continues to use its separately verified Windows/Vulkan
+path. The CPU fallback preserves the same model and training recipe.
 
 ## Development activation
 
-The released Brush lock is unchanged. Until an official geometry-capable Brush
-and licensed inference resource pack are prepared, the new path is enabled only
-by an explicit local resource manifest in a debug build. Missing geometry fields
-in old tasks and unverified release engines keep the historical training recipe.
+The released Brush lock is unchanged. An explicit local resource manifest in
+a debug build remains available for development and comparisons. Missing geometry
+fields in old tasks keep the historical training recipe; a moved installation can
+reuse the same pack identity without rerunning inference. A different pack is not
+silently substituted for incomplete saved inference.
 
 Build the worker with the root project's pinned Rust toolchain:
 
@@ -72,8 +91,8 @@ For a repeatable three-view CPU/WebGPU comparison, run
 (development only; NumPy and Pillow required). It verifies map receipts and
 reports per-view mask IoU, normalized depth error and normal angular error,
 plus process and forward-pass times. Windows x64/RTX 3060 Ti has passed a real
-comparison. Linux and Apple Silicon have packaging and identity code but have
-not passed a hardware acceptance test. No official installer is changed.
+comparison. The packaged D3D12 path also passed on this GPU without Developer
+Mode. Linux and Apple Silicon have not passed a hardware acceptance test.
 
 ## Resources and distribution gate
 
@@ -82,13 +101,19 @@ not passed a hardware acceptance test. No official installer is changed.
 - Runtime: [ONNX Runtime](https://github.com/microsoft/onnxruntime), local CPU 1.24 build used for verification; Rust binding `ort = 2.0.0-rc.12` with dynamic loading, API 24. Upstream publishes under MIT with [third-party notices](https://github.com/microsoft/onnxruntime/blob/main/ThirdPartyNotices.txt); verify and retain the notices for the exact distributed binary pack.
 - Brush: local geometry-capable OOOBrush CLI with a separate verified manifest.
 
-The upstream MoGe source has MIT/Apache notices; the particular ONNX repository
-does not specify a license in its model card. Do not treat the source-code
-license alone as proof of redistribution rights for the ONNX artifact. Before
-enabling a release resource pack, record the precise model/runtime origins,
-applicable redistribution licenses and third-party notices, lock all provider
-dependencies and validate the actual packaged binaries on each platform. This
-branch does not bundle those large resources or change the release locks.
+The precise ONNX export is listed in Microsoft's official ONNX documentation,
+and its original model weights explicitly declare MIT. The lock preserves
+both pieces of provenance along with the upstream MIT and DINOv2 Apache notices;
+the ONNX repository itself does not separately declare a license. Native wheel
+archives and required files are hash-verified, and their original license and
+third-party notices are included in the installer. The model is not re-exported,
+quantized or changed. CI verifies the actual installed payload and runs a real
+CPU inference smoke test on each platform before uploading an installer.
+
+Run `python scripts/inference-bundle.py smoke --gpu-name "NVIDIA GeForce RTX 3060 Ti"`
+on a prepared Windows pack to require real GPU execution and CPU/GPU map parity.
+The smoke test uses a deterministic small image unless an existing PNG is
+provided with `--sample`; it does not start COLMAP or Brush training.
 
 ## Protocol and extension
 

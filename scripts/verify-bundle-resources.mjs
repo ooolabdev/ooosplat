@@ -10,6 +10,10 @@ function readJson(relative) {
 }
 
 const common = readJson("src-tauri/tauri.conf.json");
+if (common.bundle?.resources?.["../engines/inference/"] !== "engines/inference/") throw new Error("All formal installers must include the offline inference resource directory.");
+const inferenceLock = readJson("engines/inference-runtime.json");
+if (inferenceLock.model?.id !== "moge2-vitb-normal" || inferenceLock.runtimeVersion !== "1.24.4"
+  || !/^[a-f0-9]{64}$/.test(inferenceLock.model?.sha256 ?? "")) throw new Error("The offline MoGe-2 model and native runtime must remain locked.");
 // Worker resources are bundled by Vite on all platforms, not loaded from a CDN.
 if (!fs.existsSync(path.join(workspace, "node_modules/@playcanvas/splat-transform/lib/webp.wasm"))) throw new Error("Local model-export WebP WASM is missing; restore the locked npm dependencies.");
 if (!common.app.security.csp.includes("'wasm-unsafe-eval'") || common.app.security.csp.includes("'unsafe-eval'")) throw new Error("Model codecs require WASM, not unrestricted JavaScript evaluation.");
@@ -41,4 +45,4 @@ for (const quality of ["fast", "balanced", "high"]) {
   }
 }
 
-console.log("Verified complete COLMAP runtimes, retained offline vocabulary, and loop-detection defaults for all three tiers.");
+console.log("Verified complete COLMAP runtimes, offline vocabulary, MoGe-2 bundle wiring, and loop-detection defaults.");

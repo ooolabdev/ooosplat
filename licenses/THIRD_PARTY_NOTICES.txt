@@ -99,6 +99,26 @@ The release binaries are unsigned/not notarized; macOS application packaging
 uses the existing signing policy. GPU training acceptance is not implied by
 CLI version/help smoke tests.
 
+MoGe-2 and native inference runtime
+-----------------------------------
+Model: Microsoft MoGe-2 ViT-B Normal (FP32 ONNX, unmodified official export).
+Artifact: Ruicheng/moge-2-vitb-normal-onnx, revision 2d247a122ada42ce700fe59273cd62e076da1f32.
+Original weights: Ruicheng/moge-2-vitb-normal, revision ca5f0e07ff01d3e5a364c1d954ed12ee1814b368, MIT.
+The exact export is listed in Microsoft's official ONNX documentation:
+https://github.com/microsoft/MoGe/blob/286873bdaa16fe05086ac2e081d6bc87b7523118/docs/onnx.md
+The original weight license and the upstream MIT / DINOv2 Apache-2.0
+notices accompany the official format conversion. The ONNX repository
+does not separately declare a license; distribution uses the documented
+MIT-licensed original weights and official export, not a mirror's assumptions.
+ONNX Runtime 1.24.4 and WebGPU EP 0.6.0: MIT, Microsoft Corporation.
+Sources: https://github.com/microsoft/onnxruntime and the locked official wheels.
+Only native runtime libraries are extracted; Python bindings are not installed.
+Windows uses system D3D12 and excludes the preview D3D12 Agility SDK. The MSVC
+redistributable is the same licensed, verified runtime included with COLMAP.
+Asset identities and exact source notices: engines/inference-runtime.json;
+installed license texts, attribution and third-party notices are located at
+engines/inference/bundle/licenses/ (with their hashes in BUILD-INFO.json).
+
 PlayCanvas Engine
 -----------------
 Version: 2.21.4

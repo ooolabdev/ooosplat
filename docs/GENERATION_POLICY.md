@@ -14,6 +14,8 @@ New v8 work orders use the actual registered training views to resolve one Brush
 
 新建和补拍任务默认开启，独立于质量档位及自动重试。关闭时使用普通训练数据，不启动 MoGe-2，不计算自由空间或训练后剔除；验证支持几何参数的新版 Brush 明确接收 `--geometry-supervision off`，旧运行库不接收新参数。开启前必须通过模型资源和运行库准入；资源不可用时不创建新任务，可关闭此选项后生成。
 
+正式安装包内置完整 MoGe-2 ViT-B Normal ONNX、原生 ONNX Runtime 和独立推理进程，无需额外下载。Windows 使用系统 D3D12 的 WebGPU（不含预览 Agility SDK），在实际任务中确认选定设备及真实 GPU 运算；明确不兼容时使用 CPU。Linux／macOS 暂用 CPU，等待原生 GPU 验收。模型不变；已经保存的任务不自动升级配方或清除几何缓存。相同资源包迁移安装目录时可保持内容身份；尚需推理且找不到原来资源身份时安全停止。
+
 - 不含 Alpha 的素材沿用现有几何辅助配方。
 - 任一输入来源存在 Alpha 通道（包括全不透明的 Alpha、透明视频和冻结的补拍旧来源）时，整个任务仅开启法线辅助，关闭自由空间、深度畸变及训练后剔除；推理生成法线所需的内部深度数据仍可保留。不把派生全景六面或去畸变图片的 RGBA 格式当成原素材透明通道。
 - 本机草稿保存 `geometryAssistanceEnabled`，任务和项目保存该选择及实际几何配方；继续、自动降点和补拍回退不重新解释选择。旧快照缺少字段时保留原行为。
@@ -24,6 +26,8 @@ New v8 work orders use the actual registered training views to resolve one Brush
 - 仅当用户把预览强度拉到最右端时，已有记录中至少 1 票判为空域、且没有已知表面证据的点就会被剔除，不再复核遗漏视角，可能剔除真实细节。向左调可以恢复，0 档关闭自动剔除；导出采用已保存的档位和手动删除，不改写原始模型。缺少上述视角策略字段的历史任务仍使用全部可靠视角，已有投票文件无需迁移。
 
 New generation and reshoot drafts enable assistance by default, independently of quality and Automatic retry. Turning it off skips MoGe-2, geometry-derived training data, free-space processing and post-culling. A verified compatible Brush receives an explicit off flag; older binaries retain their original CLI. Enabled new tasks are admitted only after resource and capability checks pass. Any source Alpha channel, including fully opaque RGBA and frozen prior reshoot sources, restricts the whole task to normal assistance. Derived RGBA views do not count as source Alpha. Continued work retains the saved choice and effective recipe. Historical snapshots without the choice retain their previous behavior. Preview strength increases the number of automatically removed splats; zero restores all automatically culled splats without restoring manual deletions. The underlying threshold, saved edits and export format are unchanged.
+
+Formal installers include the unchanged MoGe-2 ViT-B Normal model and native inference runtime. Windows verifies WebGPU on the selected device using system D3D12 without the preview Agility SDK; known compatibility failures use CPU. Linux/macOS retain CPU inference pending native GPU acceptance. Relocating an identical installation preserves the resource identity. A different resource pack is not silently substituted for incomplete saved inference.
 
 Free-space maps and post-training votes run in an independent WGPU worker, before and after Brush respectively. Depth calibration and final PLY filtering stay on the CPU. Compute does not load ONNX Runtime. Windows/Vulkan is enabled on verified adapters; otherwise the CPU follows the **same camera policy**. Ambiguous GPU classifications are checked with the original f64 reference. Verified allocation failures allow at most three smaller-batch attempts before falling back; cancellation, device loss, crashes and I/O errors do not trigger fallback.
 

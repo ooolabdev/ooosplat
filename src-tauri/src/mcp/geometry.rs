@@ -18,10 +18,13 @@ use crate::{
 
 pub(super) async fn resource_status(brush: &Path) -> Value {
     let health = geometry_supervision::poll_model_health(brush).await;
-    public_resource_status(health.map(|health| health.state))
+    public_resource_status(
+        health.map(|health| health.state),
+        geometry_supervision::bundled_resources(brush),
+    )
 }
 
-fn public_resource_status(state: Option<GeometryModelState>) -> Value {
+fn public_resource_status(state: Option<GeometryModelState>, bundled: bool) -> Value {
     let (state, ready, detail) = match state {
         None => ("checking", None, "Verifying local geometry resources"),
         Some(GeometryModelState::NotConfigured) => (
@@ -41,7 +44,7 @@ fn public_resource_status(state: Option<GeometryModelState>) -> Value {
         ),
     };
     // No manifest paths, fingerprints, raw resource errors or device IDs.
-    json!({"default_enabled":true,"development_only":true,"resources_bundled":false,
+    json!({"default_enabled":true,"development_only":!bundled,"resources_bundled":bundled,
         "resource_state":state,"resource_ready":ready,"detail":detail})
 }
 
@@ -262,11 +265,15 @@ mod tests {
             ),
             (Some(GeometryModelState::Invalid), "invalid", json!(false)),
         ] {
-            let status = public_resource_status(state);
+            let status = public_resource_status(state, false);
             assert_eq!(status["resource_state"], label);
             assert_eq!(status["resource_ready"], ready);
             assert_eq!(status["resources_bundled"], false);
             assert_eq!(status["default_enabled"], true);
+            let installed = public_resource_status(state, true);
+            assert_eq!(installed["development_only"], false);
+            assert_eq!(installed["resources_bundled"], true);
+            assert_eq!(installed["resource_ready"], ready);
         }
         let policy = GenerationPolicy::default().for_new_task();
         let config = Some(GeometryConfig::default());

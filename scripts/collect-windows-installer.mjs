@@ -21,7 +21,7 @@ if (!architecture) {
   throw new Error(`Unsupported Windows architecture: ${process.arch}`);
 }
 
-const bundleDirectory = path.join(workspace, "src-tauri", "target", "release", "bundle", "nsis");
+const bundleDirectory = path.join(path.resolve(workspace, process.env.CARGO_TARGET_DIR || "src-tauri/target"), "release", "bundle", "nsis");
 const candidates = (await readdir(bundleDirectory, { withFileTypes: true }))
   .filter((entry) => entry.isFile() && entry.name.endsWith(".exe") && entry.name.includes(version))
   .map((entry) => path.join(bundleDirectory, entry.name));

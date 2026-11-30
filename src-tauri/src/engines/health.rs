@@ -410,41 +410,48 @@ impl EnginePaths {
         }
 
         let current = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let candidates = vec![
-            resource_dir.map(|path| path.join("engines")),
+        let mut roots = vec![resource_dir.map(|path| path.join("engines"))];
+        let source_roots = [
             Some(current.join("engines")),
             Some(current.join("..").join("engines")),
         ];
-        #[cfg(target_os = "macos")]
-        let mut candidates = candidates
-            .into_iter()
-            .map(|candidate| candidate.map(|path| path.join("macos").join("arm64")))
-            .collect::<Vec<_>>();
-        #[cfg(not(target_os = "macos"))]
-        let mut candidates = candidates;
+        if cfg!(debug_assertions) {
+            roots.extend(source_roots.clone());
+        }
         if let Ok(executable) = std::env::current_exe() {
+            // Standalone CLI in installed APP/DEB layouts has no AppHandle.
+            // Prefer its actual installed resources over the caller's cwd.
             #[cfg(target_os = "macos")]
-            candidates.extend(
-                executable
-                    .ancestors()
-                    .skip(1)
-                    .map(|ancestor| Some(ancestor.join("engines").join("macos").join("arm64"))),
-            );
-            #[cfg(not(target_os = "macos"))]
-            candidates.extend(
+            if let Some(contents) = executable.parent().and_then(Path::parent) {
+                roots.push(Some(contents.join("Resources/engines")));
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(prefix) = executable.parent().and_then(Path::parent) {
+                roots.push(Some(prefix.join("lib/OOOSplat/engines")));
+                roots.push(Some(prefix.join("lib/ooo-splat/engines")));
+            }
+            roots.extend(
                 executable
                     .ancestors()
                     .skip(1)
                     .map(|ancestor| Some(ancestor.join("engines"))),
             );
         }
+        if !cfg!(debug_assertions) {
+            roots.extend(source_roots);
+        }
+        #[cfg(target_os = "macos")]
+        let candidates = roots
+            .into_iter()
+            .map(|candidate| candidate.map(|path| path.join("macos/arm64")));
+        #[cfg(not(target_os = "macos"))]
+        let candidates = roots.into_iter();
         let fallback = if cfg!(target_os = "macos") {
             current.join("engines").join("macos").join("arm64")
         } else {
             current.join("engines")
         };
         let root = candidates
-            .into_iter()
             .flatten()
             .find(|path| path.is_dir())
             .unwrap_or(fallback);

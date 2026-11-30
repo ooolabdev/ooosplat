@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "model": {
+    "id": "moge2-vitb-normal",
+    "revision": "2d247a122ada42ce700fe59273cd62e076da1f32",
+    "url": "https://huggingface.co/Ruicheng/moge-2-vitb-normal-onnx/resolve/2d247a122ada42ce700fe59273cd62e076da1f32/model.onnx",
+    "sha256": "bbf14e07a30f11e69d36ab861590123f5598ababcbc8946a063eb4a966f35a21",
+    "size": 419411850,
+    "originalWeights": {
+      "url": "https://huggingface.co/Ruicheng/moge-2-vitb-normal/resolve/ca5f0e07ff01d3e5a364c1d954ed12ee1814b368/model.pt",
+      "sha256": "16b8110e86d5dc5a849db120ca96ef3a223fd30b0c9146d1d81db504073da5f6",
+      "license": "MIT"
+    },
+    "provenance": [
+      {
+        "name": "MoGe-LICENSE.txt",
+        "url": "https://raw.githubusercontent.com/microsoft/MoGe/eccc617963ac61ad3d0e22552b952779cd0cb6b1/LICENSE",
+        "sha256": "ad7d951c80c5fc2b2bce035f2041bc0a0dbf9028c8ecc4c9a8e1fba8130b6b59",
+        "size": 12500
+      },
+      {
+        "name": "MoGe-original-weight-license.md",
+        "url": "https://huggingface.co/Ruicheng/moge-2-vitb-normal/resolve/ca5f0e07ff01d3e5a364c1d954ed12ee1814b368/README.md",
+        "sha256": "dea7121794bfe9e6312f0ef48a5433d48ceef16b63673e720ed89af50a0329d6",
+        "size": 86
+      },
+      {
+        "name": "MoGe-official-onnx-export.md",
+        "url": "https://raw.githubusercontent.com/microsoft/MoGe/286873bdaa16fe05086ac2e081d6bc87b7523118/docs/onnx.md",
+        "sha256": "e670ef794ed1d703dfe464894252f3fb1fa0f07bbeef811da60ad11f4a56f39b",
+        "size": 3077
+      }
+    ]
+  },
+  "runtimeVersion": "1.24.4",
+  "webgpuVersion": "0.6.0",
+  "platforms": {
+    "windows-x86_64": {
+      "runtime": {
+        "url": "https://files.pythonhosted.org/packages/dd/59/8febe015f391aa1757fa5ba82c759ea4b6c14ef970132efb5e316665ba61/onnxruntime-1.24.4-cp311-cp311-win_amd64.whl",
+        "sha256": "b43b63eb24a2bc8fc77a09be67587a570967a412cccb837b6245ccb546691153",
+        "size": 12594863
+      },
+      "webgpu": {
+        "url": "https://files.pythonhosted.org/packages/0e/12/25312b2220bdf969a6cdc937e0faad9d6456cadbd602e88bced36f1011af/onnxruntime_ep_webgpu-0.6.0-py3-none-win_amd64.whl",
+        "sha256": "00853e242f74f4b9072e1620bce9222547c2f988265eb674b5749680c8d62fb9",
+        "size": 18122790
+      }
+    },
+    "linux-x86_64": {
+      "runtime": {
+        "url": "https://files.pythonhosted.org/packages/d5/b6/7a4df417cdd01e8f067a509e123ac8b31af450a719fa7ed81787dd6057ec/onnxruntime-1.24.4-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+        "sha256": "e54ad52e61d2d4618dcff8fa1480ac66b24ee2eab73331322db1049f11ccf330",
+        "size": 17222993
+      },
+      "webgpu": {
+        "url": "https://files.pythonhosted.org/packages/98/57/656e7b4071d754674fc9f749bcd9dc0229efc685b084ca71932a34d7cad4/onnxruntime_ep_webgpu-0.6.0-py3-none-manylinux_2_28_x86_64.whl",
+        "sha256": "791d991f2779ae23cdd273d4689413e798080cfa4b736012ec53da8cd14a7c79",
+        "size": 7244584
+      }
+    },
+    "macos-aarch64": {
+      "runtime": {
+        "url": "https://files.pythonhosted.org/packages/60/69/6c40720201012c6af9aa7d4ecdd620e521bd806dc6269d636fdd5c5aeebe/onnxruntime-1.24.4-cp311-cp311-macosx_14_0_arm64.whl",
+        "sha256": "0bdfce8e9a6497cec584aab407b71bf697dac5e1b7b7974adc50bf7533bdb3a2",
+        "size": 17332131
+      },
+      "webgpu": {
+        "url": "https://files.pythonhosted.org/packages/b7/36/87398c782af00f7f49efbff0b2e17f650b22788939e9b440a3e576ff73db/onnxruntime_ep_webgpu-0.6.0-py3-none-macosx_14_0_universal2.whl",
+        "sha256": "a4cb7f57f74dcebf6b420413dbc6c7624fa8153ff546dbff2a21109935274cc5",
+        "size": 5069045
+      }
+    }
+  }
+}

@@ -88,6 +88,11 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Set up build-time Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
       - name: Frontend, runtime policy, and license checks
         shell: pwsh
         run: |
@@ -96,6 +101,7 @@ jobs:
           npm run verify:telemetry:release
           npm test
           npm run test:engine-scripts
+          npm run test:inference-bundle
           npm run verify:colmap-lock
           npm run build
           npm run verify:bundle-resources
@@ -124,6 +130,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           cargo test --manifest-path src-tauri/Cargo.toml
+          cargo test --locked --manifest-path src-tauri/Cargo.toml -p ooo-splat-inference --features worker
 
       - name: Verify native focal calibration on prepared RGB and masked PNG
         env:
@@ -136,6 +143,14 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path src-tauri/Cargo.toml -p ooo-splat-inference --features worker --all-targets -- -D warnings
+
+      - name: Cache locked inference downloads
+        if: github.event_name != 'pull_request'
+        uses: actions/cache@v5
+        with:
+          path: .cache/inference-bundle/downloads
+          key: inference-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('engines/inference-runtime.json') }}
 
       - name: Build Windows NSIS installer
         if: github.event_name != 'pull_request'
@@ -171,6 +186,19 @@ jobs:
             $target = Join-Path $installDir $relative
             if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw "Installed NSIS package is missing $relative" }
           }
+          python scripts/inference-bundle.py smoke --pack "$installDir/engines/inference/bundle" --cli "$installDir/splatstudio.exe"
+
+      - name: Record packaged inference smoke evidence
+        if: github.event_name != 'pull_request' && always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: inference-smoke-${{ runner.os }}
+          path: |
+            .cache/inference-bundle/smoke-*/report.json
+            .cache/inference-bundle/smoke-*/*.log
+          if-no-files-found: ignore
+          include-hidden-files: true
+          retention-days: 14
 
       - name: Upload Windows installer
         if: github.event_name != 'pull_request'

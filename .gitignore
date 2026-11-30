@@ -1,4 +1,5 @@
 node_modules/
+__pycache__/
 dist/
 *.tsbuildinfo
 target/
@@ -31,5 +32,11 @@ engines/linux/brush/**
 engines/linux/colmap/**
 !engines/linux/colmap/README.md
 dist-engines/
+# Locally built installers and their checksums are release artifacts, not source.
+/dist-artifacts/*
+!/dist-artifacts/.gitkeep
 engines/macos/arm64/**
 !engines/macos/arm64/README.md
+# Native inference resources are staged from the locked release sources.
+engines/inference/**
+!engines/inference/README.md

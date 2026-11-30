@@ -60,7 +60,7 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 - **External model import**: Import standard/compressed PLY, SOG, SPZ, SPLAT, and KSPLAT from the Completed group for preview, editing, and export. New imports no longer attach accompanying COLMAP data. External files remain read-only.
 - **Three quality presets**: Optimizations and backfill are standard. Fast/Balanced/Detailed retain 6/8/12 FPS by default; advanced settings adjust each video's post-sampling rate. Manually changed clips allow at most 20% extra Bridge frames. Ordinary inputs use effective-pixel Splat budgets with coefficients 0.2/0.4/0.5. Panoramas retain separate budgets, with Detailed using 40× the authoritative sparse point count. Detailed preserves source training resolution.
 - **Automatic retry**: Enabled by default; permits a lower splat ceiling after GPU OOM or a reshoot-plan fallback. Completed details mark retries that actually ran.
-- **Depth and normal assistance (Beta, debug builds only)**: Selected by default for new tasks and reshoots. With local MoGe-2 resources configured, OOOSplat uses multiple views to help recover shape and reduce floating artifacts, but generation can take longer. If any input has an alpha channel, the whole task uses surface normals only, without floater removal. Installers do not include the inference resources; turn the option off to generate normally if they are unavailable. [Requirements](docs/GENERATION_POLICY.md)
+- **Depth and normal assistance (Beta)**: Selected by default for new tasks and reshoots. Installers include MoGe-2 and its native inference runtime, with no extra model download. Multiple views help recover shape and reduce floating artifacts, but generation can take longer. Windows uses WebGPU when the selected GPU is verified; otherwise inference uses the CPU. If any input has an alpha channel, the whole task uses surface normals only, without floater removal. [Requirements](docs/GENERATION_POLICY.md)
 - **Floater removal in the preview**: Projects with geometry culling data have a strength slider. Higher values hide more splats and may hide real detail. Set it to 0 to turn automatic removal off without undoing manual deletions.
 - **Transparent media**: Transparent MOV and PNG files retain their original color and Alpha. Ordinary transparent photos use separate Alpha-premultiplied RGB images and grayscale masks for SfM; training keeps the original RGBA images.
 - **Multi-task workspace**: Keep and reorder drafts, then automatically run subsequent tasks, one generation at a time. Failed, cancelled and interrupted work uses Continue generation, reusing valid results and preserving its recipe, actual route and consumed allowances. Explicit continuation turns off the automatic queue and runs only that task.
@@ -375,7 +375,7 @@ The NSIS installer is written to:
 dist-artifacts\OOOSplat-0.9.0-x64-windows.exe
 ```
 
-Run `npm run setup:engines` before the first build. Tauri's `beforeBuildCommand` automatically runs the engine checks and frontend production build, but it does not access the network implicitly during packaging.
+Run `npm run setup:engines` before the first build and make Python 3.11 available for packaging only. The formal build downloads and verifies the locked MoGe-2 and native inference resources, then reuses the local cache. Installed users need neither Python nor a model download. The full model alone is about 419 MB.
 
 ## CLI
 
@@ -413,7 +413,7 @@ Linux FFmpeg/FFprobe retain their individual environment/PATH discovery. Brush d
 
 Enable it under Settings → MCP to let local AI agents such as Codex inspect ordinary/panorama inputs, collect generation and reshoot answers, start/resume tasks, and read status and logs. Agents can also export saved edits as standard PLY, compressed PLY, SPZ, or SOG without opening preview; files stay in the project's `exports/` directory, and SPZ range adjustments require user approval. The service is off by default, listens only on `127.0.0.1`, and needs no token.
 
-Version 0.9.0 also reports geometry resource readiness, actual acceleration and retry records, and supports reading and exporting saved culling settings. Inference resources remain development-only; disabling unavailable assistance requires user consent.
+Version 0.9.0 also reports bundled geometry resource readiness, actual acceleration and retry records, and supports reading and exporting saved culling settings. Resource readiness does not prove GPU execution; disabling unavailable assistance requires user consent.
 
 See the [MCP documentation](docs/mcp-v1.md) for connection and configuration examples.
 

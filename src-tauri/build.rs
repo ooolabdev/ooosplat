@@ -4,6 +4,27 @@ fn main() {
     let manifest_dir = PathBuf::from(
         env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set by Cargo"),
     );
+    // Bind the installed manifest to the application that was packaged with
+    // it. A development/test build can have no resource pack. The formal
+    // beforeBuild hook verifies the complete pack before compiling the app.
+    let inference_manifest = manifest_dir.join("../engines/inference/bundle/resources.json");
+    let watch = if inference_manifest.is_file() {
+        inference_manifest.clone()
+    } else {
+        manifest_dir.join("../engines/inference")
+    };
+    println!("cargo:rerun-if-changed={}", watch.display());
+    let inference_manifest_bytes = match fs::read(&inference_manifest) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("failed to read bundled inference manifest: {error}"),
+    };
+    fs::write(
+        PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"))
+            .join("bundled-inference-manifest.json"),
+        inference_manifest_bytes,
+    )
+    .expect("failed to embed inference manifest");
     let endpoint_path = manifest_dir.join("../config/telemetry-endpoint.txt");
     println!("cargo:rerun-if-changed={}", endpoint_path.display());
 

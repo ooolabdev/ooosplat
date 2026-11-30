@@ -11,6 +11,7 @@ const PROVIDER: &str = "WebGpuExecutionProvider";
 pub(super) struct Backend {
     registration: ort::ep::ExecutionProviderLibrary,
     expected: String,
+    dawn_backend: Option<String>,
     evidence: Arc<Mutex<Vec<String>>>,
     // ORT profiles contain model internals and can be large. Keep the file
     // in a worker-owned temporary directory, never among reusable maps.
@@ -32,9 +33,9 @@ pub(super) fn initialize(
     let plugin = resources
         .webgpu
         .as_ref()
-        .map(|p| verified_asset(root, &p.plugin))
+        .map(|p| resources.verify_asset(root, &p.plugin))
         .transpose()?;
-    let Device::WebGpu { index } = request.device else {
+    let Some(expected) = resources.expected_adapter(request)? else {
         init.commit();
         return Ok(None);
     };
@@ -42,11 +43,6 @@ pub(super) fn initialize(
         .webgpu
         .as_ref()
         .ok_or_else(|| error("WebGPU not configured"))?;
-    let expected = pack
-        .adapters
-        .get(&index)
-        .ok_or(GpuCompatibility::AdapterUnconfirmed)?
-        .clone();
     let plugin = plugin.ok_or_else(|| error("WebGPU plugin missing"))?;
     let capture = Arc::clone(&evidence);
     init = init.with_logger(Arc::new(move |level, _, _, location, message| {
@@ -71,10 +67,13 @@ pub(super) fn initialize(
     let profile = tempfile::Builder::new()
         .prefix("webgpu-profile-")
         .tempdir_in(&request.output_root)?;
-    let registration = env.register_ep_library("ooo_webgpu", plugin)?;
+    let registration = env
+        .register_ep_library("ooo_webgpu", plugin)
+        .map_err(|e| execution_error(request.device, Box::new(e)))?;
     let backend = Backend {
         registration,
         expected,
+        dawn_backend: pack.dawn_backend.clone(),
         evidence,
         profile,
         measured: AtomicBool::new(false),
@@ -110,7 +109,12 @@ impl Backend {
             }
         }
         let dev = selected.ok_or(GpuCompatibility::AdapterUnavailable)?;
-        let options = [(format!("{PROVIDER}.adapterIndex"), index.to_string())];
+        let mut options = vec![(format!("{PROVIDER}.adapterIndex"), index.to_string())];
+        if let Some(backend) = &self.dawn_backend {
+            // Use the platform's qualified native backend. The Windows
+            // pack has no preview Agility SDK and uses system D3D12.
+            options.push((format!("{PROVIDER}.dawnBackendType"), backend.clone()));
+        }
         let mut builder = builder
             .with_devices([dev], Some(&options))
             .map_err(|e| error(e.to_string()))?
@@ -119,6 +123,14 @@ impl Backend {
             .with_profiling(self.profile.path().join("dispatch"))
             .map_err(|e| error(e.to_string()))?;
         let before = physical::inventory().ok_or(GpuCompatibility::AdapterUnconfirmed)?;
+        if before
+            .values()
+            .filter(|(name, _)| name.trim().eq_ignore_ascii_case(self.expected.trim()))
+            .count()
+            != 1
+        {
+            return Err(GpuCompatibility::AdapterUnconfirmed.into());
+        }
         let session = builder
             .commit_from_file(graph)
             .map_err(|e| execution_error(Device::WebGpu { index }, Box::new(e)))?;
@@ -199,6 +211,10 @@ fn capability_reason(
     // An operational error always takes precedence over a capability hint.
     if [
         "out of memory",
+        "out_of_memory",
+        "outofmemory",
+        "insufficient memory",
+        "memory allocation",
         "bad_alloc",
         "device lost",
         "device removed",

@@ -101,11 +101,17 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Set up build-time Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
       - name: Frontend tests and build
         run: |
           npm run verify:telemetry:release
           npm test
           npm run test:engine-scripts
+          npm run test:inference-bundle
           npm run verify:colmap-lock
           npm run build
           npm run verify:bundle-resources
@@ -150,6 +156,18 @@ jobs:
       - name: Rust clippy
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
+      - name: Inference worker tests and Clippy
+        run: |
+          cargo test --locked --manifest-path src-tauri/Cargo.toml -p ooo-splat-inference --features worker
+          cargo clippy --locked --manifest-path src-tauri/Cargo.toml -p ooo-splat-inference --features worker --all-targets -- -D warnings
+
+      - name: Cache locked inference downloads
+        if: github.event_name != 'pull_request'
+        uses: actions/cache@v5
+        with:
+          path: .cache/inference-bundle/downloads
+          key: inference-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('engines/inference-runtime.json') }}
+
       - name: FFmpeg CLI integration
         run: |
           ffmpeg -y -hide_banner -loglevel error \
@@ -188,7 +206,24 @@ jobs:
           test -n "$(find "$extracted" -type f -path '*/engines/linux/colmap/lib/colmap/vocab_tree_faiss_flickr100K_words256K.bin' -print -quit)"
           test -n "$(find "$extracted" -type f -path '*/engines/linux/colmap/BUILD-INFO.json' -print -quit)"
           test -n "$(find "$extracted" -type f -path '*/engines/linux/colmap/BUNDLED-COMPONENTS.json' -print -quit)"
+          inference_manifest="$(find "$extracted" -type f -path '*/engines/inference/bundle/resources.json' -print -quit)"
+          cli="$(find "$extracted" -type f -name splatstudio -perm -111 -print -quit)"
+          test -n "$inference_manifest"
+          test -n "$cli"
+          python scripts/inference-bundle.py smoke --pack "$(dirname "$inference_manifest")" --cli "$cli"
           dpkg-deb --info "$package"
+
+      - name: Record packaged inference smoke evidence
+        if: github.event_name != 'pull_request' && always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: inference-smoke-${{ runner.os }}
+          path: |
+            .cache/inference-bundle/smoke-*/report.json
+            .cache/inference-bundle/smoke-*/*.log
+          if-no-files-found: ignore
+          include-hidden-files: true
+          retention-days: 14
 
       - name: Package downloadable files
         if: github.event_name != 'pull_request'
