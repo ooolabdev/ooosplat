@@ -15,8 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="https://trendshift.io/repositories/177239?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-177239" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/177239/daily?language=Rust" alt="OOOSplat — Trendshift Rust Repository of the Day" width="250" height="55" /></a>
-  <a href="https://trendshift.io/repositories/177239?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-177239" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/177239/weekly?language=Rust" alt="OOOSplat — Trendshift Rust Repository of the Week" width="250" height="55" /></a>
+  <a href="https://trendshift.io/repositories/177239?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-177239" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/177239" alt="ooolabdev%2Fooosplat | Trendshift" width="250" height="55"/></a>
 </p>
 
 OOOSplat は、通常の動画やパノラマ動画、画像シーケンスを 3D Gaussian Splatting のプロジェクトに変換するローカルのデスクトップアプリケーションです。素材、プロジェクトのディレクトリ、品質プリセットを選ぶだけで、生成、プレビュー、編集、書き出しまで行えます。
@@ -33,6 +32,7 @@ Windows と Apple Silicon 向けの macOS Alpha では、FFmpeg、FFprobe、COLM
 
 - **ワンクリックで Gaussian を生成**：入力の動画または画像シーケンスのフォルダー、プロジェクトのディレクトリ、品質プリセットを選びます。あとは OOOSplat が、画像の準備、COLMAP によるカメラの再構成、Brush による学習、`final.ply` の公開までを実行するので、エンジンの手動設定やコマンドラインでの手順の組み立ては必要ありません。
 - **簡単に始められる**：Gaussian Splatting の専門的な設定を理解している必要はありません。OOOSplat がデバイスの性能、素材の種類、解像度に応じて、適切なフレーム抽出、再構成、学習のパラメーターを自動で設定します。画面の案内に従って素材、プロジェクトのディレクトリ、品質プリセットを選ぶだけで生成を開始できます。
+- **AI エージェント向けの設計**：AI エージェントから直接操作でき、素材の確認、ユーザーへの確認、生成の開始や続行、進捗の確認、保存済みモデルの書き出しに対応しています。デスクトップ UI と同じ生成処理を利用でき、画面操作を自動化する必要はありません。
 - **クロスプラットフォーム対応**：Windows に対応し、Apple Silicon 向け macOS Alpha と Ubuntu 24.04 x86_64 Alpha も提供しています。OS とプロセッサーの具体的な要件は、下記の互換性のセクションを参照してください。
 - **計算処理はすべてローカル**：再構成と学習は、リモートの計算サービスを使わずにユーザー自身のマシン上で動きます。COLMAP は、互換性のあるローカルの NVIDIA GPU があれば自動的にそれを使い、なければ CPU にフォールバックするので、処理とデータの両方をユーザーの管理下に置けます。
 
@@ -79,6 +79,34 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 - Transform パネルの「Scene gizmo」で Move と Rotate を切り替えます。選択中のボタンをもう一度クリックするとギズモがオフになります。軸やリングを左ドラッグするとモデルを編集し、何もないところをドラッグするとカメラが周回します。リングと数値による回転は、どちらもモデルの中心を軸にします。ボタンを離すと 1 回の編集として確定し、`Esc` で現在のギズモのドラッグを取り消します。ギズモのモードはローカルに保存されます。
 - `WASD` を押している間は、マウスで向きを変えながら移動できます。`W/S` は視線方向に前後移動し、上を向いて W を押すと上昇し、下を向くと下降します。`A/D` は水平に横移動します。キーを離すとカーソルが戻り、`Esc` で終了し、`Shift` で 3 倍の速度になります。ポインターロックを使えない場合は、従来のドラッグ操作を使えます。右下のスライダーで速度を 0.1× から 5.0× まで調整でき、このデバイスでの設定が記憶されます。速度はズームに連動し、透視投影のビューでのみ使えます。
 - `Ctrl + Z` で元に戻し、`Ctrl + Shift + Z` または `Ctrl + Y` でやり直します。変形、切り抜き、削除の変更は 1 つの履歴を共有し、カメラの移動と一時的なハイライトは記録されません。
+
+## アーキテクチャの概要
+
+```mermaid
+flowchart TD
+    UI["デスクトップ UI<br/>React / Tauri"] --> Service
+    Agent["AI エージェント<br/>ローカル MCP"] --> Service
+    CLI["コマンドライン CLI"] --> Service
+
+    subgraph Service["共通タスクサービス · Rust"]
+        direction TB
+        Recipe["レシピの生成と再利用"]
+        Scheduler["タスクスケジューリング"]
+        Recipe -->|実行レシピ| Scheduler
+    end
+
+    Scheduler -->|必要な処理を実行| Pipeline
+
+    subgraph Pipeline["共通の生成パイプライン"]
+        direction TB
+        Prepare["素材の準備 · FFmpeg / Rust"] --> SfM["カメラの再構成 · COLMAP"]
+        SfM --> Train["Gaussian の学習 · OOOBrush"]
+        SfM -.-> Geometry["オプションの幾何補助 · MoGe-2"]
+        Geometry -.-> Train
+    end
+
+    Pipeline --> Output["ローカルプロジェクトとモデル<br/>プレビュー / 編集 / 書き出し"]
+```
 
 ## 処理パイプライン
 

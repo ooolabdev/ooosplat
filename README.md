@@ -15,8 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="https://trendshift.io/repositories/177239?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-177239" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/177239/daily?language=Rust" alt="OOOSplat — Trendshift Rust 日榜荣誉" width="250" height="55" /></a>
-  <a href="https://trendshift.io/repositories/177239?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-177239" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/177239/weekly?language=Rust" alt="OOOSplat — Trendshift Rust 周榜荣誉" width="250" height="55" /></a>
+  <a href="https://trendshift.io/repositories/177239?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-177239" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/177239" alt="ooolabdev%2Fooosplat | Trendshift" width="250" height="55"/></a>
 </p>
 
 OOOSplat 是一款将普通或全景视频、图片序列一键转换为 3D Gaussian Splatting 的本地桌面应用。选择素材、项目目录和质量档位，即可自动完成生成，并直接预览、编辑和导出结果。
@@ -33,6 +32,7 @@ Windows 和 Apple Silicon macOS Alpha 均随应用提供 FFmpeg、FFprobe、COLM
 
 - **一键生成高斯泼溅**：只需选择输入视频或图片序列、项目目录和质量档位，即可自动完成画面准备、COLMAP 相机重建、Brush 训练和 `final.ply` 发布，无需手动拼接命令或配置引擎。
 - **简单易上手**：无需了解高斯泼溅专业参数；OOOSplat 会依据设备能力、素材类型和分辨率自动设置适用的抽帧、重建与训练参数，按照界面提示选择素材、项目目录和质量档位即可开始生成。
+- **面向 AI Agent 设计**：支持AI Agent调用，Agent 可直接分析素材、收集用户确认、启动或继续生成、查询进度并导出已保存的模型，与桌面界面共享同一套生成流程，无需模拟界面操作。
 - **跨平台支持**：支持 Windows，并提供 Apple Silicon macOS Alpha 和 Ubuntu 24.04 x86_64 Alpha；具体系统与处理器要求请参阅下方兼容性说明。
 - **完全本地化算力**：重建与训练均在用户自己的电脑上运行，不调用远程计算服务。满足要求时 COLMAP 自动使用本机 NVIDIA GPU 加速，否则回退 CPU，过程和数据始终由用户掌控。
 
@@ -79,6 +79,34 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 - 变换面板中的“场景操作轴”可切换“移动／旋转”，再次点击当前选中的按钮即可关闭；左键拖轴操作模型，拖动空白处转动视角。旋转环和面板旋转都围绕模型中心；松开提交一次编辑，`Esc` 取消本次拖轴，操作轴模式保存在本机。
 - 按住 `WASD` 漫游并锁定鼠标转向：`W/S` 沿视线前后移动，抬头按 W 上升、低头按 W 下降，`A/D` 保持水平侧移；松开按键恢复光标，`Esc` 退出，`Shift` 三倍加速。不支持鼠标锁定时保留原有拖动操作。右下角支持0.1×–5.0×调速并记住本机设置，速度随缩放调整，仅透视视图可用。
 - `Ctrl + Z` 撤销，`Ctrl + Shift + Z` 或 `Ctrl + Y` 重做。模型变换、裁切和删除共享同一历史记录；相机移动和临时黄色选区不计入历史。
+
+## 架构概览
+
+```mermaid
+flowchart TD
+    UI["桌面界面<br/>React / Tauri"] --> Service
+    Agent["AI Agent<br/>本地 MCP"] --> Service
+    CLI["命令行 CLI"] --> Service
+
+    subgraph Service["统一任务服务 · Rust"]
+        direction TB
+        Recipe["配方生成与复用"]
+        Scheduler["任务调度"]
+        Recipe -->|执行配方| Scheduler
+    end
+
+    Scheduler -->|按需执行| Pipeline
+
+    subgraph Pipeline["公共生成流水线"]
+        direction TB
+        Prepare["素材准备 · FFmpeg / Rust"] --> SfM["相机重建 · COLMAP"]
+        SfM --> Train["高斯模型训练 · OOOBrush"]
+        SfM -.-> Geometry["可选几何辅助 · MoGe-2"]
+        Geometry -.-> Train
+    end
+
+    Pipeline --> Output["本地项目与模型<br/>预览 / 编辑 / 导出"]
+```
 
 ## 处理流程
 

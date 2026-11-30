@@ -15,8 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="https://trendshift.io/repositories/177239?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-177239" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/177239/daily?language=Rust" alt="OOOSplat — Trendshift Rust Repository of the Day" width="250" height="55" /></a>
-  <a href="https://trendshift.io/repositories/177239?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-177239" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/177239/weekly?language=Rust" alt="OOOSplat — Trendshift Rust Repository of the Week" width="250" height="55" /></a>
+  <a href="https://trendshift.io/repositories/177239?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-177239" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/177239" alt="ooolabdev%2Fooosplat | Trendshift" width="250" height="55"/></a>
 </p>
 
 OOOSplat is a local desktop application that turns ordinary or panorama videos and image sequences into 3D Gaussian Splatting projects. Choose source media, a project directory, and a quality preset, then generate, preview, edit, and export the result.
@@ -33,6 +32,7 @@ See the [OOOSplat Roadmap](ROADMAP_EN.md) for planned work.
 
 - **One-click Gaussian generation**: Select an input video or image-sequence folder, project directory, and quality preset. OOOSplat then runs image preparation, COLMAP camera reconstruction, Brush training, and `final.ply` publishing without manual engine setup or command-line orchestration.
 - **Easy to get started**: No knowledge of specialist Gaussian Splatting settings is required. OOOSplat automatically configures suitable frame sampling, reconstruction, and training parameters based on the device capabilities, input type, and resolution; follow the interface to select the inputs, project directory, and quality preset to start generation.
+- **Designed for AI agents**: AI agents can interact with OOOSplat directly to inspect inputs, collect user confirmations, start or continue generation, check progress, and export saved models. They share the same generation workflow as the desktop UI without needing to simulate UI actions.
 - **Cross-platform support**: Supports Windows, with Apple Silicon macOS Alpha and Ubuntu 24.04 x86_64 Alpha builds. See the compatibility section below for specific OS and processor requirements.
 - **Fully local compute**: Reconstruction and training run on the user's own machine without remote compute services. COLMAP automatically uses a compatible local NVIDIA GPU when available and falls back to CPU otherwise, keeping both processing and data under the user's control.
 
@@ -79,6 +79,34 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 - Use “Scene gizmo” in the Transform panel to switch between Move and Rotate; click the selected button again to turn the gizmo off. Left-drag an axis or ring to edit the model; drag empty space to orbit the camera. Both rings and numeric rotation pivot around the model center. Releasing commits one edit; `Esc` cancels the current gizmo drag. The gizmo mode is saved locally.
 - Hold `WASD` to navigate with mouse-look: `W/S` move along the view direction, so W ascends when looking up and descends when looking down; `A/D` stay horizontal. Release the keys to restore the cursor, press `Esc` to exit, or hold `Shift` for 3× speed. Drag navigation remains available if pointer locking is unsupported. The bottom-right slider remembers 0.1×–5.0× speed; movement follows zoom and works in perspective views only.
 - Use `Ctrl + Z` to undo and `Ctrl + Shift + Z` or `Ctrl + Y` to redo. Transform, crop, and deletion changes share one history; camera movement and temporary highlights are not recorded.
+
+## Architecture Overview
+
+```mermaid
+flowchart TD
+    UI["Desktop UI<br/>React / Tauri"] --> Service
+    Agent["AI Agent<br/>Local MCP"] --> Service
+    CLI["Command Line · CLI"] --> Service
+
+    subgraph Service["Shared Task Service · Rust"]
+        direction TB
+        Recipe["Recipe Generation and Reuse"]
+        Scheduler["Task Scheduling"]
+        Recipe -->|Execution Recipe| Scheduler
+    end
+
+    Scheduler -->|Run Required Stages| Pipeline
+
+    subgraph Pipeline["Shared Generation Pipeline"]
+        direction TB
+        Prepare["Input Preparation · FFmpeg / Rust"] --> SfM["Camera Reconstruction · COLMAP"]
+        SfM --> Train["Gaussian Training · OOOBrush"]
+        SfM -.-> Geometry["Optional Geometry Assistance · MoGe-2"]
+        Geometry -.-> Train
+    end
+
+    Pipeline --> Output["Local Projects and Models<br/>Preview / Edit / Export"]
+```
 
 ## Processing Pipeline
 
