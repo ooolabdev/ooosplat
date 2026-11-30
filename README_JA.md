@@ -24,9 +24,7 @@ Windows と Apple Silicon 向けの macOS Alpha では、FFmpeg、FFprobe、COLM
 
 予定している作業については [OOOSplat のロードマップ](ROADMAP_EN.md)を参照してください。
 
-> 0.8.1 では、生成と続行生成の信頼性を高め、複数 GPU の選択と、同じピクセル寸法を持つ横向き／縦向き写真の混在入力に対応しました。COLMAP、Brush、FFprobe、およびクロスプラットフォーム診断も改善しています。
->
-> この README は `main` のバージョン **0.9.0** を対象としています。0.8.1 をお使いの場合は [0.8.1 のリリースノート](https://github.com/ooolabdev/ooosplat/releases/tag/0.8.1)をご覧ください。
+> **0.9.0** では、深度・法線による補助（ベータ）、調整可能な浮遊点除去、ダークテーマを追加しました。MoGe-2 モデルを内蔵し、カメラの再構成効率、生成の安定性、MCP の使い勝手を改善しています。
 
 ## OOOSplat を選ぶ理由
 

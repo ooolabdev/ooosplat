@@ -24,9 +24,7 @@ Windows 和 Apple Silicon macOS Alpha 均随应用提供 FFmpeg、FFprobe、COLM
 
 查看 [OOOSplat Roadmap](ROADMAP.md) 了解后续规划。
 
-> 0.8.1 提升生成与继续生成的可靠性，支持多显卡选择及同规格横竖拍图片混合输入，并改进 COLMAP、Brush、FFprobe 与跨平台运行诊断。
->
-> 本页说明 `main` 的 **0.9.0** 版本。使用 0.8.1 的用户请参阅 [0.8.1 发布说明](https://github.com/ooolabdev/ooosplat/releases/tag/0.8.1)。
+> **0.9.0** 新增深度与法线辅助（Beta）、可调节浮点剔除及深色主题，内置 MoGe-2 模型，并优化相机重建效率、生成稳定性与 MCP 使用体验。
 
 ## 核心优势
 

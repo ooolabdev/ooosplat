@@ -24,9 +24,7 @@ Windows and the Apple Silicon macOS Alpha provide FFmpeg, FFprobe, COLMAP, and B
 
 See the [OOOSplat Roadmap](ROADMAP_EN.md) for planned work.
 
-> 0.8.1 improves generation and continuation reliability, adds multi-GPU selection and mixed landscape/portrait photo sets with matching pixel dimensions, and strengthens COLMAP, Brush, FFprobe, and cross-platform diagnostics.
->
-> This README describes version **0.9.0** on `main`. If you use 0.8.1, see the [0.8.1 release notes](https://github.com/ooolabdev/ooosplat/releases/tag/0.8.1).
+> **0.9.0** introduces depth and normal assistance (Beta), adjustable floater removal, and a dark theme. It includes the MoGe-2 model and improves camera reconstruction efficiency, generation reliability, and the MCP experience.
 
 ## Why OOOSplat
 
