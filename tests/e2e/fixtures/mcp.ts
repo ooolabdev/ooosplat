@@ -1,3 +1,7 @@
+import net from 'node:net';
+import path from 'node:path';
+import type { NativeApp } from './native';
+
 // Minimal real Streamable HTTP client. No mocked MCP responses or application
 // service shortcuts. Both JSON and SSE responses are accepted by the protocol.
 export class McpClient {
@@ -31,4 +35,17 @@ export class McpClient {
     if (result.isError) throw new Error(`MCP tool rejected request: ${JSON.stringify(result)}`);
     return result.structuredContent ?? JSON.parse(result.content.find((item: { type: string }) => item.type === 'text').text);
   }
+}
+
+/** Connect through the application's real local MCP listener, scoped to the
+ * current isolated test case. Do not mock tool responses or task observations. */
+export async function connectNativeMcp(app: NativeApp) {
+  const server=net.createServer();
+  await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
+  const port=(server.address() as net.AddressInfo).port;
+  await new Promise<void>(resolve=>server.close(()=>resolve()));
+  await app.page.evaluate(({port,root})=>(window as any).__TAURI_INTERNALS__.invoke('set_mcp_settings',{settings:{enabled:true,port,inputRoots:[root]}}),{port,root:path.join(app.root,'fixtures')});
+  const client=new McpClient(`http://127.0.0.1:${port}/mcp`);
+  await client.initialize();
+  return client;
 }

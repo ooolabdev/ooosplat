@@ -38,18 +38,18 @@ Only `127.0.0.1` is bound. A cloud Agent cannot directly access the user's compu
 
 ## Tools
 
-All tools have input/output JSON Schemas and structured results. MCP fields use snake_case. `quality` is `fast`, `balanced` or `high`. UUIDs are strings. Unknown progress, ETA, engine version and failure evidence are null.
+All tools have input/output JSON Schemas and structured results. MCP fields use snake_case (existing nested application requests retain camelCase). `quality` is `fast`, `balanced` or `high`. UUIDs are strings. Unknown progress, ETA, engine version and failure evidence are null. In `get_app_status.engines`, `cpu_only` is `true`, `false` or `null` (unknown/not applicable); the nullable output contract fixes [#95](https://github.com/ooolabdev/ooosplat/issues/95).
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
-| `get_app_status` | `{}` | App/engine versions, capabilities, active task, start availability and recommended polling interval |
-| `inspect_generation_input` | `input_path` **or** ordered `inputs`, plus `quality`; optional `generation_policy`, `source_project_id` | Cached per-source analysis, identities, estimated plans, GPS summary, concrete GPU options and bilingual source-bound questions |
-| `inspect_reshoot_input` | Required `source_project_id`, authorized `input_path`, `quality` | Read-only source/input analysis, projection, identities, warm-start availability |
+| `get_app_status` | `{}` | App/engine versions, capabilities, geometry resource status, active task, start availability and recommended polling interval |
+| `inspect_generation_input` | `input_path` **or** ordered `inputs`, plus `quality`; optional `generation_policy`, `source_project_id` | Cached per-source analysis, identities, estimated plans, estimated geometry mode, GPS summary, concrete GPU options and bilingual source-bound questions |
+| `inspect_reshoot_input` | Required `source_project_id`, authorized `input_path`, `quality`; optional `generation_policy` | Read-only source/input analysis, projection, identities, warm-start availability and estimated geometry mode |
 | `create_generation_task` | Required `input_path` **or** `inputs`, `quality`, `client_request_id`; optional preflight identity, answers, policy, reshoot source and concrete `gpu_selection`; legacy `reshoot_options` retained | Persisted task only after all required answers; generation has not started |
 | `start_task` | Required `task_id`; optional `retry_failed_run_id`, concrete `gpu_selection` | Start a created task; the legacy run-ID field aliases the same continuation flow as `resume_task` |
 | `resume_task` | Required `task_id`, `expected_run_id`; optional concrete `gpu_selection` | Continue failed/cancelled/interrupted work, preserving its saved actual recipe, GPU and consumed remedy allowances |
-| `list_tasks` | Optional `cursor`, `limit` (default 50, maximum 100) | Tasks, `next_cursor`, `has_more` |
-| `get_task_status` | Required `task_id` | State, stage, progress, frozen/actual configuration, time, errors, run identities and local artifacts |
+| `list_tasks` | Optional `cursor`, `limit` (default 50, maximum 100) | Tasks with bounded run observations, `next_cursor`, `has_more` |
+| `get_task_status` | Required `task_id` | State, stage, progress, frozen/actual configuration, time, errors, run identities, local artifacts and saved culling summary |
 | `read_task_logs` | Required `task_id`; optional `run_id`, `sources`, `cursor`, `tail_lines`, `max_bytes` | Bounded text chunks, cursor, truncation/reset flags and registered sources |
 | `cancel_task` | Required `task_id`, `run_id` | Current task state after requesting cancellation |
 | `start_model_export` | Required `project_id`, `format`, `client_request_id` | Application-owned export job; formats `ply`, `compressed_ply`, `spz`, `sog` |
@@ -109,15 +109,23 @@ Missing answers return `{ "error": { "code": "CONFIRMATION_REQUIRED", "message":
 
 `generation_policy` accepts saved versions 1–8; new admission resolves version 8, while every continuation retains the saved version and actual snapshot regardless of the previous stop reason. Version 8 uses the shared registered training-view resolution: ordinary Fast/Balanced default to long-edge limits of 1600/1920 and Detailed retains native training dimensions; ERP keeps its existing face dimensions. Geometry and ordinary pixel budgets use the actual final training raster. Previous v1–7 tasks are not upgraded on continuation. The legacy global `frameSamplingFps` remains a retained-target rate (at least 0.1) and cannot accompany `frameSamplingRatio`. For v5 and later material inputs, optional `frameRemovalFps` belongs on each video item and means frames removed per second; it is a manual override, not the quality default. Omit it to make Fast/Balanced/Detailed retain 6/8/12 FPS. Version 6 and later accept zero to retain every source frame and limit removal so the retained target is at least `min(source FPS, max(1 FPS, 30 / duration))`; a 30 FPS source at the upper endpoint reports 30 FPS and 100% retention. Created/continued v5 tasks retain their 0.1 minimum and old range, while unsubmitted v5 GUI drafts migrate to the corrected frame planner. A manually changed source has a frozen extra 20% Bridge budget, one joint Bridge round and no transfer between clips. Automatic retry remains independent of normal backfill.
 
-On the experimental geometry branch, `generation_policy.geometryAssistanceEnabled` is an optional boolean, defaulting to true for newly admitted material work orders. Set it to false for RGB-only training; the equivalent CLI option is `--geometry-assistance false`. If the configured model/runtime is unavailable, creation returns `GEOMETRY_UNAVAILABLE` without a new task. Ask the user whether to disable assistance and inspect again with the changed policy; do not silently fall back. Any source Alpha channel (including fully opaque images and frozen reshoot sources) restricts enabled assistance to normals only, with no free-space processing or post-culling. Continuations retain the saved choice and effective geometry recipe, including legacy snapshots without this optional field.
+### Geometry assistance (0.9.0) / 深度与法线辅助
+
+`generation_policy.geometryAssistanceEnabled` is an optional boolean, defaulting to true for new generation and reshoot work orders. The 0.9.0 installer **does not bundle MoGe-2 inference resources**; only an explicitly configured development build currently supports this Beta path. `get_app_status.geometry_assistance` reports `default_enabled`, `development_only`, `resources_bundled`, `resource_state` (`not_configured`, `checking`, `ready`, `invalid`) and nullable `resource_ready`. The `geometry_assistance`, `saved_geometry_culling`, and `run_observations` capabilities describe supported protocol features, not a guarantee that the model or a GPU is available. `ready` means static resource verification only; actual admission and inference still have their own checks. Status polling shares the identity-bound resource cache and does not execute inference.
+
+Both inspection tools return `geometry_assistance.requested`, `planned_mode` (`off`, `normals_only`, `full`, `custom` or null), nullable `alpha_restricted`, `view_policy`, `plan_is_estimate` and `requires_confirmation_to_disable`. Any source Alpha channel, including fully opaque Alpha and frozen reshoot ancestors, restricts enabled assistance to normals only. Unknown historical Alpha stays unknown; the Runner verifies the actual source collection before training. Derived RGBA panorama faces do not by themselves restrict the recipe.
+
+If resources are still `checking`, wait for a status result. If unavailable, explain the limitation and ask whether to disable assistance. Only with explicit consent set `geometryAssistanceEnabled: false` (CLI: `--geometry-assistance false`) and inspect again with the changed policy. A new task still receives full admission checks. `GEOMETRY_UNAVAILABLE` returns structured `error.details.geometry_assistance` guidance without creating a task; do not retry silently, change an existing task's saved policy, or reuse a preflight for a different recipe. Saved continuations and verified publication-only recovery keep their original recipe and do not acquire a new geometry requirement.
+
+中文版：0.9.0 新建和补拍仍默认开启几何辅助，但正式安装包不包含推理资源。先查看 `get_app_status` 和素材预检的 `geometry_assistance`；`ready` 只代表资源通过校验，不能据此宣称 GPU 推理成功。有任意来源包含 Alpha 通道时预计仅辅助法线，无法确认旧素材时返回未知。资源不可用需先询问用户，用户同意关闭后用 `geometryAssistanceEnabled: false` 重新预检。不能静默改变历史任务配方。以下普通调用示例均假设用户已经明确同意关闭辅助；已配置并希望使用辅助时保留开启状态。
 
 ### Ordered sources / 有序多素材
 
 `inputs` is an application-shaped tagged object. Nested input/policy keys retain camelCase; question and answer keys use snake_case. Each source needs a unique stable `id`. Image-folder and loose-image members are authorized individually, including canonical-path checks. `inputs` and legacy `input_path` cannot both be supplied. Keep the same ordered list, quality, policy and preflight identity when creating; changed content/configuration returns `INPUT_CHANGED` without starting work.
 
 ```json
-{"name":"inspect_generation_input","arguments":{"quality":"balanced","generation_policy":{"version":8},"inputs":{"mode":"materials","items":[{"id":"clip","source":{"kind":"video","path":"E:/Inputs/orbit.mov"}},{"id":"photos","source":{"kind":"imageFolder","path":"E:/Inputs/photos"}}]}}}
-{"name":"create_generation_task","arguments":{"quality":"balanced","client_request_id":"multi-01","preflight_id":"PREFLIGHT_UUID","input_source_identity":"RETURNED_IDENTITY","generation_policy":{"version":8},"inputs":{"mode":"materials","items":[{"id":"clip","source":{"kind":"video","path":"E:/Inputs/orbit.mov"}},{"id":"photos","source":{"kind":"imageFolder","path":"E:/Inputs/photos"}}]},"answers":{"inputs":{"photos":{"input_projection":"equirectangular","image_order":"sequential"}}}}}
+{"name":"inspect_generation_input","arguments":{"quality":"balanced","generation_policy":{"version":8,"geometryAssistanceEnabled":false},"inputs":{"mode":"materials","items":[{"id":"clip","source":{"kind":"video","path":"E:/Inputs/orbit.mov"}},{"id":"photos","source":{"kind":"imageFolder","path":"E:/Inputs/photos"}}]}}}
+{"name":"create_generation_task","arguments":{"quality":"balanced","client_request_id":"multi-01","preflight_id":"PREFLIGHT_UUID","input_source_identity":"RETURNED_IDENTITY","generation_policy":{"version":8,"geometryAssistanceEnabled":false},"inputs":{"mode":"materials","items":[{"id":"clip","source":{"kind":"video","path":"E:/Inputs/orbit.mov"}},{"id":"photos","source":{"kind":"imageFolder","path":"E:/Inputs/photos"}}]},"answers":{"inputs":{"photos":{"input_projection":"equirectangular","image_order":"sequential"}}}}}
 ```
 
 以上仅示意用户明确确认了疑似全景、且该图片集超过100张并已排序的情况。逐项使用返回的 `questions[].source_id` 绑定 `answers.inputs[id]`；普通补拍来源用 `camera_relation`。首次生成纯图片任务合计1张时返回 `INSUFFICIENT_IMAGES`，合计2–29张时只询问一次，使用顶层 `answers.small_images:true`。含视频任务及补拍不询问数量；旧版逐来源确认仍兼容。原模型情况仍在 `answers.model_condition`。先询问用户，不凭示例填答案；ERP来源无需拍摄设置答案。旧单路径请求仍使用其兼容的扁平答案结构。
@@ -134,11 +142,15 @@ New COLMAP direct-training imports are temporarily unavailable in every entry po
 
 GPS is a non-blocking summary (`pending`, `checked`, `unavailable`; nullable `detected`). No coordinates, geographic origin or per-image GPS manifest are returned. Status exposes actual projection/matching, bounded sampling/backfill summaries, initial/final Brush settings, controlled retries, actual reshoot path and GPS adoption/fallback status. Each run returns its last eight Brush executions in order, with a truncation flag; device/VRAM/driver remain null unless supported by that execution's evidence. Raw device identifiers and raw config/log blobs are not returned in these summaries.
 
+`runs[].run_observations` returns recorded 0.9.0 execution facts, or null for older runs without observations. `geometry_requested`, `geometry_mode`, `alpha_restricted`, `inference` and `free_space` distinguish requested/effective assistance, actual CPU/WebGPU work, elapsed times, cached reuse and compatibility fallback. `sfm` contains actual Mapper starts, the last observed global BA backend/ratios, index build/reuse counts and the expansion decision. New work orders use the shared 1.30 BA growth policy, but absent or older run arguments are not guessed. `brush_release`, `colmap_release`, `brush_starts`, `oom_retry_starts` and the last eight `oom` records report verified versions and the failed cap, confirmed failure count, retry cap and actual retry start; null means no recorded evidence. Use `oom_truncated` and `publication_reused` to distinguish bounded evidence and publication-only recovery. The same facts are returned in task listings; they do not initiate new engine calls.
+
+实际几何配方见 `actual_configuration.brush_training.geometry`；只返回有效参数、准备版本及原始候选数量／大小，不返回模型资源路径、内部缓存或逐图摘要。逐素材的 `source_alpha_channel` 和 `feature_mask_required_count` 分别表示已有通道证据及需要 Mask 的图片数量（不是实际透明像素数量）；缺失历史证据为 null。`run_observations` 中的执行、缓存复用、BA 比例、匹配扩展与 OOM 确认点数均来自对应运行的记录，不能用当前默认值补造。
+
 ### 中文调用示例：疑似全景图片
 
 ```json
-{"name":"inspect_generation_input","arguments":{"input_path":"E:\\Media\\panorama-images","quality":"high","generation_policy":{"version":8,"autoRetryEnabled":true}}}
-{"name":"create_generation_task","arguments":{"input_path":"E:\\Media\\panorama-images","quality":"high","client_request_id":"panorama-01","preflight_id":"PREFLIGHT_UUID","input_source_identity":"RETURNED_IDENTITY","generation_policy":{"version":8,"autoRetryEnabled":true},"answers":{"input_projection":"equirectangular","image_order":"sequential"}}}
+{"name":"inspect_generation_input","arguments":{"input_path":"E:\\Media\\panorama-images","quality":"high","generation_policy":{"version":8,"autoRetryEnabled":true,"geometryAssistanceEnabled":false}}}
+{"name":"create_generation_task","arguments":{"input_path":"E:\\Media\\panorama-images","quality":"high","client_request_id":"panorama-01","preflight_id":"PREFLIGHT_UUID","input_source_identity":"RETURNED_IDENTITY","generation_policy":{"version":8,"autoRetryEnabled":true,"geometryAssistanceEnabled":false},"answers":{"input_projection":"equirectangular","image_order":"sequential"}}}
 {"name":"start_task","arguments":{"task_id":"TASK_UUID"}}
 ```
 
@@ -147,8 +159,8 @@ GPS is a non-blocking summary (`pending`, `checked`, `unavailable`; nullable `de
 ### English example: reshoot and continuation
 
 ```json
-{"name":"inspect_generation_input","arguments":{"input_path":"E:\\Media\\supplement","quality":"balanced","source_project_id":"SOURCE_UUID"}}
-{"name":"create_generation_task","arguments":{"input_path":"E:\\Media\\supplement","quality":"balanced","client_request_id":"reshoot-01","source_project_id":"SOURCE_UUID","preflight_id":"PREFLIGHT_UUID","input_source_identity":"RETURNED_IDENTITY","answers":{"model_condition":"good","camera_relation":"different","image_order":"exhaustive"}}}
+{"name":"inspect_generation_input","arguments":{"input_path":"E:\\Media\\supplement","quality":"balanced","source_project_id":"SOURCE_UUID","generation_policy":{"geometryAssistanceEnabled":false}}}
+{"name":"create_generation_task","arguments":{"input_path":"E:\\Media\\supplement","quality":"balanced","client_request_id":"reshoot-01","source_project_id":"SOURCE_UUID","preflight_id":"PREFLIGHT_UUID","input_source_identity":"RETURNED_IDENTITY","generation_policy":{"geometryAssistanceEnabled":false},"answers":{"model_condition":"good","camera_relation":"different","image_order":"exhaustive"}}}
 {"name":"start_task","arguments":{"task_id":"TASK_UUID"}}
 ```
 
@@ -165,7 +177,11 @@ Ask the returned questions first; these values are examples, not defaults. The l
 
 ## Saved model exports / 已保存模型导出
 
-Exports use the same Rust edited virtual view and browser encoding Worker as the GUI, hosted at app level. No preview, Node runtime or intermediate PLY is required. Only registered published models plus **saved** transform/crop/deletions are used, applied once. Unsaved/saving edits or an ongoing target edit operation reject the request; ask the user to save/finish in the GUI. MCP does not autosave or edit models. GUI/MCP share one export lock and block edits to the target during export. `get_app_status.model_export` reports executor readiness, supported formats, `busy` (including GUI exports) and the current MCP job; a launchability check is not proof of successful GPU training.
+Exports use the same Rust edited virtual view and browser encoding Worker as the GUI, hosted at app level. No preview, Node runtime or intermediate PLY is required. Only registered published models plus **saved** transform/crop/deletions and geometry culling are used, applied once. Unsaved/saving edits or an ongoing target edit operation reject the request; ask the user to save/finish in the GUI. MCP does not autosave or edit models, nor accept a temporary culling-strength override. GUI/MCP share one export lock and block edits to the target during export. `get_app_status.model_export` reports executor readiness, supported formats, `busy` (including GUI exports) and the current MCP job; a launchability check is not proof of successful GPU training.
+
+`get_task_status.geometry_culling` is a nullable read-only summary of a registered project's committed geometry publication. It provides `raw_splat_count`, `published_splat_count`, `published_removed_splats`, `default_strength`, `saved_strength`, `maximum_strength` and `edit_revision`. Like the GUI, strength zero turns automatic culling off; higher values may remove more points. These are recorded values, not a fresh read of the full PLY/vote cache or an estimate of the current edited point count. Missing or inconsistent records yield null. Actual export uses the existing verification of the saved edit index and model, combining automatic culling and manual deletions once.
+
+中文：Agent 可读取首次剔除前后的点数及已保存的剔除强度，但不能修改、另设临时强度或保存编辑。需要调整时请用户在预览中操作并保存；导出依然按实际已保存的编辑生成，最终点数以导出结果为准。
 
 Output is fixed to `exports/mcp-UUID.{ply,compressed.ply,spz,sog}` inside the registered project, using unique names and atomic **no-replacement** publication. Redirected export directories are rejected. There is no arbitrary destination argument. The filesystem must support same-filesystem hard links for this publication step; failure leaves existing files intact. Existing cancellation, chunk bounds, source/revision validation and readback remain; removed memory-budget gates stay removed. Format limits still apply.
 
@@ -190,7 +206,7 @@ These are `tools/call` parameter objects, following the client's normal MCP init
 
 ```json
 {"name":"get_app_status","arguments":{}}
-{"name":"create_generation_task","arguments":{"input_path":"E:\\Media\\orbit.mp4","quality":"balanced","client_request_id":"orbit-demo-01"}}
+{"name":"create_generation_task","arguments":{"input_path":"E:\\Media\\orbit.mp4","quality":"balanced","client_request_id":"orbit-demo-01","generation_policy":{"geometryAssistanceEnabled":false}}}
 {"name":"start_task","arguments":{"task_id":"TASK_UUID"}}
 {"name":"list_tasks","arguments":{"limit":50}}
 {"name":"get_task_status","arguments":{"task_id":"TASK_UUID"}}

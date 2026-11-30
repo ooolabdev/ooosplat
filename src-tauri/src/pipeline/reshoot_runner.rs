@@ -417,8 +417,11 @@ async fn internal_source_assets(root: PathBuf, metadata: ProjectMetadata) -> Res
             .strip_prefix(&images)
             .map_err(|_| invalid("Invalid image name"))?
             .to_string_lossy();
-        if preparation_policies.get(name.as_ref()).copied().flatten()
-            == Some(crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION)
+        if preparation_policies
+            .get(name.as_ref())
+            .copied()
+            .flatten()
+            .is_some_and(crate::pipeline::inputs::supported_photo_preparation)
         {
             if counterpart_header.alpha {
                 return Err(invalid(
@@ -689,6 +692,10 @@ impl PipelineRunner {
             eligible: true,
             reason: None,
             imported: source.metadata.imported.is_some(),
+            source_alpha_channel: source
+                .state
+                .as_ref()
+                .and_then(super::inputs_runner::recorded_collection_alpha_channel),
         })
     }
 
@@ -959,9 +966,9 @@ pub(super) fn normalize_image_with_preparation(
     preparation_version: Option<u32>,
 ) -> Result<String> {
     use image::ImageDecoder;
-    if preparation_version.is_some_and(|version| {
-        version != crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION
-    }) {
+    if preparation_version
+        .is_some_and(|version| !crate::pipeline::inputs::supported_photo_preparation(version))
+    {
         return Err(invalid(
             "Unsupported saved ordinary image preparation version",
         ));
@@ -1009,7 +1016,7 @@ pub(super) fn normalize_image_with_preparation(
         if header.orientation != 1 {
             decoded.save(&target).map_err(|e| invalid(&e.to_string()))?;
         } else if preparation_version
-            == Some(crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION)
+            .is_some_and(crate::pipeline::inputs::supported_photo_preparation)
         {
             // Training pixels are immutable; the derived SfM writer always
             // uses a distinct, unlinked destination.
@@ -1019,7 +1026,7 @@ pub(super) fn normalize_image_with_preparation(
         } else {
             std::fs::copy(source, &target)?;
         }
-        if preparation_version == Some(crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION)
+        if preparation_version.is_some_and(crate::pipeline::inputs::supported_photo_preparation)
             && header.alpha
         {
             crate::video::image_sequence::write_ordinary_sfm_derivatives_from_source(
@@ -1029,6 +1036,10 @@ pub(super) fn normalize_image_with_preparation(
                 &masks.join(format!("{name}.png")),
                 cancel,
             )?;
+            return Ok(name);
+        }
+        if !header.alpha && preparation_version == Some(2) {
+            std::fs::copy(&target, colmap.join(&name))?;
             return Ok(name);
         }
         let rgba = decoded.to_rgba8();

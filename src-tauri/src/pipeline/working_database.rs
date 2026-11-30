@@ -586,6 +586,7 @@ mod tests {
         plan.fallback.training_fallbacks_used = 1;
         checkpoint.execution_plan = Some(plan);
         checkpoint.sources.push(SourceCheckpoint {
+            feature_mask_names: None,
             id: "new-video".into(),
             identity: "frozen-source".into(),
             ordinary_image_preparation_version: None,

@@ -3,6 +3,7 @@ import { generate, derive, completed, criticalHashes, sha, json, interrupt, asse
 import path from 'node:path';
 import { assertInitialization } from '../expected/lifecycle';
 import { flags, ordinary } from '../expected/recipes';
+import { connectNativeMcp } from '../fixtures/mcp';
 
 const inputs = ['a','b','c','d'].map(name=>({name,kind:'images' as const}));
 async function seed(app: NativeApp) { const ref=await generate(app); const snapshot=await completed(app,ref.taskId); return {ref,snapshot}; }
@@ -70,8 +71,33 @@ test.describe('repeated interruption of one reshoot',()=>{
     const {ref:a}=await seed(app);const b=await derive(app,a,[1]);
     for (const [id,mode] of [['prepare','cancel'],['features','cancel-restart'],['training','crash']] as const) await interrupt(app,await app.waitHit(id),mode);
     const snapshot=await completed(app,b.taskId);expect(app.task(snapshot,b.taskId).runs).toHaveLength(4);
-    await assertFrozenMasks(app,snapshot,b.taskId);
+    await assertFrozenMasks(app,snapshot,b.taskId,a.taskId,0);
     await checkParent(app,a,b,true,snapshot);expect(snapshot.lifecycle.consumed.sort()).toEqual(['features','prepare','training']);
+  });
+});
+
+test.describe('transparent ancestor with repeated reshoot recovery',()=>{
+  test.use({scenario:{name:'transparent-ancestor-recovery',inputs:[{name:'a',kind:'images',count:30,alpha:true,transparent:true},...inputs.slice(1)],barriers:[
+    {id:'prepare-alpha-child',operation:'sourcePrepared',boundary:'checkpoint',task:2,source:'b'},
+    {id:'train-alpha-grandchild',operation:'training',boundary:'partial',task:3},
+  ]}});
+  test('preserves all inherited Alpha masks across two reshoots and interrupted runs',async({app})=>{
+    const {ref:a,snapshot:base}=await seed(app);
+    const aRoot=app.project(base,a.taskId).path,aHashes=await criticalHashes(aRoot);
+    const b=await derive(app,a,[1]);await interrupt(app,await app.waitHit('prepare-alpha-child'),'cancel-restart');
+    let snapshot=await completed(app,b.taskId);
+    await assertFrozenMasks(app,snapshot,b.taskId,a.taskId,30);await checkParent(app,a,b,true,snapshot);
+    const bRoot=app.project(snapshot,b.taskId).path,bHashes=await criticalHashes(bRoot);
+    const c=await derive(app,b,[2]);await interrupt(app,await app.waitHit('train-alpha-grandchild'),'crash');
+    snapshot=await completed(app,c.taskId);
+    await assertFrozenMasks(app,snapshot,c.taskId,b.taskId,30);await checkParent(app,b,c,true,snapshot);
+    expect(await criticalHashes(aRoot)).toEqual(aHashes);expect(await criticalHashes(bRoot)).toEqual(bHashes);
+    const client=await connectNativeMcp(app);
+    const preview=await client.call('inspect_reshoot_input',{source_project_id:app.project(snapshot,a.taskId).metadata.id,input_path:snapshot.inputs[3],quality:'fast'});
+    expect(preview.geometry_assistance).toMatchObject({requested:true,planned_mode:'normals_only',alpha_restricted:true,resource_state:'not_configured',requires_confirmation_to_disable:true});
+    const status=await client.call('get_task_status',{task_id:c.taskId});
+    expect(status.runs.at(-1).run_observations).toMatchObject({geometry_requested:false,geometry_mode:'off'});
+    expect(status.geometry_culling).toBeNull();
   });
 });
 

@@ -1323,7 +1323,10 @@ mod tests {
             state.camera_grouping_policy_version,
             Some(crate::pipeline::inputs::CAMERA_GROUPING_POLICY_VERSION)
         );
-        assert_eq!(state.ordinary_image_preparation_version, Some(1));
+        assert_eq!(
+            state.ordinary_image_preparation_version,
+            Some(crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION)
+        );
         assert_eq!(
             state
                 .inputs

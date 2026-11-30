@@ -104,7 +104,7 @@ pub(super) fn prepare_inputs(h: &Harness) -> Result<()> {
             geometry_compute_protocol: h
                 .scenario
                 .geometry_compute
-                .then_some(inference::geometry_job::STREAMING_CAPABILITY),
+                .then_some(inference::geometry_job::ERP_PARENT_CAPABILITY),
         };
         save_evidence(&dir.join("resources.json"), &resources)?;
     }

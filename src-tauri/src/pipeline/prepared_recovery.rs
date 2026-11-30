@@ -370,6 +370,7 @@ mod tests {
             })
             .collect();
         let saved = SourceCheckpoint {
+            feature_mask_names: None,
             id: "video".into(),
             identity: "identity".into(),
             ordinary_image_preparation_version: None,

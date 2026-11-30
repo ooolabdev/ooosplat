@@ -4,7 +4,7 @@ fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
         [flag] if flag == "--help" => {
-            println!("ooo-splat-inference --request <manifest.json> (protocol 1, MoGe-2, ONNX Runtime 1.24)\n--geometry-request <request.json> (geometry-compute protocol 2)");
+            println!("ooo-splat-inference --request <manifest.json> (protocol 1, MoGe-2, ONNX Runtime 1.24)\n--geometry-request <request.json> (geometry-compute protocol 3)");
             Ok(())
         }
         [flag, path] if flag == "--request" => {

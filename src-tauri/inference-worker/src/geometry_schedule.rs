@@ -741,7 +741,7 @@ impl Kernel for Cpu {
                 let j = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let id = ids[j];
-                match c::classify(g, &views[id], &depths[j], cal[id].scale) {
+                match c::classify(g, &views[id], &depths[j], cal[id]) {
                     c::Vote::Empty => hits[0] |= 1 << j,
                     c::Vote::Surface => hits[1] |= 1 << j,
                     _ => {}
@@ -1149,7 +1149,7 @@ pub fn votes(
 ) -> Result<Option<u32>> {
     let v = scene.views;
     let ids = scene.reliable();
-    if ids.len() < 2 {
+    if !c::multiple_reliable_sources(ids.iter().map(|&i| &scene.cal[&v[i].key()])) {
         return Ok(None);
     }
     let dir = dest
@@ -1436,12 +1436,8 @@ pub fn votes(
                         if map.is_none() {
                             map = Some(depths.get(id)?)
                         }
-                        c::classify(
-                            &gaussian(&rows[k])?,
-                            &v[id],
-                            map.as_ref().unwrap(),
-                            cal[id].scale,
-                        ) == c::Vote::Surface
+                        c::classify(&gaussian(&rows[k])?, &v[id], map.as_ref().unwrap(), cal[id])
+                            == c::Vote::Surface
                     };
                     if veto {
                         stats.guard_vetoes += 1;
@@ -1526,6 +1522,7 @@ mod tests {
                 (
                     v.key(),
                     Calibration {
+                        erp_parent: None,
                         scale: 4.,
                         confidence: 1.,
                         points: 100,

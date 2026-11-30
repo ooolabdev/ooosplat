@@ -1,5 +1,18 @@
 # MCP 生成与模型导出升级验证
 
+## 0.9.0 适配与 Issue #95 — 2026-11-30
+
+- `get_app_status.engines[].cpu_only` 的 `boolean/null` 输出声明与 `EngineStatus::cpu_only` 一致；保留 `true`、`false` 和未知／不适用，不改变引擎选择。使用实际 rmcp HTTP 客户端的工具发现结果校验结构化响应，同时回放报告中的 macOS 空值组合；旧布尔专用声明的负对照必须失败。
+- 两种素材传输及兼容补拍预检共用 v8 和实际来源 Alpha 元数据。资源状态在 GUI／MCP 间复用按身份绑定的10分钟单次校验缓存，创建仍须独立通过原有完整资源与 Brush CLI 准入。正式安装包不分发 MoGe-2；资源不足须获得用户同意后明确关闭辅助并重新预检，不能变更已有任务配方。
+- 每次运行的几何模式、推理／自由空间计数、耗时、后端与缓存复用、实际 Mapper／BA 参数、检索与匹配扩展、引擎版本及 OOM 确认点数来自保存观察值；旧运行缺失值不补造。每次运行最多返回八项 OOM 证据，不传资源路径、内部文件清单或逐图摘要。
+- `get_task_status` 仅读取已登记的完成项目及提交记录返回剔除前后点数、默认／保存／最大强度和编辑修订。它不扫描原始 PLY，不生成新投票位图；现有导出继续严格校验，自动剔除和手动删除在共同的虚拟编辑视图中合并一次。Agent 不可写入剔除设置。真实小型 PLY、投票和手动删除位图测试验证三个强度下送入编码器的点数，源模型、发布 PLY 和已保存删除位图摘要不变。
+
+本地 Windows/Rust 1.100.0 验证：workspace 完整测试 **1,202 通过、0 失败、62 项现有条件性忽略**（主库1,191、CLI 1、推理协议／核心10），含新增的资源校验并发和身份变化测试。前端／诊断测试、生产构建、E2E TypeScript、全部 workspace 格式检查、普通及 E2E Clippy `-D warnings` 均通过。原生窗口复测仅针对上一轮失败及相应新正向用例，见 [E2E 验证记录](../tests/e2e/VERIFICATION.md)。没有运行真实训练、安装包或线上上传；macOS 报告的响应形状以夹具验证，不冒充 Apple M5 实机验收。
+
+English summary: 0.9.0 preserves the nullable CPU-only observation, adds resource-aware geometry preflight and bounded run-local facts, and reads recorded culling settings without changing them. Local Rust/HTTP and frontend regression checks passed. Static resource readiness is not proof of inference support; native platform and hardware acceptance remain separate.
+
+## 历史：0.7.1 工具升级
+
 日期：2026-10-29；分支：`main`；应用版本保持 `0.7.1`。
 
 ## 实现范围

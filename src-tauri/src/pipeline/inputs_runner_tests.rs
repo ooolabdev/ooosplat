@@ -463,6 +463,7 @@ fn collection_pair_order_uses_real_database_ids_and_refuses_missing_names() {
 
 fn preparation_source(id: &str, names: &[&str], version: Option<u32>) -> SourceCheckpoint {
     SourceCheckpoint {
+        feature_mask_names: None,
         id: id.into(),
         identity: format!("saved-{id}"),
         ordinary_image_preparation_version: version,
@@ -484,7 +485,8 @@ fn preparation_source(id: &str, names: &[&str], version: Option<u32>) -> SourceC
 
 fn preparation_state(sources: Vec<SourceCheckpoint>) -> PipelineStateFile {
     let mut state = PipelineStateFile::created_for(Quality::Fast, ProjectInputType::Images);
-    state.ordinary_image_preparation_version = Some(ORDINARY_IMAGE_PREPARATION_VERSION);
+    // Frozen v1 source/reshoot examples, not newly created work orders.
+    state.ordinary_image_preparation_version = Some(1);
     let mut inputs = InputCheckpoint::new(GenerationInputs::Materials { items: vec![] });
     inputs.ordinary_image_preparation_version = state.ordinary_image_preparation_version;
     inputs.prepared = true;
@@ -656,7 +658,7 @@ fn source_preparation_policy_rejects_unknown_video_erp_and_unversioned_authoriza
         let mut changed = state.clone();
         let inputs = changed.inputs.as_mut().unwrap();
         match mutation {
-            "unknown" => inputs.sources[0].ordinary_image_preparation_version = Some(2),
+            "unknown" => inputs.sources[0].ordinary_image_preparation_version = Some(99),
             "erp" => inputs.sources[0].projection = VideoProjection::Equirectangular,
             "video" => {
                 inputs.sources[0].video = Some(VideoInfo {
@@ -1132,6 +1134,7 @@ fn single_new_source_observation_requires_its_saved_identity_and_ignores_the_see
 #[test]
 fn source_mask_requirement_preserves_alpha_when_old_frame_fields_default_to_false() {
     let mut source = SourceCheckpoint {
+        feature_mask_names: None,
         id: "video".into(),
         identity: "saved".into(),
         ordinary_image_preparation_version: None,
@@ -1423,6 +1426,7 @@ async fn a_validated_candidate_continues_to_publication_without_engines_or_dispo
     checkpoint.imported_reconstruction = true;
     checkpoint.reference_image = Some(names[0].clone());
     checkpoint.sources.push(SourceCheckpoint {
+        feature_mask_names: None,
         id: "imported".into(),
         identity: "snapshot".into(),
         ordinary_image_preparation_version: None,
@@ -1920,6 +1924,201 @@ fn mixed_ordinary_preparation_preserves_dimensions_alpha_and_source_bytes() {
             .get_pixel(0, 0)[0],
         0
     );
+}
+
+#[test]
+fn v2_photo_mask_decisions_are_per_feature_group_and_keep_opaque_alpha() {
+    for erp in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("frames");
+        let c = tmp.path().join("rgb");
+        let m = tmp.path().join("masks");
+        for dir in [&f, &c, &m] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let files: Vec<_> = (0..6)
+            .map(|i| tmp.path().join(format!("{i}.png")))
+            .collect();
+        for path in &files {
+            image::RgbImage::new(32, 16).save(path).unwrap();
+        }
+        image::RgbaImage::from_pixel(32, 16, image::Rgba([85, 45, 11, 255]))
+            .save(&files[1])
+            .unwrap();
+        let cancel = Default::default();
+        let names = prepare_images_with_preparation(
+            &files,
+            "s_",
+            &f,
+            &c,
+            &m,
+            erp,
+            Quality::Fast,
+            &cancel,
+            None,
+            Some(2),
+            #[cfg(feature = "e2e")]
+            None,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_dir(&m).unwrap().count(), 1);
+        let external = m.join(format!("{}.png", names[4]));
+        image::GrayImage::from_pixel(32, 16, image::Luma([79]))
+            .save(&external)
+            .unwrap();
+        let groups = vec![
+            names[0..1].to_vec(),
+            names[1..4].to_vec(),
+            names[4..].to_vec(),
+        ];
+        let mut templates = Default::default();
+        let required = crate::pipeline::feature_input::complete_photo_masks(
+            &f,
+            &c,
+            &m,
+            &groups,
+            &cancel,
+            &mut templates,
+        )
+        .unwrap();
+        assert_eq!(
+            templates.len(),
+            1,
+            "encode the same-size opaque padding only once"
+        );
+        assert_eq!(required, names[1..].iter().cloned().collect());
+        let mut saved = preparation_source("photos", &[], None);
+        saved.names = names.clone();
+        saved.feature_mask_names = Some(required.clone());
+        assert!(crate::pipeline::feature_input::saved_masks_match(&m, &saved, &cancel).unwrap());
+        assert!(
+            !crate::pipeline::feature_input::use_masks(&c, &m, &groups[0], false, &cancel).unwrap()
+        );
+        for group in &groups[1..] {
+            assert!(
+                crate::pipeline::feature_input::use_masks(&c, &m, group, true, &cancel).unwrap()
+            );
+        }
+        assert_eq!(
+            image::open(&external).unwrap().to_luma8().get_pixel(0, 0)[0],
+            79
+        );
+        for i in [1, 2, 3, 5] {
+            assert!(image::open(m.join(format!("{}.png", names[i])))
+                .unwrap()
+                .to_luma8()
+                .as_raw()
+                .iter()
+                .all(|v| *v == 255));
+        }
+        std::fs::remove_file(m.join(format!("{}.png", names[1]))).unwrap();
+        assert!(!crate::pipeline::feature_input::saved_masks_match(&m, &saved, &cancel).unwrap());
+        assert!(crate::pipeline::feature_input::complete_photo_masks(
+            &f,
+            &c,
+            &m,
+            &groups,
+            &cancel,
+            &mut Default::default()
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn frozen_v1_rgb_photo_work_orders_keep_their_original_mask_contract() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (f, c, m) = (
+        tmp.path().join("frames"),
+        tmp.path().join("colmap_frames"),
+        tmp.path().join("masks"),
+    );
+    for dir in [&f, &c, &m] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let path = tmp.path().join("rgb.png");
+    image::RgbImage::new(32, 16).save(&path).unwrap();
+    let cancel = Default::default();
+    for erp in [true, false] {
+        let names = prepare_images_with_preparation(
+            std::slice::from_ref(&path),
+            "v1_",
+            &f,
+            &c,
+            &m,
+            erp,
+            Quality::Fast,
+            &cancel,
+            None,
+            Some(1),
+            #[cfg(feature = "e2e")]
+            None,
+        )
+        .unwrap();
+        assert!(crate::pipeline::feature_input::use_masks(&c, &m, &names, false, &cancel).unwrap());
+    }
+}
+
+#[test]
+#[ignore = "requires the read-only room photo set and an isolated destination"]
+fn real_room_no_placeholder_masks() {
+    let src = PathBuf::from(std::env::var_os("OOOSPLAT_ROOM_PHOTOS").unwrap());
+    let dst = PathBuf::from(std::env::var_os("OOOSPLAT_ROOM_PREPARED").unwrap());
+    std::fs::create_dir(&dst).unwrap();
+    let (f, c, m) = (
+        dst.join("frames"),
+        dst.join("colmap_frames"),
+        dst.join("masks"),
+    );
+    for dir in [&f, &c, &m] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let files = crate::video::image_sequence::list_images(&src).unwrap();
+    assert_eq!(files.len(), 311);
+    let cancel = Default::default();
+    let started = Instant::now();
+    let names = prepare_images_with_preparation(
+        &files,
+        "room_",
+        &f,
+        &c,
+        &m,
+        false,
+        Quality::Fast,
+        &cancel,
+        None,
+        Some(2),
+        #[cfg(feature = "e2e")]
+        None,
+    )
+    .unwrap();
+    let groups = std::slice::from_ref(&names);
+    assert!(crate::pipeline::feature_input::complete_photo_masks(
+        &f,
+        &c,
+        &m,
+        groups,
+        &cancel,
+        &mut Default::default()
+    )
+    .unwrap()
+    .is_empty());
+    assert!(!crate::pipeline::feature_input::use_masks(&c, &m, &names, false, &cancel).unwrap());
+    assert_eq!(std::fs::read_dir(&m).unwrap().count(), 0);
+    eprintln!(
+        "room: {} working photos, 0 masks, preparation {:?}",
+        names.len(),
+        started.elapsed()
+    );
+    for (original, name) in files.iter().zip(names) {
+        let hash = crate::video::panorama::fingerprint(original).unwrap();
+        for dir in [&c, &f] {
+            assert_eq!(
+                crate::video::panorama::fingerprint(&dir.join(&name)).unwrap(),
+                hash
+            );
+        }
+    }
 }
 #[test]
 fn connected_model_selection_uses_registered_sources_and_stable_ties() {

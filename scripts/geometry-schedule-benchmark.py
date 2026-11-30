@@ -35,8 +35,10 @@ def main():
     manifest = args.manifest.resolve()
     resources = json.loads(manifest.read_bytes())
     capability = resources["geometryComputeProtocol"]
-    if capability != 2 and not (capability == 1 and args.exact and not args.repeat_reliable_votes):
-        raise ValueError("a v2 worker is required for bounded jobs; v1 is only allowed with --exact")
+    if capability not in (2, 3) and not (capability == 1 and args.exact and not args.repeat_reliable_votes):
+        raise ValueError("a streaming worker is required for bounded jobs; v1 is only allowed with --exact")
+    if capability != 3 and any(v.get("erpParent") is not None for v in request["views"]):
+        raise ValueError("ERP faces require a worker with parent-aware voting")
     staging = Path(__file__).resolve().parents[1] / ".cache" / "geometry-gpu-validation"
     staging.mkdir(exist_ok=True, parents=True)
     root = Path(tempfile.mkdtemp(prefix="schedule-", dir=staging))

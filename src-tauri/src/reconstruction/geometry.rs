@@ -13,6 +13,7 @@ use std::{
     path::Path,
 };
 use tokio_util::sync::CancellationToken;
+pub(crate) mod erp;
 
 pub use core::{calibration_valid, mat_vec, mul, transpose, Calibration, Depth, View};
 impl From<core::Error> for SplatError {
@@ -244,6 +245,7 @@ pub fn fit(depth: &Depth, camera: Pinhole, observations: &[(f64, f64, f64)]) -> 
     let coverage = tiles.count_ones() as f64 / 16.0;
     if folds.iter().any(|v| v.len() < 8) {
         return Calibration {
+            erp_parent: None,
             scale: 1.0,
             confidence: 0.0,
             points,
@@ -260,6 +262,7 @@ pub fn fit(depth: &Depth, camera: Pinhole, observations: &[(f64, f64, f64)]) -> 
     let error = median(errors);
     let scale = median(folds.into_iter().flatten().collect());
     Calibration {
+        erp_parent: None,
         scale,
         confidence: (points as f64 / 80.0).min(1.0)
             * coverage
@@ -270,10 +273,11 @@ pub fn fit(depth: &Depth, camera: Pinhole, observations: &[(f64, f64, f64)]) -> 
     }
 }
 
-pub fn calibrate(
+pub(crate) fn calibrate(
     model: &Model,
     views: &[View],
     dataset: &Path,
+    erp: Option<&erp::FaceAnchors>,
     cancel: &CancellationToken,
 ) -> Result<BTreeMap<String, Calibration>> {
     let points = model
@@ -285,12 +289,32 @@ pub fn calibrate(
     for (image, view) in model.images.iter().zip(views) {
         cancelled(cancel)?;
         let depth = read_depth(&dataset.join("depths").join(view.depth_name()))?;
-        let observations = image
-            .observations
-            .iter()
-            .filter_map(|o| Some((o.x, o.y, view.camera_point(*points.get(&o.point?)?)[2])))
-            .collect::<Vec<_>>();
-        result.insert(view.key(), fit(&depth, view.camera, &observations));
+        let parent = erp.and_then(|anchors| anchors.for_view(&view.name));
+        let observations = if let Some((_, points)) = parent {
+            points
+                .iter()
+                .filter_map(|xyz| {
+                    let [x, y, z] = view.camera_point(*xyz);
+                    if !z.is_finite() || z <= 0.0 {
+                        return None;
+                    }
+                    Some((
+                        view.camera.fx * x / z + view.camera.cx,
+                        view.camera.fy * y / z + view.camera.cy,
+                        z,
+                    ))
+                })
+                .collect()
+        } else {
+            image
+                .observations
+                .iter()
+                .filter_map(|o| Some((o.x, o.y, view.camera_point(*points.get(&o.point?)?)[2])))
+                .collect::<Vec<_>>()
+        };
+        let mut calibration = fit(&depth, view.camera, &observations);
+        calibration.erp_parent = parent.map(|(id, _)| id);
+        result.insert(view.key(), calibration);
     }
     Ok(result)
 }

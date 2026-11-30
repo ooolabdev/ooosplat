@@ -376,10 +376,20 @@ pub(super) async fn public_inspection(tools: &McpTools, inspection: Inspection) 
     {
         detection.remove("preview_jpeg");
     }
+    let assistance = geometry::preflight(
+        &tools.engines.brush,
+        inspection.policy,
+        [geometry::input_alpha(
+            inspection.analysis.video.as_ref(),
+            inspection.analysis.image_sequence.as_ref(),
+        )],
+        inspection.source.as_ref(),
+    )
+    .await;
     Ok(
         json!({"preflight_id":inspection.id,"input_source_identity":inspection.identity,"input":input,
         "source":inspection.source.as_ref().map(|s|snake(serde_json::to_value(s).unwrap())),"generation_policy":snake(serde_json::to_value(inspection.policy)?),
-        "plan":plan,"plan_is_estimate":true,"max_splats":null,"questions":inspection.questions(),"gps":gps_summary(tools,&inspection),"gpu":gpu_inventory_public(tools).await?}),
+        "plan":plan,"plan_is_estimate":true,"max_splats":null,"questions":inspection.questions(),"gps":gps_summary(tools,&inspection),"gpu":gpu_inventory_public(tools).await?,"geometry_assistance":assistance}),
     )
 }
 

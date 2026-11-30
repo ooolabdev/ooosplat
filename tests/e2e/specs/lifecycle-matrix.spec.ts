@@ -29,8 +29,8 @@ for (const kind of ['ordinary', 'reshoot'] as const) for (const point of [...cas
       barriers:[{id:'stop',operation:point.operation,boundary:point.boundary,source:point.source,task:kind==='ordinary'?1:2}],
     }});
     test('continues the same durable work order with no refreshed allowances', async ({app}) => {
-      let ref;
-      if (kind==='reshoot') { const a=await generate(app);await completed(app,a.taskId);ref=await derive(app,a,[1,2,3]); }
+      let ref, parent;
+      if (kind==='reshoot') { parent=await generate(app);await completed(app,parent.taskId);ref=await derive(app,parent,[1,2,3]); }
       else ref=await generate(app,[0,1,2]);
       const hit=await app.waitHit('stop');
       expect(hit.scope.taskId).toBe(ref.taskId);expect(hit.scope.runId).toBe(ref.runId);
@@ -51,7 +51,7 @@ for (const kind of ['ordinary', 'reshoot'] as const) for (const point of [...cas
       const archivesBefore = canRestorePreparedBase ? await cacheArchives(app.project(before, ref.taskId).path) : undefined;
       await interrupt(app,hit,point.mode);
       const after=await completed(app,ref.taskId);
-      if(kind==='reshoot')await assertFrozenMasks(app,after,ref.taskId);
+      if(parent)await assertFrozenMasks(app,after,ref.taskId,parent.taskId,0);
       expect(after.lifecycle.hits.filter(h=>h.ruleId==='stop')).toHaveLength(1);
       expect(after.lifecycle.consumed).toContain('stop');
       const oldTask=app.task(before,ref.taskId),newTask=app.task(after,ref.taskId);
@@ -65,8 +65,14 @@ for (const kind of ['ordinary', 'reshoot'] as const) for (const point of [...cas
         expect(training[1].datasetInitSha256).toEqual(training[0].datasetInitSha256);
         expect(training[1].runId).not.toBe(training[0].runId);
       }
-      if (point.operation.startsWith('publication:') || ['projectState','projectMetadata','taskView','candidateSummary'].includes(point.operation) || (point.operation==='candidate'&&point.boundary==='checkpoint')) expect(training).toHaveLength(1);
-      if(point.operation==='candidate'&&point.boundary==='written')expect(training).toHaveLength(2);
+      if (point.operation.startsWith('publication:') || ['projectState','projectMetadata','taskView'].includes(point.operation) || (['candidate','candidateSummary'].includes(point.operation)&&point.boundary==='checkpoint')) expect(training).toHaveLength(1);
+      if(['candidate','candidateSummary'].includes(point.operation)&&point.boundary==='written'){
+        // A file written before its validation receipt is committed is not a
+        // reusable training candidate. Continue the same recipe once instead.
+        expect(training).toHaveLength(2);
+        expect(flags(training[1].args)).toEqual(flags(training[0].args));
+        expect(training[1].datasetInitSha256).toEqual(training[0].datasetInitSha256);
+      }
       const rerun=point.boundary==='partial'?({features:'feature_extractor',matchingIntra:'matches_importer',matchingCross:'matches_importer',model:'mapper'} as Record<string,string>)[point.operation]:point.boundary==='written'?({features:'feature_extractor',matching:'matches_importer',reconstruction:'mapper','colmap:mapper':'mapper'} as Record<string,string>)[point.operation]:undefined;
       if(rerun)expect(after.calls.filter(c=>c.scope?.taskId===ref.taskId&&c.operation===rerun).length).toBeGreaterThan(before.calls.filter(c=>c.scope?.taskId===ref.taskId&&c.operation===rerun).length);
       if (newTask.run_id!==oldTask.run_id) { expect(newTask.runs).toHaveLength(oldTask.runs.length+1);expect(newTask.runs.at(-1).kind).toBe('continue'); }

@@ -4,7 +4,7 @@
 
 本路线图用于说明 OOOSplat 的产品方向和实施优先级。P0–P3 表示相对优先顺序，不代表版本号，也不承诺具体发布日期。
 
-当前 `main` 版本标识：**0.8.1**。本页按源码实现更新；标注“main”的功能不代表已包含在同版本安装包中，发布范围以对应 Release 说明为准。
+当前 `main` 版本标识：**0.9.0**。本页按源码实现更新；标注“main”的功能不代表已包含在同版本安装包中，发布范围以对应 Release 说明为准。
 
 ## 产品原则
 
@@ -25,11 +25,11 @@
 | --- | --- | --- | --- |
 | P0 | 超大 PLY 预览稳定性与性能 | 解决 WebView2 加载超过 1 GB PLY 时的内存峰值和 OOM 闪退，改善大规模 Gaussian 的加载、编辑与退出稳定性。 | [#21](https://github.com/ooolabdev/ooosplat/issues/21) |
 | P0 | 速度优化 | 缩短素材准备、特征提取、匹配、重建和训练的总体耗时，同时保持现有结果兼容性。 | 待创建 |
-| P0 | 生成质量优化 | 改善相机注册、几何完整性、细节表现和边缘质量，并建立可验证的优化策略。 | 待创建 |
+| P0 | 生成质量与 MoGe-2 验证 | 继续改善相机注册和细节；用同一批实拍素材对比开启／关闭几何辅助时的耗时、清晰度、形状还原、浮点和细节误删。发布前还需验证推理资源分发与各平台硬件。 | [当前辅助范围](docs/GENERATION_POLICY.md) |
 | P0 | 报错提示与故障验证 | 在已有 OOM、资源限制、文件读取及进程崩溃分类基础上，继续验证原生故障与平台差异，完善恢复建议；分类修复不代表底层故障已解决。 | 待创建 |
 | P0 | UI 简化 | 减少不必要的信息与操作层级，统一生成、历史任务和预览编辑的交互。 | 待创建 |
-| P0 | 测试框架设计 | 建立覆盖素材准备、SfM、训练、继续生成、补拍和发布事务的分层测试框架，统一真实引擎夹具、故障注入、性能基线与跨平台验收口径。 | 待创建 |
-| P0 | Brush 深度输出接入 | 接入并验证深度输出。训练失败点数已单独接入：显存不足时只按本次 Brush 确认的点数决定是否降点重试。 | 深度接入待完成 |
+| P0 | 真实引擎与跨平台测试 | Windows 配方端到端框架已落地。下一步补齐真实引擎、不同 GPU 和 macOS／Linux 桌面的验收，并建立可重复的画质、耗时基线。 | [已有测试范围](tests/e2e/README.md) |
+| P0 | Brush 深度输出接入 | 接入并验证从训练好的模型输出深度图。这与训练时使用 MoGe-2 估计的深度不同。 | 深度接入待完成 |
 | P1 | 高斯泼溅生成 Benchmark | 建立可复现的素材集、硬件环境、质量指标和耗时指标，持续比较不同版本的速度、资源占用与结果质量。 | 待创建 |
 | P1 | 数据搜集与沉淀 | 已具备活跃用户、Pipeline performance 和 Failure distribution 数据，后续完善数据质量、长期样本、分析看板与版本对比。 | 待创建 |
 | P1 | 拍摄指导完善 | 在现有拍摄建议和图片顺序确认基础上，补充环绕路径、速度、重叠率与光照示例。 | 待创建 |
@@ -38,9 +38,8 @@
 | P1 | 补拍 v2 跨设备与桌面验收 | 原生 Ballintoy 核心流程已通过；继续验证真实跨设备／镜头素材、连续多批次补拍及各平台桌面交互，不以合成缩放替代实拍验收。 | [PR #69](https://github.com/ooolabdev/ooosplat/pull/69) · [验证记录](docs/RESHOOT_V2.md) |
 | P1 | 导入 COLMAP 并跳过 SfM | 导入经过严格校验的相机、图片和稀疏模型，直接准备 Brush 训练数据，跳过特征提取、匹配和 Mapper；保持源文件只读，并明确畸变、ERP、数据库及补拍兼容边界。 | 待创建 |
 | P1 | 从训练结束位置继续训练 | 保存并恢复 Gaussian、优化器和训练调度状态，从最近可信训练位置继续，而不是重新使用初始化模型开始。需要 Brush 提供完整断点能力。 | 待创建 |
-| P1 | 一键清理漂浮点 | 基于空间离群、可见性和用户可撤销编辑提供一键清理，优先删除明显漂浮点，同时保护主体细节并允许预览、撤销和阈值验证。 | 待创建 |
+| P1 | 通用一键清理漂浮点 | 让没有几何剔除数据的模型（例如外部 PLY）也能清理浮点，支持预览和撤销。现有开发版滑轨只适用于生成了剔除数据的项目。 | 待创建 |
 | P2 | COLMAP AMD GPU 加速 | 调研并验证 AMD GPU 上可维护的特征提取、匹配或 BA 加速后端；保留 CPU 回退，不以未经验证的兼容层冒充原生支持。 | 待创建 |
-| P2 | 深色主题 UI | 为创建、任务详情、预览编辑、日志和设置提供一致的深色主题，覆盖系统主题跟随、对比度、图标及图形视口可读性。 | 待创建 |
 | P2 | 自动抠图与精细遮罩 Beta | 验证主体 Alpha 自动推理、人物排除、人工纠正、模型分发及 COLMAP／Brush 语义；完成真实推理与平台验收后再开放，当前 main 未提供此功能。 | 待创建 |
 | P3 | 深度预测辅助 Mesh（实验性） | 从 Gaussian Splatting 渲染图生成多视角深度预测，融合为实验性 Mesh，并评估尺度、遮挡、薄结构、纹理、坐标系和可重复性；不将单目预测深度描述为测量真值。 | 待创建 |
 | P3 | 全景输入扩展 | 探索更多投影；当前不支持双鱼眼、双目、VR180、裁切全景或私有原片。 | 待创建 |
@@ -51,6 +50,11 @@
 
 | 状态 | 事项 | 交付 | GitHub Issue / PR |
 | --- | --- | --- | --- |
+| 已实现 · main | 减少重复相机重建 | 新 Mapper 任务的两项全局 BA 增长比例均为 1.30；不改变求解器或几何约束。项目内复用兼容的图片检索索引，扩大匹配后仅在有证据可安全沿用结果时跳过重复重建。继续生成沿用旧任务的策略。 | [对照与实测](tests/sfm-speed/README.md) |
+| 已接入 · main 开发构建 | MoGe-2 几何辅助与预览剔除（Beta） | 需要另行配置本地推理资源，安装包不含模型。有 Alpha 的任务仅辅助法线；其余任务生成有效剔除数据后，可在预览中调节强度，0 关闭自动剔除。 | [生成与预览规则](docs/GENERATION_POLICY.md) |
+| 已实现 · main | MCP 0.9.0 状态与配方适配 | 修复引擎 CPU 状态的空值与 Schema 冲突，补齐几何辅助预检、实际 SfM／推理／OOM 摘要及已保存剔除信息；仍只读模型编辑。 | [#95](https://github.com/ooolabdev/ooosplat/issues/95) / [MCP 说明](docs/mcp-v1.md) |
+| 已实现 · main | 浅色、深色及跟随系统 | 用户可在设置中选择外观，重启后保留选择。 | [外观回归测试](tests/e2e/specs/appearance.spec.ts) |
+| 已实现 · main | Windows 配方端到端测试 | Playwright 操作真实应用窗口，使用模拟引擎验证多素材、多轮补拍、各阶段中断与继续及发布。支持本地运行和手动 CI，不代替实机训练或画质评测。 | [运行说明](tests/e2e/README.md) |
 | 已实现 · 0.8.1 | 生成恢复、硬件选择与图片集兼容 | 完善 SQLite 工作缓存恢复、Mapper 初始化候选保护、训练输出及发布恢复边界；多显卡设备可选择具体 GPU；同一普通图片集可混合像素规格一致的横拍与竖拍图片，并按方向拆分相机组。 | [#82](https://github.com/ooolabdev/ooosplat/issues/82) / [#83](https://github.com/ooolabdev/ooosplat/issues/83) / [#88](https://github.com/ooolabdev/ooosplat/pull/88) / [#91](https://github.com/ooolabdev/ooosplat/issues/91) |
 | 已完成 | Ubuntu 24.04 Alpha | 为 x86_64 提供 `.deb` 桌面安装包和 CLI，使用系统 FFmpeg/FFprobe，以及随包交付的固定版本 COLMAP 和 Brush；COLMAP 按条件使用 CUDA 或 CPU。 | [#5](https://github.com/ooolabdev/ooosplat/issues/5) / [PR #10](https://github.com/ooolabdev/ooosplat/pull/10) |
 | 已完成 | Apple Silicon macOS Alpha | 为 macOS 15+ arm64 提供随应用交付的 FFmpeg、FFprobe、CPU COLMAP 和 Brush 工作流。 | [#4](https://github.com/ooolabdev/ooosplat/issues/4) / [PR #8](https://github.com/ooolabdev/ooosplat/pull/8) |
@@ -71,20 +75,20 @@
 | 已完成 · 0.6.0 | 本地 MCP v1 与共享任务服务 | 提供免 token、仅监听 loopback 的七个 MCP 工具，用于查询应用、创建和启动生成任务、列出和查询任务、增量读取日志及按执行身份取消任务；GUI 与 Agent 共用任务状态、运行锁、进度和结果。 | 0.6.0 main 开发版实现 |
 | 已完成 · 0.6.1 | 版本更新提醒 | 自动检查平台适用版本，展示日期与说明，支持复制下载地址及从设置重新查看；由用户手动安装。 | [功能说明](docs/update-notifications.md) |
 | 已完成 · 0.6.1 | 场景操作轴与编辑保存改进 | 增加移动轴、中心旋转环、反选快捷键与视角恢复；区分保存编辑和模型导出，并改善预览排序。 | 0.6.1 实现 |
-| 已实现 · main | 外部 Gaussian 与 COLMAP 项目导入 | 从“已完成”导入标准/压缩 PLY、SOG、SPZ、SPLAT 和 KSPLAT；自动识别 COLMAP，外部数据保持只读，满足条件时可补拍。 | main 开发版实现 |
+| 已实现 · main | 外部 Gaussian 模型导入 | 从“已完成”导入标准／压缩 PLY、SOG、SPZ、SPLAT 和 KSPLAT，用于预览、编辑和导出。新导入不会关联附带的 COLMAP 或因此开放补拍，源文件保持只读。 | [使用说明](README.md) |
 | 已实现 · main | 多格式模型与横屏／HTML 导出 | 从导出菜单直接选择 PLY、压缩 PLY、SPZ v4 或单文件 SOG，不生成中转 PLY；支持横竖屏视频、离线 HTML、取消及安全发布。 | [导出验证](docs/model-export-verification.md) |
 | 已实现 · main | 全景视频与图片输入 | 标准完整 ERP 先球面重建，再为已注册画面生成六面训练缓存；使用全景专用配方与预算，保留原素材、时间／来源映射及断点复用。 | [视频说明](docs/PANORAMA_VIDEO_V1.md) / [图片说明](docs/PANORAMA_IMAGES_V1.md) |
 | 已实现 · main | 素材快速检测与图片顺序确认 | 轻量检测普通／全景素材，切换质量不重复检测；超过100张图片询问顺序，并保存顺序／穷举策略供续跑复用，队列等待确认。 | main 开发版实现 |
-| 已实现 · main | 预览导航与相机修复 | 水平 WASD 支持0.1×–5.0×本机调速，编辑后安全恢复焦点；保留首帧训练视角定位，修复缩放平移、正交裁剪及旋转侧倾。 | [导航与验证](docs/PREVIEW_NAVIGATION.md) / [控件验证](docs/PREVIEW_CONTROLS_VALIDATION.md) |
+| 已实现 · main | 预览导航与相机修复 | W/S 沿视线前后移动，A/D 水平侧移，支持 0.1×–5.0× 调速；编辑后恢复焦点，保留首帧训练视角定位。修复缩放平移、正交裁剪及旋转侧倾。 | [导航与验证](docs/PREVIEW_NAVIGATION.md) / [控件验证](docs/PREVIEW_CONTROLS_VALIDATION.md) |
 | 已实现 · main | 按需预览渲染 | 静止画面停止重绘，交互与动画最高60 FPS；保留分辨率、细节、排序更新和30 FPS视频输出，不承诺固定 GPU 降幅。 | [预览验证](docs/PREVIEW_NAVIGATION.md) |
 | 已实现 · main | 多轮生成进度与运行监控 | 隔离操作和迟到事件，保持监控状态；区分注册计数、六面准备和真实训练步数，补充匹配活动与静默提示。 | main 开发版实现 |
-| 已实现 · main | PNG/XMP 焦距临时兼容 | 仅对已确认受影响运行库和符合条件的普通 PNG，正确解析 XMP 分数并覆盖初始焦距；保留图片字节并处理不兼容旧缓存。 | [#73](https://github.com/ooolabdev/ooosplat/issues/73) / [范围与移除方式](docs/temporary-png-focal-workaround.md) |
-| 已实现 · main | 默认生成、自动重试与分级抽帧 | 原优化策略成为默认；透明区域决定两视图三角化，视频按档位默认 FPS 或分级比例抽帧。授权后可在明确 OOM 时按可信点数80%重试一次，补拍方案回退使用同一开关；续跑沿用快照。 | [生成策略](docs/GENERATION_POLICY.md) |
+| 已实现 · main | PNG/XMP 焦距原生支持 | 三平台固定使用 COLMAP `4.2.1-runtime.2`，直接读取 PNG 的 XMP 像素焦距。应用侧的临时焦距覆盖已移除，无需改写原图。 | [#73](https://github.com/ooolabdev/ooosplat/issues/73) / [补丁退役记录](docs/temporary-png-focal-workaround.md) |
+| 已实现 · main | 默认生成、抽帧与显存重试 | 两视图三角化取决于实际透明区域；视频按档位或逐段自定帧率抽帧。开启自动重试后，明确 GPU 显存不足时最多重试一次：上限取 OOOBrush 1.1.0 在本次失败时确认点数的 80%，缺少该计数则不猜测。补拍方案回退使用同一开关。 | [生成策略](docs/GENERATION_POLICY.md) |
 | 已实现 · main | 精细档原始分辨率与 Splat 预算 | 取消显存分档；普通精细档按有效像素和重建轨迹计算预算，系数0.5，全景独立保留球面稀疏点数×40；初始化点数不静默削减，不保证填满或提升 PSNR。 | [预算与验证](docs/FINE_SPLAT_BUDGET.md) |
 | 已实现 · main | 补拍 v2 工作流 | 支持多相机、跨尺寸普通素材及多批次 ERP；问答决定重建及初始化方式，旧 PLY 初始化使用正常完整配方。结果写入只读源项目之外的派生项目，补齐准备日志、发布数量和终态监控清理。 | [PR #69](https://github.com/ooolabdev/ooosplat/pull/69) / [使用与验证](docs/RESHOOT_V2.md) |
 | 已实现 · main | 图片 GPS 辅助与地理定向 | 轻量识别 EXIF／XMP 定位信息，在已验证 Windows x64 路径补充近邻匹配及软位置先验；可靠时输出估计北向与米制尺度，不足时回退原流程，坐标仅保存在本地。 | [范围与验证](docs/IMAGE_GPS.md) |
 | 已实现 · main | 引擎健康与失败诊断 | 完善 FFprobe 预检和悬停健康详情；区分 Brush OOM、资源限制、读取错误及 COLMAP 异常终止，保留各次执行与真实退出信息，不从崩溃猜测素材原因。 | [#71](https://github.com/ooolabdev/ooosplat/issues/71) / [#72](https://github.com/ooolabdev/ooosplat/issues/72) |
-| 已实现 · main | 统计完整性与实际 GPU | 补齐补拍 v2、失败前已知数据、最后阶段及初始／最终训练配置；逐次冻结 Brush 实际设备，诊断经用户同意沿用原协议上传，不新增数据库字段。 | [验证记录](docs/TELEMETRY_COMPLETENESS_VALIDATION.md) |
+| 已实现 · main | 本地运行记录与自愿错误报告 | 保留补拍、失败阶段、初始／最终配方及每次 Brush 的实际设备；新增记录区分 MoGe-2 实际执行与缓存复用、是否重跑重建，以及显存不足时的确认点数。仅经预览同意才随错误报告附上摘要，不增加匿名统计字段。 | [验证记录](docs/TELEMETRY_COMPLETENESS_VALIDATION.md) |
 | 已实现 · main | 导出与缓存限制调整 | 取消压缩导出估算内存门槛与全景固定20 GiB缓存门槛；SPZ越界经用户确认后仅居中／等比缩放导出副本，保留格式检查及原文件保护，仍受实际内存与磁盘限制。 | [导出与验证](docs/model-export-verification.md) |
 
 ## 跟踪与贡献

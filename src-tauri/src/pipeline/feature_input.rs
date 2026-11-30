@@ -28,6 +28,125 @@ fn contextual(error: SplatError, role: &str, name: &str) -> SplatError {
     }
 }
 
+/// No on-disk template directory: these are exclusively working files created
+/// during the current collection preparation, never masks supplied by users.
+pub(super) type WhiteTemplates = std::collections::HashMap<(u32, u32), std::path::PathBuf>;
+
+/// An interrupted preparation may have a source checkpoint but no enclosing
+/// artifact manifest yet. Use the same expected set at both reuse boundaries.
+pub(super) fn saved_masks_match(
+    masks: &Path,
+    source: &super::inputs::SourceCheckpoint,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    let Some(required) = &source.feature_mask_names else {
+        return Ok(true);
+    };
+    let mut found = 0;
+    for name in &source.names {
+        if cancel.is_cancelled() {
+            return Err(SplatError::Cancelled);
+        }
+        if !safe_name(name) {
+            return Err(invalid("unsafe feature image name", name));
+        }
+        let mask_name = format!("{name}.png");
+        let path = masks.join(&mask_name);
+        let exists = match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => {
+                image_path(masks, &mask_name)?;
+                true
+            }
+            Ok(_) => return Err(SplatError::InvalidPath(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        if exists != required.contains(name) {
+            return Ok(false);
+        }
+        found += usize::from(exists);
+    }
+    Ok(found == required.len())
+}
+
+fn safe_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains(['\\', ':', '\0', '\n', '\r'])
+        && Path::new(name)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// COLMAP needs a complete set only *within a single masked invocation*.
+/// Do not infer Alpha from transparent pixel counts: even an all-white
+/// supplied mask, or an all-opaque Alpha channel, is authoritative.
+pub(super) fn complete_photo_masks(
+    frames: &Path,
+    images: &Path,
+    masks: &Path,
+    groups: &[Vec<String>],
+    cancel: &CancellationToken,
+    whites: &mut WhiteTemplates,
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut expected = std::collections::BTreeSet::new();
+    for group in groups {
+        let mut missing = Vec::new();
+        let mut masked = false;
+        for name in group {
+            if cancel.is_cancelled() {
+                return Err(SplatError::Cancelled);
+            }
+            let frame = image_path(frames, name)?;
+            match std::fs::symlink_metadata(masks.join(format!("{name}.png"))) {
+                Ok(meta) if meta.is_file() => masked = true,
+                Ok(_) => return Err(invalid("invalid mask", name)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if inspect(&frame)?.alpha {
+                        return Err(invalid("required Alpha mask is missing", name));
+                    }
+                    missing.push(name);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !masked {
+            continue;
+        }
+        for name in missing {
+            if cancel.is_cancelled() {
+                return Err(SplatError::Cancelled);
+            }
+            let h = inspect(&image_path(images, name)?)?;
+            if u64::from(h.width) * u64::from(h.height) > crate::video::panorama::MAX_DECODE_BYTES {
+                return Err(invalid("opaque mask exceeds image safety limit", name));
+            }
+            let dest = masks.join(format!("{name}.png"));
+            if let Some(first) = whites.get(&(h.width, h.height)) {
+                if std::fs::hard_link(first, &dest).is_err() {
+                    let mut dst = std::fs::File::create_new(&dest)?;
+                    std::io::copy(&mut std::fs::File::open(first)?, &mut dst)?;
+                }
+            } else {
+                let out = std::fs::File::create_new(&dest)?;
+                let mut out = std::io::BufWriter::new(out);
+                image::GrayImage::from_pixel(h.width, h.height, image::Luma([255]))
+                    .write_to(&mut out, image::ImageFormat::Png)
+                    .map_err(|e| match e {
+                        image::ImageError::IoError(io) => {
+                            contextual(io.into(), "opaque mask", name)
+                        }
+                        e => invalid(&e.to_string(), name),
+                    })?;
+                std::io::Write::flush(&mut out)?;
+                whites.insert((h.width, h.height), dest);
+            }
+        }
+        use_masks(images, masks, group, true, cancel)?;
+        expected.extend(group.iter().cloned());
+    }
+    Ok(expected)
+}
+
 /// Use masks only when this group actually has them, never because a different
 /// input populated the shared directory. A saved requirement cannot be ignored.
 /// Validation reads image headers only and never creates or rewrites any file.
@@ -51,12 +170,7 @@ pub(crate) fn use_masks(
         if cancel.is_cancelled() {
             return Err(SplatError::Cancelled);
         }
-        if name.is_empty()
-            || name.contains(['\\', ':', '\0', '\n', '\r'])
-            || Path::new(name)
-                .components()
-                .any(|c| !matches!(c, Component::Normal(_)))
-        {
+        if !safe_name(name) {
             return Err(invalid("unsafe feature image name", name));
         }
         if !unique.insert(name) {

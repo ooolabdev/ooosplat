@@ -12,20 +12,37 @@ export const mixedInputs: Scenario['inputs'] = [
 ];
 export const sha = async (file: string) => createHash('sha256').update(await readFile(file)).digest('hex');
 export const json = async (file: string) => JSON.parse(await readFile(file, 'utf8'));
-export async function assertFrozenMasks(app: NativeApp, snapshot: Snapshot, id: string) {
+export async function assertFrozenMasks(app: NativeApp, snapshot: Snapshot, id: string, parentId: string, expectedCount: number) {
   const project = app.project(snapshot, id);
+  const parent = app.project(snapshot, parentId);
   const frozen = path.join(project.path, 'work/reshoot-snapshot-v3');
   const manifest = await json(path.join(frozen, 'snapshot.json'));
   const masks = manifest.assets.filter((asset: any) => asset.role === 'mask');
-  expect(masks.length).toBeGreaterThan(0);
+  const parentMasks = await readdir(path.join(parent.path, 'work/masks')).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  });
+  // The count is an independent fixture expectation, not a decision derived
+  // from the snapshot under test. RGB ancestors must have no synthetic masks;
+  // Alpha ancestors must retain all their real masks, including on reshoots.
+  expect(parentMasks).toHaveLength(expectedCount);
+  expect(masks.map((asset: any) => asset.relativePath).sort()).toEqual(parentMasks.map(name => `masks/${name}`).sort());
   for (const asset of masks) {
     expect(asset.relativePath).toMatch(/^masks\//);
     const source = path.join(frozen, asset.relativePath);
     const target = path.join(project.path, 'work', asset.relativePath);
+    expect(await sha(path.join(parent.path, 'work', asset.relativePath))).toBe(asset.sha256);
     expect(await sha(source)).toBe(asset.sha256);
     expect(await readFile(target)).toEqual(await readFile(source));
     await access(target, constants.W_OK);
     expect((await stat(source)).mode & 0o200).toBe(0);
+  }
+  const maskNames = new Set(parentMasks);
+  for (const asset of manifest.assets.filter((asset: any) => asset.role === 'image' && asset.relativePath.startsWith('images/'))) {
+    const name = `${path.posix.basename(asset.relativePath)}.png`;
+    if (!maskNames.has(name)) {
+      await expect(lstat(path.join(project.path, 'work/masks', name))).rejects.toMatchObject({code:'ENOENT'});
+    }
   }
 }
 export async function criticalHashes(root: string) {

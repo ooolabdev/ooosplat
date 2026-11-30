@@ -21,7 +21,7 @@ use wgpu as w;
 
 const SHADER: &str = include_str!("geometry_gpu.wgsl");
 const HEADER: usize = 8;
-const CAMERA_WORDS: usize = 38;
+const CAMERA_WORDS: usize = 40;
 const POINT_WORDS: usize = 24;
 const RESULT_WORDS: usize = 3;
 const MAX_VIEWS: usize = 32;
@@ -324,6 +324,7 @@ fn camera(
     view: &core::View,
     size: (u32, u32),
     intrinsics: [f64; 4],
+    erp_parent: Option<u32>,
     scale: f64,
     offset: usize,
     id: usize,
@@ -333,7 +334,14 @@ fn camera(
     values(&mut words, view.center);
     values(&mut words, intrinsics);
     values(&mut words, [scale]);
-    words.extend([size.0, size.1, offset as u32, id as u32]);
+    words.extend([
+        size.0,
+        size.1,
+        offset as u32,
+        id as u32,
+        u32::from(erp_parent.is_some()),
+        erp_parent.unwrap_or(0),
+    ]);
     words
 }
 fn intrinsics(view: &core::View) -> [f64; 4] {
@@ -458,6 +466,7 @@ impl schedule::Kernel for Streaming<'_> {
                 &views[id],
                 g.raw.dimensions(),
                 intrinsics(&views[id]),
+                cal[id].erp_parent,
                 cal[id].scale / 65535.,
                 offset,
                 id,
@@ -486,6 +495,7 @@ impl schedule::Kernel for Streaming<'_> {
             v,
             g.raw.dimensions(),
             intrinsics(v),
+            cal[t.id].erp_parent,
             cal[t.id].scale,
             0,
             t.id,
@@ -585,6 +595,7 @@ impl schedule::Kernel for Streaming<'_> {
                     c.cx * w / c.width as f64,
                     c.cy * h / c.height as f64,
                 ],
+                cal[id].erp_parent,
                 cal[id].scale,
                 offset,
                 id,
@@ -637,7 +648,7 @@ impl schedule::Kernel for Streaming<'_> {
                     uncertain &= uncertain - 1;
                     let id = ids[j];
                     self.gpu.stats.corrected_pairs += 1;
-                    match core::classify(p, &views[id], &maps[j], cal[id].scale) {
+                    match core::classify(p, &views[id], &maps[j], cal[id]) {
                         core::Vote::Empty => empty |= 1 << j,
                         core::Vote::Surface => surface |= 1 << j,
                         core::Vote::Unknown => {}

@@ -6,12 +6,12 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat" alt="License: Apache-2.0"></a>
-  <a href="https://github.com/ooolabdev/ooosplat/releases/tag/0.8.1"><img src="https://img.shields.io/badge/release-v0.8.1-blue?style=flat" alt="Release: v0.8.1"></a>
+  <a href="https://github.com/ooolabdev/ooosplat/tree/main"><img src="https://img.shields.io/badge/version-v0.9.0-blue?style=flat" alt="Version: v0.9.0"></a>
   <a href="#system-requirements"><img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue?style=flat" alt="Platforms: Windows, Linux, macOS"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/ooolabdev/ooosplat/releases/tag/0.8.1"><strong>Download</strong></a> | <a href="README.md">中文</a> | <a href="README_EN.md">English</a> | <a href="README_JA.md">日本語</a>
+  <a href="https://github.com/ooolabdev/ooosplat/releases/latest"><strong>Download</strong></a> | <a href="README.md">中文</a> | <a href="README_EN.md">English</a> | <a href="README_JA.md">日本語</a>
 </p>
 
 <p align="center">
@@ -26,6 +26,8 @@ Windows and the Apple Silicon macOS Alpha provide FFmpeg, FFprobe, COLMAP, and B
 See the [OOOSplat Roadmap](ROADMAP_EN.md) for planned work.
 
 > 0.8.1 improves generation and continuation reliability, adds multi-GPU selection and mixed landscape/portrait photo sets with matching pixel dimensions, and strengthens COLMAP, Brush, FFprobe, and cross-platform diagnostics.
+>
+> This README describes version **0.9.0** on `main`. If you use 0.8.1, see the [0.8.1 release notes](https://github.com/ooolabdev/ooosplat/releases/tag/0.8.1).
 
 ## Why OOOSplat
 
@@ -58,12 +60,15 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 - **External model import**: Import standard/compressed PLY, SOG, SPZ, SPLAT, and KSPLAT from the Completed group for preview, editing, and export. New imports no longer attach accompanying COLMAP data. External files remain read-only.
 - **Three quality presets**: Optimizations and backfill are standard. Fast/Balanced/Detailed retain 6/8/12 FPS by default; advanced settings adjust each video's post-sampling rate. Manually changed clips allow at most 20% extra Bridge frames. Ordinary inputs use effective-pixel Splat budgets with coefficients 0.2/0.4/0.5. Panoramas retain separate budgets, with Detailed using 40× the authoritative sparse point count. Detailed preserves source training resolution.
 - **Automatic retry**: Enabled by default; permits a lower splat ceiling after GPU OOM or a reshoot-plan fallback. Completed details mark retries that actually ran.
+- **Depth and normal assistance (Beta, debug builds only)**: Selected by default for new tasks and reshoots. With local MoGe-2 resources configured, OOOSplat uses multiple views to help recover shape and reduce floating artifacts, but generation can take longer. If any input has an alpha channel, the whole task uses surface normals only, without floater removal. Installers do not include the inference resources; turn the option off to generate normally if they are unavailable. [Requirements](docs/GENERATION_POLICY.md)
+- **Floater removal in the preview**: Projects with geometry culling data have a strength slider. Higher values hide more splats and may hide real detail. Set it to 0 to turn automatic removal off without undoing manual deletions.
 - **Transparent media**: Transparent MOV and PNG files retain their original color and Alpha. Ordinary transparent photos use separate Alpha-premultiplied RGB images and grayscale masks for SfM; training keeps the original RGBA images.
 - **Multi-task workspace**: Keep and reorder drafts, then automatically run subsequent tasks, one generation at a time. Failed, cancelled and interrupted work uses Continue generation, reusing valid results and preserving its recipe, actual route and consumed allowances. Explicit continuation turns off the automatic queue and runs only that task.
 - **Reshoots**: Answer the model-condition question and each ordinary source's camera-setting question. Supports multiple sources, mixed sizes and ordinary/full-ERP combinations. A frozen source snapshot feeds the shared generation workflow, with normal full training recipes in an independent derived project.
 - **Preview and editing**: Supports WebGPU/WebGL2, translation axes, rotation rings, cropping, deletion, inversion, undo, and redo. Static views stop redrawing; interactions run at up to 60 FPS. Use WASD mouse-look at 0.1×–5.0× speed (W/S along the view direction, A/D horizontally) or return to the first training view.
 - **Multiple export formats**: Export standard PLY, compressed PLY, SPZ v4, single-file SOG, portrait or landscape MP4, and standalone offline HTML. Out-of-range SPZ coordinates can be adjusted on the export copy after confirmation.
 - **Local processing**: COLMAP reconstruction and Brush training run on the user's computer, using GPU acceleration when available.
+- **Appearance**: Choose Light, Dark, or Follow system in Settings.
 
 ### Gaussian Editing Shortcuts
 
@@ -130,10 +135,10 @@ sudo apt install -y \
 
 Install a working Vulkan driver for the graphics adapter, such as the proprietary NVIDIA driver or Mesa for AMD/Intel. Bundled COLMAP uses CUDA/Caspar on compatible NVIDIA devices and CPU/Ceres otherwise; Brush selects its graphics backend independently. Fully CPU-only software Vulkan has not yet been validated end to end.
 
-After downloading the `OOOSplat-0.8.1-x64-linux` Artifact from the main-branch GitHub Actions run, install it with:
+After downloading the `OOOSplat-0.9.0-x64-linux` Artifact from the main-branch GitHub Actions run, install it with:
 
 ```bash
-sudo apt install ./OOOSplat-0.8.1-x64-linux.deb
+sudo apt install ./OOOSplat-0.9.0-x64-linux.deb
 ```
 
 The `.deb` installs only FFmpeg/FFprobe through Ubuntu's package manager; pinned COLMAP and Brush runtimes are included.
@@ -142,7 +147,7 @@ The `.deb` installs only FFmpeg/FFprobe through Ubuntu's package manager; pinned
 
 Sample media: [Download from Quark Drive](https://pan.quark.cn/s/1dde892a1324) to test or try the generation workflow.
 
-1. On Windows, run `OOOSplat-0.8.1-x64-windows.exe`. On an Apple Silicon Mac, open `OOOSplat-0.8.1-arm64-macos.dmg` and drag OOOSplat into Applications. On Ubuntu 24.04, run `sudo apt install ./OOOSplat-0.8.1-x64-linux.deb`.
+1. For version 0.9.0: On Windows, run `OOOSplat-0.9.0-x64-windows.exe`. On an Apple Silicon Mac, open `OOOSplat-0.9.0-arm64-macos.dmg` and drag OOOSplat into Applications. On Ubuntu 24.04, run `sudo apt install ./OOOSplat-0.9.0-x64-linux.deb`.
 2. Start OOOSplat and confirm that the bundled engine status in the top bar is healthy. Use the `EN / 中文` action in the upper-right corner to switch the interface language instantly.
 3. Select a draft under “Task List → New Tasks,” or choose Add, then use Add files, Add folders, or drag and drop. Wait for each source's detection; choose ordinary or panorama processing inside that source if the type is uncertain.
 4. Choose the projects root; OOOSplat remembers the last location.
@@ -156,6 +161,8 @@ Sample media: [Download from Quark Drive](https://pan.quark.cn/s/1dde892a1324) t
 ## Quality Presets
 
 Sequential video and confirmed ordered-image matching use preset loop detection by default; valid loops are not guaranteed. Reshoots match old/new views separately, with window 10 and the preset loop policy among new ordered views. Backfill is independent of Automatic retry.
+
+New tasks refine all cameras together less often. A project can reuse the search index for the same set of images. If a wider search leaves the verified matches unchanged and the existing reconstruction is still valid, OOOSplat skips a second reconstruction. Existing tasks keep their saved policy. [SfM comparison tests](tests/sfm-speed/README.md)
 
 For new manually sampled runs, initial registration below 80% with a valid initial model can trigger one targeted bridge attempt in unregistered intervals. It adds at most 20% of the actual initial frame count, capped by available source frames: 360 initial frames permit at most 72 extra; 100% sampling adds none. The 30-frame minimum still applies, or every available frame for shorter sources. Default sampling retains the candidate budgets below. Interrupted older runs retain their saved rules. The 1.2× ceiling controls frame counts, not time or success probability. See [bridge rules and validation](docs/MANUAL_BRIDGE_V3.md).
 
@@ -229,7 +236,7 @@ What is sent:
 | Field | Description |
 | --- | --- |
 | Install ID | A random UUID generated on first launch. No hardware serial, MAC address, or device fingerprint is read |
-| App version, OS, CPU architecture | For example `0.8.1` / `windows` / `x86_64` |
+| App version, OS, CPU architecture | For example `0.9.0` / `windows` / `x86_64` |
 | Event name | `daily_active`, `generation_started`, `generation_completed`, `generation_failed`, `pipeline_stage_completed`, `planner_evaluation`. `daily_active` is sent at most once a day, and once more on the day the app version changes |
 | Quality preset and input type | Enumerated values such as `balanced` / `video`; an image-sequence input reports `images` |
 | Stage and total durations | Milliseconds |
@@ -242,16 +249,18 @@ Anonymous analytics never sends: source media, including videos, images, and PLY
 
 ### Voluntary error reports
 
+New local records distinguish CPU from WebGPU execution for MoGe-2, note whether the image search index was reused, and record the splat count Brush confirmed when GPU memory ran out. These details are not part of anonymous analytics. A summary of the affected run is attached only if you preview and send an error report. Preview culling settings and results are not collected.
+
 After generation fails, choose **Send error report**, review the complete redacted report, then choose **Agree and send**. Reports include the failure reason, error details, the latest failure-time log excerpt (up to 200 lines / 64 KiB), app version, system version, and all detectable graphics cards. They exclude media, models, device serials, and anonymous installation identifiers. Paths, filenames, and usernames are removed. Unavailable hardware fields are left empty; the actual GPU is never guessed.
 
 Consent is separate and one-time: you can send a report even with anonymous analytics disabled, without enabling it. Cancelling the preview uploads nothing; failures can only be retried manually, and successful delivery shows a report ID. Local reports and previews remain valid for the current app session without a review time limit, and are cleared when the app closes. Reports received by the server are retained for 30 days. If the receiving service has not been deployed or the network is unavailable, the app reports delivery failure rather than claiming success. See the [receiving service integration guide](server/diagnostics/README.md).
 
 ## Bundled Engines
 
-| Engine | Pinned version/build | Purpose |
+| Engine | Version/build pinned on `main` | Purpose |
 | --- | --- | --- |
 | FFmpeg / FFprobe | Windows x64 pinned 8.1-series LGPL shared month-end build (n8.1.3-9-g29e619e767); macOS arm64 8.1.2 LGPL shared; Ubuntu system packages | Video analysis and frame extraction |
-| COLMAP | 4.2.1 same commit; Windows/Linux CUDA + Caspar/Ceres; macOS Ceres CPU | Feature extraction, matching, and camera reconstruction |
+| COLMAP | `4.2.1-runtime.2`; Windows/Linux CUDA + Caspar/Ceres; macOS Ceres CPU | Feature extraction, matching, and camera reconstruction; reads pixel focal lengths from PNG XMP without an app-side workaround |
 | Brush | OOOBrush ooo-v1.1.0; Windows/Linux x64, macOS arm64 | Headless Gaussian Splatting training and PLY export |
 
 Windows, Ubuntu, and macOS source and integrity policies are recorded in [`engines/manifest.json`](engines/manifest.json), [`engines/manifest.linux.json`](engines/manifest.linux.json), and [`engines/manifest.macos.json`](engines/manifest.macos.json). Large engine files are not committed to Git; developers restore them with `npm run setup:engines`. Release builds verify sources, hashes, architecture, the dynamic-library closure, and Brush CLI compatibility.
@@ -332,7 +341,7 @@ Homebrew supplies source-build prerequisites through `npm run setup:build-deps:m
 
 ### Tests and Checks
 
-Windows recipe E2E: `npm run test:e2e`. Uses the real application window with simulated engines, without real reconstruction or training; see the [test guide](tests/e2e/README.md).
+Use `npm test` for quick checks. Run `npm run test:e2e` explicitly for the Windows recipe tests, or select cases with `--grep`. Playwright drives the real window with simulated engines to check mixed inputs, repeated reshoots, and continuation after interruption at each stage. The suite does not run real training or measure image quality. [Test guide](tests/e2e/README.md)
 
 ```powershell
 # Frontend tests
@@ -363,7 +372,7 @@ npm run package:windows
 The NSIS installer is written to:
 
 ```text
-dist-artifacts\OOOSplat-0.8.1-x64-windows.exe
+dist-artifacts\OOOSplat-0.9.0-x64-windows.exe
 ```
 
 Run `npm run setup:engines` before the first build. Tauri's `beforeBuildCommand` automatically runs the engine checks and frontend production build, but it does not access the network implicitly during packaging.
@@ -403,6 +412,8 @@ Linux FFmpeg/FFprobe retain their individual environment/PATH discovery. Brush d
 ## MCP (optional)
 
 Enable it under Settings → MCP to let local AI agents such as Codex inspect ordinary/panorama inputs, collect generation and reshoot answers, start/resume tasks, and read status and logs. Agents can also export saved edits as standard PLY, compressed PLY, SPZ, or SOG without opening preview; files stay in the project's `exports/` directory, and SPZ range adjustments require user approval. The service is off by default, listens only on `127.0.0.1`, and needs no token.
+
+Version 0.9.0 also reports geometry resource readiness, actual acceleration and retry records, and supports reading and exporting saved culling settings. Inference resources remain development-only; disabling unavailable assistance requires user consent.
 
 See the [MCP documentation](docs/mcp-v1.md) for connection and configuration examples.
 

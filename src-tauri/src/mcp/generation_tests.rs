@@ -108,10 +108,15 @@ async fn legacy_single_path_colmap_rejections_are_typed_before_identity_or_video
         .await
         .unwrap_err();
         assert_eq!(error.code, "UNSUPPORTED_INPUT");
-        let error =
-            super::materials::inspect_reshoot_single(&tools, path, Quality::Fast, Uuid::new_v4())
-                .await
-                .unwrap_err();
+        let error = super::materials::inspect_reshoot_single(
+            &tools,
+            path,
+            Quality::Fast,
+            Uuid::new_v4(),
+            None,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.code, "UNSUPPORTED_INPUT");
         assert_eq!(
             error.reason,
@@ -470,6 +475,7 @@ fn reshoot_question_order_and_retry_authorization_share_existing_options() {
         eligible: true,
         reason: None,
         imported: false,
+        source_alpha_channel: None,
     });
     let questions = input.questions();
     assert_eq!(
@@ -541,6 +547,7 @@ fn scalar_reshoot_uses_input_projection_and_defers_camera_answers() {
         eligible: true,
         reason: None,
         imported: false,
+        source_alpha_channel: None,
     });
     input.analysis.projection_detection.requires_choice = true;
     let answers = Answers {

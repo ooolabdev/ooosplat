@@ -57,8 +57,9 @@ const manifest = { version: 1, platform: process.platform === "win32" ? "windows
   worker, runtime, runtimeVersion, brushSha256: brush.sha256,
   models: { "moge2-vitb-normal": { graphs: { geometry: model } } }, runtimeLibraries,
   cuda, directml };
-if (process.platform === "win32" && probe.stdout.includes("geometry-compute protocol 2")) {
-  manifest.geometryComputeProtocol = 2;
+const computeProtocol = /geometry-compute protocol ([23])\b/.exec(probe.stdout);
+if (process.platform === "win32" && computeProtocol) {
+  manifest.geometryComputeProtocol = Number(computeProtocol[1]);
 }
 await mkdir(root, { recursive: true });
 const directory = path.join(root, `resources-${Date.now()}-${process.pid}`);

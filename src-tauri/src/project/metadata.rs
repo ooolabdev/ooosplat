@@ -654,7 +654,10 @@ mod tests {
             Some(crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION);
         let restored: super::PipelineStateFile =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-        assert_eq!(restored.ordinary_image_preparation_version, Some(1));
+        assert_eq!(
+            restored.ordinary_image_preparation_version,
+            Some(crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION)
+        );
     }
 
     #[test]

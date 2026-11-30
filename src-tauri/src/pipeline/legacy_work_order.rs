@@ -427,6 +427,7 @@ fn source_checkpoint(
         VideoProjection::Auto
     };
     SourceCheckpoint {
+        feature_mask_names: None,
         id: id.into(),
         identity,
         ordinary_image_preparation_version: None,

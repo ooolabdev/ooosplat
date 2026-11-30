@@ -28,7 +28,11 @@ pub const CAMERA_GROUPING_POLICY_VERSION: u32 = 2;
 pub(crate) const CAMERA_GROUPING_POLICY_SHARED_SOURCE: u32 = 1;
 /// Ordinary photo SfM derivatives use precision-preserving premultiplied RGB
 /// and the original soft Alpha mask. Training pixels remain unchanged.
-pub const ORDINARY_IMAGE_PREPARATION_VERSION: u32 = 1;
+/// v2 keeps v1 RGB/Alpha pixels, but only supplies opaque padding to masked feature groups.
+pub const ORDINARY_IMAGE_PREPARATION_VERSION: u32 = 2;
+pub(crate) fn supported_photo_preparation(version: u32) -> bool {
+    matches!(version, 1 | ORDINARY_IMAGE_PREPARATION_VERSION)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -288,6 +292,9 @@ pub fn source_adoption_warning(checkpoint: &InputCheckpoint) -> Option<String> {
 #[serde(rename_all = "camelCase")]
 pub struct SourceCheckpoint {
     pub id: String,
+    /// Complete feature groups requiring masks. Absent on historical work orders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_mask_names: Option<std::collections::BTreeSet<String>>,
     pub identity: String,
     /// Frozen preparation semantics for this source, not the newest task's
     /// default. Historical source snapshots retain their original policy.

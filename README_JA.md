@@ -6,12 +6,12 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat" alt="License: Apache-2.0"></a>
-  <a href="https://github.com/ooolabdev/ooosplat/releases/tag/0.8.1"><img src="https://img.shields.io/badge/release-v0.8.1-blue?style=flat" alt="Release: v0.8.1"></a>
+  <a href="https://github.com/ooolabdev/ooosplat/tree/main"><img src="https://img.shields.io/badge/version-v0.9.0-blue?style=flat" alt="Version: v0.9.0"></a>
   <a href="#システム要件"><img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue?style=flat" alt="Platforms: Windows, Linux, macOS"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/ooolabdev/ooosplat/releases/tag/0.8.1"><strong>ダウンロード</strong></a> | <a href="README.md">中文</a> | <a href="README_EN.md">English</a> | <a href="README_JA.md">日本語</a>
+  <a href="https://github.com/ooolabdev/ooosplat/releases/latest"><strong>ダウンロード</strong></a> | <a href="README.md">中文</a> | <a href="README_EN.md">English</a> | <a href="README_JA.md">日本語</a>
 </p>
 
 <p align="center">
@@ -26,6 +26,8 @@ Windows と Apple Silicon 向けの macOS Alpha では、FFmpeg、FFprobe、COLM
 予定している作業については [OOOSplat のロードマップ](ROADMAP_EN.md)を参照してください。
 
 > 0.8.1 では、生成と続行生成の信頼性を高め、複数 GPU の選択と、同じピクセル寸法を持つ横向き／縦向き写真の混在入力に対応しました。COLMAP、Brush、FFprobe、およびクロスプラットフォーム診断も改善しています。
+>
+> この README は `main` のバージョン **0.9.0** を対象としています。0.8.1 をお使いの場合は [0.8.1 のリリースノート](https://github.com/ooolabdev/ooosplat/releases/tag/0.8.1)をご覧ください。
 
 ## OOOSplat を選ぶ理由
 
@@ -58,12 +60,15 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 - **外部モデルの取り込み**：Completed グループから、標準／圧縮 PLY、SOG、SPZ、SPLAT、KSPLAT を取り込み、プレビュー、編集、書き出しに使えます。新しく取り込むモデルには、付属の COLMAP のデータを関連付けません。外部のファイルは読み取り専用のままです。
 - **3 つの品質プリセット**：再構成の最適化とフレームの補完は標準で有効です。Fast/Balanced/Detailed はデフォルトで 6/8/12 FPS を残し、詳細設定では動画ごとにサンプリング後のフレームレートを調整できます。手動で変更した動画では、Bridge の追加フレームは最大 20% までです。通常の素材のスプラット数の予算は有効なピクセル数に基づき、係数は 0.2/0.4/0.5 です。パノラマには別の予算があり、Detailed は基準となる疎な再構成モデルの点数の 40 倍を上限にします。Detailed は元の学習解像度を保ちます。
 - **自動リトライ**：デフォルトで有効です。GPU の OOM 時にスプラット数の上限を下げてリトライするか、再撮影で別の処理プランに切り替えることを許可します。Completed の詳細には、実際に行われたリトライが表示されます。
+- **深度・法線による補助（ベータ、デバッグビルドのみ）**：新規タスクと再撮影では初期設定でオンです。ローカルに MoGe-2 を設定すると、複数の視点を使って形状の再現を助け、空中に浮いた点を減らせますが、生成に時間がかかることがあります。アルファチャンネルを持つ素材が一つでもある場合は、タスク全体で面の向きだけを補助し、浮遊点は除去しません。推論に必要なファイルはインストーラーに含まれません。利用できない場合は、この設定をオフにすると通常どおり生成できます。[利用条件](docs/GENERATION_POLICY.md)
+- **プレビューでの浮遊点除去**：除去判定データのあるプロジェクトでは、スライダーの値を上げるほど多くの点が非表示になります。強すぎると本来の細部まで消えることがあります。0 に戻すと自動除去だけがオフになり、手動で削除した点には影響しません。
 - **透明な素材**：透明な MOV と PNG は元の色とアルファを保持します。通常の透明画像では、SfM 用にアルファを乗算した RGB 画像とグレースケールのマスクを別に生成し、学習には元の RGBA 画像を使います。
 - **マルチタスクのワークスペース**：複数の下書きを残し、並べ替え、次のタスクを自動で実行できます。同時に実行される生成タスクは 1 つだけです。失敗、キャンセル、中断したタスクは、いずれも Continue generation で有効な結果を再利用し、レシピ、実際の処理経路、消費済みの自動対処回数を維持します。明示的に続行すると自動実行のキューはオフになり、そのタスクだけを実行します。
 - **再撮影**：元のモデルの状態と、通常の素材ごとの撮影設定についての質問に答えます。複数の素材、異なるサイズ、通常と完全な ERP の混在に対応します。元プロジェクトの固定したスナップショットを共通の生成ワークフローで使い、独立した派生プロジェクトで通常の完全な学習レシピを実行します。
 - **プレビューと編集**：WebGPU/WebGL2、移動の軸、回転のリング、切り抜き、削除、反転、元に戻す、やり直しに対応します。静止したビューでは再描画を止め、操作中は最大 60 FPS で動きます。マウスで向きを変えながら、WASD で 0.1×〜5.0× の速度で移動したり、最初の学習ビューに戻ったりできます。W/S は視線方向、A/D は水平方向に移動します。
 - **複数の書き出し形式**：標準 PLY、圧縮 PLY、SPZ v4、単一ファイルの SOG、縦長または横長の MP4、スタンドアロンのオフライン HTML に書き出せます。SPZ の範囲外の座標は、確認のあとで書き出し用のコピーに対して調整できます。
 - **ローカルでの処理**：COLMAP による再構成と Brush による学習はユーザーのコンピューター上で動き、利用できる場合は GPU による高速化を使います。
+- **外観**：設定で「ライト」「ダーク」「システム設定に合わせる」から選べます。
 
 ### Gaussian の編集のショートカット
 
@@ -130,10 +135,10 @@ sudo apt install -y \
 
 グラフィックアダプターに合った動作する Vulkan のドライバーをインストールしてください。たとえば、NVIDIA のプロプライエタリなドライバーや、AMD/Intel 向けの Mesa です。同梱の COLMAP は、互換性のある NVIDIA のデバイスでは CUDA/Caspar を、それ以外では CPU/Ceres を使います。Brush はグラフィックスバックエンドを独自に選びます。CPU のみのソフトウェアの Vulkan は、まだエンドツーエンドで検証していません。
 
-main ブランチの GitHub Actions の実行から `OOOSplat-0.8.1-x64-linux` の Artifact をダウンロードしたら、次のコマンドでインストールします：
+main ブランチの GitHub Actions の実行から `OOOSplat-0.9.0-x64-linux` の Artifact をダウンロードしたら、次のコマンドでインストールします：
 
 ```bash
-sudo apt install ./OOOSplat-0.8.1-x64-linux.deb
+sudo apt install ./OOOSplat-0.9.0-x64-linux.deb
 ```
 
 `.deb` が Ubuntu のパッケージマネージャーでインストールするのは FFmpeg/FFprobe だけで、固定したバージョンの COLMAP と Brush のランタイムは同梱されています。
@@ -142,7 +147,7 @@ sudo apt install ./OOOSplat-0.8.1-x64-linux.deb
 
 サンプル素材：生成のワークフローをテストしたり試したりするには、[Quark Drive からダウンロード](https://pan.quark.cn/s/1dde892a1324)してください。
 
-1. Windows では `OOOSplat-0.8.1-x64-windows.exe` を実行します。Apple Silicon の Mac では `OOOSplat-0.8.1-arm64-macos.dmg` を開き、OOOSplat を「アプリケーション」にドラッグします。Ubuntu 24.04 では `sudo apt install ./OOOSplat-0.8.1-x64-linux.deb` を実行します。
+1. 0.9.0 のインストール例：Windows では `OOOSplat-0.9.0-x64-windows.exe` を実行します。Apple Silicon の Mac では `OOOSplat-0.9.0-arm64-macos.dmg` を開き、OOOSplat を「アプリケーション」にドラッグします。Ubuntu 24.04 では `sudo apt install ./OOOSplat-0.9.0-x64-linux.deb` を実行します。
 2. OOOSplat を起動し、上部バーにある同梱エンジンの状態が正常であることを確認します。右上の `EN / 中文` を使うと、インターフェースの言語をすぐに切り替えられます。
 3. 「Task List → New Tasks」で下書きを選ぶか、Add を選び、Add files、Add folders、またはドラッグ＆ドロップで素材を追加します。素材ごとの判別が終わるのを待ち、種類がはっきりしない場合は、その素材の入力欄で通常かパノラマかの処理を選びます。
 4. プロジェクトのルートを選びます。OOOSplat は最後に使った場所を記憶します。
@@ -156,6 +161,8 @@ sudo apt install ./OOOSplat-0.8.1-x64-linux.deb
 ## 品質プリセット
 
 シーケンシャルな動画と、順序が確認された画像のマッチングでは、デフォルトでプリセットのループ検出を使います。有効なループが見つかるとは限りません。再撮影では古いビューと新しいビューを別々にマッチングし、順序のある新しいビューの間ではウィンドウ 10 とプリセットのループ方針を使います。補完は Automatic retry とは独立しています。
+
+新規タスクでは、すべてのカメラをまとめて最適化する頻度を下げています。同じプロジェクト内で検索対象の画像が同じなら、検索インデックスを再利用できます。検索範囲を広げても検証済みの対応関係に変化がなく、既存の再構成が有効な場合は、再構成を繰り返しません。既存タスクの続行には保存済みの方針を使います。[SfM 比較テスト](tests/sfm-speed/README.md)
 
 新たに手動でサンプリングした実行では、初回の登録率が 80% を下回り、有効な初期モデルがある場合、登録されなかった区間で、狙いを絞ったブリッジの試行を 1 回行うことがあります。追加するのは実際の初期フレーム数の最大 20% までで、利用できる元のフレーム数が上限になります：初期フレームが 360 なら追加は最大 72 で、100% のサンプリングでは何も追加しません。30 フレームの最小値は引き続き適用され、それより短い素材では利用できるすべてのフレームを使います。デフォルトのサンプリングでは、下記の候補の予算を維持します。中断された古い実行は、保存済みのルールを維持します。1.2× の上限が制御するのはフレーム数であって、時間や成功率ではありません。[ブリッジのルールと検証](docs/MANUAL_BRIDGE_V3.md)を参照してください。
 
@@ -229,7 +236,7 @@ OOOSplat は、安定性と段階ごとの所要時間を把握するため、�
 | フィールド | 説明 |
 | --- | --- |
 | インストール ID | 初回起動時に生成されるランダムな UUID。ハードウェアのシリアル番号、MAC アドレス、デバイスのフィンガープリントは読み取りません |
-| アプリのバージョン、OS、CPU のアーキテクチャ | たとえば `0.8.1` / `windows` / `x86_64` |
+| アプリのバージョン、OS、CPU のアーキテクチャ | たとえば `0.9.0` / `windows` / `x86_64` |
 | イベント名 | `daily_active`、`generation_started`、`generation_completed`、`generation_failed`、`pipeline_stage_completed`、`planner_evaluation`。`daily_active` は 1 日に最大 1 回送られ、アプリのバージョンが変わった日にはもう 1 回送られます |
 | 品質プリセットと入力の種類 | `balanced` / `video` のような列挙値。画像シーケンスの入力では `images` を報告します |
 | 段階ごとと全体の所要時間 | ミリ秒 |
@@ -242,16 +249,18 @@ OOOSplat は、安定性と段階ごとの所要時間を把握するため、�
 
 ### 任意のエラーレポート
 
+MoGe-2 が CPU と WebGPU のどちらで動作したか、画像検索インデックスを再利用したか、GPU メモリ不足時に Brush が確認した点数はいくつか、といった新しい実行記録は匿名統計に含まれません。エラーレポートをプレビューして送信に同意した場合に限り、その実行の概要を添付します。プレビューでの浮遊点除去の強さや結果は収集しません。
+
 生成が失敗したあとで **Send error report** を選び、伏せ字処理済みのレポート全体を確認してから **Agree and send** を選びます。レポートには、失敗の理由、エラーの詳細、失敗時点の最新のログの抜粋（最大 200 行 / 64 KiB）、アプリのバージョン、システムのバージョン、検出できるすべてのグラフィックカードが含まれます。素材、モデル、デバイスのシリアル番号、匿名のインストールの識別子は含みません。パス、ファイル名、ユーザー名は取り除かれます。取得できないハードウェアのフィールドは空のままで、実際の GPU を推測することはありません。
 
 同意は別個の 1 回限りのものです：匿名の分析を無効にしたままでも、それを有効にすることなくレポートを送れます。プレビューをキャンセルすると何もアップロードされません。失敗した場合は手動でのみリトライでき、送信に成功するとレポートの ID が表示されます。ローカルのレポートとプレビューは、確認の時間制限なしに現在のアプリのセッションの間は有効で、アプリを閉じると消去されます。サーバーが受け取ったレポートは 30 日間保持されます。受信側のサービスがデプロイされていない場合やネットワークが使えない場合、アプリは成功したと主張するのではなく、送信の失敗を報告します。[受信サービスの統合ガイド](server/diagnostics/README.md)を参照してください。
 
 ## 同梱エンジン
 
-| エンジン | 固定したバージョン／ビルド | 用途 |
+| エンジン | 現在の `main` が使用するバージョン／ビルド | 用途 |
 | --- | --- | --- |
 | FFmpeg / FFprobe | Windows x64 は固定した 8.1 系の LGPL の共有ライブラリ版の月末ビルド（n8.1.3-9-g29e619e767）、macOS arm64 は 8.1.2 の LGPL の共有ライブラリ版、Ubuntu はシステムのパッケージ | 動画の解析とフレームの抽出 |
-| COLMAP | 4.2.1 の同じコミット。Windows/Linux は CUDA + Caspar/Ceres、macOS は Ceres CPU | 特徴点の抽出、マッチング、カメラの再構成 |
+| COLMAP | `4.2.1-runtime.2`。Windows/Linux は CUDA + Caspar/Ceres、macOS は Ceres CPU | 特徴点の抽出、マッチング、カメラの再構成。PNG の XMP からピクセル単位の焦点距離を直接読み取るため、アプリ側の補正は不要 |
 | Brush | OOOBrush ooo-v1.1.0。Windows/Linux x64、macOS arm64 | ヘッドレスの Gaussian Splatting の学習と PLY の書き出し |
 
 Windows、Ubuntu、macOS の入手元と完全性の方針は、[`engines/manifest.json`](engines/manifest.json)、[`engines/manifest.linux.json`](engines/manifest.linux.json)、[`engines/manifest.macos.json`](engines/manifest.macos.json) に記録されています。大きなエンジンのファイルは Git にコミットされておらず、開発者は `npm run setup:engines` で復元します。リリースのビルドでは、入手元、ハッシュ、アーキテクチャ、動的ライブラリの依存関係の閉包、Brush の CLI の互換性を検証します。
@@ -332,7 +341,7 @@ npm run tauri -- dev
 
 ### テストとチェック
 
-Windows の生成レシピ E2E テスト：`npm run test:e2e`。実際のアプリ画面と模擬エンジンを使用し、実際の再構築や学習は実行しません。[実行ガイド](tests/e2e/README.md)を参照してください。
+普段のチェックには `npm test` を使います。Windows の生成レシピテストは `npm run test:e2e` で実行し、`--grep` で個別のケースを選べます。Playwright で実際のウィンドウを操作し、模擬エンジンで複数素材、繰り返しの再撮影、各段階で中断したタスクの続行を確認します。実際の学習や画質評価は行いません。[実行ガイド](tests/e2e/README.md)
 
 ```powershell
 # Frontend tests
@@ -363,7 +372,7 @@ npm run package:windows
 NSIS のインストーラーは次の場所に書き出されます：
 
 ```text
-dist-artifacts\OOOSplat-0.8.1-x64-windows.exe
+dist-artifacts\OOOSplat-0.9.0-x64-windows.exe
 ```
 
 最初のビルドの前に `npm run setup:engines` を実行してください。Tauri の `beforeBuildCommand` はエンジンのチェックとフロントエンドの本番ビルドを自動で実行しますが、パッケージングの間に暗黙にネットワークにアクセスすることはありません。
@@ -403,6 +412,8 @@ Linux の FFmpeg/FFprobe は、それぞれ個別の環境変数／PATH によ�
 ## MCP（オプション）
 
 Settings → MCP で有効にすると、Codex などのローカルの AI エージェントが、通常／パノラマの入力を確認し、生成と再撮影の回答を集め、タスクを開始／再開し、状態とログを読めるようになります。エージェントは、プレビューを開かずに、保存済みの編集を標準 PLY、圧縮 PLY、SPZ、SOG として書き出すこともできます。ファイルはプロジェクトの `exports/` ディレクトリにとどまり、SPZ の範囲の調整にはユーザーの承認が必要です。このサービスはデフォルトでオフで、`127.0.0.1` でのみ待ち受け、トークンは必要ありません。
+
+0.9.0 では、深度・法線補助のリソース状態、実際の高速化処理と再試行の記録、保存済みの浮遊点除去設定の確認と書き出しにも対応します。推論リソースは引き続き開発ビルド専用です。利用できない場合に補助をオフにするには、ユーザーの同意が必要です。
 
 接続と設定の例は [MCP のドキュメント](docs/mcp-v1.md)を参照してください。
 

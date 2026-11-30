@@ -268,6 +268,7 @@ impl PipelineRunner {
         state: &mut PipelineStateFile,
         base: &super::input_dataset::Dataset,
         derived: &super::input_dataset::Dataset,
+        authority: &Path,
         max_resolution: u32,
         verify_saved_budget: bool,
     ) -> Result<()> {
@@ -296,6 +297,14 @@ impl PipelineRunner {
                 &paths.project,
                 &derived.path,
                 base_identity.clone(),
+                (derived.has_erp && checkpoint.effective.needs_calibration()).then(|| {
+                    geometry::erp::Source {
+                        model: authority.to_owned(),
+                        manifest: paths
+                            .work
+                            .join("geometry-training-preparation/panorama-training/manifest.json"),
+                    }
+                }),
                 max_resolution,
                 &paths.logs,
                 &self.process_manager,
@@ -861,6 +870,7 @@ mod real_smoke {
                 &root,
                 &dataset,
                 "reference-training-views".into(),
+                None,
                 preset.preset.max_resolution,
                 &logs,
                 &process,

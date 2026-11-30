@@ -1,4 +1,65 @@
 use serde_json::{json, Value};
+
+fn geometry_resources() -> Value {
+    json!({"type":"object","required":["default_enabled","development_only","resources_bundled","resource_state","resource_ready","detail"],"properties":{
+        "default_enabled":{"type":"boolean"},"development_only":{"type":"boolean"},"resources_bundled":{"type":"boolean"},
+        "resource_state":{"enum":["not_configured","checking","ready","invalid"]},"resource_ready":{"type":["boolean","null"],"description":"Static resource verification only; null while checking. Not proof of successful runtime admission or GPU inference."},"detail":{"type":"string"}
+    }})
+}
+
+fn geometry_mode() -> Value {
+    json!({"type":["string","null"],"enum":["off","normals_only","full","custom",null]})
+}
+
+fn geometry_preflight() -> Value {
+    let mut schema = geometry_resources();
+    schema["properties"]["requested"] = json!({"type":"boolean"});
+    schema["properties"]["planned_mode"] = geometry_mode();
+    schema["properties"]["alpha_restricted"] = json!({"type":["boolean","null"]});
+    schema["properties"]["view_policy"] =
+        json!({"type":["string","null"],"enum":["bounded64V2",null]});
+    schema["properties"]["plan_is_estimate"] = json!({"const":true});
+    schema["properties"]["requires_confirmation_to_disable"] = json!({"type":"boolean"});
+    schema["required"].as_array_mut().unwrap().extend(
+        [
+            "requested",
+            "planned_mode",
+            "alpha_restricted",
+            "view_policy",
+            "plan_is_estimate",
+            "requires_confirmation_to_disable",
+        ]
+        .map(|key| json!(key)),
+    );
+    schema
+}
+
+fn run_observations() -> Value {
+    let nullable_count = json!({"type":["integer","null"],"minimum":0});
+    let count = json!({"type":"integer","minimum":0});
+    let work = json!({"type":["object","null"],"properties":{
+        "executions":count,"reused":count,"backend":{"type":["string","null"],"enum":["cpu","webgpu",null]},
+        "elapsed_ms":nullable_count,"cpu_ms":nullable_count,"webgpu_ms":nullable_count,"fallback":{"type":["string","null"]}
+    }});
+    json!({"type":["object","null"],"description":"Persisted facts for this run, never inferred from current defaults.","properties":{
+        "geometry_requested":{"type":["boolean","null"]},"geometry_mode":geometry_mode(),"alpha_restricted":{"type":["boolean","null"]},
+        "inference":work,"free_space":work,"sfm":{"type":["object","null"],"properties":{
+            "mapper_starts":count,"index_builds":count,"index_reuses":count,"expansion":{"type":["string","null"],"enum":["already_covered","no_changed_geometry","changed_geometry","unverified_model","unverified_matches",null]},"expansion_mapper_started":{"type":"boolean"},
+            "last_mapper":{"type":["object","null"],"properties":{"global_backend":{"type":["string","null"],"enum":["ceres","caspar",null]},"global_frames_ratio":{"type":["number","null"]},"global_points_ratio":{"type":["number","null"]}}}
+        }},"colmap_release":{"type":["string","null"]},"brush_release":{"type":["string","null"]},
+        "brush_starts":count,"oom_retry_starts":count,"oom_truncated":{"type":"boolean"},"oom":{"type":"array","maxItems":8,"items":{"type":"object","properties":{
+            "attempt":count,"failed_cap":nullable_count,"confirmed_failure_splats":nullable_count,"retry_cap":nullable_count,"retry_started":{"type":"boolean"}
+        }}},"publication_reused":{"type":"boolean"}
+    }})
+}
+
+fn saved_culling() -> Value {
+    let count = json!({"type":"integer","minimum":0});
+    json!({"type":["object","null"],"description":"Recorded committed publication and saved preview setting; not a fresh verification of model/vote files or edited point count.","required":["raw_splat_count","published_splat_count","published_removed_splats","default_strength","saved_strength","maximum_strength","edit_revision"],"properties":{
+        "raw_splat_count":count,"published_splat_count":count,"published_removed_splats":count,"default_strength":count,"saved_strength":count,"maximum_strength":count,"edit_revision":count
+    }})
+}
+
 pub(super) fn output(name: &str) -> Value {
     let id = json!({"type":"string","format":"uuid"});
     let nullable_id = json!({"type":["string","null"],"format":"uuid"});
@@ -9,6 +70,23 @@ pub(super) fn output(name: &str) -> Value {
         "task_id":id,"run_id":nullable_id,"project_id":nullable_id,"project_path":{"type":["string","null"]},"input_path":{"type":"string"},"projects_root":{"type":"string"},"quality":{"type":"string","enum":["fast","balanced","high"]},"source":{"type":["string","null"],"enum":["gui","mcp",null]},"configuration_inferred":{"type":"boolean"},"project_deleted":{"type":"boolean"},"input_type":{"type":"string","enum":["video","images"]},"task_kind":{"type":"string"},"status":status,"stage":{"type":["string","null"]},"revision":{"type":"integer","minimum":1},"sequence":{"type":"integer","minimum":0},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"},"elapsed_ms":{"type":"integer","minimum":0},"planner_enabled":{"type":"boolean"},"configuration":{"type":"object"},"actual_configuration":{"type":["object","null"]},"progress":{"type":["number","null"],"description":"Last observed actual stage percentage, never an estimated overall percentage."},"estimated_progress":{"type":["number","null"],"description":"Estimated overall percentage from existing stage mapping."},"current":{"type":["integer","null"]},"total":{"type":["integer","null"]},"unit":{"type":["string","null"]},"eta_seconds":nullable_number,"error":error,"result":{"type":["object","null"],"properties":{"final_ply":{"type":"string"},"file_size":{"type":"integer"},"splat_count":{"type":"integer"}}},"runs":{"type":"array","items":{"type":"object","properties":{"run_id":id,"kind":{"type":"string"},"started_at":{"type":"string"},"ended_at":{"type":["string","null"]},"log_sources":{"type":"array","items":{"type":"string"}}}}}
     }});
     task["properties"]["generation_policy"] = json!({"type":["object","null"]});
+    for version in [
+        "ordinary_image_preparation_version",
+        "camera_grouping_policy_version",
+        "ba_policy_version",
+    ] {
+        task["properties"][version] = json!({"type":["integer","null"],"minimum":1});
+    }
+    task["properties"]["geometry_culling"] = saved_culling();
+    task["properties"]["actual_configuration"]["properties"] = json!({
+        "brush_training":{"type":["object","null"],"properties":{
+            "geometry":{"type":["object","null"],"properties":{
+                "effective":{"type":["object","null"]},"mode":geometry_mode(),"alpha_channel_restricted":{"type":["boolean","null"]},"reason":{"type":["string","null"]},
+                "prepared":{"type":["object","null"],"properties":{"version":{"type":["integer","null"]},"view_policy":{"type":["string","null"]},"max_resolution":{"type":["integer","null"]}}},
+                "raw":{"type":["object","null"],"properties":{"output":{"type":"object","properties":{"splat_count":{"type":["integer","null"]},"file_size":{"type":["integer","null"]}}}}}
+            }},"oom_retry_source_count":{"type":["integer","null"]}
+        }},"inputs":{"type":["object","null"],"properties":{"sources":{"type":"array","items":{"type":"object","properties":{"source_alpha_channel":{"type":["boolean","null"]},"feature_mask_required_count":{"type":["integer","null"]}}}}}}
+    });
     task["properties"]["automatically_retried"] = json!({"type":"boolean"});
     task["properties"]["gpu_selection"] = json!({"type":["object","null"],"properties":{
         "local_device_id":{"type":"string"},"device_kind":{"type":"string","enum":["discreteGpu","integratedGpu"]},"selection_confidence":{"type":"string","enum":["pciIdentity","uniqueModel","ordered"]}
@@ -30,6 +108,7 @@ pub(super) fn output(name: &str) -> Value {
     task["properties"]["runs"]["items"]["properties"]["hardware_plan"] = json!({"type":["object","null"],"properties":{
         "device_name":{"type":"string"},"device_vendor":{"type":"string"},"brush_device":{"type":"string"},"colmap_backend":{"type":"string"},"colmap_gpu_index":{"type":["integer","null"]},"ba_backend":{"type":"string"},"selection_confidence":{"type":"string"}
     }});
+    task["properties"]["runs"]["items"]["properties"]["run_observations"] = run_observations();
     let mut success = match name {
         "inspect_generation_input" => {
             json!({"type":"object","required":["preflight_id","input_source_identity","input","plan","questions","gps","gpu"],"properties":{"preflight_id":id,"input_source_identity":{"type":"string"},"input":{"type":"object"},"source":{"type":["object","null"]},"generation_policy":{"type":"object"},"plan":{"type":"object"},"plan_is_estimate":{"const":true},"max_splats":{"type":"null"},"questions":{"type":"array","items":{"type":"object"}},"gps":{"type":"object"},"gpu":{"type":"object","required":["recommended_device_id","devices"],"properties":{"recommended_device_id":{"type":["string","null"]},"devices":{"type":"array","items":{"type":"object"}}}}}})
@@ -63,15 +142,20 @@ pub(super) fn output(name: &str) -> Value {
         success["properties"]["model_export"] = json!({"type":"object","required":["executor_ready","formats","active_export"],"properties":{
             "executor_ready":{"type":"boolean"},"busy":{"type":"boolean"},"formats":{"type":"array","items":{"enum":["ply","compressed_ply","spz","sog"]}},"active_export":{"type":["object","null"]}
         }});
-        success["properties"]["engines"]["items"]["properties"]["cpu_only"] =
-            json!({"type":"boolean"});
+        success["properties"]["engines"]["items"]["properties"]["cpu_only"] = json!({"type":["boolean","null"],"description":"Whether the engine is CPU-only, or null when unknown or not applicable."});
         success["properties"]["engines"]["items"]["properties"]["detail"] =
             json!({"type":"string"});
+        success["properties"]["geometry_assistance"] = geometry_resources();
+    }
+    if matches!(name, "inspect_generation_input" | "inspect_reshoot_input") {
+        success["properties"]["geometry_assistance"] = geometry_preflight();
     }
     // MCP output schemas describe structured errors and pending questions too.
     let failure = json!({"type":"object","required":["error"],"properties":{
         "error":{"type":"object","required":["code","message"],"properties":{
-            "code":{"type":"string"},"message":{"type":"string"},"reason":{"type":"string","enum":["colmap_disabled","unsupported_input","insufficient_images"]},"details":{"type":["object","null"]}
+            "code":{"type":"string"},"message":{"type":"string"},"reason":{"type":"string","enum":["colmap_disabled","unsupported_input","insufficient_images"]},"details":{"type":["object","null"],"properties":{"geometry_assistance":{"type":"object","properties":{
+                "resources":geometry_resources(),"requires_user_confirmation":{"type":"boolean"},"requires_new_preflight":{"type":"boolean"},"saved_policy_unchanged":{"type":"boolean"},"suggested_generation_policy":{"type":["object","null"]},"detail":{"type":"string"}
+            }}}}
         }}
     }});
     json!({"type":"object","anyOf":[success,failure]})

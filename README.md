@@ -6,12 +6,12 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat" alt="License: Apache-2.0"></a>
-  <a href="https://github.com/ooolabdev/ooosplat/releases/tag/0.8.1"><img src="https://img.shields.io/badge/release-v0.8.1-blue?style=flat" alt="Release: v0.8.1"></a>
+  <a href="https://github.com/ooolabdev/ooosplat/tree/main"><img src="https://img.shields.io/badge/version-v0.9.0-blue?style=flat" alt="Version: v0.9.0"></a>
   <a href="#系统要求"><img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue?style=flat" alt="Platforms: Windows, Linux, macOS"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/ooolabdev/ooosplat/releases/tag/0.8.1"><strong>下载</strong></a> | <a href="README.md">中文</a> | <a href="README_EN.md">English</a> | <a href="README_JA.md">日本語</a>
+  <a href="https://github.com/ooolabdev/ooosplat/releases/latest"><strong>下载</strong></a> | <a href="README.md">中文</a> | <a href="README_EN.md">English</a> | <a href="README_JA.md">日本語</a>
 </p>
 
 <p align="center">
@@ -26,6 +26,8 @@ Windows 和 Apple Silicon macOS Alpha 均随应用提供 FFmpeg、FFprobe、COLM
 查看 [OOOSplat Roadmap](ROADMAP.md) 了解后续规划。
 
 > 0.8.1 提升生成与继续生成的可靠性，支持多显卡选择及同规格横竖拍图片混合输入，并改进 COLMAP、Brush、FFprobe 与跨平台运行诊断。
+>
+> 本页说明 `main` 的 **0.9.0** 版本。使用 0.8.1 的用户请参阅 [0.8.1 发布说明](https://github.com/ooolabdev/ooosplat/releases/tag/0.8.1)。
 
 ## 核心优势
 
@@ -58,12 +60,15 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 - **导入外部模型**：可从“已完成”分组导入标准/压缩 PLY、SOG、SPZ、SPLAT 和 KSPLAT，用于预览、编辑和导出；新导入不再关联附带的 COLMAP，外部文件保持只读。
 - **三种质量档位**：默认启用重建优化与自动补帧；快速／均衡／精细默认保留6／8／12 FPS，高级设置可按视频调整抽帧后的帧率，各段独立规划，手动调整后每段最多额外补20%。普通素材的 Splat 上限使用有效像素公式，三档系数为0.2／0.4／0.5；全景保留独立预算，精细档按权威重建稀疏点数×40。精细档保留原始训练分辨率。
 - **自动重试**：默认开启，允许显存不足后减少点数重试或调整补拍方案；可关闭，实际重试后在完成详情标记。
+- **深度与法线辅助（Beta，仅开发构建）**：新建和补拍默认勾选。配置本地 MoGe-2 资源后，可用多个视角帮助还原形状、减少悬浮杂点，但生成可能更慢。只要有一组素材带 Alpha 通道，整个任务就只辅助表面方向，不做浮点剔除。安装包不含推理资源；若提示资源不可用，关闭此项即可正常生成。[使用条件](docs/GENERATION_POLICY.md)
+- **预览剔除强度**：有几何剔除数据的项目可以在预览中调整自动隐藏的浮点。数值越大，剔除越多；过强可能隐藏真实细节，调回 0 可关闭自动剔除，不影响手动删除。
 - **透明素材**：支持透明 MOV 和 PNG，保留原始颜色与 Alpha；普通透明图片为 SfM 单独生成 Alpha 预乘 RGB 和灰度 Mask，训练仍使用原 RGBA。
 - **多任务管理**：保存、排序草稿并自动执行后续任务，同一时间只运行一个生成任务。失败、取消和中断统一使用“继续生成”，复用有效成果并保留原配方、实际路线及已消耗次数；主动继续会关闭自动队列，只执行当前任务。
 - **补拍**：根据原模型情况及每个普通来源的拍摄设置选择处理方式，支持多来源、跨尺寸及普通／完整 ERP 混合补拍；冻结原项目快照并复用普通生成流程，在独立派生项目中使用正常完整训练配方。
 - **预览与编辑**：支持 WebGPU／WebGL2、移动轴与旋转环、裁切、删点、反选和撤销重做；静止画面停止重绘，交互最高60 FPS。支持0.1×–5.0× WASD 鼠标转向漫游（W/S 沿视线前后移动，A/D 水平侧移）与首帧训练视角定位。
 - **多种导出**：支持标准 PLY、压缩 PLY、SPZ v4、单文件 SOG，以及竖屏或横屏 MP4、单文件离线 HTML。SPZ 坐标越界时，经确认可仅调整导出副本。
 - **本地运行**：COLMAP 重建与 Brush 训练都在本机完成；满足条件时自动使用 GPU，否则使用可用的兼容路径。
+- **界面外观**：在设置中可选择浅色、深色或跟随系统。
 
 ### Gaussian 编辑快捷键
 
@@ -130,10 +135,10 @@ sudo apt install -y \
 
 请为显卡安装可用的 Vulkan 驱动（例如 NVIDIA 专有驱动，或 AMD/Intel 的 Mesa 驱动）。内置 COLMAP 在兼容 NVIDIA 设备上使用 CUDA/Caspar，否则使用 CPU/Ceres；Brush 独立选择图形后端。完全 CPU-only 的软件 Vulkan 后端尚未完成端到端验证。
 
-从 main 分支 GitHub Actions 下载 `OOOSplat-0.8.1-x64-linux` Artifact 后，可执行：
+从 main 分支 GitHub Actions 下载 `OOOSplat-0.9.0-x64-linux` Artifact 后，可执行：
 
 ```bash
-sudo apt install ./OOOSplat-0.8.1-x64-linux.deb
+sudo apt install ./OOOSplat-0.9.0-x64-linux.deb
 ```
 
 `.deb` 仅通过 Ubuntu 包管理器安装 FFmpeg/FFprobe；锁定的 COLMAP 和 Brush 已包含在安装包中。
@@ -142,7 +147,7 @@ sudo apt install ./OOOSplat-0.8.1-x64-linux.deb
 
 测试素材：[夸克网盘下载](https://pan.quark.cn/s/1dde892a1324)，可用于测试或体验生成流程。
 
-1. Windows 运行 `OOOSplat-0.8.1-x64-windows.exe`；Apple Silicon Mac 打开 `OOOSplat-0.8.1-arm64-macos.dmg` 并将 OOOSplat 拖入“应用程序”；Ubuntu 24.04 使用 `sudo apt install ./OOOSplat-0.8.1-x64-linux.deb`。
+1. 以 0.9.0 安装包为例：Windows 运行 `OOOSplat-0.9.0-x64-windows.exe`；Apple Silicon Mac 打开 `OOOSplat-0.9.0-arm64-macos.dmg` 并将 OOOSplat 拖入“应用程序”；Ubuntu 24.04 使用 `sudo apt install ./OOOSplat-0.9.0-x64-linux.deb`。
 2. 启动 OOOSplat，确认顶栏中的内置引擎状态正常；可使用右上角的 `EN / 中文` 按钮即时切换界面语言。
 3. 在右侧“任务列表 → 新任务”中选择草稿或点击“新增”，通过“添加文件”“添加文件夹”或拖放加入素材。等待逐项检测完成；无法确定时，在对应素材内选择普通或全景类型。
 4. 选择项目根目录；程序会记住上次使用的位置。
@@ -160,6 +165,8 @@ sudo apt install ./OOOSplat-0.8.1-x64-linux.deb
 新策略、自动重试规则与兼容说明见[默认生成策略](docs/GENERATION_POLICY.md)；历史配方和开发环境配置见[参数配置](docs/pipeline-optimization-config.zh-CN.md)。
 
 视频和已确认按序排列的图片默认使用档位对应的离线闭环检测，不保证所有素材均能闭环。补拍独立匹配新旧画面，新增画面之间沿用窗口10和档位闭环规则。自动补帧不受自动重试开关影响。
+
+新任务减少了对全部相机反复优化的次数。同一项目可复用同一批图片的检索索引；扩大匹配后，若能确认有效匹配没有变化且原重建仍可用，就不重复重建。旧任务继续使用保存的策略。[SfM 对照测试](tests/sfm-speed/README.md)
 
 手动抽帧的新任务在初始注册率低于80%、存在有效初始模型时，可按未注册区间尝试一轮桥接补帧，最多额外补首次实际帧数的20%，且不超过源视频可用帧数。例如首次360张，最多再补72张；100%抽帧不再新增。首次帧数仍遵守最少30帧规则，源帧不足时全部采用。默认抽帧仍用下表的桥接候选预算。旧任务中断续跑保留原规则；1.2倍只是帧数预算，不保证耗时或成功率。详见[补帧规则与验证](docs/MANUAL_BRIDGE_V3.md)。
 
@@ -231,7 +238,7 @@ OOOSplat 默认开启匿名使用统计，用于了解稳定性和各阶段耗�
 | 字段 | 说明 |
 | --- | --- |
 | 安装 ID | 首次启动生成的随机 UUID，不读取硬件序列号、MAC 地址或设备指纹 |
-| 应用版本、操作系统、CPU 架构 | 例如 `0.8.1` / `windows` / `x86_64` |
+| 应用版本、操作系统、CPU 架构 | 例如 `0.9.0` / `windows` / `x86_64` |
 | 事件名 | `daily_active`、`generation_started`、`generation_completed`、`generation_failed`、`pipeline_stage_completed`、`planner_evaluation`。`daily_active` 每天最多一次，应用升级后当天会再报一次 |
 | 质量档位与输入类型 | 枚举值，例如 `balanced` / `video`；图片序列输入报 `images` |
 | 阶段耗时与总耗时 | 毫秒 |
@@ -244,16 +251,18 @@ OOOSplat 默认开启匿名使用统计，用于了解稳定性和各阶段耗�
 
 ### 主动发送错误报告
 
+MoGe-2 实际使用 CPU 还是 WebGPU、是否复用了图片检索索引，以及 Brush 在显存不足时确认的点数，这些新增记录不进入匿名统计。只有你预览并同意发送错误报告时，才会附上本次运行的摘要；预览中的剔除强度和效果不采集。
+
 生成失败后，可在报错弹窗点击“发送错误报告”，先查看脱敏后的完整内容，再选择“同意并发送”。报告包含错误原因、详细错误、失败时最近最多 200 行／64 KiB 日志、应用版本、系统版本和全部可检测的显卡信息；不包含素材、模型、设备序列号或匿名安装标识，路径、文件名和用户名等会移除。读取失败的信息会留空，不会猜测实际使用的显卡。
 
 这是独立的一次性授权：即使关闭匿名统计，也可以主动发送，不会开启统计。取消预览不上传；发送失败仅允许手动重试，成功后显示报告编号。本地报告及预览在本次应用运行期间有效，没有查看时限，关闭应用后清除；云端收到的报告保留 30 天。接收服务尚未部署或网络不可用时，会明确提示发送失败，不会假报成功。服务端部署说明见 [错误报告接入说明](server/diagnostics/README.md)。
 
 ## 内置引擎
 
-| 引擎 | 固定版本/构建 | 用途 |
+| 引擎 | 当前 `main` 固定版本/构建 | 用途 |
 | --- | --- | --- |
 | FFmpeg / FFprobe | Windows x64 8.1 系列 LGPL shared 月末锁定构建（n8.1.3-9-g29e619e767）；macOS arm64 8.1.2 LGPL shared；Ubuntu 系统包 | 视频分析与抽帧 |
-| COLMAP | 4.2.1 同一 commit；Windows/Linux CUDA + Caspar/Ceres；macOS Ceres CPU | 特征、匹配和相机重建 |
+| COLMAP | `4.2.1-runtime.2`；Windows/Linux CUDA + Caspar/Ceres；macOS Ceres CPU | 特征、匹配和相机重建；直接读取 PNG 的 XMP 像素焦距，无需应用补丁 |
 | Brush | OOOBrush ooo-v1.1.0；Windows/Linux x64、macOS arm64 | 无界面 Gaussian Splatting 训练与 PLY 导出 |
 
 Windows、Ubuntu 和 macOS 的来源与校验策略分别记录在 [`engines/manifest.json`](engines/manifest.json)、[`engines/manifest.linux.json`](engines/manifest.linux.json) 和 [`engines/manifest.macos.json`](engines/manifest.macos.json)。大型引擎文件不会提交到 Git；开发者通过 `npm run setup:engines` 恢复本地运行时。Release 打包前会校验来源、哈希、架构、动态库闭包和 Brush CLI 参数。
@@ -334,7 +343,7 @@ Homebrew 用于源码构建前的 `npm run setup:build-deps:macos`，之后执�
 
 ### 测试与检查
 
-日常开发快速检查用 `npm test`。耗时较长的 Windows 原生 E2E 需要主动运行 `npm run test:e2e`，也可以通过 `--grep` 选取案例。它使用真实窗口和模拟引擎。 [原生 E2E 运行说明](tests/e2e/README.md)
+日常快速检查用 `npm test`。Windows 原生配方测试需主动运行 `npm run test:e2e`，可用 `--grep` 选取案例。Playwright 用真实窗口和模拟引擎检查多素材、多轮补拍及各阶段中断后继续，不运行真实训练，也不评估画质。[运行说明](tests/e2e/README.md)
 
 ```powershell
 # 前端测试
@@ -365,7 +374,7 @@ npm run package:windows
 NSIS 安装包输出到：
 
 ```text
-dist-artifacts\OOOSplat-0.8.1-x64-windows.exe
+dist-artifacts\OOOSplat-0.9.0-x64-windows.exe
 ```
 
 首次构建前必须运行 `npm run setup:engines`。`beforeBuildCommand` 会自动执行引擎校验和前端生产构建，但不会在打包过程中隐式访问网络。
@@ -405,6 +414,8 @@ Linux 的 FFmpeg/FFprobe 保留各自的环境变量与 PATH 发现方式；Brus
 ## MCP（可选）
 
 在“设置 → MCP”中开启后，Codex 等本机 AI Agent 可以预检普通／全景素材、收集生成及补拍答案、启动／恢复任务、查询状态和日志。还可将已保存的编辑导出为标准 PLY、压缩 PLY、SPZ、SOG，无需打开预览；文件保存在项目的 `exports/` 中，SPZ 越界调整需先询问用户。服务默认关闭，仅监听 `127.0.0.1`，无需 token。
+
+0.9.0 支持查询几何辅助的资源状态、实际加速及自动重试记录，并读取和导出已保存的剔除设置。推理资源仍仅供开发版使用，资源不可用时需经用户同意关闭辅助。
 
 连接与配置示例见 [MCP 文档](docs/mcp-v1.md)。
 

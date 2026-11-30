@@ -204,7 +204,10 @@ async fn camera_grouping_policy_is_internal_and_idempotency_preserves_old_task_p
     let (root, service, task) = fixture().await;
     let current = crate::pipeline::inputs::CAMERA_GROUPING_POLICY_VERSION;
     assert_eq!(task.camera_grouping_policy_version, Some(current));
-    assert_eq!(task.ordinary_image_preparation_version, Some(1));
+    assert_eq!(
+        task.ordinary_image_preparation_version,
+        Some(crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION)
+    );
     assert_eq!(
         task.request_parameters.as_ref().unwrap()["ordinaryImagePreparationVersion"],
         crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION
@@ -231,7 +234,10 @@ async fn camera_grouping_policy_is_internal_and_idempotency_preserves_old_task_p
         .unwrap();
     assert_eq!(same.task_id, task.task_id);
     assert_eq!(same.camera_grouping_policy_version, Some(current));
-    assert_eq!(same.ordinary_image_preparation_version, Some(1));
+    assert_eq!(
+        same.ordinary_image_preparation_version,
+        Some(crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION)
+    );
 
     let new = service
         .create(
@@ -247,7 +253,10 @@ async fn camera_grouping_policy_is_internal_and_idempotency_preserves_old_task_p
         .await
         .unwrap();
     assert_eq!(new.camera_grouping_policy_version, Some(current));
-    assert_eq!(new.ordinary_image_preparation_version, Some(1));
+    assert_eq!(
+        new.ordinary_image_preparation_version,
+        Some(crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION)
+    );
     assert_eq!(
         new.request_parameters.as_ref().unwrap()["ordinaryImagePreparationVersion"],
         crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION

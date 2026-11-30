@@ -464,6 +464,7 @@ fn unified_groups(state: &mut PipelineStateFile) {
     inputs.prepared = true;
     for (id, name) in [("__source", OLD), ("current", NEW)] {
         inputs.sources.push(SourceCheckpoint {
+            feature_mask_names: None,
             id: id.into(),
             identity: format!("saved-{id}"),
             ordinary_image_preparation_version: None,

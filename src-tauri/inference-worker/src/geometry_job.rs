@@ -16,6 +16,15 @@ use tokio_util::sync::CancellationToken;
 
 pub const VERSION: u32 = 1;
 pub const STREAMING_CAPABILITY: u32 = 2;
+pub const ERP_PARENT_CAPABILITY: u32 = 3;
+pub fn supports_views(capability: Option<u32>, bounded: bool, erp: bool) -> bool {
+    match capability {
+        Some(ERP_PARENT_CAPABILITY) => true,
+        Some(STREAMING_CAPABILITY) => !erp,
+        Some(VERSION) => !bounded && !erp,
+        _ => false,
+    }
+}
 pub const FALLBACK_EXIT: i32 = 79;
 pub const MAX_BUDGET: u64 = 256 * 1024 * 1024;
 pub const MIN_BUDGET: u64 = 8 * 1024 * 1024;
@@ -50,6 +59,8 @@ pub struct AdapterBinding {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ComputeView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erp_parent: Option<u32>,
     pub name: String,
     pub camera: Pinhole,
     pub rotation_bits: [[u64; 3]; 3],
@@ -61,6 +72,7 @@ pub struct ComputeView {
 impl ComputeView {
     pub fn new(view: &core::View, cal: core::Calibration, depth_sha256: String) -> Self {
         Self {
+            erp_parent: cal.erp_parent,
             name: view.name.clone(),
             camera: view.camera,
             rotation_bits: view.rotation.map(|r| r.map(f64::to_bits)),
@@ -79,6 +91,7 @@ impl ComputeView {
             center: self.center_bits.map(f64::from_bits),
         };
         let cal = core::Calibration {
+            erp_parent: self.erp_parent,
             scale: f64::from_bits(self.scale_bits),
             confidence: f64::from_bits(self.confidence_bits),
             points: 0,
@@ -271,9 +284,11 @@ impl Request {
             return Err(error("Geometry compute resources changed"));
         }
         let resources = Resources::read(&self.resource_manifest)?;
-        if resources.geometry_compute_protocol != Some(STREAMING_CAPABILITY)
-            && !(self.policy.is_none() && resources.geometry_compute_protocol == Some(VERSION))
-        {
+        if !supports_views(
+            resources.geometry_compute_protocol,
+            self.policy.is_some(),
+            self.views.iter().any(|v| v.erp_parent.is_some()),
+        ) {
             return Err(Fallback::AdapterUnavailable.into());
         }
         let worker = crate::verified_asset(
@@ -442,13 +457,7 @@ pub fn votes_output(inputs: &Inputs, count: u64, maximum: Option<u32>) -> Result
         }
         (Some(crate::sha256(&path)?), bytes)
     } else {
-        if inputs
-            .calibration
-            .values()
-            .filter(|c| c.confidence >= core::RELIABLE_CONFIDENCE)
-            .count()
-            >= 2
-        {
+        if core::multiple_reliable_sources(inputs.calibration.values()) {
             return Err(error("Geometry vote result unexpectedly absent"));
         }
         (None, 0)
@@ -558,11 +567,22 @@ pub fn execute_reference_observed(
 mod tests {
     use super::*;
 
+    #[test]
+    fn older_workers_are_compatible_only_for_their_supported_views() {
+        assert!(!supports_views(Some(2), true, true));
+        assert!(supports_views(Some(2), true, false));
+        assert!(supports_views(Some(1), false, false));
+        assert!(!supports_views(Some(1), true, false));
+        assert!(supports_views(Some(3), true, true));
+        assert!(!supports_views(None, false, true));
+    }
+
     fn fixture() -> (tempfile::TempDir, Request) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_owned();
         fs::create_dir_all(root.join("dataset/depths")).unwrap();
         let cal = core::Calibration {
+            erp_parent: None,
             scale: 2.5,
             confidence: 0.99,
             points: 100,

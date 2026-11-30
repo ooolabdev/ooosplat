@@ -135,7 +135,13 @@ fn create_ply(path: &Path) -> u64 {
 #[test]
 #[ignore = "requires an explicitly selected native graphics adapter"]
 fn native_fixture_parity() {
-    native_fixture(35, None)
+    native_fixture(35, None, false)
+}
+
+#[test]
+#[ignore = "requires an explicitly selected native graphics adapter"]
+fn native_erp_positive_ownership_and_veto_parity() {
+    native_fixture(35, None, true)
 }
 
 #[test]
@@ -144,10 +150,15 @@ fn native_bounded_guard_parity() {
     native_fixture(
         79,
         Some(ooo_splat_inference::geometry_schedule::Policy::Bounded64V2),
+        false,
     )
 }
 
-fn native_fixture(n: usize, policy: Option<ooo_splat_inference::geometry_schedule::Policy>) {
+fn native_fixture(
+    n: usize,
+    policy: Option<ooo_splat_inference::geometry_schedule::Policy>,
+    erp: bool,
+) {
     let base = PathBuf::from(std::env::var_os("OOOSPLAT_GEOMETRY_GPU_TEST_ROOT").unwrap());
     fs::create_dir_all(&base).unwrap();
     let temp = tempfile::Builder::new()
@@ -161,7 +172,7 @@ fn native_fixture(n: usize, policy: Option<ooo_splat_inference::geometry_schedul
     // calibration, depth discontinuities, invalid/saturated pixels and offsets.
     for i in 0..n {
         let name = format!("view{i:02}.jpg");
-        let view = core::View {
+        let mut view = core::View {
             name,
             camera: Pinhole {
                 width: 97,
@@ -174,6 +185,21 @@ fn native_fixture(n: usize, policy: Option<ooo_splat_inference::geometry_schedul
             rotation: core::quaternion_matrix([1., 0., 0., 0.]).unwrap(),
             center: [(i % 9) as f64 * 0.055 - 0.22, (i % 3) as f64 * 0.03, 0.],
         };
+        if erp {
+            let h = 0.5_f64.sqrt();
+            let q = [
+                [1., 0., 0., 0.],
+                [0., 0., 1., 0.],
+                [h, 0., h, 0.],
+                [h, 0., -h, 0.],
+                [h, h, 0., 0.],
+                [h, -h, 0., 0.],
+            ][i % 6];
+            view.rotation = core::quaternion_matrix(q).unwrap();
+            view.center = [(i / 6) as f64 * 0.08, 0., 0.];
+            view.camera.fx = 46.;
+            view.camera.fy = 30.;
+        }
         let depth = core::Depth::from_fn(97, 65, |x, y| {
             image::Luma([if x < 2 || y < 2 {
                 0
@@ -190,6 +216,7 @@ fn native_fixture(n: usize, policy: Option<ooo_splat_inference::geometry_schedul
         views.push(ComputeView::new(
             &view,
             core::Calibration {
+                erp_parent: erp.then_some((i / 6) as u32),
                 scale: 4.,
                 confidence: if i == 34 { 0.1 } else { 0.9 },
                 points: 100,

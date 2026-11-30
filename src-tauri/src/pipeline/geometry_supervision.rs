@@ -137,6 +137,14 @@ pub struct GeometryModelHealth {
 }
 
 fn model_health_for_manifest(manifest: &Path, brush: &Path) -> GeometryModelHealth {
+    #[cfg(feature = "e2e")]
+    if crate::testing::enabled() {
+        return GeometryModelHealth {
+            state: GeometryModelState::Ready,
+            path: Some(manifest.to_owned()),
+            detail: "Simulated model; real inference forbidden".into(),
+        };
+    }
     let mut display_path = manifest.to_owned();
     let result = (|| -> inference::Result<()> {
         let manifest = manifest.canonicalize()?;
@@ -186,33 +194,6 @@ fn model_health_for_manifest(manifest: &Path, brush: &Path) -> GeometryModelHeal
         path: Some(display_path),
         detail,
     }
-}
-
-pub async fn check_model_health(brush: &Path) -> GeometryModelHealth {
-    let Some(manifest) = local_manifest() else {
-        return GeometryModelHealth {
-            state: GeometryModelState::NotConfigured,
-            path: None,
-            detail: "未配置 MoGe-2 模型".into(),
-        };
-    };
-    #[cfg(feature = "e2e")]
-    if crate::testing::enabled() {
-        return GeometryModelHealth {
-            state: GeometryModelState::Ready,
-            path: Some(manifest),
-            detail: "Simulated model; real inference forbidden".into(),
-        };
-    }
-    let brush = brush.to_owned();
-    let failure_path = manifest.clone();
-    tokio::task::spawn_blocking(move || model_health_for_manifest(&manifest, &brush))
-        .await
-        .unwrap_or_else(|error| GeometryModelHealth {
-            state: GeometryModelState::Invalid,
-            path: Some(failure_path),
-            detail: format!("MoGe-2 模型资源校验失败：{error}"),
-        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,6 +251,135 @@ fn admission_identity(manifest: &Path, brush: &Path) -> Result<AdmissionIdentity
     Ok(AdmissionIdentity { resources, files })
 }
 
+const MODEL_HEALTH_TTL: Duration = Duration::from_secs(600);
+type HealthReceipt = Option<(Instant, GeometryModelHealth)>;
+
+enum ModelHealthPoll {
+    Checked(GeometryModelHealth),
+    Checking(tokio::sync::watch::Receiver<HealthReceipt>),
+}
+
+struct ModelHealthCheck {
+    identity: Arc<AdmissionIdentity>,
+    receipt: tokio::sync::watch::Receiver<HealthReceipt>,
+}
+
+/// One expensive resource verification at a time, shared by GUI and MCP.
+/// A changed identity never sees the previous result, even while the previous
+/// verification is still in flight. A cancelled polling client owns no work.
+#[derive(Default)]
+struct ModelHealthCache {
+    current: Option<ModelHealthCheck>,
+}
+
+impl ModelHealthCache {
+    fn request(
+        &mut self,
+        identity: Arc<AdmissionIdentity>,
+        verify: impl FnOnce() -> GeometryModelHealth + Send + 'static,
+    ) -> ModelHealthPoll {
+        if let Some(current) = &self.current {
+            if let Some((at, health)) = current.receipt.borrow().as_ref() {
+                if current.identity == identity && at.elapsed() < MODEL_HEALTH_TTL {
+                    return ModelHealthPoll::Checked(health.clone());
+                }
+            } else if current.receipt.has_changed().is_ok() {
+                // Also serialize a change of resource identity. The caller will
+                // request the new identity after this unrelated check finishes.
+                return ModelHealthPoll::Checking(current.receipt.clone());
+            }
+        }
+        let (send, receipt) = tokio::sync::watch::channel(None);
+        self.current = Some(ModelHealthCheck {
+            identity,
+            receipt: receipt.clone(),
+        });
+        tokio::spawn(async move {
+            let health = tokio::task::spawn_blocking(verify)
+                .await
+                .unwrap_or_else(|error| invalid_health(None, error));
+            send.send_replace(Some((Instant::now(), health)));
+        });
+        ModelHealthPoll::Checking(receipt)
+    }
+}
+
+fn invalid_health(path: Option<PathBuf>, error: impl std::fmt::Display) -> GeometryModelHealth {
+    GeometryModelHealth {
+        state: GeometryModelState::Invalid,
+        path,
+        detail: format!("MoGe-2 模型资源校验失败：{error}"),
+    }
+}
+
+async fn request_model_health(brush: &Path) -> ModelHealthPoll {
+    let Some(manifest) = local_manifest() else {
+        return ModelHealthPoll::Checked(GeometryModelHealth {
+            state: GeometryModelState::NotConfigured,
+            path: None,
+            detail: "未配置 MoGe-2 模型".into(),
+        });
+    };
+    // Only stat files and read the small resource manifest on a cache hit;
+    // never hash the graph or execute a worker from a status poll.
+    let identity = {
+        let (manifest, brush) = (manifest.clone(), brush.to_owned());
+        blocking(move || admission_identity(&manifest, &brush)).await
+    };
+    let identity = match identity {
+        Ok(identity) => Arc::new(identity),
+        Err(error) => return ModelHealthPoll::Checked(invalid_health(Some(manifest), error)),
+    };
+    #[cfg(feature = "e2e")]
+    if crate::testing::enabled() {
+        return ModelHealthPoll::Checked(GeometryModelHealth {
+            state: GeometryModelState::Ready,
+            path: Some(manifest),
+            detail: "Simulated model; real inference forbidden".into(),
+        });
+    }
+    static CACHE: OnceLock<Mutex<ModelHealthCache>> = OnceLock::new();
+    let brush = brush.to_owned();
+    let before = identity.clone();
+    CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .request(identity, move || {
+            let health = model_health_for_manifest(&manifest, &brush);
+            match admission_identity(&manifest, &brush) {
+                Ok(after) if after == *before => health,
+                _ => invalid_health(
+                    Some(manifest),
+                    "Geometry resources changed during verification",
+                ),
+            }
+        })
+}
+
+/// Non-blocking display snapshot for MCP status and material inspection.
+/// None means a verification is in flight, not that assistance is unavailable.
+pub(crate) async fn poll_model_health(brush: &Path) -> Option<GeometryModelHealth> {
+    match request_model_health(brush).await {
+        ModelHealthPoll::Checked(health) => Some(health),
+        ModelHealthPoll::Checking(_) => None,
+    }
+}
+
+pub async fn check_model_health(brush: &Path) -> GeometryModelHealth {
+    loop {
+        match request_model_health(brush).await {
+            ModelHealthPoll::Checked(health) => return health,
+            ModelHealthPoll::Checking(mut receipt) => {
+                if receipt.borrow().is_none() {
+                    let _ = receipt.changed().await;
+                }
+                // Recheck identity before using any completed result.
+            }
+        }
+    }
+}
+
 fn unavailable(detail: impl std::fmt::Display) -> SplatError {
     SplatError::GeometryUnavailable {
         detail: detail.to_string(),
@@ -315,7 +425,14 @@ pub(crate) async fn require_admission(
     }) {
         return Ok(());
     }
-    let health = check_model_health(brush).await;
+    // The status cache is advisory. A new admission must obtain its own
+    // verified static + CLI receipt, not rely on an earlier display check.
+    let health = {
+        let (manifest, brush) = (manifest.clone(), brush.to_owned());
+        blocking(move || Ok(model_health_for_manifest(&manifest, &brush)))
+            .await
+            .map_err(unavailable)?
+    };
     if health.state != GeometryModelState::Ready {
         return Err(unavailable(health.detail));
     }
@@ -897,6 +1014,7 @@ pub(super) async fn prepare(
     root: &Path,
     dataset: &Path,
     base_identity: String,
+    erp: Option<geometry::erp::Source>,
     max_resolution: u32,
     logs: &Path,
     process: &ProcessManager,
@@ -907,6 +1025,13 @@ pub(super) async fn prepare(
     let cancel = process.child_token();
     geometry::cancelled(&cancel)?;
     let mut checking = begin_preparation_activity(events, &cancel, "正在检查可复用结果", None);
+    let base_identity = if let Some(source) = erp.clone() {
+        let derived = dataset.join("sparse/0");
+        let token = cancel.clone();
+        blocking(move || source.identity(&base_identity, &derived, &token)).await?
+    } else {
+        base_identity
+    };
     if let Some(saved) = &checkpoint.prepared {
         if saved.view_policy == compute.policy
             && saved.base_identity == base_identity
@@ -1222,7 +1347,13 @@ pub(super) async fn prepare(
             begin_preparation_activity(events, &cancel, "正在校准深度尺度", None);
         let free_space = effective.free_space;
         let (calibration, raster_views) = blocking(move || {
-            let cal = geometry::calibrate(&model, &views, &dataset_copy, &token)?;
+            let anchors = erp.map(|s| s.load(&model, &token)).transpose()?;
+            let cal = geometry::calibrate(&model, &views, &dataset_copy, anchors.as_ref(), &token)?;
+            if anchors.is_some() {
+                let faces:Vec<_> = cal.values().filter(|c|c.erp_parent.is_some()).collect();
+                let parents=faces.iter().filter(|c|c.confidence>=0.4).filter_map(|c|c.erp_parent).collect::<std::collections::BTreeSet<_>>();
+                log(&log_path,format!("ERP observed-track calibration: faces={} reliable_faces={} reliable_source_positions={}",faces.len(),faces.iter().filter(|c|c.confidence>=0.4).count(),parents.len()));
+            }
             log(
                 &log_path,
                 format!(
@@ -1324,6 +1455,73 @@ pub(super) async fn prepare(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn geometry_health_cache_deduplicates_checks_and_invalidates_changed_resources() {
+        let root = tempfile::tempdir().unwrap();
+        let brush = root.path().join("brush");
+        let manifest = root.path().join("resources.json");
+        for name in ["brush", "worker", "runtime", "model.onnx"] {
+            std::fs::write(root.path().join(name), b"small invalid fixture").unwrap();
+        }
+        let asset = |name: &str| serde_json::json!({"path":name,"sha256":"0".repeat(64)});
+        std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({
+            "version":inference::PROTOCOL_VERSION,"platform":std::env::consts::OS,"architecture":std::env::consts::ARCH,
+            "worker":asset("worker"),"runtime":asset("runtime"),"runtimeVersion":"1.24.4","brushSha256":"0".repeat(64),
+            "models":{(inference::MOGE2_MODEL_ID):{"graphs":{"geometry":asset("model.onnx")}}}
+        })).unwrap()).unwrap();
+        let first = Arc::new(admission_identity(&manifest, &brush).unwrap());
+        let mut cache = ModelHealthCache::default();
+        let (finish, wait) = std::sync::mpsc::channel();
+        let fake_ready = || GeometryModelHealth {
+            state: GeometryModelState::Ready,
+            path: None,
+            detail: "fixture".into(),
+        };
+        let ModelHealthPoll::Checking(mut receipt) = cache.request(first.clone(), move || {
+            wait.recv().unwrap();
+            fake_ready()
+        }) else {
+            panic!("first request must not block for resource hashing")
+        };
+        assert!(matches!(
+            cache.request(first.clone(), || panic!("duplicate verification")),
+            ModelHealthPoll::Checking(_)
+        ));
+        // A different Brush/runtime identity cannot see the previous ready
+        // result, including if the prior check completes after the change.
+        std::fs::write(&brush, b"changed Brush identity").unwrap();
+        let second = Arc::new(admission_identity(&manifest, &brush).unwrap());
+        assert_ne!(first, second);
+        assert!(matches!(
+            cache.request(second.clone(), || panic!("parallel hashing")),
+            ModelHealthPoll::Checking(_)
+        ));
+        finish.send(()).unwrap();
+        receipt.changed().await.unwrap();
+        assert!(
+            matches!(cache.request(first, || panic!("cache should be fresh")), ModelHealthPoll::Checked(health) if health.state==GeometryModelState::Ready)
+        );
+        let ModelHealthPoll::Checking(mut receipt) = cache.request(second.clone(), move || {
+            model_health_for_manifest(&manifest, &brush)
+        }) else {
+            panic!("old readiness must not be reused")
+        };
+        receipt.changed().await.unwrap();
+        assert!(
+            matches!(cache.request(second.clone(), || panic!("invalid result must also be bounded")), ModelHealthPoll::Checked(health) if health.state==GeometryModelState::Invalid)
+        );
+        let (_sender, expired) =
+            tokio::sync::watch::channel(Some((Instant::now() - MODEL_HEALTH_TTL, fake_ready())));
+        cache.current = Some(ModelHealthCheck {
+            identity: second.clone(),
+            receipt: expired,
+        });
+        let ModelHealthPoll::Checking(mut receipt) = cache.request(second, fake_ready) else {
+            panic!("expired result must be checked again")
+        };
+        receipt.changed().await.unwrap();
+    }
+
     #[test]
     fn new_recipe_checks_free_space_raster_even_with_matching_file_hashes() {
         let root = tempfile::tempdir().unwrap();
@@ -1360,6 +1558,7 @@ mod tests {
             calibration.insert(
                 view.key(),
                 geometry::Calibration {
+                    erp_parent: None,
                     scale: 1.,
                     confidence: 1.,
                     points: 1,

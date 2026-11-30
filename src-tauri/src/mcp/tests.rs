@@ -6,6 +6,155 @@ use rmcp::{
     ServiceExt,
 };
 
+/// Validate the JSON Schema vocabulary used by the advertised output
+/// contracts against real structuredContent. Select the successful branch for
+/// a successful call: a failed *task* is still a successful status response,
+/// and must not escape validation through the generic tool-error branch.
+fn check_schema(schema: &Value, value: &Value, path: &str) -> std::result::Result<(), String> {
+    let fail = |reason: &str| Err(format!("{path}: {reason}; value={value}"));
+    if let Some(types) = schema.get("type") {
+        let matches = |kind: &Value| match kind.as_str() {
+            Some("null") => value.is_null(),
+            Some("boolean") => value.is_boolean(),
+            Some("string") => value.is_string(),
+            Some("number") => value.is_number(),
+            Some("integer") => {
+                value.as_i64().is_some()
+                    || value.as_u64().is_some()
+                    || value.as_f64().is_some_and(|n| n.fract() == 0.0)
+            }
+            Some("object") => value.is_object(),
+            Some("array") => value.is_array(),
+            _ => false,
+        };
+        if !types
+            .as_array()
+            .map_or_else(|| matches(types), |types| types.iter().any(matches))
+        {
+            return fail(&format!("expected type {types}"));
+        }
+    }
+    if schema
+        .get("const")
+        .is_some_and(|expected| expected != value)
+        || schema["enum"]
+            .as_array()
+            .is_some_and(|choices| !choices.contains(value))
+    {
+        return fail("not an allowed value");
+    }
+    for (keyword, exactly_one) in [("anyOf", false), ("oneOf", true)] {
+        if let Some(branches) = schema[keyword].as_array() {
+            let valid = branches
+                .iter()
+                .filter(|branch| check_schema(branch, value, path).is_ok())
+                .count();
+            if valid == 0 || (exactly_one && valid != 1) {
+                return fail(keyword);
+            }
+        }
+    }
+    if let Some(map) = value.as_object() {
+        for key in schema["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if !map.contains_key(key) {
+                return fail(&format!("missing {key}"));
+            }
+        }
+        for (key, child) in map {
+            if let Some(property) = schema["properties"].get(key) {
+                check_schema(property, child, &format!("{path}.{key}"))?;
+            } else if schema["additionalProperties"] == false {
+                return fail(&format!("unexpected {key}"));
+            }
+        }
+    }
+    if let Some(items) = value.as_array() {
+        if schema["maxItems"]
+            .as_u64()
+            .is_some_and(|n| items.len() as u64 > n)
+            || schema["minItems"]
+                .as_u64()
+                .is_some_and(|n| (items.len() as u64) < n)
+        {
+            return fail("array length");
+        }
+        if let Some(item_schema) = schema.get("items") {
+            for (index, item) in items.iter().enumerate() {
+                check_schema(item_schema, item, &format!("{path}[{index}]"))?;
+            }
+        }
+    }
+    if let Some(number) = value.as_f64() {
+        if schema["minimum"].as_f64().is_some_and(|n| number < n)
+            || schema["maximum"].as_f64().is_some_and(|n| number > n)
+        {
+            return fail("numeric range");
+        }
+    }
+    if let Some(value) = value.as_str() {
+        if (schema["format"] == "uuid" && Uuid::parse_str(value).is_err())
+            || (schema["format"] == "date-time"
+                && chrono::DateTime::parse_from_rfc3339(value).is_err())
+        {
+            return fail("string format");
+        }
+    }
+    Ok(())
+}
+
+fn assert_tool_schema(tools: &[Tool], name: &str, value: &Value, error: bool) {
+    let definition = tools.iter().find(|tool| tool.name == name).unwrap();
+    let schema = definition.output_schema.as_ref().unwrap();
+    check_schema(&schema["anyOf"][usize::from(error)], value, name)
+        .unwrap_or_else(|error| panic!("{error}"));
+}
+
+#[test]
+fn app_status_cpu_only_accepts_nullable_mac_and_cuda_fixtures() {
+    use crate::engines::{EngineKind, EngineStatus};
+    let definition = definitions();
+    let engine = |kind, cpu_only| {
+        public_engine_status(EngineStatus {
+            kind,
+            path: "PRIVATE_ENGINE_PATH".into(),
+            exists: true,
+            can_start: true,
+            version: None,
+            cpu_only,
+            acceleration: None,
+            colmap_cli_family: None,
+            geometry_model: None,
+            detail: "fixture".into(),
+        })
+    };
+    let mut status = json!({"app_version":"0.9.0","engines":[engine(EngineKind::Ffmpeg,None),engine(EngineKind::Ffprobe,None),engine(EngineKind::Colmap,Some(true)),engine(EngineKind::Brush,None)],"capabilities":generation_capabilities(),"running_task":null,"can_start_task":true,"recommended_poll_seconds":20});
+    assert_tool_schema(&definition, "get_app_status", &status, false);
+    assert_eq!(status["engines"][2]["cpu_only"], true);
+    assert!(status["engines"][0]["cpu_only"].is_null());
+    status["engines"][2] = engine(EngineKind::Colmap, Some(false));
+    assert_tool_schema(&definition, "get_app_status", &status, false);
+    assert_eq!(status["engines"][2]["cpu_only"], false);
+    // Negative control: the old boolean-only contract must reject the exact
+    // nullable response, and a non-boolean CPU observation is still invalid.
+    let mut old = schema::output("get_app_status");
+    old["anyOf"][0]["properties"]["engines"]["items"]["properties"]["cpu_only"]["type"] =
+        json!("boolean");
+    assert!(check_schema(&old["anyOf"][0], &status, "old get_app_status").is_err());
+    status["engines"][0]["cpu_only"] = json!("unknown");
+    assert!(check_schema(
+        &schema::output("get_app_status")["anyOf"][0],
+        &status,
+        "get_app_status"
+    )
+    .is_err());
+    assert!(!status.to_string().contains("PRIVATE_ENGINE_PATH"));
+}
+
 #[test]
 fn preparation_service_error_redacts_nested_details_without_losing_safe_context() {
     let mut error = ServiceError::new("IO_ERROR", r"Cannot read C:\private\project\state.json");
@@ -459,6 +608,16 @@ async fn official_client_token_free_http_smoke_and_local_request_rejections() {
         .await
         .unwrap();
     assert_eq!(app_status.is_error, Some(false));
+    assert_tool_schema(
+        &definitions.tools,
+        "get_app_status",
+        app_status.structured_content.as_ref().unwrap(),
+        false,
+    );
+    assert_eq!(
+        app_status.structured_content.as_ref().unwrap()["geometry_assistance"]["resource_state"],
+        "not_configured"
+    );
     assert_eq!(
         app_status.structured_content.as_ref().unwrap()["authorized_input_roots"][0],
         serde_json::to_value(std::fs::canonicalize(temp.path()).unwrap()).unwrap()
@@ -477,19 +636,71 @@ async fn official_client_token_free_http_smoke_and_local_request_rejections() {
         .unwrap();
     assert_eq!(inspected.is_error, Some(false), "{inspected:#?}");
     let inspected = inspected.structured_content.unwrap();
+    assert_tool_schema(
+        &definitions.tools,
+        "inspect_generation_input",
+        &inspected,
+        false,
+    );
+    assert_eq!(inspected["geometry_assistance"]["requested"], false);
+    assert_eq!(inspected["geometry_assistance"]["planned_mode"], "off");
     assert!(inspected["questions"].as_array().unwrap().is_empty());
     assert_eq!(inspected["plan_is_estimate"], true);
     assert!(inspected["max_splats"].is_null());
     assert!(!inspected.to_string().contains("preview_jpeg"));
+    let initial = client
+        .call_tool(
+            CallToolRequestParams::new("inspect_generation_input").with_arguments(
+                json!({"input_path":input,"quality":"fast"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(initial.is_error, Some(false));
+    let initial = initial.structured_content.unwrap();
+    assert_tool_schema(
+        &definitions.tools,
+        "inspect_generation_input",
+        &initial,
+        false,
+    );
+    assert_eq!(initial["geometry_assistance"]["requested"], true);
+    assert_eq!(initial["geometry_assistance"]["planned_mode"], "full");
+    assert_eq!(
+        initial["geometry_assistance"]["requires_confirmation_to_disable"],
+        true
+    );
+    assert_ne!(initial["preflight_id"], inspected["preflight_id"]);
     let unavailable = client.call_tool(
         CallToolRequestParams::new("create_generation_task").with_arguments(
-            json!({"input_path":input,"quality":"fast","client_request_id":"unavailable-assistance"}).as_object().unwrap().clone()
+            json!({"input_path":input,"quality":"fast","client_request_id":"unavailable-assistance","preflight_id":initial["preflight_id"],"input_source_identity":initial["input_source_identity"]}).as_object().unwrap().clone()
         ),
     ).await.unwrap();
     assert_eq!(unavailable.is_error, Some(true));
+    let unavailable = unavailable.structured_content.unwrap();
+    assert_tool_schema(
+        &definitions.tools,
+        "create_generation_task",
+        &unavailable,
+        true,
+    );
+    assert_eq!(unavailable["error"]["code"], "GEOMETRY_UNAVAILABLE");
+    let guidance = &unavailable["error"]["details"]["geometry_assistance"];
+    assert_eq!(guidance["requires_user_confirmation"], true);
+    assert_eq!(guidance["requires_new_preflight"], true);
     assert_eq!(
-        unavailable.structured_content.unwrap()["error"]["code"],
-        "GEOMETRY_UNAVAILABLE"
+        guidance["suggested_generation_policy"]["geometryAssistanceEnabled"],
+        false
+    );
+    assert!(tasks.all().await.unwrap().is_empty());
+    let wrong_preflight=client.call_tool(CallToolRequestParams::new("create_generation_task").with_arguments(json!({"input_path":input,"quality":"fast","client_request_id":"unavailable-assistance","generation_policy":{"geometryAssistanceEnabled":false},"preflight_id":initial["preflight_id"],"input_source_identity":initial["input_source_identity"]}).as_object().unwrap().clone())).await.unwrap();
+    assert_eq!(wrong_preflight.is_error, Some(true));
+    assert_eq!(
+        wrong_preflight.structured_content.unwrap()["error"]["code"],
+        "INPUT_CHANGED"
     );
     assert!(tasks.all().await.unwrap().is_empty());
     let created = client
@@ -500,6 +711,12 @@ async fn official_client_token_free_http_smoke_and_local_request_rejections() {
         .await
         .unwrap();
     assert_eq!(created.is_error, Some(false), "{created:#?}");
+    assert_tool_schema(
+        &definitions.tools,
+        "create_generation_task",
+        created.structured_content.as_ref().unwrap(),
+        false,
+    );
     let task_id = created.structured_content.as_ref().unwrap()["task_id"]
         .as_str()
         .unwrap()
@@ -511,6 +728,12 @@ async fn official_client_token_free_http_smoke_and_local_request_rejections() {
         )
         .await
         .unwrap();
+    assert_tool_schema(
+        &definitions.tools,
+        "create_generation_task",
+        duplicate.structured_content.as_ref().unwrap(),
+        false,
+    );
     assert_eq!(
         duplicate.structured_content.as_ref().unwrap()["task_id"],
         task_id
@@ -524,6 +747,12 @@ async fn official_client_token_free_http_smoke_and_local_request_rejections() {
         .await
         .unwrap();
     assert_eq!(started.is_error, Some(false));
+    assert_tool_schema(
+        &definitions.tools,
+        "start_task",
+        started.structured_content.as_ref().unwrap(),
+        false,
+    );
     let run_id = started.structured_content.as_ref().unwrap()["run_id"].clone();
     assert_eq!(
         started.structured_content.as_ref().unwrap()["accepted"],
@@ -559,14 +788,23 @@ async fn official_client_token_free_http_smoke_and_local_request_rejections() {
             .await
             .unwrap();
         assert_eq!(result.is_error, Some(false), "{name}");
+        assert_tool_schema(
+            &definitions.tools,
+            name,
+            result.structured_content.as_ref().unwrap(),
+            false,
+        );
     }
-    assert_eq!(
-        client
-            .call_tool(CallToolRequestParams::new("list_tasks"))
-            .await
-            .unwrap()
-            .is_error,
-        Some(false)
+    let listed = client
+        .call_tool(CallToolRequestParams::new("list_tasks"))
+        .await
+        .unwrap();
+    assert_eq!(listed.is_error, Some(false));
+    assert_tool_schema(
+        &definitions.tools,
+        "list_tasks",
+        listed.structured_content.as_ref().unwrap(),
+        false,
     );
     let cancel = json!({"task_id":task_id,"run_id":run_id});
     assert_eq!(
@@ -589,6 +827,12 @@ async fn official_client_token_free_http_smoke_and_local_request_rejections() {
         .await
         .unwrap();
     assert_eq!(rejection.is_error, Some(true));
+    assert_tool_schema(
+        &definitions.tools,
+        "create_generation_task",
+        rejection.structured_content.as_ref().unwrap(),
+        true,
+    );
     assert_eq!(
         rejection.structured_content.unwrap()["error"]["code"],
         "PATH_NOT_AUTHORIZED"
@@ -809,7 +1053,8 @@ async fn task_status_bounds_execution_evidence_and_excludes_local_gps_and_tokens
         .await
         .unwrap();
     task.actual_configuration = Some(
-        json!({"reshoot_recipe":{"version":2,"init_georeference":"PRIVATE_GEO","init_ply_path":"PRIVATE_INIT","source_names":["PRIVATE_SOURCE"],"actual":"retrain","options":{"condition":"appearance","camera_relation":"unsure","allow_fallback":true,"source_identity":"PRIVATE_ID"}}}),
+        json!({"reshoot_recipe":{"version":2,"init_georeference":"PRIVATE_GEO","init_ply_path":"PRIVATE_INIT","source_names":["PRIVATE_SOURCE"],"actual":"retrain","options":{"condition":"appearance","camera_relation":"unsure","allow_fallback":true,"source_identity":"PRIVATE_ID"}},
+        "brush_training":{"oomRetrySourceCount":1250,"geometry":{"effective":crate::reconstruction::geometry::GeometryConfig::default().normals_only(),"alphaChannelRestricted":true,"resourceManifest":"PRIVATE_RESOURCE","prepared":{"version":3,"maxResolution":1200,"files":{"PRIVATE_FRAME":"PRIVATE_HASH"}},"raw":null}}}),
     );
     let mut runtime = crate::pipeline::runtime::RuntimeTracker::new().snapshot;
     runtime.device = Some("Fixture GPU".into());
@@ -839,7 +1084,51 @@ async fn task_status_bounds_execution_evidence_and_excludes_local_gps_and_tokens
         run_observations: None,
         resolved_hardware: None,
     });
+    use crate::pipeline::run_observation as observation;
+    let mut execution = task.runs[0].clone();
+    execution.run_id = Uuid::new_v4();
+    execution.run_observations = Some(Box::new(observation::RunObservations {
+        geometry_requested: Some(true),
+        geometry_mode: Some(observation::GeometryMode::NormalsOnly),
+        alpha_restricted: Some(true),
+        inference: Some(observation::WorkSummary {
+            executions: 1,
+            backend: Some(observation::Backend::WebGpu),
+            elapsed_ms: Some(120),
+            webgpu_ms: Some(110),
+            ..Default::default()
+        }),
+        sfm: Some(observation::SfmSummary {
+            mapper_starts: 1,
+            last_mapper: Some(observation::MapperSettings {
+                global_backend: Some(observation::BaBackend::Ceres),
+                global_frames_ratio: Some(1.30),
+                global_points_ratio: Some(1.30),
+            }),
+            index_builds: 1,
+            index_reuses: 2,
+            expansion: Some(observation::Expansion::AlreadyCovered),
+            expansion_mapper_started: false,
+        }),
+        colmap_release: Some(observation::EngineRelease::Colmap421Runtime2),
+        brush_release: Some(observation::EngineRelease::Brush110),
+        brush_starts: 2,
+        oom_retry_starts: 1,
+        oom: (1..=10)
+            .map(|attempt| observation::OomAttempt {
+                attempt,
+                failed_cap: Some(2000),
+                confirmed_failure_splats: Some(1250),
+                retry_cap: Some(1000),
+                retry_started: true,
+            })
+            .collect(),
+        publication_reused: false,
+        ..Default::default()
+    }));
+    task.runs.push(execution);
     let public = public_task(task).unwrap();
+    assert_tool_schema(&definitions(), "get_task_status", &public, false);
     let text = public.to_string();
     for private in [
         "PRIVATE_GEO",
@@ -847,6 +1136,9 @@ async fn task_status_bounds_execution_evidence_and_excludes_local_gps_and_tokens
         "PRIVATE_SOURCE",
         "PRIVATE_ID",
         "PRIVATE_DEVICE_ID",
+        "PRIVATE_RESOURCE",
+        "PRIVATE_FRAME",
+        "PRIVATE_HASH",
         "request_parameters",
         "process_id",
     ] {
@@ -869,6 +1161,27 @@ async fn task_status_bounds_execution_evidence_and_excludes_local_gps_and_tokens
     assert_eq!(device["driver_version"], "616.92");
     assert!(device.get("totalMemoryMb").is_none());
     assert!(device.get("driverVersion").is_none());
+    assert!(public["runs"][0]["run_observations"].is_null());
+    let facts = &public["runs"][1]["run_observations"];
+    assert_eq!(facts["geometry_mode"], "normals_only");
+    assert_eq!(facts["inference"]["backend"], "webgpu");
+    assert_eq!(facts["sfm"]["last_mapper"]["global_frames_ratio"], 1.30);
+    assert_eq!(facts["sfm"]["index_reuses"], 2);
+    assert_eq!(facts["brush_release"], "ooo-v1.1.0");
+    assert!(facts["free_space"].is_null());
+    assert_eq!(facts["oom_truncated"], true);
+    assert_eq!(facts["oom"].as_array().unwrap().len(), 8);
+    assert_eq!(facts["oom"][0]["attempt"], 3);
+    assert_eq!(facts["oom"][7]["confirmed_failure_splats"], 1250);
+    assert_eq!(facts["oom"][7]["retry_cap"], 1000);
+    assert_eq!(
+        public["actual_configuration"]["brush_training"]["geometry"]["mode"],
+        "normals_only"
+    );
+    assert_eq!(
+        public["actual_configuration"]["brush_training"]["oom_retry_source_count"],
+        1250
+    );
 }
 
 #[tokio::test]
@@ -898,6 +1211,7 @@ async fn task_status_reports_bounded_per_source_frame_plans_without_zero_fps_agg
             "cameraIds": [1],
             "cameraAssignment": null,
             "names": [format!("{id}-000001.png")],
+            "featureMaskNames":[],
             "originals": [],
             "video": {"duration":10.0,"width":1920,"height":1080,"fps":30.0,"totalFrames":300,"codec":"h264","rotation":0,"pixelFormat":"yuv420p","hasAlpha":false},
             "imageSequence": null,
@@ -934,6 +1248,14 @@ async fn task_status_reports_bounded_per_source_frame_plans_without_zero_fps_agg
     }));
 
     let multi = public_task(task.clone()).unwrap();
+    assert_eq!(
+        multi["actual_configuration"]["inputs"]["sources"][0]["source_alpha_channel"],
+        false
+    );
+    assert_eq!(
+        multi["actual_configuration"]["inputs"]["sources"][0]["feature_mask_required_count"],
+        0
+    );
     assert!(multi["actual_configuration"]["frame_plan"].is_null());
     assert_eq!(
         multi["actual_configuration"]["inputs"]["sources"][0]["frame_plan"]["sampling_fps"],

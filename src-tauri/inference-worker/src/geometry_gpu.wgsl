@@ -11,12 +11,12 @@
 alias I = vec2<f32>;
 struct V { x: I, y: I, z: I }
 struct Mat { a: V, b: V, c: V }
-struct Cam { r: Mat, center: V, fx: I, fy: I, cx: I, cy: I, scale: I, width: u32, height: u32, offset: u32, id: u32 }
+struct Cam { r: Mat, center: V, fx: I, fy: I, cx: I, cy: I, scale: I, width: u32, height: u32, offset: u32, id: u32, erp: u32, parent: u32 }
 const LIMIT: f32 = 1125899906842624.0; // 2^50: products/quotients stay finite.
 const MIN_DIV: f32 = 8.881784197001252e-16; // 2^-50
 const SMALL: f32 = 5.048709793414476e-29; // 2^-94, far above subnormals.
 const BAD: I = I(1.0, -1.0);
-const CAMERA_WORDS: u32 = 38u;
+const CAMERA_WORDS: u32 = 40u;
 const HEADER: u32 = 8u;
 const POINT_WORDS: u32 = 24u;
 
@@ -100,10 +100,10 @@ fn ti(i: u32) -> I { return I(bitcast<f32>(targets[i]), bitcast<f32>(targets[i+1
 fn nv(i: u32) -> V { return V(ni(i), ni(i+2u), ni(i+4u)); }
 fn tv(i: u32) -> V { return V(ti(i), ti(i+2u), ti(i+4u)); }
 fn ncam(i: u32) -> Cam {
-    return Cam(Mat(nv(i),nv(i+6u),nv(i+12u)), nv(i+18u), ni(i+24u),ni(i+26u),ni(i+28u),ni(i+30u),ni(i+32u),neighbors[i+34u],neighbors[i+35u],neighbors[i+36u],neighbors[i+37u]);
+    return Cam(Mat(nv(i),nv(i+6u),nv(i+12u)), nv(i+18u), ni(i+24u),ni(i+26u),ni(i+28u),ni(i+30u),ni(i+32u),neighbors[i+34u],neighbors[i+35u],neighbors[i+36u],neighbors[i+37u],neighbors[i+38u],neighbors[i+39u]);
 }
 fn tcam(i: u32) -> Cam {
-    return Cam(Mat(tv(i),tv(i+6u),tv(i+12u)), tv(i+18u), ti(i+24u),ti(i+26u),ti(i+28u),ti(i+30u),ti(i+32u),targets[i+34u],targets[i+35u],targets[i+36u],targets[i+37u]);
+    return Cam(Mat(tv(i),tv(i+6u),tv(i+12u)), tv(i+18u), ti(i+24u),ti(i+26u),ti(i+28u),ti(i+30u),ti(i+32u),targets[i+34u],targets[i+35u],targets[i+36u],targets[i+37u],targets[i+38u],targets[i+39u]);
 }
 fn project(c: Cam, p: V) -> vec4f {
     return vec4f(plus(times(divided(p.x,p.z),c.fx),c.cx),plus(times(divided(p.y,p.z),c.fy),c.cy));
@@ -119,7 +119,15 @@ fn pixel(p: I, size: u32) -> i32 {
 fn grid_pixel(p: I, size: u32) -> i32 {
     return pixel(plus(divided(minus(p,ex(0.5)),ex(4.0)),ex(0.5)),size);
 }
+// Non-overlapping positive ownership; use the f64 reference if the
+// outward-rounded interval crosses the cube seam.
+fn positive_owner(d: Cam, u: I, v: I) -> u32 {
+    if d.erp==0u { return 1u; }
+    let a=lt(max_i(abs_i(u),abs_i(v)),constant(0.999999999));
+    return select(a,3u,a==2u);
+}
 fn free_pair_gpu(c: Cam, d: Cam, rayworld: V, world: V, x: I, y: I) -> u32 {
+    if c.erp!=0u && d.erp!=0u && c.parent==d.parent { return 0u; }
     let delta = vsub(world,d.center);
     let p = mv(d.r,delta);
     let positive = lt(ex(0.0),p.z);
@@ -152,6 +160,7 @@ fn free_pair_gpu(c: Cam, d: Cam, rayworld: V, world: V, x: I, y: I) -> u32 {
     let q = project(c,back);
     let distance = root(plus(square(minus(q.xy,x)),square(minus(q.zw,y))));
     let support = le(distance,ex(2.5));
+    if support==1u { return positive_owner(d,divided(p.x,p.z),divided(p.y,p.z)); }
     return select(support,3u,support==2u);
 }
 @compute @workgroup_size(64)
@@ -259,7 +268,7 @@ fn cull_pair_gpu(position: V, axes: Mat, d: Cam) -> u32 {
     let near=divided(times(ex(f32(lo)),d.scale),ex(65535.0));
     let far=divided(times(ex(f32(hi)),d.scale),ex(65535.0));
     let empty=lt(plus(pz,halfz),times(constant(0.9),near));
-    if empty==1u { return 1u; }
+    if empty==1u { return positive_owner(d,u,v); }
     if empty==2u { return 3u; }
     let surface=le(minus(pz,halfz),times(constant(1.1),far));
     return select(surface*2u,3u,surface==2u);

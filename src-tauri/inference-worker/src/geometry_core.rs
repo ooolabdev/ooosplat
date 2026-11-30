@@ -175,6 +175,8 @@ pub fn read_depth(path: &Path) -> Result<Depth> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Calibration {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erp_parent: Option<u32>,
     pub scale: f64,
     pub confidence: f64,
     pub points: usize,
@@ -187,6 +189,18 @@ pub fn calibration_valid(c: Calibration) -> bool {
         && c.scale > 0.0
         && c.confidence.is_finite()
         && (0.0..=1.0).contains(&c.confidence)
+}
+
+/// Face count is not viewpoint count. The per-point parallax check still
+/// decides independence between different (possibly co-located) exposures.
+pub fn multiple_reliable_sources<'a>(cal: impl IntoIterator<Item = &'a Calibration>) -> bool {
+    let mut entries = cal
+        .into_iter()
+        .filter(|c| calibration_valid(**c) && c.confidence >= RELIABLE_CONFIDENCE);
+    let Some(first) = entries.next() else {
+        return false;
+    };
+    entries.any(|other| first.erp_parent.is_none() || other.erp_parent != first.erp_parent)
 }
 
 pub fn neighborhood(raw: &Depth, p: [f64; 2]) -> Option<(u16, u16)> {
@@ -311,7 +325,10 @@ pub fn free_pair(
     idx: usize,
     (cos_min, cos_max): (f64, f64),
 ) -> FreeVote {
-    if !grid.valid[idx] || other_cal.confidence < RELIABLE_CONFIDENCE {
+    if (source_cal.erp_parent.is_some() && source_cal.erp_parent == other_cal.erp_parent)
+        || !grid.valid[idx]
+        || other_cal.confidence < RELIABLE_CONFIDENCE
+    {
         return FreeVote::Unknown;
     }
     let w = grid.raw.width() as usize;
@@ -348,7 +365,7 @@ pub fn free_pair(
     if err > FREE_CONFLICT {
         return FreeVote::Conflict;
     }
-    if err <= FREE_AGREEMENT {
+    if err <= FREE_AGREEMENT && owns_positive(other_cal, camera) {
         let back = mat_vec(
             view.rotation,
             add(
@@ -637,7 +654,15 @@ pub enum Vote {
     Surface,
 }
 
-pub fn classify(g: &Gaussian, view: &View, depth: &Depth, scale: f64) -> Vote {
+// 92-degree cube faces overlap. A direction has at most one positive owner
+// among the six sibling faces. The overlap still supplies surface/conflict
+// vetoes. Leave exact seams undecided rather than count duplicate evidence.
+fn owns_positive(cal: Calibration, p: V3) -> bool {
+    cal.erp_parent.is_none() || p[0].abs().max(p[1].abs()) < p[2] * (1.0 - 1e-9)
+}
+
+pub fn classify(g: &Gaussian, view: &View, depth: &Depth, cal: Calibration) -> Vote {
+    let scale = cal.scale;
     let p = view.camera_point(g.position);
     let transposed = transpose(g.axes);
     let rows = view.rotation.map(|r| transposed.map(|a| dot(r, a)));
@@ -682,7 +707,11 @@ pub fn classify(g: &Gaussian, view: &View, depth: &Depth, scale: f64) -> Vote {
     let near = near as f64 * scale / 65535.0;
     let far = far as f64 * scale / 65535.0;
     if p[2] + half_z < CULL_EMPTY * near {
-        Vote::Empty
+        if owns_positive(cal, p) {
+            Vote::Empty
+        } else {
+            Vote::Unknown
+        }
     } else if p[2] - half_z <= CULL_SURFACE * far {
         Vote::Surface
     } else {
@@ -751,10 +780,10 @@ pub fn compute_votes(
         .filter_map(|view| {
             cal.get(&view.key())
                 .filter(|c| calibration_valid(**c) && c.confidence >= RELIABLE_CONFIDENCE)
-                .map(|c| (view, c.scale))
+                .map(|c| (view, *c))
         })
         .collect::<Vec<_>>();
-    if reliable.len() < 2 {
+    if !multiple_reliable_sources(reliable.iter().map(|(_, c)| c)) {
         return Ok(None);
     }
     let (mut reader, layout) = checked_layout(source)?;

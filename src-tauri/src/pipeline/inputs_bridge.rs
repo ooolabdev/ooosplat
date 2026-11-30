@@ -1591,6 +1591,7 @@ mod tests {
             pts: Some(index as i64),
         };
         checkpoint.sources.push(SourceCheckpoint {
+            feature_mask_names: None,
             id: "clip".into(),
             identity,
             ordinary_image_preparation_version: None,

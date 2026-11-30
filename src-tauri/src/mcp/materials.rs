@@ -160,6 +160,7 @@ async fn preflight(tools: &McpTools, mut r: Request) -> Result<Preflight> {
         r.quality,
         policy,
         source.as_ref().map(|s| &s.source_identity),
+        source.as_ref().and_then(|s| s.source_alpha_channel),
         materials.iter().map(|a| &a.identity).collect::<Vec<_>>(),
         colmap.as_ref().map(|c| &c.identity)
     ]))?;
@@ -245,6 +246,7 @@ pub(super) async fn inspect_reshoot_single(
     path: PathBuf,
     quality: Quality,
     source_project_id: Uuid,
+    generation_policy: Option<GenerationPolicy>,
 ) -> Result<Value> {
     let source = InputSource::from_supported_path(path);
     let p = preflight(
@@ -264,7 +266,7 @@ pub(super) async fn inspect_reshoot_single(
                 }],
             },
             quality,
-            generation_policy: None,
+            generation_policy,
             source_project_id: Some(source_project_id),
         },
     )
@@ -282,13 +284,22 @@ pub(super) async fn inspect_reshoot_single(
         || images.map_or(0, |i| i.image_count),
         |f| f.estimated_frames,
     );
-    Ok(json!({"source":p.source,"input":{
-        "video":a.video,"sourceIdentity":a.legacy_identity,"projectionDetection":a.projection_detection,
-        "imageSequence":a.image_sequence,"inputType":if video.is_some(){"video"}else{"images"},
-        "imageCount":images.map(|i|i.image_count),"duration":video.map(|v|v.duration),
-        "preparedWidth":width,"preparedHeight":height,"estimatedFrames":count,"hasAlpha":alpha,
-        "maskCount":if alpha{count}else{0},"compatible":true,"incompatibilityReason":null,"estimate":p.estimate
-    }}))
+    let assistance = geometry::preflight(
+        &tools.engines.brush,
+        p.policy,
+        [geometry::input_alpha(video, images)],
+        p.source.as_ref(),
+    )
+    .await;
+    Ok(
+        json!({"source":p.source,"geometry_assistance":assistance,"input":{
+            "video":a.video,"sourceIdentity":a.legacy_identity,"projectionDetection":a.projection_detection,
+            "imageSequence":a.image_sequence,"inputType":if video.is_some(){"video"}else{"images"},
+            "imageCount":images.map(|i|i.image_count),"duration":video.map(|v|v.duration),
+            "preparedWidth":width,"preparedHeight":height,"estimatedFrames":count,"hasAlpha":alpha,
+            "maskCount":if alpha{count}else{0},"compatible":true,"incompatibilityReason":null,"estimate":p.estimate
+        }}),
+    )
 }
 
 pub(super) fn single_questions(
@@ -524,8 +535,17 @@ async fn public(tools: &McpTools, p: &Preflight) -> Result<Value> {
             d.remove("previewJpeg");
         }
     }
+    let assistance = geometry::preflight(
+        &tools.engines.brush,
+        p.policy,
+        p.materials
+            .iter()
+            .map(|a| geometry::input_alpha(a.video.as_ref(), a.image_sequence.as_ref())),
+        p.source.as_ref(),
+    )
+    .await;
     Ok(
-        json!({"preflight_id":p.id,"input_source_identity":p.identity,"input":{"inputs":p.inputs,"materials":snake(analyses),"colmap":p.colmap.as_ref().map(|v|snake(serde_json::to_value(v).unwrap()))},"source":p.source.as_ref().map(|v|snake(serde_json::to_value(v).unwrap())),"generation_policy":snake(serde_json::to_value(p.policy)?),"plan":{"estimated_frames":p.colmap.as_ref().map(|c|c.image_count).unwrap_or_else(||p.materials.iter().map(|a|a.plan.as_ref().map_or_else(||a.image_sequence.as_ref().map_or(0,|i|i.image_count),|f|f.estimated_frames)).sum::<u64>())},"estimate":p.estimate,"plan_is_estimate":true,"max_splats":null,"questions":questions(p,None),"gps":{"status":"pending"},"gpu":gpu_inventory_public(tools).await?}),
+        json!({"preflight_id":p.id,"input_source_identity":p.identity,"input":{"inputs":p.inputs,"materials":snake(analyses),"colmap":p.colmap.as_ref().map(|v|snake(serde_json::to_value(v).unwrap()))},"source":p.source.as_ref().map(|v|snake(serde_json::to_value(v).unwrap())),"generation_policy":snake(serde_json::to_value(p.policy)?),"plan":{"estimated_frames":p.colmap.as_ref().map(|c|c.image_count).unwrap_or_else(||p.materials.iter().map(|a|a.plan.as_ref().map_or_else(||a.image_sequence.as_ref().map_or(0,|i|i.image_count),|f|f.estimated_frames)).sum::<u64>())},"estimate":p.estimate,"plan_is_estimate":true,"max_splats":null,"questions":questions(p,None),"gps":{"status":"pending"},"gpu":gpu_inventory_public(tools).await?,"geometry_assistance":assistance}),
     )
 }
 pub(super) async fn inspect(tools: &McpTools, args: Value) -> Result<Value> {
@@ -743,6 +763,54 @@ mod tests {
                 .save(path.join(format!("{i}.png")))
                 .unwrap();
         }
+    }
+    #[tokio::test]
+    async fn geometry_preflight_combines_real_source_alpha_and_keeps_explicit_choice() {
+        let root = tempfile::tempdir().unwrap();
+        let tools = tools(root.path());
+        let rgb = root.path().join("rgb");
+        let rgba = root.path().join("opaque-alpha");
+        folder(&rgb, 15);
+        std::fs::create_dir(&rgba).unwrap();
+        for i in 0..15 {
+            image::RgbaImage::from_pixel(4, 3, image::Rgba([10, 20, 30, 255]))
+                .save(rgba.join(format!("{i}.png")))
+                .unwrap();
+        }
+        let inputs = json!({"mode":"materials","items":[{"id":"rgb","source":{"kind":"imageFolder","path":rgb}},{"id":"rgba","source":{"kind":"imageFolder","path":rgba}}]});
+        let request = json!({"inputs":inputs,"quality":"fast"});
+        let plan = tools
+            .dispatch("inspect_generation_input", request.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            plan["input"]["materials"][0]["image_sequence"]["has_alpha"],
+            false
+        );
+        assert_eq!(
+            plan["input"]["materials"][1]["image_sequence"]["has_alpha"],
+            true
+        );
+        assert_eq!(plan["geometry_assistance"]["requested"], true);
+        assert_eq!(plan["geometry_assistance"]["planned_mode"], "normals_only");
+        assert_eq!(plan["geometry_assistance"]["alpha_restricted"], true);
+        assert_eq!(
+            tools
+                .dispatch("inspect_generation_input", request.clone())
+                .await
+                .unwrap()["preflight_id"],
+            plan["preflight_id"]
+        );
+        let mut off = request;
+        off["generation_policy"] = json!({"geometryAssistanceEnabled":false});
+        let disabled = tools
+            .dispatch("inspect_generation_input", off)
+            .await
+            .unwrap();
+        assert_eq!(disabled["geometry_assistance"]["planned_mode"], "off");
+        assert!(disabled["geometry_assistance"]["alpha_restricted"].is_null());
+        assert_ne!(disabled["preflight_id"], plan["preflight_id"]);
+        assert!(tools.tasks.all().await.unwrap().is_empty());
     }
     #[tokio::test]
     async fn disabled_colmap_preflight_and_creation_create_no_task() {
@@ -1013,6 +1081,7 @@ mod tests {
                 eligible: true,
                 reason: None,
                 imported: false,
+                source_alpha_channel: None,
             }),
             materials: vec![analysis],
             colmap: None,

@@ -290,14 +290,72 @@ mod tests {
             center: [0.; 3],
         };
         let mut depth = Depth::from_pixel(32, 32, image::Luma([32767]));
+        let cal = Calibration {
+            erp_parent: None,
+            scale: 10.0,
+            confidence: 1.0,
+            coverage: 1.0,
+            points: 80,
+            check_error: None,
+        };
         let g = |z| Gaussian {
             position: [0., 0., z],
             axes: [[0.1, 0., 0.], [0., 0.1, 0.], [0., 0., 0.1]],
         };
-        assert_eq!(classify(&g(2.), &view, &depth, 10.), Vote::Empty);
-        assert_eq!(classify(&g(5.), &view, &depth, 10.), Vote::Surface);
+        assert_eq!(classify(&g(2.), &view, &depth, cal), Vote::Empty);
+        assert_eq!(classify(&g(5.), &view, &depth, cal), Vote::Surface);
         depth.put_pixel(16, 16, image::Luma([65535]));
-        assert_eq!(classify(&g(2.), &view, &depth, 10.), Vote::Unknown);
+        assert_eq!(classify(&g(2.), &view, &depth, cal), Vote::Unknown);
+    }
+
+    #[test]
+    fn erp_overlap_has_one_positive_owner_and_preserves_both_surface_vetoes() {
+        let c = ooo_splat_inference::Pinhole {
+            width: 512,
+            height: 512,
+            fx: 244.,
+            fy: 244.,
+            cx: 256.,
+            cy: 256.,
+        };
+        let view = |name: &str, q| View {
+            name: name.into(),
+            camera: c,
+            rotation: core::quaternion_matrix(q).unwrap(),
+            center: [0.; 3],
+        };
+        let h = 0.5_f64.sqrt();
+        let front = view("front", [1., 0., 0., 0.]);
+        let side = view("side", [h, 0., -h, 0.]);
+        let cal = Calibration {
+            erp_parent: Some(0),
+            scale: 10.,
+            confidence: 1.,
+            coverage: 1.,
+            points: 100,
+            check_error: None,
+        };
+        let depth = Depth::from_pixel(512, 512, image::Luma([32767u16]));
+        assert!(!core::multiple_reliable_sources([&cal; 6]));
+        assert!(core::multiple_reliable_sources([
+            &cal,
+            &Calibration {
+                erp_parent: Some(1),
+                ..cal
+            }
+        ]));
+        for (x, wants) in [(1.99, 1), (2.0, 0), (2.01, 1)] {
+            let mut g = Gaussian {
+                position: [x, 0., 2.],
+                axes: [[0.0001, 0., 0.], [0., 0.0001, 0.], [0., 0., 0.0001]],
+            };
+            let votes = [&front, &side].map(|v| classify(&g, v, &depth, cal));
+            assert_eq!(votes.iter().filter(|v| **v == Vote::Empty).count(), wants);
+            g.position = [x * 2.5, 0., 5.];
+            assert!([&front, &side]
+                .iter()
+                .all(|v| classify(&g, v, &depth, cal) == Vote::Surface));
+        }
     }
     #[test]
     fn threshold_only_restores_automatic_votes() {
@@ -412,6 +470,7 @@ mod tests {
             cal.insert(
                 view.key(),
                 Calibration {
+                    erp_parent: None,
                     scale: 10.,
                     confidence: 1.,
                     points: 80,

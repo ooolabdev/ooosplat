@@ -258,7 +258,7 @@ pub fn prepare_scanned_image_sequence_with_preparation(
 ) -> Result<PreparedImageSequence> {
     let derived_sfm = match ordinary_preparation {
         None => false,
-        Some(crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION) => true,
+        Some(version) if crate::pipeline::inputs::supported_photo_preparation(version) => true,
         Some(_) => {
             return Err(SplatError::Process(
                 "Unsupported source image preparation policy".into(),
@@ -537,7 +537,7 @@ pub(crate) fn validate_image_sequence_with_preparation(
             cancellation,
         );
     }
-    if ordinary_preparation != Some(crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION) {
+    if !ordinary_preparation.is_some_and(crate::pipeline::inputs::supported_photo_preparation) {
         return Err(SplatError::Process(
             "Unsupported source image preparation policy".into(),
         ));

@@ -175,7 +175,7 @@ fn validate_batch_preparation(batch: &FrozenReshootSourceBatch) -> Result<()> {
     if batch
         .ordinary_image_preparation_version
         .is_some_and(|version| {
-            version != ORDINARY_IMAGE_PREPARATION_VERSION
+            !supported_photo_preparation(version)
                 || batch.video
                 || batch.projection != VideoProjection::Perspective
         })
@@ -340,6 +340,41 @@ fn legacy_source_alpha_channel(state: &PipelineStateFile) -> Option<bool> {
     }
 }
 
+/// Display/inspection evidence only. Do not read source images or infer a
+/// negative from an absent historical Alpha field. Generation still performs
+/// the authoritative frozen-batch check before choosing its geometry recipe.
+pub(super) fn recorded_collection_alpha_channel(state: &PipelineStateFile) -> Option<bool> {
+    let saved = state
+        .brush_training
+        .geometry
+        .as_ref()
+        .and_then(|geometry| geometry.alpha_channel_restricted);
+    if saved == Some(true) || legacy_source_alpha_channel(state) == Some(true) {
+        return Some(true);
+    }
+    if let Some(inputs) = &state.inputs {
+        if inputs
+            .sources
+            .iter()
+            .any(|source| source_alpha_channel(source) == Some(true))
+        {
+            return Some(true);
+        }
+        if inputs.prepared
+            && !inputs.sources.is_empty()
+            && inputs.sources.iter().all(|source| {
+                source.id != "__source"
+                    && source_alpha_channel(source) == Some(false)
+                    && source.ordinary_image_preparation_version
+                        == Some(crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION)
+            })
+        {
+            return Some(false);
+        }
+    }
+    saved
+}
+
 fn batch_alpha_channel(
     batch: &FrozenReshootSourceBatch,
     frames: &Path,
@@ -402,7 +437,7 @@ pub(super) fn source_preparation_policies(
         if inputs.ordinary_image_preparation_version != state.ordinary_image_preparation_version
             || inputs
                 .ordinary_image_preparation_version
-                .is_some_and(|version| version != ORDINARY_IMAGE_PREPARATION_VERSION)
+                .is_some_and(|version| !supported_photo_preparation(version))
         {
             return Err(SplatError::Process(
                 "Unsupported source image preparation policy".into(),
@@ -438,7 +473,7 @@ pub(super) fn source_preparation_policies(
     } else {
         if state
             .ordinary_image_preparation_version
-            .is_some_and(|version| version != ORDINARY_IMAGE_PREPARATION_VERSION)
+            .is_some_and(|version| !supported_photo_preparation(version))
         {
             return Err(SplatError::Process(
                 "Unsupported source image preparation policy".into(),
@@ -1186,6 +1221,7 @@ impl PipelineRunner {
                                 })
                                 .collect();
                             checkpoint.sources = vec![SourceCheckpoint {
+                                feature_mask_names: None,
                                 id: "imported".into(),
                                 identity: info.identity.clone(),
                                 ordinary_image_preparation_version: None,
@@ -1323,6 +1359,7 @@ impl PipelineRunner {
                                     }
                                 }
                                 checkpoint.sources.push(SourceCheckpoint {
+                                    feature_mask_names: None,
                                     id: "__source".into(),
                                     identity: source_identity.clone(),
                                     ordinary_image_preparation_version: None,
@@ -1379,9 +1416,11 @@ impl PipelineRunner {
                                     );
                                 }
                             }
+                            let mut white_templates =
+                                crate::pipeline::feature_input::WhiteTemplates::new();
                             for (index, item) in items.iter().enumerate() {
                                 self.events.source(Some(&item.id));
-                                if checkpoint.sources.iter().any(|s| {
+                                if let Some(saved) = checkpoint.sources.iter().find(|s| {
                                     s.id == item.id
                                         && item.identity.as_deref() == Some(&s.identity)
                                         && s.names.iter().all(|n| {
@@ -1389,7 +1428,13 @@ impl PipelineRunner {
                                                 && paths.colmap_frames.join(n).is_file()
                                         })
                                 }) {
-                                    continue;
+                                    if crate::pipeline::feature_input::saved_masks_match(
+                                        &paths.masks,
+                                        saved,
+                                        &self.process_manager.child_token(),
+                                    )? {
+                                        continue;
+                                    }
                                 }
                                 if self.process_manager.child_token().is_cancelled() {
                                     return Err(SplatError::Cancelled);
@@ -1442,6 +1487,7 @@ impl PipelineRunner {
                                 }
                                 tokio::fs::create_dir_all(&batch).await?;
                                 let mut source = SourceCheckpoint {
+                                    feature_mask_names: None,
                                     id: item.id.clone(),
                                     identity: a.identity.clone(),
                                     ordinary_image_preparation_version: None,
@@ -1651,6 +1697,37 @@ impl PipelineRunner {
                                     source.names = names;
                                     source.ordinary_image_preparation_version =
                                         (!erp).then_some(preparation_version).flatten();
+                                    if preparation_version == Some(2) {
+                                        let grouped =
+                                            crate::pipeline::camera_groups::collection_feature_groups(
+                                                paths,
+                                                &checkpoint,
+                                                &source,
+                                            )?;
+                                        let dirs = (
+                                            paths.frames.clone(),
+                                            paths.colmap_frames.clone(),
+                                            paths.masks.clone(),
+                                        );
+                                        let cancel = self.process_manager.child_token();
+                                        let mut templates = std::mem::take(&mut white_templates);
+                                        let (required,templates)=
+                                            crate::presets::spawn_pipeline_blocking(move || {
+                                                let required=crate::pipeline::feature_input::complete_photo_masks(
+                                                    &dirs.0,
+                                                    &dirs.1,
+                                                    &dirs.2,
+                                                    &grouped.groups,
+                                                    &cancel,
+                                                    &mut templates,
+                                                )?;
+                                                Ok::<_,SplatError>((required,templates))
+                                            })
+                                            .await
+                                            .map_err(|e| SplatError::Process(e.to_string()))??;
+                                        white_templates = templates;
+                                        source.feature_mask_names = Some(required);
+                                    }
                                 }
                                 if item.source.identity()? != a.identity {
                                     return Err(SplatError::Process("INPUT_CHANGED".into()));
@@ -2082,6 +2159,7 @@ impl PipelineRunner {
                                 &mut state,
                                 base_dataset,
                                 derived,
+                                model,
                                 saved_max_resolution,
                                 false,
                             ))
@@ -2375,6 +2453,7 @@ impl PipelineRunner {
                                 &mut state,
                                 base_dataset,
                                 dataset,
+                                model,
                                 resolved.preset.max_resolution,
                                 had_saved_budget,
                             ))
@@ -2831,13 +2910,31 @@ impl PipelineRunner {
                 };
                 let (max_size, max_features) =
                     collection_feature_limits(quality, dims.map(|(width, _)| width));
+                let frozen_masks = s
+                    .feature_mask_names
+                    .as_ref()
+                    .map(|names| {
+                        let count = group.iter().filter(|name| names.contains(*name)).count();
+                        if count != 0 && count != group.len() {
+                            return Err(SplatError::Process(
+                                "Inconsistent feature group mask checkpoint".into(),
+                            ));
+                        }
+                        Ok(count != 0)
+                    })
+                    .transpose()?;
                 let masks = feature_masks_for_group(
                     paths,
                     group,
-                    source_requires_feature_masks(s),
+                    frozen_masks.unwrap_or_else(|| source_requires_feature_masks(s)),
                     self.process_manager.child_token(),
                 )
                 .await?;
+                if frozen_masks.is_some_and(|expected| expected != masks.is_some()) {
+                    return Err(SplatError::Process(
+                        "Prepared feature masks have changed".into(),
+                    ));
+                }
                 colmap::extract_reshoot_group(
                     &self.engines.colmap,
                     &db,
@@ -3901,9 +3998,9 @@ fn prepare_images_with_preparation(
                 cancel,
                 preparation_version,
             )?;
-            let h = crate::video::image_projection::inspect(&frames.join(&name))?;
             let mask = masks.join(format!("{name}.png"));
-            if !mask.is_file() {
+            if preparation_version != Some(2) && !mask.is_file() {
+                let h = crate::video::image_projection::inspect(&frames.join(&name))?;
                 image::GrayImage::from_pixel(h.width, h.height, image::Luma([255]))
                     .save(mask)
                     .map_err(|e| SplatError::Process(e.to_string()))?;
@@ -3958,12 +4055,22 @@ fn prepare_images_with_preparation(
             .to_rgb8()
             .save(rgb.join(&name))
             .map_err(|e| SplatError::Process(e.to_string()))?;
-        let alpha = decoded.to_rgba8();
-        let mask = image::GrayImage::from_fn(alpha.width(), alpha.height(), |x, y| {
-            image::Luma([alpha.get_pixel(x, y)[3]])
-        });
-        mask.save(masks.join(format!("{name}.png")))
-            .map_err(|e| SplatError::Process(e.to_string()))?;
+        let target_mask = masks.join(format!("{name}.png"));
+        // Detach an interrupted attempt's destination before writing (it could
+        // share a generated opaque placeholder with another working image).
+        match std::fs::remove_file(&target_mask) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        if header.alpha || preparation_version != Some(2) {
+            let alpha = decoded.to_rgba8();
+            let mask = image::GrayImage::from_fn(alpha.width(), alpha.height(), |x, y| {
+                image::Luma([alpha.get_pixel(x, y)[3]])
+            });
+            mask.save(target_mask)
+                .map_err(|e| SplatError::Process(e.to_string()))?;
+        }
         names.push(name);
         #[cfg(feature = "e2e")]
         e2e_partial(i + 1)?;

@@ -297,15 +297,14 @@ async fn try_gpu(
     };
     let manifest_copy = manifest.clone();
     let policy = context.policy;
+    let erp = cal.values().any(|c| c.erp_parent.is_some());
     let resource = supervision::blocking(move || {
         let resources = match inference::Resources::read(&manifest_copy) {
             Ok(r) => r,
             Err(e) if unavailable_resource(&*e) => return Ok(None),
             Err(e) => return Err(error(e)),
         };
-        if resources.geometry_compute_protocol != Some(job::STREAMING_CAPABILITY)
-            && !(policy.is_none() && resources.geometry_compute_protocol == Some(job::VERSION))
-        {
+        if !job::supports_views(resources.geometry_compute_protocol, policy.is_some(), erp) {
             return Ok(None);
         }
         let root = manifest_copy
@@ -328,12 +327,7 @@ async fn try_gpu(
         use_cpu("insufficient_buffer_budget");
         return Ok(None);
     }
-    if cal
-        .values()
-        .filter(|c| c.confidence >= core::RELIABLE_CONFIDENCE)
-        .count()
-        < 2
-    {
+    if !core::multiple_reliable_sources(cal.values()) {
         use_cpu("insufficient_reliable_views");
         return Ok(None);
     }
@@ -839,9 +833,20 @@ mod tests {
         let model =
             crate::reconstruction::direct_input::read_model(&dataset.join("sparse/0")).unwrap();
         let views = geometry::views(&model).unwrap();
-        let cal: BTreeMap<String, Calibration> =
+        let replay_erp = std::env::var_os("OOOSPLAT_GEOMETRY_BENCHMARK_ERP_VOTES_ONLY").is_some();
+        let cal: BTreeMap<String, Calibration> = if replay_erp {
+            let token = tokio_util::sync::CancellationToken::new();
+            let source = geometry::erp::Source {
+                model: source.join("work/colmap/authoritative"),
+                manifest: source
+                    .join("work/geometry-training-preparation/panorama-training/manifest.json"),
+            };
+            let anchors = source.load(&model, &token).unwrap();
+            geometry::calibrate(&model, &views, &dataset, Some(&anchors), &token).unwrap()
+        } else {
             serde_json::from_slice(&std::fs::read(dataset.join("depth-calibration.json")).unwrap())
-                .unwrap();
+                .unwrap()
+        };
         std::fs::create_dir(&root).unwrap();
         let root = root.canonicalize().unwrap();
         std::fs::create_dir_all(root.join("dataset/depths")).unwrap();
@@ -909,6 +914,9 @@ mod tests {
                 Operation::FreeSpace,
             ),
         ] {
+            if replay_erp && !matches!(operation, Operation::Votes { .. }) {
+                continue;
+            }
             let views = make_views(max);
             for n in [start, start + 1] {
                 let request = job::Request {

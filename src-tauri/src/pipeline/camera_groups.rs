@@ -180,6 +180,7 @@ mod tests {
         });
         checkpoint.prepared = true;
         checkpoint.sources.push(SourceCheckpoint {
+            feature_mask_names: None,
             id: "images".into(),
             identity: "source-identity".into(),
             ordinary_image_preparation_version: None,

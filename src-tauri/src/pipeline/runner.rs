@@ -222,6 +222,10 @@ pub struct ReshootSourceInfo {
     pub eligible: bool,
     pub reason: Option<String>,
     pub imported: bool,
+    /// Cheap saved evidence for planning geometry assistance. Not a new
+    /// externally supplied source setting or an authoritative Alpha scan.
+    #[serde(skip)]
+    pub(crate) source_alpha_channel: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2245,6 +2249,7 @@ impl PipelineRunner {
             eligible: false,
             reason: None,
             imported: metadata.imported.is_some(),
+            source_alpha_channel: None,
         };
         if !catalog::project_is_durably_completed(&project, &metadata).await {
             info.reason = Some("只有已完成且结果完整的项目可以进行高清补拍".into());
@@ -2285,6 +2290,7 @@ impl PipelineRunner {
         }
         let source_state: PipelineStateFile =
             serde_json::from_slice(&read_durable_json_bytes(project.join("state.json")).await?)?;
+        info.source_alpha_channel = inputs_runner::recorded_collection_alpha_channel(&source_state);
         info.planner_enabled = source_state.planner_enabled;
         if source_state.panorama.is_some() {
             info.reason = Some("全景项目暂不支持高清补拍。".into());
@@ -7777,7 +7783,7 @@ fn validate_versioned_colmap_image_snapshot(
         };
         has_alpha |= header.alpha;
         match policy {
-            Some(crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION) => {
+            Some(version) if crate::pipeline::inputs::supported_photo_preparation(*version) => {
                 crate::video::image_sequence::validate_ordinary_sfm_derivatives(
                     &frame,
                     &counterpart,
