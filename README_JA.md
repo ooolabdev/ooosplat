@@ -82,31 +82,7 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 
 ## アーキテクチャの概要
 
-```mermaid
-flowchart TD
-    UI["デスクトップ UI<br/>React / Tauri"] --> Service
-    Agent["AI エージェント<br/>ローカル MCP"] --> Service
-    CLI["コマンドライン CLI"] --> Service
-
-    subgraph Service["共通タスクサービス · Rust"]
-        direction TB
-        Recipe["レシピの生成と再利用"]
-        Scheduler["タスクスケジューリング"]
-        Recipe -->|実行レシピ| Scheduler
-    end
-
-    Scheduler -->|必要な処理を実行| Pipeline
-
-    subgraph Pipeline["共通の生成パイプライン"]
-        direction TB
-        Prepare["素材の準備 · FFmpeg / Rust"] --> SfM["カメラの再構成 · COLMAP"]
-        SfM --> Train["Gaussian の学習 · OOOBrush"]
-        SfM -.-> Geometry["オプションの幾何補助 · MoGe-2"]
-        Geometry -.-> Train
-    end
-
-    Pipeline --> Output["ローカルプロジェクトとモデル<br/>プレビュー / 編集 / 書き出し"]
-```
+![OOOSplat のアーキテクチャ：共通タスクサービスと生成パイプライン](assets/screenshots/architecture-ja.svg)
 
 ## 処理パイプライン
 

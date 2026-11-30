@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 520" width="880" height="520" role="img" aria-labelledby="title desc" font-family="Segoe UI, Microsoft YaHei UI, Noto Sans CJK SC, sans-serif">
+  <title id="title">OOOSplat architecture overview</title>
+  <desc id="desc">The desktop UI, local MCP, and CLI share a Rust task service. Recipe generation and reuse supply the execution recipe. Scheduling runs required stages of the shared generation pipeline: input preparation, COLMAP reconstruction, optional MoGe-2 assistance, and OOOBrush training, producing local projects and models.</desc>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      .canvas { fill: #151e2b; }
+      .entry, .stage { fill: #222f40; stroke: #506178; }
+      .service { fill: #1c2b45; stroke: #405b83; }
+      .pipeline { fill: #1b2737; stroke: #3e4f65; }
+      .core { fill: #273e60; stroke: #5778a9; }
+      .optional { fill: #263b54; stroke: #6d91bb; }
+      .output { fill: #273e60; stroke: #5778a9; }
+      .title { fill: #e7edf6; }
+      .secondary { fill: #abbcd1; }
+      .accent { fill: #b6d1ff; }
+      .wire { stroke: #8799b0; }
+      .arrow { fill: #8799b0; }
+      .accent-wire { stroke: #8eb8ef; }
+      .accent-arrow { fill: #8eb8ef; }
+    }
+  </style>
+  <rect class="canvas" x="0" y="0" width="880" height="520" rx="10" fill="#f8fafc"/>
+
+  <!-- Entry points -->
+  <rect class="entry" x="32" y="18" width="240" height="58" rx="5" fill="#ffffff" stroke="#c4d0de"/>
+  <rect class="entry" x="320" y="18" width="240" height="58" rx="5" fill="#ffffff" stroke="#c4d0de"/>
+  <rect class="entry" x="608" y="18" width="240" height="58" rx="5" fill="#ffffff" stroke="#c4d0de"/>
+  <text class="title" x="152" y="42" font-size="18" font-weight="600" fill="#24354b" text-anchor="middle">Desktop UI</text>
+  <text class="secondary" x="152" y="62" font-size="14" fill="#5c7089" text-anchor="middle">React / Tauri</text>
+  <text class="title" x="440" y="42" font-size="18" font-weight="600" fill="#24354b" text-anchor="middle">AI Agent</text>
+  <text class="secondary" x="440" y="62" font-size="14" fill="#5c7089" text-anchor="middle">Local MCP</text>
+  <text class="title" x="728" y="42" font-size="18" font-weight="600" fill="#24354b" text-anchor="middle">Command Line</text>
+  <text class="secondary" x="728" y="62" font-size="14" fill="#5c7089" text-anchor="middle">CLI</text>
+  <polyline class="wire" points="152,76 152,97 728,97 728,76" fill="none" stroke="#8a9bb0" stroke-width="1.5" stroke-linejoin="round"/>
+  <line class="wire" x1="440" y1="76" x2="440" y2="110" stroke="#8a9bb0" stroke-width="1.5"/>
+  <polygon class="arrow" points="435,109 445,109 440,116" fill="#8a9bb0"/>
+
+  <!-- Shared task service -->
+  <rect class="service" x="32" y="116" width="816" height="102" rx="7" fill="#edf3fd" stroke="#c1d2ec"/>
+  <text class="accent" x="50" y="140" font-size="17" font-weight="600" fill="#294f86">Shared Task Service · Rust</text>
+  <rect class="core" x="128" y="156" width="258" height="43" rx="5" fill="#ffffff" stroke="#9bb5db"/>
+  <rect class="core" x="494" y="156" width="258" height="43" rx="5" fill="#ffffff" stroke="#9bb5db"/>
+  <text class="accent" x="257" y="183" font-size="18" font-weight="600" fill="#254c85" text-anchor="middle">Recipe Generation &amp; Reuse</text>
+  <text class="accent" x="623" y="183" font-size="18" font-weight="600" fill="#254c85" text-anchor="middle">Task Scheduling</text>
+  <line class="accent-wire" x1="386" y1="181" x2="486" y2="181" stroke="#527fbe" stroke-width="1.8"/>
+  <polygon class="accent-arrow" points="486,176 494,181 486,186" fill="#527fbe"/>
+  <text class="accent" x="440" y="171" font-size="13" fill="#426ba5" text-anchor="middle">Execution recipe</text>
+  <line class="wire" x1="440" y1="218" x2="440" y2="247" stroke="#8a9bb0" stroke-width="1.5"/>
+  <polygon class="arrow" points="435,247 445,247 440,254" fill="#8a9bb0"/>
+  <text class="secondary" x="454" y="240" font-size="13" fill="#5c7089">Run required stages</text>
+
+  <!-- Shared generation pipeline -->
+  <rect class="pipeline" x="32" y="254" width="816" height="168" rx="7" fill="#f1f5f9" stroke="#cbd6e2"/>
+  <text class="title" x="50" y="278" font-size="17" font-weight="600" fill="#32465f">Shared Generation Pipeline</text>
+  <rect class="stage" x="52" y="293" width="224" height="52" rx="5" fill="#ffffff" stroke="#bdcad9"/>
+  <rect class="stage" x="328" y="293" width="224" height="52" rx="5" fill="#ffffff" stroke="#bdcad9"/>
+  <rect class="stage" x="604" y="293" width="224" height="52" rx="5" fill="#ffffff" stroke="#bdcad9"/>
+  <text class="title" x="164" y="315" font-size="17" font-weight="600" fill="#24354b" text-anchor="middle">Input Preparation</text>
+  <text class="secondary" x="164" y="334" font-size="14" fill="#5c7089" text-anchor="middle">FFmpeg / Rust</text>
+  <text class="title" x="440" y="315" font-size="17" font-weight="600" fill="#24354b" text-anchor="middle">Camera Reconstruction</text>
+  <text class="secondary" x="440" y="334" font-size="14" fill="#5c7089" text-anchor="middle">COLMAP</text>
+  <text class="title" x="716" y="315" font-size="17" font-weight="600" fill="#24354b" text-anchor="middle">Gaussian Training</text>
+  <text class="secondary" x="716" y="334" font-size="14" fill="#5c7089" text-anchor="middle">OOOBrush</text>
+  <line class="wire" x1="276" y1="319" x2="320" y2="319" stroke="#8a9bb0" stroke-width="1.5"/>
+  <polygon class="arrow" points="320,314 328,319 320,324" fill="#8a9bb0"/>
+  <line class="wire" x1="552" y1="319" x2="596" y2="319" stroke="#8a9bb0" stroke-width="1.5"/>
+  <polygon class="arrow" points="596,314 604,319 596,324" fill="#8a9bb0"/>
+  <line class="accent-wire" x1="440" y1="345" x2="440" y2="359" stroke="#6b90c1" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <polygon class="accent-arrow" points="435,359 445,359 440,366" fill="#6b90c1"/>
+  <rect class="optional" x="386" y="366" width="276" height="40" rx="5" fill="#eaf1fc" stroke="#95afd1" stroke-dasharray="4 3"/>
+  <text class="accent" x="524" y="383" font-size="15" font-weight="600" fill="#365e94" text-anchor="middle">Optional Geometry Assistance</text>
+  <text class="secondary" x="524" y="398" font-size="13" fill="#5c7089" text-anchor="middle">MoGe-2</text>
+  <polyline class="accent-wire" points="662,386 716,386 716,352" fill="none" stroke="#6b90c1" stroke-width="1.5" stroke-dasharray="4 3" stroke-linejoin="round"/>
+  <polygon class="accent-arrow" points="711,352 721,352 716,345" fill="#6b90c1"/>
+
+  <!-- Local result -->
+  <line class="wire" x1="440" y1="422" x2="440" y2="443" stroke="#8a9bb0" stroke-width="1.5"/>
+  <polygon class="arrow" points="435,443 445,443 440,450" fill="#8a9bb0"/>
+  <rect class="output" x="272" y="450" width="336" height="52" rx="5" fill="#eaf1fd" stroke="#a5bde0"/>
+  <text class="accent" x="440" y="473" font-size="17" font-weight="600" fill="#294f86" text-anchor="middle">Local Projects and Models</text>
+  <text class="secondary" x="440" y="492" font-size="14" fill="#5c7089" text-anchor="middle">Preview / Edit / Export</text>
+</svg>

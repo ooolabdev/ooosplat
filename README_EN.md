@@ -82,31 +82,7 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 
 ## Architecture Overview
 
-```mermaid
-flowchart TD
-    UI["Desktop UI<br/>React / Tauri"] --> Service
-    Agent["AI Agent<br/>Local MCP"] --> Service
-    CLI["Command Line · CLI"] --> Service
-
-    subgraph Service["Shared Task Service · Rust"]
-        direction TB
-        Recipe["Recipe Generation and Reuse"]
-        Scheduler["Task Scheduling"]
-        Recipe -->|Execution Recipe| Scheduler
-    end
-
-    Scheduler -->|Run Required Stages| Pipeline
-
-    subgraph Pipeline["Shared Generation Pipeline"]
-        direction TB
-        Prepare["Input Preparation · FFmpeg / Rust"] --> SfM["Camera Reconstruction · COLMAP"]
-        SfM --> Train["Gaussian Training · OOOBrush"]
-        SfM -.-> Geometry["Optional Geometry Assistance · MoGe-2"]
-        Geometry -.-> Train
-    end
-
-    Pipeline --> Output["Local Projects and Models<br/>Preview / Edit / Export"]
-```
+![OOOSplat architecture overview: shared task service and generation pipeline](assets/screenshots/architecture-en.svg)
 
 ## Processing Pipeline
 

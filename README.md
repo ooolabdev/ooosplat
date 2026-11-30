@@ -82,31 +82,7 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 
 ## 架构概览
 
-```mermaid
-flowchart TD
-    UI["桌面界面<br/>React / Tauri"] --> Service
-    Agent["AI Agent<br/>本地 MCP"] --> Service
-    CLI["命令行 CLI"] --> Service
-
-    subgraph Service["统一任务服务 · Rust"]
-        direction TB
-        Recipe["配方生成与复用"]
-        Scheduler["任务调度"]
-        Recipe -->|执行配方| Scheduler
-    end
-
-    Scheduler -->|按需执行| Pipeline
-
-    subgraph Pipeline["公共生成流水线"]
-        direction TB
-        Prepare["素材准备 · FFmpeg / Rust"] --> SfM["相机重建 · COLMAP"]
-        SfM --> Train["高斯模型训练 · OOOBrush"]
-        SfM -.-> Geometry["可选几何辅助 · MoGe-2"]
-        Geometry -.-> Train
-    end
-
-    Pipeline --> Output["本地项目与模型<br/>预览 / 编辑 / 导出"]
-```
+![OOOSplat 架构概览：统一任务服务与公共生成流水线](assets/screenshots/architecture-zh.svg)
 
 ## 处理流程
 
