@@ -210,7 +210,9 @@ jobs:
           hdiutil verify "$dmg"
           mount="$(mktemp -d)"
           trap 'hdiutil detach "$mount" >/dev/null 2>&1 || true; rmdir "$mount"' EXIT
-          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
+          # The freshly built DMG embeds our repository's Apache-2.0 license.
+          # Accept that license for this read-only CI inspection without a GUI prompt.
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$dmg" <<< 'Y'
           python scripts/inference-bundle.py verify --pack "$mount/OOOSplat.app/Contents/Resources/engines/inference/bundle"
 
       - name: Record packaged inference smoke evidence
