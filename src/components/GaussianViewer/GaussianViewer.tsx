@@ -56,6 +56,7 @@ import {
   FileCode2,
 } from "lucide-react";
 import appLogo from "../../../assets/app-icon.svg";
+import { WindowControls, currentWindowChrome, windowChromeClass } from "../WindowControls";
 import {
   beginGaussianHtmlExport,
   cancelGaussianHtmlExport,
@@ -127,7 +128,7 @@ import { PreviewExportMenu, PreviewOrientationControl } from "./PreviewExportCon
 import { EDITABLE_SPLAT_ASSET_OPTIONS, splatTextureCapacityError } from "./SplatLoadPolicy";
 import { createSplatRangeSource, shouldUseSplatRange } from "./SplatRangeSource";
 import { ViewerControls, type ViewerCameraState } from "./ViewerControls";
-import { readPreviewView, savePreviewView } from "./PreviewViewState";
+import { applyOpeningPreviewView, readPreviewView, savePreviewView, type PreviewViewSession } from "./PreviewViewState";
 import { trainingReferenceInWorld } from "./TrainingReferenceView";
 import { invertSelectionShortcutLabel, isInvertSelectionShortcut } from "./SelectionShortcuts";
 import { InvertSelectionIcon } from "./InvertSelectionIcon";
@@ -241,6 +242,7 @@ interface SplatSceneProps {
   fileSize: number;
   readToken?: string | null;
   referenceView?: TrainingReferenceView | null;
+  viewSession: PreviewViewSession;
   splatCount: number;
   transform: GaussianTransform;
   mode: ViewerMode;
@@ -258,7 +260,7 @@ interface SplatSceneProps {
   onAnimationStatus: (status: AnimationStatus) => void;
 }
 
-const LoadedSplatScene = forwardRef<SplatSceneApi, SplatSceneProps>(function LoadedSplatScene({ projectId, assetUrl, fileSize, readToken, referenceView, transform, mode, tool, crop, deletedMask, selectionMask, editorMasksReady, gizmoMode, roamSpeed, interactionBlocked, onGizmoDragging, onOrthographicViewChange, onStatus, onAnimationStatus }, ref) {
+const LoadedSplatScene = forwardRef<SplatSceneApi, SplatSceneProps>(function LoadedSplatScene({ projectId, assetUrl, fileSize, readToken, referenceView, viewSession, transform, mode, tool, crop, deletedMask, selectionMask, editorMasksReady, gizmoMode, roamSpeed, interactionBlocked, onGizmoDragging, onOrthographicViewChange, onStatus, onAnimationStatus }, ref) {
   const { t } = useI18n();
   const app = useApp();
   const cameraRef = useRef<PcEntity>(null);
@@ -641,7 +643,10 @@ const LoadedSplatScene = forwardRef<SplatSceneApi, SplatSceneProps>(function Loa
     let ready = false;
     sceneReadyRef.current = false;
     const persistView = () => {
-      if (ready && !exportingRef.current && !contextLostRef.current) savePreviewView(projectId, controls.snapshot());
+      if (ready && !exportingRef.current && !contextLostRef.current) {
+        viewSession.lastView = controls.snapshot();
+        savePreviewView(projectId, viewSession.lastView);
+      }
     };
     const controls = new ViewerControls(app.graphicsDevice.canvas, cameraRef.current, onOrthographicViewChange, t("viewer.cameraUnavailable"), persistView, () => { requestPreviewRender(app); });
     controls.enabled = false;
@@ -723,11 +728,15 @@ const LoadedSplatScene = forwardRef<SplatSceneApi, SplatSceneProps>(function Loa
       await selection.applyMasks(editorStateRef.current.deletedMask, editorStateRef.current.selectionMask);
       initialization.signal.throwIfAborted();
       if (!fit(true)) throw new Error(t("viewer.invalidBounds"));
-      const savedView = readPreviewView(projectId);
-      if (savedView) controls.restore(savedView);
+      const editor = currentEditor();
+      const bounds = transformedEffectBounds();
+      const reference = referenceView && editor ? trainingReferenceInWorld(referenceView, editor.transform) : null;
+      applyOpeningPreviewView(controls, viewSession, reference, bounds, readPreviewView(projectId));
       cameraRef.current!.camera!.enabled = true;
       await sortCoordinatorRef.current!.waitForFrame(cameraRef.current!.camera!, initialization.signal, t("video.sortTimeout"));
       initialization.signal.throwIfAborted();
+      viewSession.presented = true;
+      viewSession.lastView = controls.snapshot();
       ready = true;
       sceneReadyRef.current = true;
       renderSchedulerRef.current?.setAnimating(modeRef.current === "preview");
@@ -782,7 +791,7 @@ const LoadedSplatScene = forwardRef<SplatSceneApi, SplatSceneProps>(function Loa
       animationEffectActiveRef.current = false;
       robustLocalBoundsRef.current = null;
     };
-  }, [app, applyEditorUniforms, configureGizmo, editorMasksReady, fit, onGizmoDragging, onOrthographicViewChange, onStatus, preparedAsset, projectId, renderer, replay, reportAnimation, setAnimationUniforms, syncSceneBounds]);
+  }, [app, applyEditorUniforms, configureGizmo, editorMasksReady, fit, onGizmoDragging, onOrthographicViewChange, onStatus, preparedAsset, projectId, referenceView, renderer, replay, reportAnimation, setAnimationUniforms, syncSceneBounds, transformedEffectBounds, viewSession]);
 
   const exportVideo = useCallback(async ({
     signal,
@@ -993,8 +1002,10 @@ const LoadedSplatScene = forwardRef<SplatSceneApi, SplatSceneProps>(function Loa
   }, []);
   const saveView = useCallback(() => {
     const controls = controlsRef.current;
-    return Boolean(controls && !exportingRef.current && !contextLostRef.current && savePreviewView(projectId, controls.snapshot()));
-  }, [projectId]);
+    if (!controls || exportingRef.current || contextLostRef.current) return false;
+    viewSession.lastView = controls.snapshot();
+    return savePreviewView(projectId, viewSession.lastView);
+  }, [projectId, viewSession]);
   const modelPivot = useCallback(() => robustLocalBoundsRef.current ? modelPivotFromPly(robustLocalBoundsRef.current.center) : null, []);
   const finishGizmo = useCallback((cancel = false) => gizmoRef.current?.finish(cancel), []);
   const stopNavigation = useCallback(() => controlsRef.current?.stopNavigation(), []);
@@ -1059,6 +1070,7 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
 }) {
   const { locale, t, formatNumber } = useI18n();
   const store = useGaussianTransformStore();
+  const viewSession = useMemo<PreviewViewSession>(() => ({ presented: false, lastView: null }), [previewSessionId, store.descriptor?.projectId]);
   const effectiveDeletedMask = useMemo(() => {
     return combinedDeletionMask(store.deletedMask, store.cullingPreviewMask ?? store.automaticMask);
   }, [store.deletedMask, store.automaticMask, store.cullingPreviewMask]);
@@ -1757,9 +1769,10 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
     width: Math.abs(selectionDrag.x - selectionDrag.startX), height: Math.abs(selectionDrag.y - selectionDrag.startY),
   } : undefined;
 
+  const chrome = currentWindowChrome();
   return <section className={`preview-pane active preview-workspace viewer-mode-${mode}`} aria-label={t("viewer.aria")}>
-    <header className="preview-header">
-      <div className="preview-heading">
+    <header className={`preview-header${windowChromeClass(chrome)}`} data-tauri-drag-region="">
+      <div className="preview-heading" data-tauri-drag-region="deep">
         <button className="preview-back-icon" type="button" title={t("viewer.back")} aria-label={t("viewer.back")} disabled={busy} onClick={() => requestNavigation("exit")}><ArrowLeft size={19} /></button>
         <h1>{t("viewer.heading")}</h1>
       </div>
@@ -1790,6 +1803,7 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
         </>}
         {mode === "adjust" && store.tool !== "transform" && <span><InvertSelectionIcon size={15} /><kbd>{invertShortcutLabel}</kbd>{t("viewer.invertSelection")}</span>}
       </div>
+      <WindowControls chrome={chrome} />
     </header>
     <div className="preview-commandbar">
       <div className="preview-commandbar-left">
@@ -1825,7 +1839,7 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
     <div className="preview-editor">
       <div ref={viewportElementRef} inert={operationBusy} className={`gaussian-viewport tool-${store.tool}`} onPointerDownCapture={rectanglePointerDown} onPointerMoveCapture={rectanglePointerMove} onPointerUpCapture={rectanglePointerEnd} onPointerCancelCapture={rectanglePointerEnd}>
         <Application key={`${store.descriptor.projectId}-${rendererRevision}`} autoRender={false} className="gaussian-canvas" deviceTypes={previewDeviceTypes()} graphicsDeviceOptions={{ antialias: false, alpha: false, preserveDrawingBuffer: true, powerPreference: "high-performance" }}>
-          <SplatScene ref={sceneApiRef} projectId={store.descriptor.projectId} assetUrl={previewAssetUrl} fileSize={store.descriptor.fileSize} readToken={store.descriptor.readToken} referenceView={store.descriptor.referenceView} splatCount={store.descriptor.splatCount} transform={store.transform} mode={mode} tool={store.tool} crop={store.editing.crop} deletedMask={effectiveDeletedMask} selectionMask={store.selectionMask} editorMasksReady={store.cullingReady && (!store.descriptor.editMaskAssetUrl || loadedMaskKey === `${store.descriptor.projectId}:${store.descriptor.editMaskAssetUrl}`)} gizmoMode={gizmoMode} roamSpeed={roamSpeed} interactionBlocked={interactionBlocked || selectionDrag !== null} onGizmoDragging={onGizmoDragging} onOrthographicViewChange={onViewDirectionChange} onStatus={onStatus} onAnimationStatus={onAnimationStatus} />
+          <SplatScene ref={sceneApiRef} projectId={store.descriptor.projectId} assetUrl={previewAssetUrl} fileSize={store.descriptor.fileSize} readToken={store.descriptor.readToken} referenceView={store.descriptor.referenceView} viewSession={viewSession} splatCount={store.descriptor.splatCount} transform={store.transform} mode={mode} tool={store.tool} crop={store.editing.crop} deletedMask={effectiveDeletedMask} selectionMask={store.selectionMask} editorMasksReady={store.cullingReady && (!store.descriptor.editMaskAssetUrl || loadedMaskKey === `${store.descriptor.projectId}:${store.descriptor.editMaskAssetUrl}`)} gizmoMode={gizmoMode} roamSpeed={roamSpeed} interactionBlocked={interactionBlocked || selectionDrag !== null} onGizmoDragging={onGizmoDragging} onOrthographicViewChange={onViewDirectionChange} onStatus={onStatus} onAnimationStatus={onAnimationStatus} />
         </Application>
         {mode === "preview" && <div ref={captureGuideRef} className={`portrait-capture-guide orientation-${orientation}`} style={guideSize} aria-hidden="true">
           <div className="portrait-frame-label"><span>{gaussianVideoDimensions(orientation).width} × {gaussianVideoDimensions(orientation).height}</span><span>30 FPS</span></div>

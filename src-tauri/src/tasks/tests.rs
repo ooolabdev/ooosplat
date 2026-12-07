@@ -1608,6 +1608,13 @@ async fn checkpoint_configuration_preserves_saved_generation_policies_in_memory_
     let cases = [
         (
             Some(GenerationPolicy::default()),
+            serde_json::json!({"version":9,"autoRetryEnabled":true,"frameSamplingRatio":null,"frameSamplingFps":null}),
+        ),
+        (
+            Some(GenerationPolicy {
+                version: 8,
+                ..GenerationPolicy::default()
+            }),
             serde_json::json!({"version":8,"autoRetryEnabled":true,"frameSamplingRatio":null,"frameSamplingFps":null}),
         ),
         (
@@ -4796,6 +4803,10 @@ struct CommittedTaskFixture {
 }
 
 async fn committed_task_fixture() -> CommittedTaskFixture {
+    committed_task_fixture_with_rgb(None).await
+}
+
+async fn committed_task_fixture_with_rgb(rgb_fallback: Option<Uuid>) -> CommittedTaskFixture {
     use crate::pipeline::publication::{self, PublicationIdentity, PublicationPhase};
 
     let (root, service, task) = fixture().await;
@@ -4835,6 +4846,7 @@ async fn committed_task_fixture() -> CommittedTaskFixture {
         Default::default(),
         PublicationIdentity {
             attempt_id: "brush-0".into(),
+            rgb_fallback,
             ..Default::default()
         },
         &tokio_util::sync::CancellationToken::new(),
@@ -4862,6 +4874,83 @@ async fn committed_task_fixture() -> CommittedTaskFixture {
         transaction,
         model: std::fs::read(&published.output.final_ply).unwrap(),
     }
+}
+
+#[tokio::test]
+async fn historical_moge_import_requires_verified_commit_and_preserves_both_warnings() {
+    use crate::pipeline::{
+        inputs::{GenerationInputs, InputCheckpoint},
+        publication::{self, PublicationPhase},
+    };
+    let fixture = committed_task_fixture_with_rgb(Some(Uuid::new_v4())).await;
+    let root = &fixture.project;
+    let mut metadata: crate::project::ProjectMetadata =
+        serde_json::from_slice(&std::fs::read(root.join("project.json")).unwrap()).unwrap();
+    let mut state = crate::project::PipelineStateFile::created(metadata.quality);
+    let mut inputs = InputCheckpoint::new(GenerationInputs::Materials { items: vec![] });
+    inputs.unused.push("unconnected.jpg".into());
+    let adoption = crate::pipeline::inputs::source_adoption_warning(&inputs).unwrap();
+    state.inputs = Some(inputs);
+    // A verified commit also repairs stale failed project metadata.
+    let (status, result) =
+        TaskService::imported_project_result(root, &metadata, &state, TaskStatus::Failed)
+            .await
+            .unwrap();
+    let result = result.unwrap();
+    assert_eq!(status, TaskStatus::Completed);
+    assert_eq!(
+        result["warning"],
+        format!("{adoption}\n深度与法线辅助未能正常运行，本次已按普通方式完成生成。")
+    );
+    assert_eq!(result["splatCount"], 5);
+    let mut transaction = publication::load_transaction(root, &fixture.transaction)
+        .await
+        .unwrap()
+        .unwrap();
+    metadata.output = Some(transaction.output.clone());
+    std::fs::write(&fixture.final_ply, b"damaged PLY").unwrap();
+    assert_eq!(
+        TaskService::imported_project_result(root, &metadata, &state, TaskStatus::Completed)
+            .await
+            .unwrap(),
+        (TaskStatus::Interrupted, None)
+    );
+    std::fs::write(&fixture.final_ply, &fixture.model).unwrap();
+    transaction.phase = PublicationPhase::OutputInstalled;
+    transaction.committed_at = None;
+    atomic_write_json(&fixture.transaction, &transaction)
+        .await
+        .unwrap();
+    assert_eq!(
+        TaskService::imported_project_result(root, &metadata, &state, TaskStatus::Failed)
+            .await
+            .unwrap(),
+        (TaskStatus::Failed, None)
+    );
+    assert_eq!(
+        TaskService::imported_project_result(root, &metadata, &state, TaskStatus::Completed)
+            .await
+            .unwrap(),
+        (TaskStatus::Interrupted, None)
+    );
+    std::fs::remove_file(&fixture.transaction).unwrap();
+    let (_, legacy) =
+        TaskService::imported_project_result(root, &metadata, &state, TaskStatus::Completed)
+            .await
+            .unwrap();
+    assert_eq!(legacy.unwrap()["warning"], adoption);
+    assert_eq!(
+        TaskService::imported_project_result(root, &metadata, &state, TaskStatus::Failed)
+            .await
+            .unwrap(),
+        (TaskStatus::Failed, None)
+    );
+    std::fs::create_dir(&fixture.transaction).unwrap();
+    assert!(
+        TaskService::imported_project_result(root, &metadata, &state, TaskStatus::Failed)
+            .await
+            .is_err()
+    );
 }
 
 #[cfg(windows)]

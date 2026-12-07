@@ -40,6 +40,9 @@ pub struct FrameExtractionResult {
     pub has_alpha: bool,
     pub width: u32,
     pub height: u32,
+    /// Exact source indices for a selected-frame extraction. Uniform legacy
+    /// extraction and merged datasets do not claim source-index identity.
+    pub source_indices: Option<Vec<u64>>,
 }
 
 const FRAME_MAPPING_VERSION: u32 = 1;
@@ -156,6 +159,71 @@ pub async fn extract_selected_frames(
     log_path: Option<PathBuf>,
     process_manager: &ProcessManager,
     observer: Option<ProcessObserver>,
+) -> Result<FrameExtractionResult> {
+    extract_selected_frames_with_completeness(
+        executable,
+        input,
+        output_directory,
+        colmap_directory,
+        mask_directory,
+        selected_frames,
+        has_alpha,
+        target_dimensions,
+        log_path,
+        process_manager,
+        observer,
+        false,
+    )
+    .await
+}
+
+/// An initial, not yet adopted selection may safely use a slightly smaller
+/// valid subset. Bridge and frozen recovery continue to use the exact entry.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn extract_initial_selected_frames(
+    executable: &Path,
+    input: &Path,
+    output_directory: &Path,
+    colmap_directory: &Path,
+    mask_directory: &Path,
+    selected_frames: &[PlannedFrame],
+    has_alpha: bool,
+    target_dimensions: Option<(u32, u32)>,
+    log_path: Option<PathBuf>,
+    process_manager: &ProcessManager,
+    observer: Option<ProcessObserver>,
+) -> Result<FrameExtractionResult> {
+    extract_selected_frames_with_completeness(
+        executable,
+        input,
+        output_directory,
+        colmap_directory,
+        mask_directory,
+        selected_frames,
+        has_alpha,
+        target_dimensions,
+        log_path,
+        process_manager,
+        observer,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn extract_selected_frames_with_completeness(
+    executable: &Path,
+    input: &Path,
+    output_directory: &Path,
+    colmap_directory: &Path,
+    mask_directory: &Path,
+    selected_frames: &[PlannedFrame],
+    has_alpha: bool,
+    target_dimensions: Option<(u32, u32)>,
+    log_path: Option<PathBuf>,
+    process_manager: &ProcessManager,
+    observer: Option<ProcessObserver>,
+    allow_small_shortfall: bool,
 ) -> Result<FrameExtractionResult> {
     if !input.is_file() {
         return Err(SplatError::InvalidPath(input.to_path_buf()));
@@ -302,6 +370,7 @@ pub async fn extract_selected_frames(
         output_frame_count,
         output_mask_count,
         has_alpha,
+        allow_small_shortfall,
     );
     let summary = frame_mapping_summary(
         &selected_frames,
@@ -333,13 +402,20 @@ pub async fn extract_selected_frames(
 
     rename_selected_outputs(output_directory, mask_directory, &emitted_frames, has_alpha).await?;
     mirror_images(output_directory, colmap_directory).await?;
-    validate_extraction(
+    let mut extraction = validate_extraction(
         output_directory,
         colmap_directory,
         mask_directory,
         has_alpha,
     )
-    .await
+    .await?;
+    extraction.source_indices = Some(
+        emitted_frames
+            .iter()
+            .map(|frame| frame.source_frame_index)
+            .collect(),
+    );
+    Ok(extraction)
 }
 
 /// Extracts only Bridge Backfill frames into a temporary directory, then
@@ -596,6 +672,7 @@ fn assess_frame_mapping(
     output_frame_count: usize,
     output_mask_count: usize,
     has_alpha: bool,
+    allow_small_shortfall: bool,
 ) -> FrameMappingAssessment {
     let planned = selected_frames
         .iter()
@@ -618,14 +695,20 @@ fn assess_frame_mapping(
     let missing = planned.difference(&emitted).copied().collect::<Vec<_>>();
     let unexpected = emitted.difference(&planned).copied().collect::<Vec<_>>();
     let expected = selected_frames.len();
+    let allowed_missing = if allow_small_shortfall {
+        expected.div_ceil(10)
+    } else {
+        0
+    };
     let valid = sequence_valid
         && emitted_indices_unique
         && alpha_mapping_valid
-        && missing.is_empty()
+        && planned.len() == expected
+        && missing.len() <= allowed_missing
         && unexpected.is_empty()
-        && emitted_frames.len() == expected
-        && output_frame_count == expected
-        && (!has_alpha || output_mask_count == expected);
+        && !emitted_frames.is_empty()
+        && output_frame_count == emitted_frames.len()
+        && (!has_alpha || output_mask_count == emitted_frames.len());
     FrameMappingAssessment {
         valid,
         sequence_valid,
@@ -780,7 +863,7 @@ async fn rename_selected_outputs(
     has_alpha: bool,
 ) -> Result<()> {
     let extension = if has_alpha { "png" } else { "jpg" };
-    let mut frame_paths = image_paths(frames, extension).await?;
+    let frame_paths = image_paths(frames, extension).await?;
     if frame_paths.len() != emitted_frames.len() {
         return Err(SplatError::Process(format!(
             "FFmpeg frame mapping contains {} records but {} images were written",
@@ -788,8 +871,13 @@ async fn rename_selected_outputs(
             frame_paths.len()
         )));
     }
-    frame_paths.sort();
-    for (source, frame) in frame_paths.into_iter().zip(emitted_frames) {
+    // FFmpeg's sequential filenames correspond to output_sequence, not to
+    // each position in the original plan. Do not sort-and-zip a partial set.
+    for frame in emitted_frames {
+        let source = frames.join(format!(
+            "frame_{:06}.{extension}",
+            frame.output_sequence + 1
+        ));
         tokio::fs::rename(
             source,
             frames.join(format!(
@@ -800,14 +888,14 @@ async fn rename_selected_outputs(
         .await?;
     }
     if has_alpha {
-        let mut mask_paths = image_paths(masks, "png").await?;
-        mask_paths.sort();
+        let mask_paths = image_paths(masks, "png").await?;
         if mask_paths.len() != emitted_frames.len() {
             return Err(SplatError::Process(
                 "Quality v2 alpha mask count mismatch".into(),
             ));
         }
-        for (source, frame) in mask_paths.into_iter().zip(emitted_frames) {
+        for frame in emitted_frames {
+            let source = masks.join(format!("frame_{:06}.png.png", frame.output_sequence + 1));
             tokio::fs::rename(
                 source,
                 masks.join(format!("frame_{:010}.png.png", frame.source_frame_index)),
@@ -903,11 +991,14 @@ fn selected_filter_script(
         .unwrap_or_default();
     if has_alpha {
         format!(
-            "[0:v]select='{expression}'{scale},format=rgba,split=2[rgba][masksrc];\
+            "[0:v:0]select='{expression}',setpts=N/TB{scale},format=rgba,split=2[rgba][masksrc];\
              [masksrc]alphaextract,lut=y='if(gte(val\\,128)\\,255\\,0)',format=gray[mask]"
         )
     } else {
-        format!("select='{expression}'{scale}")
+        // Images have no output timeline. Give the encoder a strictly
+        // increasing timestamp after selection (including duplicate input
+        // PTS); ni/ptsi/tbi still describe the actual input frame.
+        format!("select='{expression}',setpts=N/TB{scale}")
     }
 }
 
@@ -982,6 +1073,8 @@ fn selected_frame_extraction_args(
         ]);
     } else {
         args.extend([
+            "-map".into(),
+            "0:v:0".into(),
             "-filter_script:v".into(),
             script_path.as_os_str().to_owned(),
             "-fps_mode".into(),
@@ -1185,6 +1278,7 @@ pub(crate) async fn validate_extraction(
         has_alpha,
         width,
         height,
+        source_indices: None,
     })
 }
 
@@ -1396,7 +1490,7 @@ mod tests {
             input_pts: Some(100),
             input_time_base: "1/1000".into(),
         }];
-        let assessment = assess_frame_mapping(&selected, &emitted, None, 1, 0, false);
+        let assessment = assess_frame_mapping(&selected, &emitted, None, 1, 0, false, false);
         assert!(!assessment.valid);
         assert_eq!(assessment.missing, vec![9]);
         assert!(assessment.unexpected.is_empty());
@@ -1410,13 +1504,109 @@ mod tests {
                 input_time_base: "1/1000".into(),
             },
         ];
-        let assessment = assess_frame_mapping(&selected, &unexpected, None, 2, 0, false);
+        let assessment = assess_frame_mapping(&selected, &unexpected, None, 2, 0, false, true);
+        assert!(!assessment.valid);
         assert_eq!(assessment.missing, vec![9]);
         assert_eq!(assessment.unexpected, vec![12]);
 
-        let assessment = assess_frame_mapping(&selected[..1], &emitted, Some(&[]), 1, 1, true);
+        let assessment =
+            assess_frame_mapping(&selected[..1], &emitted, Some(&[]), 1, 1, true, true);
         assert!(!assessment.valid);
         assert!(!assessment.alpha_mapping_valid);
+    }
+
+    #[test]
+    fn initial_mapping_allows_only_a_ten_percent_valid_shortfall() {
+        for (planned_count, actual_count, accepted) in [
+            (100, 90, true),
+            (100, 89, false),
+            (30, 27, true),
+            (31, 27, true),
+            (1, 0, false),
+        ] {
+            let selected = (0..planned_count)
+                .map(|i| PlannedFrame {
+                    source_frame_index: i * 3,
+                    timestamp_seconds: i as f64,
+                })
+                .collect::<Vec<_>>();
+            // Remove frames from the middle, not only the tail.
+            let missing = planned_count - actual_count;
+            let emitted = selected
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i < 5 || *i >= 5 + missing as usize || planned_count == 1)
+                .take(actual_count as usize)
+                .enumerate()
+                .map(|(i, frame)| EncodedFrameMapping {
+                    output_sequence: i as u64,
+                    source_frame_index: frame.1.source_frame_index,
+                    input_pts: Some(frame.1.timestamp_seconds as i64),
+                    input_time_base: "1/1".into(),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(emitted.len(), actual_count as usize);
+            assert_eq!(
+                assess_frame_mapping(&selected, &emitted, None, emitted.len(), 0, false, true)
+                    .valid,
+                accepted
+            );
+            if missing != 0 {
+                assert!(
+                    !assess_frame_mapping(
+                        &selected,
+                        &emitted,
+                        None,
+                        emitted.len(),
+                        0,
+                        false,
+                        false
+                    )
+                    .valid
+                );
+            }
+            if !emitted.is_empty() {
+                assert_eq!(
+                    assess_frame_mapping(
+                        &selected,
+                        &emitted,
+                        Some(&emitted),
+                        emitted.len(),
+                        emitted.len(),
+                        true,
+                        true
+                    )
+                    .valid,
+                    accepted
+                );
+                let mut masks = emitted.clone();
+                masks[0].source_frame_index += 1;
+                assert!(
+                    !assess_frame_mapping(
+                        &selected,
+                        &emitted,
+                        Some(&masks),
+                        emitted.len(),
+                        masks.len(),
+                        true,
+                        true
+                    )
+                    .valid
+                );
+                assert!(
+                    !assess_frame_mapping(
+                        &selected,
+                        &emitted,
+                        None,
+                        emitted.len() - 1,
+                        0,
+                        false,
+                        true
+                    )
+                    .valid
+                );
+            }
+        }
     }
 
     #[test]
@@ -1656,6 +1846,12 @@ mod tests {
         .unwrap();
         assert_eq!(manifest["mappingValid"], true);
         assert_eq!(manifest["emittedFrames"].as_array().unwrap().len(), 10);
+        let original_mapping = manifest["emittedFrames"].clone();
+        assert!(original_mapping
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|pair| pair[0]["inputPts"] == pair[1]["inputPts"]));
 
         let missing_root = temporary.path().join("missing-selection");
         let missing = [
@@ -1697,6 +1893,47 @@ mod tests {
         .unwrap();
         assert_eq!(manifest["mappingValid"], false);
         assert_eq!(manifest["missingSourceIndices"], serde_json::json!([10]));
+
+        // The same decoder shortfall is accepted only for initial extraction.
+        // Its returned indices and actual filenames are the adopted subset.
+        let accepted_root = temporary.path().join("initial-shortfall");
+        let mut initial = selected.clone();
+        initial.push(PlannedFrame {
+            source_frame_index: 10,
+            timestamp_seconds: 6.,
+        });
+        let accepted = extract_initial_selected_frames(
+            &executable,
+            &input,
+            &accepted_root.join("frames"),
+            &accepted_root.join("colmap_frames"),
+            &accepted_root.join("masks"),
+            &initial,
+            false,
+            None,
+            None,
+            &process_manager,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(accepted.frame_count, 10);
+        assert_eq!(accepted.source_indices, Some((0..10).collect()));
+        for index in 0..10 {
+            assert!(accepted_root
+                .join("frames")
+                .join(format!("frame_{index:010}.jpg"))
+                .is_file());
+        }
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(accepted_root.join("frame-extraction-map.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["mappingValid"], true);
+        assert_eq!(manifest["missingSourceIndices"], serde_json::json!([10]));
+        assert_eq!(manifest["emittedFrames"], original_mapping);
     }
 
     #[tokio::test]

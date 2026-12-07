@@ -667,16 +667,22 @@ impl PipelineRunner {
         } else {
             authority.points.len() as u64
         };
-        if resolved
-            .preset
-            .max_splats
-            .is_some_and(|limit| u64::from(limit) < initial)
-        {
-            return Err(unrestorable());
-        }
+        let resolved = Box::pin(self.prepare_current_splat_budget(
+            paths,
+            &mut state,
+            metadata.quality,
+            model,
+            &dataset,
+            is_erp,
+            resolved,
+            authority.points.len() as u64,
+            initial,
+            acceleration,
+        ))
+        .await?;
         state.brush_training.legacy_dataset_identity = Some(identity);
-        // Freeze the exact replay evidence before spawning Brush. No profile,
-        // warm multiplier, coordinate transform or retry count is recalculated.
+        // Freeze the verified replay evidence and the current point budget
+        // before spawning Brush. Other recipe fields remain unchanged.
         manager.write_state(&paths.state, &state).await?;
         super::training_initialization::prepare_saved(
             paths,
@@ -1093,11 +1099,7 @@ impl PipelineRunner {
                 acceleration,
                 self.resolved_hardware().as_ref(),
             );
-            let memory = if dataset.has_erp {
-                launch.known_training_memory_mb(acceleration)
-            } else {
-                acceleration.usable_gpu_total_memory_mb()
-            };
+            let memory = launch.known_training_memory_mb(acceleration);
             let resolution = working.resolution_plan.unwrap_or_else(|| {
                 policy.resolution(
                     metadata.quality,
@@ -1107,37 +1109,36 @@ impl PipelineRunner {
                     false,
                 )
             });
-            self.prepare_fine_splat_budget(
-                &mut working,
-                metadata.quality,
-                &dataset.path.join("sparse/0"),
-                &dataset.path.join("images"),
-                dataset.has_erp,
-                if metadata.quality == Quality::High {
-                    resolution.working_long_edge()
-                } else {
-                    resolution.brush_initial_max_resolution.max(1)
-                },
-            )
-            .await?;
-            let resolved = if dataset.has_erp {
-                policy.panorama_training(
+            let template = if dataset.has_erp {
+                crate::presets::resolve_panorama_training_preset(
                     metadata.quality,
+                    true,
                     memory,
                     dataset.max_edge,
-                    report.points_3d,
-                    initial,
+                    0,
                 )?
             } else {
-                policy.training(
+                crate::presets::resolve_brush_training_preset_for_plan(
                     metadata.quality,
                     memory,
-                    &resolution,
-                    report.points_3d,
+                    resolution.working_long_edge(),
                     initial,
-                    working.brush_training.fine_splat_budget.as_ref(),
-                )?
+                    &resolution,
+                )
             };
+            let resolved = Box::pin(self.prepare_current_splat_budget(
+                paths,
+                &mut working,
+                metadata.quality,
+                &authority,
+                &dataset.path,
+                dataset.has_erp,
+                template,
+                report.points_3d,
+                initial,
+                acceleration,
+            ))
+            .await?;
             working
                 .brush_training
                 .initial_resolved
@@ -1182,15 +1183,15 @@ pub(super) mod tests {
             crate::reconstruction::direct_input::tests::fixture(&root.join("source"), false);
         let paths = ProjectPaths::existing(uuid::Uuid::new_v4(), root.join("project"));
         let dataset = paths.brush.join("dataset");
+        let authority = paths.colmap.join("authoritative");
         std::fs::create_dir_all(dataset.join("images")).unwrap();
-        direct_input::read_model(&input.model)
-            .unwrap()
-            .write(&dataset.join("sparse/0"))
-            .unwrap();
+        let model = direct_input::read_model(&input.model).unwrap();
+        model.write(&dataset.join("sparse/0")).unwrap();
+        model.write(&authority).unwrap();
         for name in ["normal.png", "second.png"] {
             std::fs::copy(input.images.join(name), dataset.join("images").join(name)).unwrap();
         }
-        (paths, input.model)
+        (paths, authority)
     }
 
     #[test]
@@ -1218,8 +1219,8 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn complete_actual_legacy_recipe_reaches_common_training_without_policy_or_new_defaults()
-    {
+    async fn complete_actual_legacy_recipe_preserves_non_point_parameters_with_current_point_budget(
+    ) {
         for warm in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let (paths, authority) = retained_dataset(root.path());
@@ -1313,7 +1314,25 @@ pub(super) mod tests {
             assert!(!error.to_string().contains(UNRESTORABLE_RECIPE), "{error}");
             let retained = manager.read_state(&paths.state).await.unwrap();
             assert_eq!(retained.generation_policy, None);
-            assert_eq!(retained.brush_training.resolved, Some(resolved));
+            let actual = retained.brush_training.resolved.unwrap();
+            let budget = retained.brush_training.fine_splat_budget.unwrap();
+            assert_eq!(
+                budget.version,
+                crate::pipeline::splat_budget::CURRENT_VERSION
+            );
+            assert_eq!(budget.coefficient, 0.2);
+            assert_eq!(
+                actual.configured_max_splats,
+                Some(budget.requested_max_splats)
+            );
+            assert_eq!(actual.preset.total_steps, resolved.preset.total_steps);
+            assert_eq!(actual.preset.max_resolution, resolved.preset.max_resolution);
+            assert_eq!(actual.preset.densification, resolved.preset.densification);
+            assert_eq!(actual.preset.refine_every, resolved.preset.refine_every);
+            assert!(actual.preset.max_splats.unwrap() <= 1_000_000);
+            if let Some(old_limit) = resolved.preset.max_splats {
+                assert!(actual.preset.max_splats.unwrap() <= old_limit);
+            }
             assert!(retained.brush_training.oom_retry_used);
             assert!(retained.brush_training.legacy_dataset_identity.is_some());
             if warm {

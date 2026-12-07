@@ -8,6 +8,14 @@ Windows + installed WebView2 + Node.js 22.12+ + the repository's pinned Rust too
 
 需要 Windows、已安装的 WebView2、Node.js 22.12+ 和仓库锁定的 Rust。先执行 `npm ci`；不需要下载生成引擎、CUDA 或 Playwright 浏览器。
 
+The ordinary suite also tests MoGe CPU/RGB fallback using a content-verified, test-owned mock model. The additional `moge-fallback.spec.ts` installed-package identity suite requires an already prepared, verified local inference bundle and Brush runtime. Run it explicitly with `npm run test:e2e -- moge-fallback.spec.ts`. The no-engine CI checkout reports these package-specific cases as skipped; an explicit invocation without the bundle fails with a clear prerequisite message. No tests execute the actual inference or training engines.
+
+普通套件使用有固定内容身份的测试模型验证 MoGe CPU／普通生成回退。额外的 `moge-fallback.spec.ts` 安装包资源身份测试需要已准备并校验的本地推理包和 Brush 运行库，可通过 `npm run test:e2e -- moge-fallback.spec.ts` 明确运行。无引擎的 CI 会标记这些包专用用例未执行；明确指定该套件但缺少资源时会报出前置条件错误。两类用例均不启动真实推理或训练引擎。
+
+`preview-export.spec.ts` includes a real SOG worker/IPC regression without rendering, which runs in the ordinary no-GPU suite. Its three additional real-viewport acceptance cases (edited multi-format exports, higher-band SOG exports and automatic training-camera entry) require a working WebView2 rendering backend. They are opt-in: explicitly run `npm run test:e2e -- preview-export.spec.ts`. An explicitly requested viewport case must pass, not silently skip unsupported rendering. The higher-band case uses a valid 8,192-point SH3 fixture and records the actual encoder backend; set `OOOSPLAT_E2E_REQUIRE_SOG_WEBGPU=1` to require WebGPU acceleration instead of accepting the CPU compatibility route. No generation engines are launched.
+
+`preview-export.spec.ts` 的真实 SOG Worker/IPC 回归不渲染模型，默认套件仍无真实显卡要求。另三项真实预览验收（编辑后多格式导出、SH3 SOG 导出及自动定位初始视角）需要当前 WebView2 可用的渲染后端，仅在明确指定 `npm run test:e2e -- preview-export.spec.ts` 时启用；不得在明确请求后以跳过代替失败。高阶 SOG 用例使用 8192 点的合法 SH3 夹具，检查实际编码后端；设置 `OOOSPLAT_E2E_REQUIRE_SOG_WEBGPU=1` 可要求实际使用 WebGPU，不接受 CPU 兼容路线代替。不启动实际生成引擎。
+
 ```powershell
 npm run test:e2e
 npm run test:e2e -- --grep "ordinary images"
@@ -57,7 +65,7 @@ Scenarios can set `sharedJsonReaders: true` to keep an ordinary read-only handle
 
 - `fixtures/native.ts`: per-case app lifecycle, ownership, dialog adapter and observation. No production resolver import.
 - `specs/`: user actions and explicit assertions.
-- `expected/recipes.ts`: independently reviewed constants for steps, growth, feature limits and Splat budgets. Current small ordinary fixture: 30 × 96×64 images, 32 authoritative sparse points; caps 6192/12385/15481. These are ceilings, not the mock's output count.
+- `expected/recipes.ts`: independently reviewed constants for steps, growth, feature limits and Splat budgets. Current small ordinary fixture: 30 × 96×64 images, 32 authoritative sparse points; caps 6192/9289/12385. The 32px ERP faces contribute 30×30 central pixels, and ERP tracks count physical parent views. These are ceilings, not the mock's output count.
 - `expected/contracts.ts`: assertions shared by positive cases and deliberate negative controls. Wrong steps, FPS, init files or duplicate Brush starts are rejected.
 - `src-tauri/src/testing/`: bounded fixture generation and process adapters. Successful Brush writes 64 valid SH0 Gaussians but reports 128 in progress; final publication must independently validate/count the file.
 - Scenario `faults[]`: operation/occurrence, output/failure and optional named barrier. Occurrences are persisted across restarts. Release barriers explicitly; do not replace synchronization with fixed sleeps.

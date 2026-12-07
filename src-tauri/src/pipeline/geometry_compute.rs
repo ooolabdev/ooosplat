@@ -24,11 +24,14 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+use supervision::{capability::ComputeBackend, MogeFailure, MogeFailureKind};
 
 #[derive(Clone, Default)]
 pub(crate) struct Context {
     pub(super) policy: Option<inference::geometry_schedule::Policy>,
     pub(super) resource_manifest: Option<PathBuf>,
+    pub(super) backend: Option<ComputeBackend>,
+    selection: Option<gpu_selection::GpuSelection>,
     adapter: Option<AdapterBinding>,
     memory_mb: Option<u64>,
 }
@@ -100,6 +103,8 @@ impl Context {
         Self {
             policy: None,
             resource_manifest,
+            backend: None,
+            selection: Some(plan.selection.clone()),
             adapter,
             memory_mb: if plan.selection_confidence == gpu_selection::SelectionConfidence::Ordered {
                 None
@@ -257,6 +262,73 @@ struct Completed {
     output: Output,
     directory: PathBuf,
 }
+
+type Attempt<T> = Result<std::result::Result<T, MogeFailure>>;
+
+fn isolated(detail: impl Into<String>) -> MogeFailure {
+    MogeFailure {
+        kind: MogeFailureKind::GeometryComputeFailed,
+        detail: detail.into(),
+    }
+}
+
+fn reference_limit(error: &(dyn std::error::Error + 'static)) -> Option<MogeFailure> {
+    match error.downcast_ref::<core::Error>() {
+        Some(core::Error::Invalid(message))
+            if matches!(
+                message.as_str(),
+                "Geometry scratch size limit"
+                    | "Geometry point scratch limit"
+                    | "Geometry vote size overflow"
+                    | "Geometry guard size overflow"
+            ) =>
+        {
+            Some(isolated(message.clone()))
+        }
+        _ => None,
+    }
+}
+
+fn unavailable_adapter(
+    context: &Context,
+    reason: &str,
+) -> std::result::Result<Option<Completed>, MogeFailure> {
+    if context.backend == Some(ComputeBackend::Webgpu) {
+        if let Some(selection) = &context.selection {
+            supervision::capability::invalidate(selection);
+        }
+        Err(isolated(reason))
+    } else {
+        Ok(None)
+    }
+}
+
+fn operational_evidence(line: &str) -> bool {
+    let s = line.to_ascii_lowercase();
+    [
+        "geometryiofailure",
+        "permission denied",
+        "access denied",
+        "access is denied",
+        "disk full",
+        "disk is full",
+        "no space left",
+        "os error",
+        "i/o error",
+        "no such file",
+        "file not found",
+        "failed to open",
+        "identity mismatch",
+        "resource manifest",
+        "hash mismatch",
+        "sha256 mismatch",
+        "input changed",
+        "sharing violation",
+        "checksum mismatch",
+    ]
+    .iter()
+    .any(|word| s.contains(word))
+}
 fn cpu_path(log: &Path, op: &str, reason: &str, activity: Option<&ApplicationActivity>) {
     supervision::log(log, format!("{op} backend=cpu reason={reason}"));
     if let Some(activity) = activity {
@@ -274,7 +346,7 @@ async fn try_gpu(
     logs: &Path,
     process: &ProcessManager,
     activity: Option<Arc<ApplicationActivity>>,
-) -> Result<Option<Completed>> {
+) -> Attempt<Option<Completed>> {
     let cancel = process.child_token();
     let log = logs.join("geometry.log");
     let op = operation.name();
@@ -287,19 +359,31 @@ async fn try_gpu(
         cpu_path(&log, op, reason, activity.as_deref());
     };
     geometry::cancelled(&cancel)?;
+    if context.backend == Some(ComputeBackend::Cpu) {
+        return Ok(Ok(None));
+    }
     let Some(adapter) = context.adapter.clone() else {
-        use_cpu("adapter_unconfirmed");
-        return Ok(None);
+        if context.backend != Some(ComputeBackend::Webgpu) {
+            use_cpu("adapter_unconfirmed");
+        }
+        return Ok(unavailable_adapter(context, "adapter_unconfirmed"));
     };
     // Native Windows/Vulkan is the initial acceptance target. Other backends
     // retain the reference until their native parity/performance is verified.
     if !cfg!(windows) || adapter.backend != "Vulkan" {
-        use_cpu("backend_not_validated");
-        return Ok(None);
+        if context.backend != Some(ComputeBackend::Webgpu) {
+            use_cpu("backend_not_validated");
+        }
+        return Ok(unavailable_adapter(context, "backend_not_validated"));
     }
     let Some(manifest) = context.resource_manifest.clone() else {
+        if context.backend == Some(ComputeBackend::Webgpu) {
+            return Err(geometry::invalid(
+                "Frozen geometry compute resources are unavailable",
+            ));
+        }
         use_cpu("worker_unavailable");
-        return Ok(None);
+        return Ok(Ok(None));
     };
     let manifest_copy = manifest.clone();
     let policy = context.policy;
@@ -325,17 +409,21 @@ async fn try_gpu(
     })
     .await?;
     let Some(worker) = resource else {
+        if context.backend == Some(ComputeBackend::Webgpu) {
+            return Err(geometry::invalid(
+                "Frozen geometry compute worker is unavailable",
+            ));
+        }
         use_cpu("worker_protocol_unavailable");
-        return Ok(None);
+        return Ok(Ok(None));
     };
     let budget = budget(context.memory_mb);
     if budget < job::MIN_BUDGET {
-        use_cpu("insufficient_buffer_budget");
-        return Ok(None);
+        return Ok(Err(isolated("insufficient_buffer_budget")));
     }
     if !core::multiple_reliable_sources(cal.values()) {
         use_cpu("insufficient_reliable_views");
-        return Ok(None);
+        return Ok(Ok(None));
     }
     let resource_sha256 = supervision::hash(&manifest, &cancel).await?;
     let dataset_relative = relative(root, dataset)?;
@@ -361,7 +449,7 @@ async fn try_gpu(
         Ok(items)
     })
     .await?;
-    let mut request = job::Request {
+    let request = job::Request {
         policy,
         version: job::VERSION,
         job_id: uuid::Uuid::new_v4().to_string(),
@@ -396,21 +484,18 @@ async fn try_gpu(
     if let Ok(bytes) = tokio::fs::read(&fallback_path).await {
         if serde_json::from_slice::<FallbackRecord>(&bytes)
             .is_ok_and(|r| r.version == job::VERSION && r.identity == identity)
+            && context.backend.is_none()
         {
             use_cpu("saved_compute_fallback");
-            return Ok(None);
+            return Ok(Ok(None));
         }
     }
     let total = match &request.operation {
         Operation::FreeSpace => views.len() as u64,
         Operation::Votes { count, .. } => *count,
     };
-    let mut last_reason = Fallback::IncompatibleLimits;
-    for reduction in 0..=3 {
+    {
         geometry::cancelled(&cancel)?;
-        if request.budget_bytes < job::MIN_BUDGET {
-            break;
-        }
         let directory = request.directory().map_err(error)?;
         tokio::fs::create_dir(&directory).await?;
         let path = directory.join("request.json");
@@ -420,6 +505,25 @@ async fn try_gpu(
         if let Some(t) = &timer {
             observe = t.observer(observe);
         }
+        let operational = Arc::new(Mutex::new(None::<String>));
+        let observe: ProcessObserver = {
+            let evidence = operational.clone();
+            Arc::new(move |event| {
+                if let ProcessUpdate::Line {
+                    stream: ProcessStream::Stderr,
+                    line,
+                } = &event
+                {
+                    if operational_evidence(line) {
+                        let mut saved = evidence.lock().unwrap_or_else(|p| p.into_inner());
+                        if saved.is_none() {
+                            *saved = Some(line.chars().take(2048).collect());
+                        }
+                    }
+                }
+                observe(event);
+            })
+        };
         let output = process
             .clone()
             .with_output_capture_limit(64 * 1024)
@@ -461,49 +565,66 @@ async fn try_gpu(
                     serde_json::to_string(&receipt.stats).unwrap_or_default()
                 ),
             );
-            return Ok(Some(Completed {
+            return Ok(Ok(Some(Completed {
                 plan: receipt.stats.plan_sha256,
                 output: receipt.output,
                 directory,
-            }));
+            })));
         }
-        let Some(reason) = fallback_for(&output, &request.job_id) else {
-            if let Some(error) = worker_io_failure(&output, &request.job_id, op) {
-                return Err(error);
-            }
-            return Err(geometry::invalid(&format!(
-                "Geometry compute failed ({}): {}",
-                output.termination,
-                output.failure_detail()
-            )));
-        };
-        last_reason = reason;
-        supervision::log(
-            &log,
-            format!(
-                "{op} gpu_fallback={reason:?} buffer_budget={} reduction={reduction}",
-                request.budget_bytes
-            ),
+        if let Some(error) = worker_io_failure(&output, &request.job_id, op) {
+            return Err(error);
+        }
+        let detail = format!(
+            "Geometry compute failed ({}): {}",
+            output.termination,
+            output.failure_detail()
         );
-        if reason != Fallback::AllocationOom || reduction == 3 {
-            break;
+        if let Some(evidence) = operational.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            return Err(geometry::invalid(&format!("{detail}\n{evidence}")));
         }
-        if let Some(a) = &activity {
-            a.log("GPU 几何计算显存不足，缩小批次重试".into());
+        let reason = fallback_for(&output, &request.job_id);
+        if op == "free_space" {
+            if let Some(reason) =
+                reason.and_then(|reason| FallbackReason::from_code(&format!("{reason:?}")))
+            {
+                process.observe_fact(Fact::Fallback(Work::FreeSpace, reason));
+            }
         }
-        request.budget_bytes /= 2;
-        request.job_id = uuid::Uuid::new_v4().to_string();
+        let device_lost = output
+            .stderr
+            .lines()
+            .any(|line| line.contains("Geometry compute GPU device lost"));
+        if reason.is_none() && !output.termination.abnormal() && !device_lost {
+            return Err(geometry::invalid(&detail));
+        }
+        // An abnormal process might not have reached its own input checks.
+        // Establish the same request and locked-resource identities again
+        // before authorizing isolation of the optional computation.
+        supervision::verify_pack(
+            &request.resource_manifest,
+            &request.resource_sha256,
+            &cancel,
+        )
+        .await?;
+        let copy = request.clone();
+        supervision::blocking(move || {
+            copy.inputs().map_err(error)?;
+            Ok(())
+        })
+        .await?;
+        geometry::cancelled(&cancel)?;
+        if matches!(
+            reason,
+            Some(Fallback::AdapterUnavailable | Fallback::AdapterUnconfirmed)
+        ) || device_lost
+        {
+            if let Some(selection) = &context.selection {
+                supervision::capability::invalidate(selection);
+            }
+        }
+        supervision::log(&log, &detail);
+        Ok(Err(isolated(detail)))
     }
-    let record = FallbackRecord {
-        version: job::VERSION,
-        identity,
-        reason: last_reason,
-    };
-    // This is an optimisation decision, not a completed artifact or a retry
-    // budget. Its optional diagnostic persistence must not mask the main error.
-    let _ = crate::project::manager::atomic_write_json(&fallback_path, &record).await;
-    use_cpu(&format!("{last_reason:?}"));
-    Ok(None)
 }
 
 async fn install_free_space(
@@ -540,9 +661,9 @@ pub(super) async fn free_space(
     logs: &Path,
     process: &ProcessManager,
     activity: Option<Arc<ApplicationActivity>>,
-) -> Result<Option<String>> {
+) -> Attempt<Option<String>> {
     let cancel = process.child_token();
-    if let Some(result) = try_gpu(
+    let gpu = match try_gpu(
         context,
         root,
         dataset,
@@ -555,11 +676,15 @@ pub(super) async fn free_space(
     )
     .await?
     {
+        Ok(value) => value,
+        Err(failure) => return Ok(Err(failure)),
+    };
+    if let Some(result) = gpu {
         let Output::FreeSpace { .. } = result.output else {
             return Err(geometry::invalid("Unexpected geometry output"));
         };
         install_free_space(root, dataset, &result.directory, &cancel).await?;
-        return Ok(result.plan);
+        return Ok(Ok(result.plan));
     }
     let base = supervision::owned(root, Path::new("work/geometry-compute"))?;
     tokio::fs::create_dir_all(&base).await?;
@@ -577,7 +702,7 @@ pub(super) async fn free_space(
         begin();
         facts.observe_fact(Fact::Verified(Work::FreeSpace, Backend::Cpu));
         let mut stats = job::Stats::default();
-        inference::geometry_schedule::free(
+        let outcome = inference::geometry_schedule::free(
             &inference::geometry_schedule::Scene {
                 activity: Some(&|stage, n, total| {
                     supervision::log(&log, format!("{stage} {n}/{total}"))
@@ -599,8 +724,13 @@ pub(super) async fn free_space(
                 }
             },
             &mut stats,
-        )
-        .map_err(error)?;
+        );
+        if let Err(cause) = outcome {
+            if let Some(failure) = reference_limit(cause.as_ref()) {
+                return Ok(Err(failure));
+            }
+            return Err(error(cause));
+        }
         supervision::log(
             &log,
             format!(
@@ -608,12 +738,17 @@ pub(super) async fn free_space(
                 serde_json::to_string(&stats).unwrap_or_default()
             ),
         );
-        Ok(stats.plan_sha256)
+        Ok(Ok(stats.plan_sha256))
     })
     .await?;
     drop(timer); // Installing the derived files is not CPU compute time.
-    install_free_space(root, dataset, &directory, &cancel).await?;
-    Ok(plan)
+    match plan {
+        Ok(plan) => {
+            install_free_space(root, dataset, &directory, &cancel).await?;
+            Ok(Ok(plan))
+        }
+        Err(failure) => Ok(Err(failure)),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -629,7 +764,7 @@ pub(super) async fn votes(
     logs: &Path,
     process: &ProcessManager,
     activity: Arc<ApplicationActivity>,
-) -> Result<(Option<u32>, Option<String>, Option<String>)> {
+) -> Attempt<(Option<u32>, Option<String>, Option<String>)> {
     let cancel = process.child_token();
     let copy = dataset.to_owned();
     let (views, cal) = supervision::blocking(move || {
@@ -640,7 +775,7 @@ pub(super) async fn votes(
         Ok((views, cal))
     })
     .await?;
-    if let Some(result) = try_gpu(
+    let gpu = match try_gpu(
         context,
         root,
         dataset,
@@ -658,6 +793,10 @@ pub(super) async fn votes(
     )
     .await?
     {
+        Ok(value) => value,
+        Err(failure) => return Ok(Err(failure)),
+    };
+    if let Some(result) = gpu {
         let Output::Votes {
             maximum, sha256, ..
         } = result.output
@@ -675,7 +814,7 @@ pub(super) async fn votes(
             }
             tokio::fs::rename(result.directory.join("output/votes.bin"), destination).await?;
         }
-        return Ok((maximum, sha256, context.policy.and(result.plan)));
+        return Ok(Ok((maximum, sha256, context.policy.and(result.plan))));
     }
     let (dataset, source, destination) = (
         dataset.to_owned(),
@@ -686,7 +825,7 @@ pub(super) async fn votes(
     let policy = context.policy;
     supervision::blocking(move || {
         let mut stats = job::Stats::default();
-        let maximum = inference::geometry_schedule::votes(
+        let outcome = inference::geometry_schedule::votes(
             &inference::geometry_schedule::Scene {
                 activity: Some(&|stage, n, total| {
                     supervision::log(&log, format!("{stage} {n}/{total}"))
@@ -706,8 +845,16 @@ pub(super) async fn votes(
             },
             &mut stats,
             inference::geometry_schedule::GUARD_MAX,
-        )
-        .map_err(error)?;
+        );
+        let maximum = match outcome {
+            Ok(maximum) => maximum,
+            Err(cause) => {
+                if let Some(failure) = reference_limit(cause.as_ref()) {
+                    return Ok(Err(failure));
+                }
+                return Err(error(cause));
+            }
+        };
         supervision::log(
             &log,
             format!(
@@ -718,7 +865,7 @@ pub(super) async fn votes(
         let hash = maximum
             .map(|_| crate::video::panorama::fingerprint_cancellable(&destination, &cancel))
             .transpose()?;
-        Ok((maximum, hash, policy.and(stats.plan_sha256)))
+        Ok(Ok((maximum, hash, policy.and(stats.plan_sha256))))
     })
     .await
 }

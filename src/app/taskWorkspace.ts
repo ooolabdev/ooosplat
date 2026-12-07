@@ -11,9 +11,10 @@ export interface TaskDraft {
   inputErrors?:Record<string,string>;
   colmapInspection?: import('../types/inputs').ColmapInspection | null;
   frameSamplingFps?: number | null;
-  generationPolicyVersion: 4 | 5 | 6 | 7 | 8;
+  generationPolicyVersion: 4 | 5 | 6 | 7 | 8 | 9;
   autoRetryEnabled: boolean;
   geometryAssistanceEnabled?: boolean;
+  gpuSelection?: import("../types/pipeline").GpuSelection;
   frameSamplingRatio: number | null;
   gpsDetection?: { sourceIdentity: string; detected: boolean };
   gpsFallback?: string;
@@ -54,7 +55,7 @@ interface PersistedWorkspace {
   schemaVersion: 1;
   nextOrdinal: number;
   selected: TaskSelection;
-  drafts: Array<Pick<TaskDraft, "id" | "ordinal" | "kind" | "inputType" | "inputPath" | "quality" | "sourceProjectId" | "sourceProjectName" | "linkedProjectId" | "running" | "projectionAnswer" | "inputs" | "colmapDiscovery" | "frameSamplingFps" | "geometryAssistanceEnabled"> & { generationPolicyVersion?: TaskDraft['generationPolicyVersion']; autoRetryEnabled?: boolean; frameSamplingRatio?: number | null; plannerEnabled?: boolean; videoProjection?: import("../types/pipeline").VideoProjection }>;
+  drafts: Array<Pick<TaskDraft, "id" | "ordinal" | "kind" | "inputType" | "inputPath" | "quality" | "sourceProjectId" | "sourceProjectName" | "linkedProjectId" | "running" | "projectionAnswer" | "inputs" | "colmapDiscovery" | "frameSamplingFps" | "geometryAssistanceEnabled" | "gpuSelection"> & { generationPolicyVersion?: TaskDraft['generationPolicyVersion']; autoRetryEnabled?: boolean; frameSamplingRatio?: number | null; plannerEnabled?: boolean; videoProjection?: import("../types/pipeline").VideoProjection }>;
 }
 
 const newId = () => {
@@ -97,7 +98,7 @@ function restoredColmapDiscovery(value: unknown): import('../types/inputs').Colm
 
 export function createGenerationDraft(ordinal: number, plannerEnabled = true, plannerDefaultPending = false): TaskDraft {
   return {
-    autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, generationPolicyVersion: 8,
+    autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, generationPolicyVersion: 9,
     videoProjection: "auto", projectionDetection: null,
     id: newId(), ordinal, kind: "generation", inputType: "video", inputPath: null,
     quality: "balanced", plannerEnabled, plannerDefaultPending, sourceProjectId: null, sourceProjectName: null,
@@ -133,7 +134,7 @@ export function loadTaskWorkspace(): { drafts: TaskDraft[]; selected: TaskSelect
       const running = Boolean(draft.running) && !restoredRunning;
       restoredRunning ||= running;
       let inputs=restoredInputs(draft.inputs, draft.generationPolicyVersion);
-      const savedPolicyVersion = draft.generationPolicyVersion === 8 ? 8 : draft.generationPolicyVersion === 7 ? 7 : draft.generationPolicyVersion === 6 ? 6 : draft.generationPolicyVersion === 5 ? 5 : 4;
+      const savedPolicyVersion = draft.generationPolicyVersion === 9 ? 9 : draft.generationPolicyVersion === 8 ? 8 : draft.generationPolicyVersion === 7 ? 7 : draft.generationPolicyVersion === 6 ? 6 : draft.generationPolicyVersion === 5 ? 5 : 4;
       // Version 5's editable draft UI interpreted 6/8/12 as removal rates and
       // could never select the exact source rate. It has not started a task yet,
       // so move only that standby intent to the corrected v6 planner. Created
@@ -160,6 +161,10 @@ export function loadTaskWorkspace(): { drafts: TaskDraft[]; selected: TaskSelect
       autoRetryEnabled: typeof draft.autoRetryEnabled === 'boolean' ? draft.autoRetryEnabled : true,
       geometryAssistanceEnabled: typeof draft.geometryAssistanceEnabled === 'boolean'
         ? draft.geometryAssistanceEnabled : running || draft.linkedProjectId ? undefined : true,
+      gpuSelection: draft.gpuSelection && typeof draft.gpuSelection.localDeviceId === "string"
+        && ["discreteGpu", "integratedGpu"].includes(draft.gpuSelection.deviceKind)
+        && ["pciIdentity", "uniqueModel", "ordered"].includes(draft.gpuSelection.selectionConfidence)
+        ? draft.gpuSelection : undefined,
       frameSamplingRatio: typeof draft.frameSamplingRatio === 'number' && Number.isFinite(draft.frameSamplingRatio) && draft.frameSamplingRatio >= .001 && draft.frameSamplingRatio <= 1 ? draft.frameSamplingRatio : null,
       videoProjection: ["auto", "perspective", "equirectangular"].includes(draft.videoProjection ?? "") ? draft.videoProjection! : "auto",
       projectionAnswer: draft.projectionAnswer && typeof draft.projectionAnswer.identity === "string" && ["perspective", "equirectangular"].includes(draft.projectionAnswer.projection) ? draft.projectionAnswer : null,
@@ -197,9 +202,10 @@ export function saveTaskWorkspace(drafts: TaskDraft[], selected: TaskSelection, 
     schemaVersion: 1,
     nextOrdinal,
     selected,
-    drafts: drafts.map(({ id, ordinal, kind, inputType, inputPath, quality, plannerEnabled, plannerDefaultPending, sourceProjectId, sourceProjectName, linkedProjectId, running, videoProjection, projectionAnswer, autoRetryEnabled, geometryAssistanceEnabled, frameSamplingRatio,inputs,colmapDiscovery,frameSamplingFps,generationPolicyVersion }) => ({
+    drafts: drafts.map(({ id, ordinal, kind, inputType, inputPath, quality, plannerEnabled, plannerDefaultPending, sourceProjectId, sourceProjectName, linkedProjectId, running, videoProjection, projectionAnswer, autoRetryEnabled, geometryAssistanceEnabled, gpuSelection, frameSamplingRatio,inputs,colmapDiscovery,frameSamplingFps,generationPolicyVersion }) => ({
       inputs,colmapDiscovery,frameSamplingFps,generationPolicyVersion,
       autoRetryEnabled, geometryAssistanceEnabled, frameSamplingRatio,
+      gpuSelection,
       videoProjection, projectionAnswer,
       id, ordinal, kind, inputType, inputPath, quality, sourceProjectId, sourceProjectName,
       linkedProjectId, running,

@@ -87,7 +87,7 @@ test.describe('durable task policy snapshot',()=>{
   test.use({scenario:{name:'durable-task-policy',inputs:[{name:'photos',kind:'images'}]}});
   test('completed task records retain the independently saved generation policy',async({app})=>{
     const ref=await generate(app),snapshot=await completed(app,ref.taskId);
-    const expected={version:8,autoRetryEnabled:true,geometryAssistanceEnabled:false,frameSamplingRatio:null,frameSamplingFps:null};
+    const expected={version:9,autoRetryEnabled:true,geometryAssistanceEnabled:false,frameSamplingRatio:null,frameSamplingFps:null};
     const assertPolicy=async(current:typeof snapshot)=>{
       expect(app.project(current,ref.taskId).state.generationPolicy).toEqual(expected);
       const task=app.task(current,ref.taskId);

@@ -19,13 +19,30 @@ impl Moge2 {
         })
     }
 
-    pub fn predict(&mut self, source: &Path, camera: Pinhole, normals: bool) -> Result<Maps> {
+    pub fn predict(
+        &mut self,
+        source: &Path,
+        camera: Pinhole,
+        normals: bool,
+        trace: &super::NativeTrace,
+    ) -> Result<Maps> {
         let image = image::ImageReader::open(source)?
             .with_guessed_format()?
             .decode()?;
         if (image.width(), image.height()) != (camera.width, camera.height) {
             return Err(error("Inference image/camera size mismatch"));
         }
+        trace.call(NativeStage::Prediction, || {
+            self.predict_image(image, camera, normals)
+        })
+    }
+
+    fn predict_image(
+        &mut self,
+        image: image::DynamicImage,
+        camera: Pinhole,
+        normals: bool,
+    ) -> Result<Maps> {
         let scale = (MOGE2_MAX_EDGE as f64 / camera.width.max(camera.height) as f64).min(1.0);
         let w = (camera.width as f64 * scale).round().max(1.0) as u32;
         let h = (camera.height as f64 * scale).round().max(1.0) as u32;

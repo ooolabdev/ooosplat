@@ -4,6 +4,7 @@ import { mergeActivityEvents } from '../lib/taskActivity';
 export type TaskStatus = 'created' | 'starting' | 'running' | 'cancelling' | 'completed' | 'failed' | 'cancelled' | 'interrupted';
 export interface SharedTask {
   gpu_selection?: import('./pipeline').GpuSelection | null;
+  resolved_hardware?: { selection: import('./pipeline').GpuSelection; deviceName: string } | null;
   gps_assistance?: import('./inputs').GpsAssistanceSummary | null;
   imported_reconstruction?:boolean;
   generation_policy?: import('./pipeline').GenerationPolicy | null;
@@ -13,7 +14,7 @@ export interface SharedTask {
   substage?: string | null;
   task_id: string; run_id: string | null; project_id: string | null; project_path: string | null;
   project_deleted?: boolean; runtime?: import("./pipeline").RuntimeSnapshot | null;
-  runs?: Array<{ run_id: string; kind: string }>;
+  runs?: Array<{ run_id: string; kind: string; run_observations?: { geometryMode?: 'off' | 'normals_only' | 'full' | 'custom' | null } | null }>;
   source_project_id?: string | null;
   input_path: string; input_type?: import('./pipeline').InputType; quality: Quality; source: 'gui' | 'mcp' | null; task_kind: 'generation' | 'reshoot';
   planner_enabled: boolean; projects_root: string; status: TaskStatus; stage: PipelineEvent["stage"] | null;
@@ -28,6 +29,19 @@ export interface SharedTask {
 }
 export interface TaskUpdate { task: SharedTask; events: PipelineEvent[]; dropped_event_count: number }
 export interface StartReceipt { accepted: boolean; task_id: string; run_id: string | null; status: TaskStatus; revision: number }
+/** Local desktop-only evidence; never part of a task/report/MCP payload. */
+export interface MapperConnectionView {
+  name: string;
+  source: string | null;
+  timestampMs: number | null;
+  thumbnail: number[] | null;
+}
+export interface MapperConnectionHint {
+  taskId: string;
+  runId: string;
+  kind: 'initialization' | 'gap';
+  views: [MapperConnectionView, MapperConnectionView];
+}
 export interface McpSettings { enabled: boolean; port: number; inputRoots: string[] }
 export interface McpConnection { settings: McpSettings; listening: boolean; address: string | null; defaultInputRoot?: string | null; error: string | null }
 export const taskIsActive = (task: Pick<SharedTask, 'status'>) => ['starting', 'running', 'cancelling'].includes(task.status);

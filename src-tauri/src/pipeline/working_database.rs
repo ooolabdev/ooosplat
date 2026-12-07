@@ -143,6 +143,11 @@ impl PipelineRunner {
         state: &mut PipelineStateFile,
         reason: &str,
     ) -> Result<()> {
+        if super::moge_fallback::protects_base(state) {
+            return Err(SplatError::Process(format!(
+                "Cannot rebuild the saved MoGe reconstruction: {reason}"
+            )));
+        }
         self.validate_database_rebuild_base(paths, state).await?;
         crate::pipeline::artifacts::invalidate_database_for_rebuild(state);
         state.database_recovery_pending = Some(reason.to_owned());

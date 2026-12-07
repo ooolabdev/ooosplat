@@ -473,7 +473,7 @@ async fn resume_and_legacy_retry_tool_aliases_share_continuation_without_new_con
 }
 
 #[test]
-fn generation_policy_schema_accepts_saved_versions_and_defaults_to_v8() {
+fn generation_policy_schema_accepts_saved_versions_and_defaults_to_v9() {
     let definition = definitions()
         .into_iter()
         .find(|t| t.name == "create_generation_task")
@@ -483,9 +483,9 @@ fn generation_policy_schema_accepts_saved_versions_and_defaults_to_v8() {
         .pointer("/properties/generation_policy/properties/version")
         .unwrap();
     assert_eq!(version["minimum"], 1);
-    assert_eq!(version["maximum"], 8);
-    assert_eq!(version["default"], 8);
-    for version in 1..=8 {
+    assert_eq!(version["maximum"], 9);
+    assert_eq!(version["default"], 9);
+    for version in 1..=9 {
         let request: CreateRequest = serde_json::from_value(json!({"input_path":"clip.mp4","quality":"fast",
             "client_request_id":"version-test","generation_policy":{"version":version,"frameSamplingRatio":0.9}})).unwrap();
         assert_eq!(

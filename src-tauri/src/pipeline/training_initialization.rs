@@ -52,7 +52,7 @@ fn invalid() -> SplatError {
 }
 
 /// Check every component, including missing destinations' existing parents.
-pub(super) fn owned_path(root: &Path, path: &Path) -> Result<()> {
+pub(in crate::pipeline) fn owned_path(root: &Path, path: &Path) -> Result<()> {
     let relative = path.strip_prefix(root).map_err(|_| invalid())?;
     if !root.is_absolute()
         || relative

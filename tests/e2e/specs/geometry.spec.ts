@@ -1,6 +1,6 @@
 import { test, expect } from '../fixtures/native';
 import { ordinary, flags } from '../expected/recipes';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 
@@ -12,7 +12,7 @@ test.describe('WebGPU without compatibility fallback', () => {
   test('uses the qualified Dawn index, not the Brush ordinal', async ({ app }) => {
     await app.chooseInputs(); await app.quality('fast'); await app.generate();
     const done = await app.waitTerminal();
-    expect(done.calls.filter(c => c.engine === 'inference')).toHaveLength(1);
+    expect(done.calls.filter(c => c.operation === 'predict')).toHaveLength(1);
     const project = app.project(done);
     expect(project.state.brushTraining.geometry.device).toEqual({kind:'webgpu', index:3});
     const logs = await readFile(path.join(project.path, `logs/activity-${app.task(done).run_id}.log`),'utf8');
@@ -22,23 +22,43 @@ test.describe('WebGPU without compatibility fallback', () => {
 test.describe('WebGPU failure isolation', () => {
   test.use({ scenario: { name: 'geometry-webgpu-crash', inputs: [photos], geometry: true, geometryWebgpu: true,
     faults: [{ operation:'inference:predict', occurrence:1, outcome:'crash' }] } });
-  test('does not hide an abnormal exit by starting CPU or Brush', async ({ app }) => {
+  test('isolates an abnormal exit without retrying CPU and finishes with ordinary training', async ({ app }) => {
     await app.chooseInputs(); await app.quality('fast'); await app.generate();
+    const done = await app.waitTerminal();
+    expect(done.calls.filter(c => c.operation === 'predict')).toHaveLength(1);
+    const trains = done.calls.filter(c => c.engine === 'brush' && c.operation === 'train');
+    expect(trains).toHaveLength(1);
+    expect(flags(trains[0].args)).toMatchObject({'--geometry-supervision': 'off'});
+    expect(app.project(done).state.brushTraining.geometry.rgbFallback.failure.detail).toContain('0xC0000005');
+    expect(app.task(done).result.warning).toContain('深度与法线辅助未能正常运行，本次已按普通方式完成生成。');
+  });
+});
+
+test.describe('WebGPU failure with an untrusted resource', () => {
+  test.use({ scenario: { name: 'geometry-webgpu-resource-changed', inputs: [photos], geometry: true, geometryWebgpu: true,
+    faults: [{ operation: 'inference:predict', occurrence: 1, outcome: 'crash', gate: 'before-inference-crash' }] } });
+  test('does not start CPU or Brush when the model identity changed', async ({ app }) => {
+    await app.chooseInputs(); await app.quality('fast'); await app.generate();
+    await expect.poll(async () => (await app.snapshot()).pending).toContain('before-inference-crash');
+    await writeFile(path.join(app.root, 'engines', 'geometry', 'model.onnx'), 'corrupted test resource');
+    await app.release('before-inference-crash');
     const done = await app.waitTerminal('failed');
-    expect(done.calls.filter(c => c.engine === 'inference')).toHaveLength(1);
+    expect(done.calls.filter(c => c.operation === 'predict')).toHaveLength(1);
     expect(done.calls.filter(c => c.engine === 'brush' && c.operation === 'train')).toHaveLength(0);
+    expect(app.task(done).result).toBeNull();
   });
 });
 
 test.describe('qualified MoGe device', () => {
   test.use({ scenario: { name: 'geometry-webgpu-fallback', inputs: [photos], geometry: true, geometryWebgpu: true,
-    faults: [{ operation: 'inference:predict', occurrence: 1, outcome: 'webgpu_incompatible' }] } });
-  test('persists verified incompatibility and runs CPU once before Brush', async ({ app }) => {
+    faults: [{ operation: 'inference:check-predict', occurrence: 1, outcome: 'webgpu_incompatible' }] } });
+  test('qualifies CPU at preflight and uses it without runtime GPU retry', async ({ app }) => {
     await app.chooseInputs(); await app.quality('fast'); await app.generate();
     const done = await app.waitTerminal();
-    expect(done.calls.filter(c => c.engine === 'inference')).toHaveLength(2);
+    expect(done.calls.filter(c => c.operation === 'check-predict').map(c=>c.capabilityRequest.device.kind)).toEqual(['webgpu','cpu']);
+    expect(done.calls.filter(c => c.operation === 'predict')).toHaveLength(1);
     expect(done.calls.filter(c => c.engine === 'brush' && c.operation === 'train')).toHaveLength(1);
-    expect(app.project(done).state.brushTraining.geometry).toMatchObject({ device: {kind: 'cpu'}, reason: 'webgpu_no_gpu_compute' });
+    expect(app.project(done).state.brushTraining.geometry).toMatchObject({ device: {kind: 'cpu'}, reason: 'webgpu_preflight_device' });
   });
 });
 
@@ -56,7 +76,7 @@ test.describe('geometry work order', () => {
       // All views see each of the 32 sparse tracks, so the mean track length is
       // the view count and cancels the view count in the effective-pixel sum.
       expect(Number(args['--max-splats'])).toBe(Math.round(expected.coefficient * Math.sqrt(2462476 * .063362106 * 256 * 256)));
-      const inference = done.calls.filter(c => c.engine === 'inference');
+      const inference = done.calls.filter(c => c.operation === 'predict');
       expect(inference).toHaveLength(1);
       expect(done.calls.filter(c => c.operation === 'image_undistorter')).toHaveLength(1);
       expect(inference[0].sequence).toBeLessThan(training[0].sequence);

@@ -82,9 +82,11 @@ pub(super) fn run(request: &Request, runtime: &Runtime) -> Result<()> {
     let mut session = runtime.session(&path)?;
     let input = Tensor::from_array(([EDGE, EDGE], vec![0.25f32; EDGE * EDGE]))?;
     {
-        let outputs = session
-            .run(ort::inputs!["A" => input])
-            .map_err(|e| webgpu::execution_error(request.device, Box::new(e)))?;
+        let outputs = runtime.trace.call(NativeStage::MatMul, || {
+            session
+                .run(ort::inputs!["A" => input])
+                .map_err(|e| webgpu::execution_error(request.device, Box::new(e)))
+        })?;
         let (shape, values) = outputs["Y"].try_extract_tensor::<f32>()?;
         if shape.as_ref() != [EDGE as i64, EDGE as i64]
             || values

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-import { PROJECTION_ORTHOGRAPHIC, PROJECTION_PERSPECTIVE } from "playcanvas";
+import { BoundingBox, PROJECTION_ORTHOGRAPHIC, PROJECTION_PERSPECTIVE, Vec3 } from "playcanvas";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { readPreviewView, savePreviewView } from "./PreviewViewState";
+import { applyOpeningPreviewView, readPreviewView, savePreviewView } from "./PreviewViewState";
 import type { ViewerCameraState } from "./ViewerControls";
 
 const view: ViewerCameraState = {
@@ -49,5 +49,41 @@ describe("preview view persistence", () => {
       orthographicView: "top" as const, orthoHeight: 4.25, projectionOffset: [0, 0] as [number, number], projectionScaleX: 1.3 };
     expect(savePreviewView("located-top", located)).toBe(true);
     expect(readPreviewView("located-top")).toEqual(located);
+  });
+
+  it("prefers the actual reference camera for every newly opened preview, even with a saved manual view", () => {
+    const controls = { initializeReferenceView: vi.fn(), restore: vi.fn() };
+    const reference = { position: new Vec3(1, 2, 8), forward: new Vec3(0, 0, -1), up: Vec3.UP.clone(),
+      fov: 70, projectionOffset: [0, 0] as [number, number], projectionScaleX: 1 };
+    const bounds = new BoundingBox(Vec3.ZERO, Vec3.ONE);
+    const saved = { ...view, projection: PROJECTION_ORTHOGRAPHIC, orthographicView: "side" as const };
+    applyOpeningPreviewView(controls, { presented: false, lastView: null }, reference, bounds, saved);
+    expect(controls.initializeReferenceView).toHaveBeenCalledWith(reference, bounds);
+    expect(controls.restore).not.toHaveBeenCalled();
+    // A different opened preview has its own session even for the same project.
+    applyOpeningPreviewView(controls, { presented: false, lastView: null }, reference, bounds, saved);
+    expect(controls.initializeReferenceView).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the current manual view when the renderer is recreated within the same preview", () => {
+    const controls = { initializeReferenceView: vi.fn(), restore: vi.fn() };
+    const reference = { position: new Vec3(1, 2, 8), forward: new Vec3(0, 0, -1), up: Vec3.UP.clone(),
+      fov: 70, projectionOffset: [0, 0] as [number, number], projectionScaleX: 1 };
+    const manual = { ...view, yaw: 90, projection: PROJECTION_ORTHOGRAPHIC, orthographicView: "side" as const };
+    applyOpeningPreviewView(controls, { presented: true, lastView: manual }, reference, new BoundingBox(Vec3.ZERO, Vec3.ONE), view);
+    expect(controls.restore).toHaveBeenCalledWith(manual);
+    expect(controls.initializeReferenceView).not.toHaveBeenCalled();
+  });
+
+  it("preserves imported or unavailable-reference projects' saved/fit fallback", () => {
+    const controls = { initializeReferenceView: vi.fn(), restore: vi.fn() };
+    const session = { presented: false, lastView: null };
+    const bounds = new BoundingBox(Vec3.ZERO, Vec3.ONE);
+    applyOpeningPreviewView(controls, session, null, bounds, view);
+    expect(controls.restore).toHaveBeenCalledWith(view);
+    controls.restore.mockClear();
+    applyOpeningPreviewView(controls, session, null, bounds, null);
+    expect(controls.restore).not.toHaveBeenCalled();
+    expect(controls.initializeReferenceView).not.toHaveBeenCalled();
   });
 });

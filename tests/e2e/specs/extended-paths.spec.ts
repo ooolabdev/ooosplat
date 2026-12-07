@@ -4,21 +4,36 @@ import path from 'node:path';
 
 test.describe('saved concrete GPU', () => {
   test.use({ scenario: { name: 'saved-gpu', multipleGpus: true, inputs: [{ name: 'photos', kind: 'images' }] } });
-  test('remembered choice is reused by the next task without asking again', async ({ app }) => {
-    await app.chooseInputs(); await app.quality('fast'); await app.generate();
-    const dialog = app.page.getByRole('dialog', { name: '选择生成使用的显卡' });
-    await dialog.locator('.gpu-device-option').filter({hasText:'E2E GPU 1'}).locator('input[type=radio]').check();
-    await dialog.locator('input[type=checkbox]').check();
-    await dialog.getByRole('button', { name: '开始生成', exact: true }).click();
+  test('manual choice is local; saved Settings default is used by new drafts without a popup', async ({ app }) => {
+    await app.chooseInputs(); await app.quality('fast');
+    await app.selectGpu('e2e-gpu-1');
+    await app.generate();
     await app.waitTerminal();
-    const settings = JSON.parse(await readFile(path.join(app.root, 'app-data/settings.json'), 'utf8'));
+    await app.page.locator('.settings-action:not(.language-action):not(.update-notice-action)').first().click();
+    await app.page.locator('#settings-tab-hardware').click();
+    const setting = app.page.locator('#settings-panel-hardware select');
+    await expect(setting).toBeVisible();
+    await setting.selectOption('e2e-gpu-1');
+    const settingsPath = path.join(app.root, 'app-data/settings.json');
+    await expect.poll(async()=> {
+      try {
+        return JSON.parse(await readFile(settingsPath, 'utf8')).hardware.defaultGpu?.localDeviceId;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+        throw error;
+      }
+    }).toBe('e2e-gpu-1');
+    await expect(setting).toBeEnabled();
+    const settings = JSON.parse(await readFile(settingsPath, 'utf8'));
     expect(settings.hardware.defaultGpu.localDeviceId).toBe('e2e-gpu-1');
-    expect(settings.hardware.askOnMultipleGpus).toBe(false);
+    expect(settings.hardware.askOnMultipleGpus).toBe(true);
+    await app.page.locator('.settings-heading button').click();
     await app.page.locator('.new-task-group .group-add-action').click();
+    await expect(app.gpuSelector()).toHaveAttribute('data-device-id','e2e-gpu-1');
     await app.chooseInputs(); await app.quality('fast'); await app.generate();
     const s = await app.waitCompleted(2);
     expect(s.calls.filter(c => c.operation === 'train').map(c => Object.fromEntries(c.environment).CUBECL_WGPU_DEFAULT_DEVICE)).toEqual(['DiscreteGpu(1)', 'DiscreteGpu(1)']);
-    await expect(dialog).toHaveCount(0);
+    await expect(app.page.locator('.gpu-selection-dialog')).toHaveCount(0);
   });
 });
 

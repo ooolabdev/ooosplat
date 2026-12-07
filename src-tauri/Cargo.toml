@@ -85,6 +85,7 @@ tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 trash = "5.2"
+tempfile = "3"
 uuid = { version = "1", features = ["serde", "v4"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -104,6 +105,5 @@ windows-sys = { version = "0.61", features = [
 libc = "0.2"
 
 [dev-dependencies]
-tempfile = "3"
 rmcp = { version = "=3.5.1", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }
 reqwest13 = { package = "reqwest", version = "0.13", default-features = false }

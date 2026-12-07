@@ -1,0 +1,84 @@
+{
+  "architecture": "x86_64",
+  "brushSha256": "799cafcfc6b5fa8181520194977326c6a71c3bba927625830b87be31b2a373e7",
+  "bundled": true,
+  "cuda": false,
+  "directml": false,
+  "geometryComputeProtocol": 3,
+  "models": {
+    "moge2-vitb-normal": {
+      "graphs": {
+        "geometry": {
+          "path": "models/moge2-vitb-normal/model.onnx",
+          "sha256": "bbf14e07a30f11e69d36ab861590123f5598ababcbc8946a063eb4a966f35a21"
+        }
+      }
+    }
+  },
+  "platform": "windows",
+  "runtime": {
+    "path": "runtime/onnxruntime.dll",
+    "sha256": "ef720fc44a4ea48626bfe1ebd29642de20222d7f104a509ea305d9f3cb3b7850"
+  },
+  "runtimeLibraries": [
+    {
+      "path": "runtime/concrt140.dll",
+      "sha256": "2405355f0a58067b258f8df33c327e3a3d716eaac5a3a5aebb757842d85bd376"
+    },
+    {
+      "path": "runtime/dxcompiler.dll",
+      "sha256": "d833eb71611ae86bcfe73092f8daf5d89c1c084f3b31719b53f9884da64842ba"
+    },
+    {
+      "path": "runtime/msvcp140.dll",
+      "sha256": "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9"
+    },
+    {
+      "path": "runtime/msvcp140_1.dll",
+      "sha256": "bfad5aef4c63a669e3c140655cdfdf395b6c979b400a447bd5dcb65ed8826c3d"
+    },
+    {
+      "path": "runtime/msvcp140_2.dll",
+      "sha256": "3ea06f0ee098b4823cb79599df3780e7f23cce52c19aac31d2a0d47efe33a5e9"
+    },
+    {
+      "path": "runtime/msvcp140_atomic_wait.dll",
+      "sha256": "640b2aefced484d0368eea5bdd06addd0658a3a70a49256e560d6923b404a479"
+    },
+    {
+      "path": "runtime/msvcp140_codecvt_ids.dll",
+      "sha256": "f2069a52880ec885ee7f0511186100eb7fada0411a2b4948fafea7735b878a18"
+    },
+    {
+      "path": "runtime/onnxruntime_providers_shared.dll",
+      "sha256": "f123ce89224771bfeaf60a21cec31672985b731c312541da82bafaf38933f02c"
+    },
+    {
+      "path": "runtime/vcruntime140.dll",
+      "sha256": "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066"
+    },
+    {
+      "path": "runtime/vcruntime140_1.dll",
+      "sha256": "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f"
+    },
+    {
+      "path": "runtime/vcruntime140_threads.dll",
+      "sha256": "219915cf20822f34d5e7c1fdd4e21ae7f3396881096c51036225fb8f84b47afa"
+    }
+  ],
+  "runtimeVersion": "1.24.4",
+  "version": 1,
+  "webgpu": {
+    "adapters": {},
+    "autoBind": true,
+    "dawnBackend": "D3D12",
+    "plugin": {
+      "path": "runtime/onnxruntime_providers_webgpu.dll",
+      "sha256": "6bf102c322d6bad5b1b5a04b0b0c3d43191f70f428ad1d6b4c43719674fc57d9"
+    }
+  },
+  "worker": {
+    "path": "runtime/ooo-splat-inference-webgpu.exe",
+    "sha256": "f0874e1e2dae3dd39dddc2b456302368a0151da1801bb1dee6576dcf1d19e835"
+  }
+}

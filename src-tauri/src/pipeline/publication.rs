@@ -41,6 +41,13 @@ pub enum PublicationPhase {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicationIdentity {
+    /// Local RGB isolation decision that authorized this particular candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rgb_fallback: Option<Uuid>,
+    /// Digest of the durable failed-vote receipt, bound to the validated raw
+    /// candidate. Present only when optional postprocessing was skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry_skip_receipt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geometry:
         Option<crate::reconstruction::splat_transform::geometry_culling::GeometryPublication>,
@@ -741,6 +748,30 @@ fn validate_transaction(transaction: &PublicationTransaction) -> Result<()> {
             "Publication attempt identity is empty".into(),
         ));
     }
+    if transaction
+        .identity
+        .rgb_fallback
+        .is_some_and(|id| id.is_nil() || transaction.identity.geometry.is_some())
+    {
+        return Err(SplatError::Process(
+            "Invalid RGB fallback publication identity".into(),
+        ));
+    }
+    if transaction
+        .identity
+        .geometry_skip_receipt
+        .as_ref()
+        .is_some_and(|digest| {
+            digest.len() != 64
+                || !digest.bytes().all(|c| c.is_ascii_hexdigit())
+                || transaction.identity.geometry.is_some()
+                || transaction.identity.rgb_fallback.is_some()
+        })
+    {
+        return Err(SplatError::Process(
+            "Invalid skipped geometry publication identity".into(),
+        ));
+    }
     if transaction.candidate_sha256.len() != 64
         || transaction
             .output_sha256
@@ -813,6 +844,8 @@ mod tests {
 
     fn identity() -> PublicationIdentity {
         PublicationIdentity {
+            rgb_fallback: None,
+            geometry_skip_receipt: None,
             geometry: None,
             run_id: Some(Uuid::new_v4()),
             attempt_id: "brush-0".into(),

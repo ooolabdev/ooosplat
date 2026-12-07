@@ -366,6 +366,10 @@ pub struct FrameState {
 pub struct BrushTrainingCheckpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geometry: Option<Box<crate::pipeline::geometry_supervision::GeometryCheckpoint>>,
+    /// The selected auxiliary route survives interruption before the
+    /// geometry checkpoint is first bound to registered training views.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) capability_route: Option<crate::pipeline::geometry_supervision::capability::Route>,
     /// Absent in existing projects: keep their historical ordinary/reshoot
     /// command-line semantics rather than silently changing Alpha handling.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -30,7 +30,12 @@ pub(super) fn geometry_compute(h: &Harness, args: &[String]) -> Result<String> {
             request.device.name.clone(),
             output,
             job::Stats {
-                dispatches: 1,
+                // External GPU execution is simulated, but the actual
+                // reference scheduler must have traversed a nonempty domain.
+                // Bind the simulated dispatch evidence to those real links,
+                // rather than claiming work for a no-op capability fixture.
+                dispatches: u64::from(stats.candidate_links > 0),
+                pairs: stats.candidate_links,
                 ..stats
             },
         )
@@ -38,6 +43,7 @@ pub(super) fn geometry_compute(h: &Harness, args: &[String]) -> Result<String> {
     Ok(messages)
 }
 pub(super) const BRUSH_FIXTURE: &[u8] = b"E2E placeholder, never executable";
+pub(super) const RESOURCE_FIXTURE: &[u8] = b"E2E simulated resource, never loaded";
 
 pub(super) fn prepare_inputs(h: &Harness) -> Result<()> {
     std::fs::create_dir_all(h.root.join("fixtures"))?;
@@ -45,10 +51,34 @@ pub(super) fn prepare_inputs(h: &Harness) -> Result<()> {
     for path in [&paths.ffmpeg, &paths.ffprobe, &paths.colmap, &paths.brush] {
         std::fs::create_dir_all(path.parent().unwrap())?;
         if !path.exists() {
-            std::fs::write(path, BRUSH_FIXTURE)?;
+            if h.scenario.geometry_bundled && path == &paths.brush {
+                std::fs::copy(
+                    Path::new(env!("CARGO_MANIFEST_DIR")).join("../engines/brush/brush_app.exe"),
+                    path,
+                )?;
+            } else {
+                std::fs::write(path, BRUSH_FIXTURE)?;
+            }
         }
     }
-    if h.scenario.geometry {
+    if h.scenario.geometry_bundled {
+        // The simulated process boundary still uses the real admission checks,
+        // build-time resource lock, Dawn binding request and asset hashes.
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../engines/inference/bundle");
+        let manifest = source.join("resources.json");
+        let resources = ooo_splat_inference::Resources::read(&manifest).map_err(invalid)?;
+        let dir = h.root.join("engines/geometry");
+        for asset in resources.assets() {
+            let file = dir.join(&asset.path);
+            if !file.try_exists()? {
+                std::fs::create_dir_all(file.parent().unwrap())?;
+                std::fs::copy(source.join(&asset.path), file)?;
+            }
+        }
+        if !dir.join("resources.json").try_exists()? {
+            std::fs::copy(manifest, dir.join("resources.json"))?;
+        }
+    } else if h.scenario.geometry {
         use ooo_splat_inference as inference;
         // The native test process supplies external facts only. No ONNX DLL,
         // executable or model weights are opened by any real engine in E2E.
@@ -57,7 +87,7 @@ pub(super) fn prepare_inputs(h: &Harness) -> Result<()> {
         let placeholder = |name: &str| -> Result<inference::Asset> {
             let path = dir.join(name);
             if !path.exists() {
-                std::fs::write(&path, b"E2E simulated resource, never loaded")?;
+                std::fs::write(&path, RESOURCE_FIXTURE)?;
             }
             Ok(inference::Asset {
                 sha256: inference::sha256(&path).map_err(invalid)?,
@@ -81,13 +111,7 @@ pub(super) fn prepare_inputs(h: &Harness) -> Result<()> {
             models: BTreeMap::from([(
                 inference::MOGE2_MODEL_ID.into(),
                 inference::ModelResources {
-                    graphs: BTreeMap::from([(
-                        "geometry".into(),
-                        inference::Asset {
-                            path: dir.join("model.onnx"),
-                            sha256: inference::MOGE2_SHA256.into(),
-                        },
-                    )]),
+                    graphs: BTreeMap::from([("geometry".into(), placeholder("model.onnx")?)]),
                     auxiliary: vec![],
                 },
             )]),
@@ -269,6 +293,102 @@ pub(super) fn undistort(args: &[String]) -> Result<String> {
     Ok("Undistortion fixture complete\n".into())
 }
 
+fn bundled_adapter(h: &Harness, index: u32) -> Option<String> {
+    (index < if h.scenario.multiple_gpus { 2 } else { 1 }).then(|| format!("E2E GPU {index}"))
+}
+
+pub(super) fn matches_fixture_gpu(h: &Harness, request: &ooo_splat_inference::Request) -> bool {
+    let ooo_splat_inference::Device::WebGpu { index } = request.device else {
+        return false;
+    };
+    if h.scenario.geometry_bundled {
+        bundled_adapter(h, index)
+            .is_some_and(|name| request.expected_adapter.as_deref() == Some(&name))
+    } else {
+        h.scenario.geometry_webgpu && index == 3 && request.expected_adapter.is_none()
+    }
+}
+
+pub(super) fn probe_adapter(
+    h: &Harness,
+    args: &[String],
+    outcome: &str,
+) -> Result<(i32, String, String)> {
+    use ooo_splat_inference as inference;
+    let path = safe_path(
+        &h.root,
+        Path::new(engine::argument(args, "--probe-webgpu")?),
+    )?;
+    let request: inference::Request = serde_json::from_slice(&std::fs::read(path)?)?;
+    let manifest = safe_path(&h.root, &request.resource_manifest)?;
+    let resources = inference::Resources::read(&manifest).map_err(invalid)?;
+    let inference::Device::WebGpu { index } = request.device else {
+        return Err(invalid("invalid probe device"));
+    };
+    let expected = resources
+        .expected_adapter(&request)
+        .map_err(invalid)?
+        .ok_or_else(|| invalid("missing probe target"))?;
+    if !h.scenario.geometry_bundled
+        || !resources.bundled
+        || request.version != inference::PROTOCOL_VERSION
+        || request.model_id != inference::MOGE2_MODEL_ID
+        || request.job_id.is_empty()
+        || !matches!(&request.model, inference::ModelRequest::Moge2{ images, .. } if images.is_empty())
+        || inference::sha256(&manifest).map_err(invalid)? != request.resource_sha256
+    {
+        return Err(invalid("invalid bundled adapter probe request"));
+    }
+    let event = |stage, phase| {
+        format!(
+            "{}\n",
+            json!({"version":1,"jobId":request.job_id,"event":"probeNative","device":request.device,"stage":stage,"phase":phase})
+        )
+    };
+    let mut stdout = event("provider", "enter")
+        + &event("provider", "returned")
+        + &event("device", "enter")
+        + &event("device", "returned")
+        + &event("session", "enter");
+    if !matches_fixture_gpu(h, &request) {
+        let reason = if bundled_adapter(h, index).is_some() {
+            format!("WebGPU EP selected physical adapter index {index} of 2\n")
+                + r#"{"event":"webgpuIncompatible","reason":"adapter_unconfirmed"}"#
+        } else {
+            r#"{"event":"webgpuIncompatible","reason":"adapter_unavailable"}"#.into()
+        };
+        return Ok((
+            inference::GPU_INCOMPATIBLE_EXIT,
+            stdout + &event("session", "returned"),
+            reason,
+        ));
+    }
+    let (code, stderr) = match outcome {
+        "dxc" => {
+            stdout += &event("session", "failed");
+            (1, "DXC compile failed with E_FAIL")
+        }
+        "queue_oom" => (
+            0xc0000409u32 as i32,
+            "D3D12 CreateCommandQueue failed with E_OUTOFMEMORY",
+        ),
+        "fail_fast" => (0xc0000409u32 as i32, "native fail-fast"),
+        "crash" => (0xc0000005u32 as i32, "native access violation"),
+        "success" => {
+            stdout += &event("session", "returned");
+            stdout += &event("matMul", "enter");
+            stdout += &event("matMul", "returned");
+            stdout += &format!(
+                "{}\n",
+                json!({"version":1,"jobId":request.job_id,"event":"adapterQualified","adapter":expected,"index":index})
+            );
+            (0, "")
+        }
+        _ => return Err(invalid("unexpected probe scenario or physical adapter")),
+    };
+    Ok((code, stdout, stderr.into()))
+}
+
 pub(super) fn geometry_maps(h: &Harness, args: &[String]) -> Result<String> {
     use ooo_splat_inference as inference;
     let request: inference::Request =
@@ -283,20 +403,29 @@ pub(super) fn geometry_maps(h: &Harness, args: &[String]) -> Result<String> {
     if !h.scenario.geometry
         || request.model_id != inference::MOGE2_MODEL_ID
         || request.version != inference::PROTOCOL_VERSION
-        || !(request.device == inference::Device::Cpu
-            || (h.scenario.geometry_webgpu
-                && request.device == (inference::Device::WebGpu { index: 3 })))
+        || !((request.device == inference::Device::Cpu && request.expected_adapter.is_none())
+            || matches_fixture_gpu(h, &request))
         || inference::sha256(&request.resource_manifest).map_err(invalid)?
             != request.resource_sha256
     {
         return Err(invalid("invalid geometry request"));
     }
     let inference::ModelRequest::Moge2 { images, normals } = &request.model;
-    let model = crate::reconstruction::direct_input::read_model(
-        &request.input_root.parent().unwrap().join("sparse/0"),
-    )?;
-    if images.len() != model.images.len() {
-        return Err(invalid("inference was not scoped to registered views"));
+    if super::engine::is_capability_path(&request.input_root) {
+        if images.len() != 1
+            || images[0].name != "sample.png"
+            || (images[0].camera.width, images[0].camera.height) != (320, 240)
+            || !*normals
+        {
+            return Err(invalid("invalid isolated inference capability fixture"));
+        }
+    } else {
+        let model = crate::reconstruction::direct_input::read_model(
+            &request.input_root.parent().unwrap().join("sparse/0"),
+        )?;
+        if images.len() != model.images.len() {
+            return Err(invalid("inference was not scoped to registered views"));
+        }
     }
     for input in images {
         let source = request
@@ -360,7 +489,7 @@ pub(super) fn geometry_maps(h: &Harness, args: &[String]) -> Result<String> {
         )?;
     }
     let backend = matches!(request.device, inference::Device::WebGpu{..}).then(||
-        format!("{}\n", serde_json::json!({"version":1,"jobId":request.job_id,"event":"backendVerified","provider":"WebGPU","gpuComputeNodes":1,"adapter":"E2E GPU 0"})));
+        format!("{}\n", serde_json::json!({"version":1,"jobId":request.job_id,"event":"backendVerified","provider":"WebGPU","gpuComputeNodes":1,"adapter":request.expected_adapter.as_deref().unwrap_or("E2E GPU 0")})));
     Ok(backend
         .into_iter()
         .chain((1..=images.len()).map(|current| {
@@ -574,6 +703,16 @@ pub(super) fn matches(args: &[String]) -> Result<String> {
     }
     Ok(format!("Matching block [1/1] ({total} requested pairs)\n"))
 }
+
+/// The ordinary matcher still records every attempted raw pair, but geometric
+/// verification rejects every cross-cluster edge for this test fixture.
+pub(super) fn disconnected_matches(args: &[String]) -> Result<String> {
+    let log = matches(args)?;
+    let database = PathBuf::from(engine::argument(args, "--database_path")?);
+    let db = sql(Connection::open(&database))?;
+    sql(db.execute("UPDATE two_view_geometries SET rows=0, data=x'', config=0 WHERE (pair_id/2147483647-1)/3 != (pair_id%2147483647-1)/3", []))?;
+    Ok(log)
+}
 #[cfg(test)]
 pub(super) fn mapper(args: &[String], registered: Option<usize>) -> Result<String> {
     mapper_impl(
@@ -735,6 +874,7 @@ pub(super) fn gaussian(path: &Path, count: usize) -> Result<()> {
 }
 pub(super) fn gaussian_tagged(path: &Path, count: usize, tag: u32) -> Result<()> {
     std::fs::create_dir_all(path.parent().ok_or_else(|| invalid("PLY parent"))?)?;
+    let sh3 = host().is_ok_and(|h| h.scenario.sog_sh3_fixture);
     let mut file = std::fs::File::create(path)?;
     write!(
         file,
@@ -745,6 +885,11 @@ pub(super) fn gaussian_tagged(path: &Path, count: usize, tag: u32) -> Result<()>
         "rot_0", "rot_1", "rot_2", "rot_3",
     ] {
         writeln!(file, "property float {name}")?;
+    }
+    if sh3 {
+        for i in 0..45 {
+            writeln!(file, "property float f_rest_{i}")?;
+        }
     }
     writeln!(file, "end_header")?;
     let geometry = host().is_ok_and(|h| h.scenario.geometry);
@@ -766,6 +911,12 @@ pub(super) fn gaussian_tagged(path: &Path, count: usize, tag: u32) -> Result<()>
             0.,
         ] {
             file.write_all(&v.to_le_bytes())?;
+        }
+        if sh3 {
+            for i in 0..45 {
+                let coefficient = ((n * 13 + i * 17) % 97) as f32 / 97.0 - 0.5;
+                file.write_all(&coefficient.to_le_bytes())?;
+            }
         }
         if n == count / 2 {
             file.flush()?;

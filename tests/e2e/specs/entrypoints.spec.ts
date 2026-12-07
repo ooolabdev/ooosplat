@@ -82,7 +82,7 @@ test.describe('default-enabled assistance through shared entrypoints', () => {
   const assertNormals = (snapshot: Awaited<ReturnType<NativeApp['snapshot']>>) => {
     const train = flags(snapshot.calls.find(c => c.operation === 'train')!.args);
     expect(train).toMatchObject({ '--geometry-supervision': 'on', '--geometry-orientation': 'true', '--geometry-free-space': 'false', '--geometry-depth-distortion': 'false' });
-    expect(snapshot.calls.filter(c => c.engine === 'inference')).toHaveLength(1);
+    expect(snapshot.calls.filter(c => c.operation === 'predict')).toHaveLength(1);
   };
   test('MCP default choice uses normal-only assistance for source alpha', async ({ app }) => {
     const { snapshot, taskId } = await mcpBalanced(app, false, 'default');
@@ -107,9 +107,11 @@ test.describe('large video entrypoint resolution', () => {
     const pixelArea = 1920 * 1200;
     expect(train['--max-resolution']).toBe('1920');
     expect(Number(train['--total-train-iters'])).toBe(ordinary.balanced.steps);
-    expect(Number(train['--max-splats'])).toBe(Math.round(.4 * Math.sqrt(2462476 * .063362106 * pixelArea)));
+    expect(Number(train['--max-splats'])).toBe(Math.round(.3 * Math.sqrt(2462476 * .063362106 * pixelArea)));
     const state = app.project(snapshot, taskId).state;
-    expect(state.generationPolicy.version).toBe(8);
+    // New admissions use v9, including explicit old client intent. Historical
+    // tasks retain their saved non-point generation policy.
+    expect(state.generationPolicy.version).toBe(9);
     expect(state.brushTraining.resolved.preset.maxResolution).toBe(1920);
     expect(state.brushTraining.fineSplatBudget.effectivePixels).toBe(3 * pixelArea);
   });

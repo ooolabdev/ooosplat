@@ -6,6 +6,28 @@ import { LanguageProvider } from '../i18n';
 import { TaskProgress } from './TaskProgress';
 import type { RuntimeSnapshot } from '../types/pipeline';
 
+it('only shimmers the current live message and stops on cancellation, terminal stages, or historical views', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const container = document.createElement('div'), root = createRoot(container);
+  const render = (status: string, stage = 'reconstructing', historical = false, cancelling = false, progressKey = 'a:1') => act(async () => root.render(
+    <LanguageProvider><TaskProgress status={status} stage={stage} historical={historical} cancelling={cancelling}
+      progressKey={progressKey} progress={30} message="Current progress" logs={[]} /></LanguageProvider>));
+  const animated = () => container.querySelector('.current-message .current-message-shimmer');
+  try {
+    await render('starting', 'created'); expect(animated()?.textContent).toBe('Current progress');
+    await render('running'); expect(animated()).not.toBeNull();
+    await render('running', 'trainingSplats'); expect(animated()).not.toBeNull();
+    await render('running', 'reconstructing', false, true); expect(animated()).toBeNull();
+    for (const status of ['cancelling', 'completed', 'failed', 'cancelled', 'interrupted', 'queued', 'analyzing']) {
+      await render(status); expect(animated()).toBeNull();
+    }
+    await render('running', 'failed'); expect(animated()).toBeNull();
+    await render('running', 'reconstructing', true); expect(animated()).toBeNull();
+    await render('running', 'matching', false, false, 'b:2'); expect(animated()).not.toBeNull();
+    expect(container.querySelector('.live-heading .mono')?.textContent).toBe('30.0%');
+  } finally { await act(async () => root.unmount()); }
+});
+
 it.each([
   ['zh-CN', 'running'], ['zh-CN', 'completed'], ['en', 'running'], ['en', 'completed'],
 ])('omits the truncation notice for %s %s logs', async (locale, status) => {

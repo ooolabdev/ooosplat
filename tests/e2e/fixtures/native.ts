@@ -8,12 +8,15 @@ import path from 'node:path';
 export interface Media {
   name: string; kind: 'images' | 'video'; count?: number; width?: number; height?: number;
   portrait?: boolean; alpha?: boolean; transparent?: boolean; erp?: boolean; fps?: number;
-  duration?: number; timestamps?: number[]; jpeg?: boolean; mismatchedDimensions?: boolean;
+  duration?: number; timestamps?: number[]; reportedFrameCount?: number; missingFrames?: number[]; jpeg?: boolean; mismatchedDimensions?: boolean;
 }
 export interface Scenario {
   name: string; inputs: Media[]; allowedOperations?: string[]; multipleGpus?: boolean; cpuColmap?: boolean; sharedJsonReaders?: boolean;
-  geometry?: boolean; geometryWebgpu?: boolean; geometryCompute?: boolean;
-  faults?: { operation: string; occurrence: number; outcome: 'success' | 'geometry' | 'oom' | 'oom_unknown' | 'oom_legacy' | 'export' | 'crash' | 'io' | 'zero' | 'webgpu_incompatible' | 'geometry_incompatible' | 'geometry_oom'; gate?: string; registered?: number; task?: number; source?: string; registeredBySource?: Record<string, number> }[];
+  gpuMemoryMib?: (number | null)[];
+  geometry?: boolean; geometryWebgpu?: boolean; geometryBundled?: boolean; geometryCompute?: boolean;
+  sogSh3Fixture?: boolean;
+  assistanceUnavailable?: boolean;
+  faults?: { operation: string; occurrence: number; outcome: 'success' | 'geometry' | 'mapper_bad_pair' | 'disconnected_matches' | 'oom' | 'oom_unknown' | 'oom_legacy' | 'export' | 'crash' | 'io' | 'zero' | 'webgpu_incompatible' | 'geometry_incompatible' | 'geometry_oom' | 'dxc' | 'queue_oom' | 'fail_fast' | 'native_failed' | 'io_then_incompatible'; gate?: string; registered?: number; task?: number; source?: string; registeredBySource?: Record<string, number> }[];
   barriers?: BarrierRule[];
   lateEvent?: { id: string; task: number; operation: string };
 }
@@ -28,6 +31,7 @@ export interface Call {
   runId?: string; pipelineOperation?: { id: number; attempt: number; sourceId?: string };
   scope?: Scope;
   inputLists?: Record<string,string[]>;
+  capabilityRequest?: any;
 }
 export interface Snapshot {
   inputs: string[]; calls: Call[]; pending: string[];
@@ -110,8 +114,14 @@ export class NativeApp {
     const draft = this.page.locator('.project-row[data-draft-id][aria-pressed="true"]');
     const id = await draft.getAttribute('data-draft-id');
     const control = this.page.getByRole('switch', { name: '深度与法线辅助', exact: true });
-    await expect(control).toBeEnabled();
-    if (await control.getAttribute('aria-checked') !== String(enabled)) await control.click();
+    await expect.poll(async () => await control.isEnabled()
+      || /深度与法线辅助(?:不可用|检测超时)/.test(await this.page.locator('.generation-hardware').first().innerText()),
+      { timeout: 15_000 }).toBe(true);
+    if (enabled) await expect(control).toBeEnabled({timeout: 15_000});
+    if (await control.getAttribute('aria-checked') !== String(enabled)) {
+      await expect(control).toBeEnabled();
+      await control.click();
+    }
     await expect(control).toHaveAttribute('aria-checked', String(enabled));
     if (id) this.configuredAssistance.add(id);
   }
@@ -124,7 +134,7 @@ export class NativeApp {
       await this.setGeometryAssistance(this.geometryAvailable);
     }
   }
-  async chooseInputs(indices = [0]) {
+  async chooseInputs(indices = [0], configureAssistance = true) {
     const state = await this.snapshot();
     // Native folder pickers cannot return video files. Exercise the actual
     // matching button, adding mixed folders/files in their declared order.
@@ -143,13 +153,26 @@ export class NativeApp {
       await expect(this.page.locator('.material-item')).toHaveCount(count);
       await expect(this.page.locator('.material-row.checking')).toHaveCount(0);
     }
-    await this.configureAssistance();
+    if (configureAssistance) await this.configureAssistance();
   }
   async quality(value: 'fast' | 'balanced' | 'high') {
     await this.page.getByRole('radio',{name:new RegExp(`^${{fast:'快速',balanced:'均衡',high:'精细'}[value]}`)}).click();
   }
-  async generate() {
-    await this.configureAssistance();
+  gpuSelector() {
+    return this.page.getByRole('combobox', { name: '使用显卡', exact: true });
+  }
+  async selectGpu(deviceId: string) {
+    const trigger = this.gpuSelector();
+    await expect(trigger).toBeEnabled();
+    await trigger.click();
+    const menu = this.page.getByRole('listbox', { name: '使用显卡', exact: true });
+    await expect(menu).toBeVisible();
+    await menu.getByRole('option').and(menu.locator(`[data-device-id="${deviceId}"]`)).click();
+    await expect(trigger).toHaveAttribute('data-device-id', deviceId);
+    await expect(menu).toHaveCount(0);
+  }
+  async generate(configureAssistance = true) {
+    if (configureAssistance) await this.configureAssistance();
     const draft = this.page.locator('.project-row[data-draft-id][aria-pressed="true"]');
     await expect(draft).toHaveCount(1); this.taskId = (await draft.getAttribute('data-draft-id'))!;
     await this.page.getByRole('button', { name: '开始生成', exact: true }).click();
@@ -240,8 +263,9 @@ export const test = base.extend<{ app: NativeApp; scenario: Scenario }>({
     const root = path.join(workspace, '.cache/e2e/runs', `${info.workerIndex}-${token}`);
     await mkdir(path.join(root, 'temp'), { recursive: true });
     await writeFile(path.join(root, '.owner'), token);
-    await writeFile(path.join(root, 'scenario.json'), JSON.stringify({ ...scenario, allowedOperations: scenario.allowedOperations ?? (scenario.geometry ? [...operations, 'brush:help', 'inference:predict', 'colmap:image_undistorter', ...(scenario.geometryCompute ? ['geometry:free_space', 'geometry:votes'] : [])] : operations) }, null, 2));
-    const app = new NativeApp(root, token, playwright.chromium, scenario.geometry ?? false);
+    const { assistanceUnavailable, ...nativeScenario } = scenario;
+    await writeFile(path.join(root, 'scenario.json'), JSON.stringify({ ...nativeScenario, allowedOperations: scenario.allowedOperations ?? (scenario.geometry ? [...operations, 'brush:help', 'inference:predict', 'inference:check-predict', ...(scenario.geometryBundled ? ['inference:probe', 'inference:check-probe'] : []), 'colmap:image_undistorter', ...(scenario.geometryCompute ? ['geometry:free_space', 'geometry:votes', 'geometry:check-pair'] : [])] : operations) }, null, 2));
+    const app = new NativeApp(root, token, playwright.chromium, Boolean(scenario.geometry && !assistanceUnavailable));
     try {
       await app.start();
       await use(app);

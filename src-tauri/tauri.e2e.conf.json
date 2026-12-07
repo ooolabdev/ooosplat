@@ -5,6 +5,6 @@
     "devUrl": "http://127.0.0.1:1429",
     "beforeBuildCommand": "npm run build"
   },
-  "app": { "windows": [{ "label": "main", "title": "OOOSplat E2E", "width": 1500, "height": 950 }] },
+  "app": { "windows": [{ "label": "main", "title": "OOOSplat E2E", "width": 1500, "height": 950, "minWidth": 1100, "minHeight": 680, "decorations": false, "resizable": true, "fullscreen": false, "backgroundColor": "#eef1f5" }] },
   "bundle": { "active": false, "resources": [] }
 }

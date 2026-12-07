@@ -48,6 +48,7 @@ const mocks = vi.hoisted(() => ({
   onInputDragDrop: vi.fn(),
   getGpuSettings: vi.fn(),
   setGpuSettings: vi.fn(),
+  checkGeometryCapability: vi.fn(),
 }));
 
 vi.mock("../lib/updates", () => ({ checkAppUpdate: mocks.checkAppUpdate, copyUpdateText: vi.fn() }));
@@ -95,6 +96,8 @@ vi.mock("../lib/backend", () => ({
   startReshootPipeline: mocks.startReshootPipeline,
   getGpuSettings: mocks.getGpuSettings,
   setGpuSettings: mocks.setGpuSettings,
+  checkGeometryCapability: mocks.checkGeometryCapability,
+  cancelGeometryCapability: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("../components/GaussianViewer", () => ({
@@ -169,6 +172,7 @@ describe("App preview workspace", () => {
       }] },
     });
     mocks.setGpuSettings.mockReset();
+    mocks.checkGeometryCapability.mockReset().mockResolvedValue({ state: "gpu", reason: null });
     mocks.cancelPipeline.mockReset().mockResolvedValue(undefined);
     mocks.estimateProjectRuntime.mockReset().mockResolvedValue({
       estimatedMs: 4_000_000,
@@ -387,7 +391,7 @@ describe("App preview workspace", () => {
     await act(async () => container.querySelector<HTMLButtonElement>('.primary-action')!.click()); await flush();
     expect(container.querySelector('.preflight-dialog')).toBeNull();
     expect(mocks.startPipeline).toHaveBeenCalledTimes(1);
-    expect(mocks.startPipeline).toHaveBeenCalledWith('E:/Download/LocalSend/IMG_8023.MOV', 'balanced', 'E:\\Projects', true, expect.any(String), 'perspective', 'phone-mov', 'exhaustive', { version: 8, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
+    expect(mocks.startPipeline).toHaveBeenCalledWith('E:/Download/LocalSend/IMG_8023.MOV', 'balanced', 'E:\\Projects', true, expect.any(String), 'perspective', 'phone-mov', 'exhaustive', { version: 9, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
   });
 
   it("requires an inline choice for ambiguous ERP and never opens a projection dialog", async () => {
@@ -572,13 +576,13 @@ describe("App preview workspace", () => {
     expect(container.querySelector('.frame-sampling-control output')?.textContent).toBe('9 FPS');
     expect(mocks.probeAndPlan).toHaveBeenCalledTimes(1);
     expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[0]).toMatchObject({mode:'materials',items:[expect.objectContaining({frameRemovalFps:21})]});
-    expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[2]).toEqual({version:8,autoRetryEnabled:true,geometryAssistanceEnabled:true,frameSamplingRatio:null,frameSamplingFps:null});
+    expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[2]).toEqual({version:9,autoRetryEnabled:true,geometryAssistanceEnabled:true,frameSamplingRatio:null,frameSamplingFps:null});
     const calls = mocks.probeAndPlan.mock.calls.length;
     await act(async () => container.querySelector<HTMLButtonElement>('.planner-switch')!.click()); await flush();
     expect(mocks.probeAndPlan).toHaveBeenCalledTimes(calls);
     await act(async () => container.querySelectorAll<HTMLButtonElement>('.quality-option')[2].click()); await flush();
     expect(container.querySelector('.frame-sampling-control output')?.textContent).toBe('12 FPS');
-    expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[2]).toEqual({version:8,autoRetryEnabled:false,geometryAssistanceEnabled:true,frameSamplingRatio:null,frameSamplingFps:null});
+    expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[2]).toEqual({version:9,autoRetryEnabled:false,geometryAssistanceEnabled:true,frameSamplingRatio:null,frameSamplingFps:null});
   });
 
   it('keeps the Beta assistance switch independent of quality, retry and material analysis', async () => {
@@ -613,6 +617,27 @@ describe("App preview workspace", () => {
     expect(container.querySelector('.detail-error')).toBeNull();
   });
 
+  it('keeps normal generation available while the requested assistance capability is unavailable', async () => {
+    mocks.checkGeometryCapability.mockResolvedValue({ state:'unavailable', reason:'device' });
+    await act(async()=>root.render(<LanguageProvider><App key="unavailable-capability" /></LanguageProvider>));
+    await flush();
+    const control=container.querySelector<HTMLButtonElement>('.geometry-assistance-switch')!;
+    expect(control.disabled).toBe(true);
+    expect(control.getAttribute('aria-checked')).toBe('false');
+    expect(container.querySelector('.generation-hardware')?.textContent).toContain('当前设备无法运行辅助计算');
+    mocks.selectVideo.mockResolvedValueOnce('E:/clip.mp4');
+    mocks.probeAndPlan.mockResolvedValueOnce({inputType:'video',video:{duration:60,width:1920,height:1080,fps:30,totalFrames:1800,hasAlpha:false},
+      projectionDetection:{sourceIdentity:'clip',confirmedErp:false,requiresChoice:false,supportedErp:false,reason:'',previewJpeg:[]},
+      imageSequence:null,plan:{estimatedFrames:480}});
+    mocks.startInputsPipeline.mockImplementationOnce(()=>new Promise(()=>undefined));
+    await act(async()=>container.querySelector<HTMLButtonElement>('.material-input-menu button:first-child')!.click());
+    await flush();
+    const start=container.querySelector<HTMLButtonElement>('.primary-action')!;
+    expect(start.disabled).toBe(false);
+    await act(async()=>start.click());await flush();
+    expect(mocks.startInputsPipeline.mock.calls.at(-1)?.[4]).toMatchObject({geometryAssistanceEnabled:false});
+  });
+
   it.each(['perspective', 'equirectangular'] as const)('replans quality without redetecting %s or resetting the chosen type', async projection => {
     const video = { duration: 10, width: 200, height: 100 };
     const projectionDetection = { sourceIdentity: 'same-source', confirmedErp: false, requiresChoice: true, supportedErp: true, reason: '', previewJpeg: [] };
@@ -626,7 +651,7 @@ describe("App preview workspace", () => {
     mocks.probeAndPlan.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     await act(async () => container.querySelector<HTMLButtonElement>('.quality-option:not(.selected)')!.click()); await flush();
     expect(container.querySelector('.frame-sampling-control output')?.textContent).toBe('分析中');
-    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith('E:/clip.mp4', 'fast', true, { inputType: 'video', video, imageSequence: null, projectionDetection }, expect.any(Function), { version: 8, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
+    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith('E:/clip.mp4', 'fast', true, { inputType: 'video', video, imageSequence: null, projectionDetection }, expect.any(Function), { version: 9, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
     expect(container.querySelector('.media-source-status.checking')).toBeNull();
     expect(container.querySelector<HTMLSelectElement>('.video-type-select')?.value).toBe(projection);
     expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(true);
@@ -635,7 +660,7 @@ describe("App preview workspace", () => {
     expect(mocks.probeAndPlan).toHaveBeenCalledTimes(2);
     mocks.probeAndPlan.mockResolvedValueOnce({ ...probe, plan: { estimatedFrames: 80 } });
     await act(async () => finish(probe)); await flush();
-    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith('E:/clip.mp4', 'high', true, { inputType: 'video', video, imageSequence: null, projectionDetection }, expect.any(Function), { version: 8, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
+    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith('E:/clip.mp4', 'high', true, { inputType: 'video', video, imageSequence: null, projectionDetection }, expect.any(Function), { version: 9, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
     expect(container.querySelector<HTMLSelectElement>('.video-type-select')?.value).toBe(projection);
     expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(false);
     await act(async () => container.querySelector<HTMLButtonElement>('.quality-option.selected')!.click()); await flush();
@@ -659,7 +684,7 @@ describe("App preview workspace", () => {
     expect(container.querySelector('.media-source-status.checking')).not.toBeNull();
     mocks.probeAndPlan.mockResolvedValueOnce(probe);
     await act(async () => finish(probe)); await flush();
-    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith('E:/clip.mp4', 'fast', true, { inputType: 'video', video, imageSequence: null, projectionDetection }, expect.any(Function), { version: 8, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
+    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith('E:/clip.mp4', 'fast', true, { inputType: 'video', video, imageSequence: null, projectionDetection }, expect.any(Function), { version: 9, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
     expect(container.querySelector('.media-source-status.checking')).toBeNull();
     expect(container.querySelector('.media-source-copy > strong')?.getAttribute('title')).toContain('已识别完整 ERP');
     expect(container.querySelector('.media-source-metadata')).not.toBeNull();
@@ -982,7 +1007,7 @@ describe("App preview workspace", () => {
     await flush();
 
     expect(mocks.classifyMaterialPaths).toHaveBeenCalledWith(["E:\\素材\\测试 clip.mov"]);
-    expect(mocks.probeAndPlan).toHaveBeenCalledWith("E:\\素材\\测试 clip.mov", "balanced", true, undefined, expect.any(Function), { version: 8, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
+    expect(mocks.probeAndPlan).toHaveBeenCalledWith("E:\\素材\\测试 clip.mov", "balanced", true, undefined, expect.any(Function), { version: 9, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
     expect(container.querySelector(".draft-row .project-path")?.textContent).toContain("测试 clip.mov");
   });
 
@@ -1094,7 +1119,7 @@ describe("App preview workspace", () => {
     await act(async () => planner.click());
     await flush();
     expect(planner.getAttribute("aria-checked")).toBe("false");
-    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith("E:\\Media\\next.mp4", "balanced", true, undefined, expect.any(Function), { version: 8, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
+    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith("E:\\Media\\next.mp4", "balanced", true, undefined, expect.any(Function), { version: 9, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
     await act(async () => container.querySelector<HTMLButtonElement>(".group-add-action")?.click());
     expect(container.querySelector<HTMLButtonElement>(".planner-switch")?.getAttribute("aria-checked")).toBe("true");
 
@@ -1703,6 +1728,16 @@ describe("App preview workspace", () => {
     await act(async () => { dialog?.querySelector<HTMLButtonElement>("button.primary")?.click(); });
     await flush();
     expect(mocks.resumePipeline).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows the approved memory protection suggestion directly in the failure dialog', async () => {
+    const message = '初始点数（4000001）超过本次生成的显存保护上限（4000000）。建议降低档位或减少素材量后重新生成。';
+    mocks.resumePipeline.mockRejectedValueOnce({ code: 'pipeline_failed', message: `外部进程执行失败：${message}`, failedStage: 'trainingSplats', engine: 'system', projectId: project.id });
+    await act(async () => useAppStore.setState({ projects: [{ ...project, status: 'failed', finalPly: null }] }));
+    await act(async () => { [...container.querySelectorAll('button')].find(button => button.textContent === '继续生成')?.click(); });
+    await flush();
+    expect(container.querySelector('.failure-guidance-dialog > p')?.textContent).toBe(message);
+    expect(container.querySelector('.failure-guidance-dialog > ul')).toBeNull();
   });
 
   it.each([
@@ -2633,15 +2668,25 @@ describe("App preview workspace", () => {
         initial: { reconstruction: 'incremental', training: 'cold' }, actual: { reconstruction: 'incremental', training: 'cold' },
       } : null,
       logs: [],
+      activityEvents: [{
+        sequence: 1, timestamp: '2026-11-29T10:00:00Z', kind: 'capability', level: 'info', stage: 'reconstructing', engine: 'colmap',
+        progress: 20, stageProgress: null, indeterminate: false, message: 'historical accelerator',
+        current: null, total: null, unit: null, elapsedMs: 1000,
+        acceleration: {
+          backend: 'gpu', detectionState: 'ready', reasonCode: 'gpuReady', reason: 'NVIDIA GeForce RTX 3060 Ti',
+          device: { index: 0, name: 'NVIDIA GeForce RTX 3060 Ti', driverVersion: '616.92', computeCapability: '8.6', totalMemoryMb: 8192 },
+          requirements: { minimumDriverVersion: '580.00', minimumComputeCapability: '7.5' }, detectedNvidiaDeviceCount: 1,
+        },
+      }],
     });
     await act(async () => useAppStore.getState().setColmapAcceleration({
-      backend: "gpu",
-      detectionState: "ready",
-      reasonCode: "gpuReady",
-      reason: "NVIDIA GeForce RTX 3060 Ti",
-      device: { index: 0, name: "NVIDIA GeForce RTX 3060 Ti", driverVersion: "616.92", computeCapability: "8.6", totalMemoryMb: 8192 },
+      backend: "cpu",
+      detectionState: "unavailable",
+      reasonCode: "noNvidiaGpu",
+      reason: "No NVIDIA GPU on current device",
+      device: null,
       requirements: { minimumDriverVersion: "580.00", minimumComputeCapability: "7.5" },
-      detectedNvidiaDeviceCount: 1,
+      detectedNvidiaDeviceCount: 0,
     }));
     await act(async () => { container.querySelector<HTMLElement>(".project-group:not(.new-task-group):not(.unfinished) .project-row")?.click(); });
     await flush();
@@ -2761,6 +2806,26 @@ describe("App preview workspace", () => {
     await act(async () => handler({ task, events: [], dropped_event_count: 0 }));
     await flush();
   };
+
+  it('keeps the restored shared task selected without probing a new draft during startup', async () => {
+    const task = sharedTask({status:'interrupted', stage:'exporting'});
+    const standby = createGenerationDraft(1);
+    await act(async () => root.unmount());
+    saveTaskWorkspace([standby], {kind:'task', id:task.task_id}, 2);
+    let resolveSnapshot!: (tasks: import('../types/tasks').SharedTask[]) => void;
+    mocks.getSharedTasks.mockImplementation(() => new Promise(resolve => { resolveSnapshot = resolve; }));
+    mocks.getProjectOverview.mockResolvedValue({projectsRoot:'E:/Projects', projects:[{...project, workspaceTaskId:task.task_id, status:'interrupted', finalPly:null}]});
+    mocks.checkGeometryCapability.mockClear();
+    root = createRoot(container);
+    await act(async () => root.render(<LanguageProvider><App/></LanguageProvider>));
+    await flush();
+    expect(JSON.parse(localStorage.getItem('ooo-splat-task-workspace-v1')!).selected).toEqual({kind:'task', id:task.task_id});
+    expect(mocks.checkGeometryCapability).not.toHaveBeenCalled();
+    await act(async () => resolveSnapshot([task]));
+    await flush();
+    expect(JSON.parse(localStorage.getItem('ooo-splat-task-workspace-v1')!).selected).toEqual({kind:'task', id:task.task_id});
+    expect(mocks.checkGeometryCapability).not.toHaveBeenCalled();
+  });
 
   it('changes the unified material GPS hint from the actual run summary, not from unrelated log text', async () => {
     mocks.selectMaterialPaths.mockResolvedValueOnce(['E:/gps-photos']);

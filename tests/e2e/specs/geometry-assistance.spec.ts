@@ -83,7 +83,7 @@ async function assertMode(app: NativeApp, snapshot: Snapshot, mode: 'off' | 'nor
     expect(files.some(name => name.endsWith('depth-calibration.json'))).toBe(mode === 'full');
   } else {
     expect(checkpoint.prepared).toBeNull();
-    expect(snapshot.calls.filter(call => call.engine === 'inference')).toHaveLength(0);
+    expect(snapshot.calls.filter(call => call.operation === 'predict')).toHaveLength(0);
     expect(await readdir(path.join(project.path, 'work'))).not.toContain('geometry-training-preparation');
   }
   const transaction = JSON.parse(await readFile(path.join(project.path, 'work/publish-transaction.json'), 'utf8'));
@@ -118,19 +118,17 @@ test.describe('independent assistance disabled', () => {
 
 test.describe('unavailable assistance', () => {
   test.use({ scenario: { name: 'geometry-unavailable', inputs: [photos] } });
-  test('rejects the default-on request before creating a task and allows disabling it', async ({ app }) => {
-    await expect(switchFor(app)).toHaveAttribute('aria-checked', 'true');
-    await app.chooseInputs(); await app.setGeometryAssistance(true);
-    await app.generate();
-    await expect(app.page.locator('.detail-error')).toContainText('深度与法线辅助暂不可用，请关闭该选项后再生成。');
+  test('disables the unavailable switch before generating and leaves standard generation usable', async ({ app }) => {
+    await app.chooseInputs();
+    await expect(switchFor(app)).toHaveAttribute('aria-checked', 'false');
+    await expect(switchFor(app)).toBeDisabled();
+    await expect(app.page.locator('.generation-hardware')).toContainText('模型资源校验失败');
     const rejected = await app.snapshot();
     expect(rejected.tasks).toHaveLength(0);
     expect(rejected.calls.filter(c => c.operation === 'mapper' || c.operation === 'train' || c.engine === 'inference')).toHaveLength(0);
-    await app.setGeometryAssistance(false);
-    await expect(app.page.locator('.detail-error')).toHaveCount(0);
     await app.generate(); const completed = await app.waitTerminal();
     expect(flags(trains(completed)[0].args)['--geometry-supervision']).toBeUndefined();
-    expect(completed.calls.filter(c => c.engine === 'inference')).toHaveLength(0);
+    expect(completed.calls.filter(c => c.operation === 'predict')).toHaveLength(0);
   });
 });
 
@@ -144,7 +142,7 @@ test.describe('invalid assistance manifest', () => {
     expect((await app.snapshot()).tasks).toHaveLength(0);
     await app.setGeometryAssistance(false);
     await app.generate(); const completed = await app.waitTerminal();
-    expect(completed.calls.filter(c => c.engine === 'inference')).toHaveLength(0);
+    expect(completed.calls.filter(c => c.operation === 'predict')).toHaveLength(0);
     expect(app.project(completed).state.brushTraining.geometry.effective).toMatchObject({ orientation: false, freeSpace: false, depthDistortion: false, postCull: false });
   });
 });
@@ -161,7 +159,7 @@ for (const [label, inputs] of [
       await app.chooseInputs(inputs.map((_, index) => index)); await app.quality('fast'); await app.generate();
       const snapshot = await app.waitTerminal();
       await assertMode(app, snapshot, 'normals');
-      expect(snapshot.calls.filter(c => c.engine === 'inference')).toHaveLength(1);
+      expect(snapshot.calls.filter(c => c.operation === 'predict')).toHaveLength(1);
     });
   });
 }
@@ -216,7 +214,7 @@ test.describe('alpha OOM and continuation', () => {
     const project = await assertMode(app, snapshot, 'normals');
     expect(project.state.brushTraining.geometry.effective).toEqual(checkpoint.effective);
     expect(project.state.brushTraining.oomRetryUsed).toBe(true);
-    expect(snapshot.calls.filter(c => c.engine === 'inference')).toHaveLength(1);
+    expect(snapshot.calls.filter(c => c.operation === 'predict')).toHaveLength(1);
     expect(trains(snapshot).map(call => flags(call.args)['--geometry-free-space'])).toEqual(['false', 'false', 'false']);
     expect(trains(snapshot).slice(1).map(call => flags(call.args)['--max-splats'])).toEqual(['800', '800']);
   });
@@ -242,6 +240,6 @@ test.describe('alpha reshoot warm fallback', () => {
     }
     expect(project.state.reshoot.recipe.trainingFallbacks).toBe(1);
     expect(app.task(snapshot).automatically_retried).toBe(true);
-    expect(snapshot.calls.filter(c => c.engine === 'inference')).toHaveLength(1);
+    expect(snapshot.calls.filter(c => c.operation === 'predict')).toHaveLength(1);
   });
 });

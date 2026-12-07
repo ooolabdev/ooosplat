@@ -1,38 +1,40 @@
-# 普通素材有效像素预算 / Ordinary-input effective-pixel budget
+# 全素材有效像素预算 / Effective-pixel budget for all inputs
 
 ## 范围与公式
 
-普通图片、普通视频和普通补拍共用以下公式。新任务使用生成策略版本8，快速／均衡／精细的系数分别为0.2／0.4／0.5；精细档公式从版本2起保持不变。
+生成策略版本9与点数预算版本3统一所有实际训练入口。普通图片、视频、全景、混合素材、COLMAP 导入及补拍均按实际训练数据和所选 Brush 显卡计算。
 
 ```text
-k = Fast: 0.2, Balanced: 0.4, Detailed: 0.5
+k_ordinary = Fast: 0.2, Balanced: 0.3, Detailed: 0.4
+k_erp = Fast: 0.6, Balanced: 0.8, Detailed: 1.0
 t_mean = valid observations / points with valid tracks
-requested = round(k × sqrt(2462476 × 0.063362106 × X_eff / t_mean))
-effective maximum = max(initial Gaussian count, requested)
+C = 2462476 × 0.063362106
+requested = round(sqrt(C × (k_ordinary² × X_ordinary + k_erp² × X_erp) / t_mean))
+hardwareCap = floor(trusted GPU memory in MiB × 500000 / 1024) when automatic retry is enabled
+              (1000000 if capacity is unknown; no hardware cap when disabled)
+effective maximum = max(initial count, min(requested, hardwareCap, authorized retry cap if any))
 ```
 
-这是先前讨论的 TangoGS 静态预算公式的应用侧改编，不实现其动态增密／剔除控制，也不保证最终点数或画质。v8 纠正统一执行器错误使用原始工作长边的问题：普通快速／均衡默认按 1600／1920 的实际加载上限计算，精细保留原始训练尺寸；几何监督启用时使用最终转换后的普通训练数据集。学习率、增密日程、训练步数及自动重试规则不变。全景及含ERP训练面的混合素材保持独立预算，不把六面像素与球面轨迹混算。
+纯普通或纯 ERP 时退化为原来的单一系数公式。这是 TangoGS 静态预算的应用侧改编，不实现其动态增密／剔除控制。继续沿用 v8 的实际加载分辨率：普通快速／均衡默认 1600／1920、精细原始训练尺寸，全景沿用各档六面尺寸。学习率、增密日程、训练步数及自动重试规则不变。最大点数不等同最终点数、画质或显存峰值保证。
 
 `X_eff` 为本次最终模型中已注册的实际训练图片有效像素总数。逐张统计，不抽样；完全透明的像素排除，Alpha 大于零的像素全部计入，包括半透明边缘。快速／均衡新增预算按真正传入 Brush 的加载分辨率及其缩图规则统计；旧精细档版本1预算的统计和序列化保持兼容。普通不透明图片的黑色背景不当作遮蔽，不使用 COLMAP 的 Alpha ≥ 0.5 特征蒙版代替训练有效区域。当前普通训练没有额外独立的 Brush 排除蒙版。
 
-平均轨迹长度来自最终采用的普通 COLMAP 模型。只计入已注册图片中索引有效的轨迹，同一三维点对同一图片的重复引用只计一次；没有有效轨迹的点不参与平均值。只读取图片记录头并跳过2D观测载荷，不重新匹配或重建。
+`X_erp` 只统计实际 Brush 加载的六面图中央 90° 区域，按内参排除 92° 面的重叠边缘，并排除零 Alpha。不透明素材经过已验证的不透明证据直接计算面积。原权威 ERP 模型提供真实父图轨迹；六面派生模型刻意不保存原球面观测，不能将六面视为六个独立相机。普通观测来自实际普通训练模型，混合场景按同一稀疏点合并两种有效观测，每个物理父图最多计一次。无有效轨迹的点不参与平均值。合法外部 ERP 缺少原始轨迹时使用明确记录的旧兼容请求值，且与其他素材一样仅在自动重试开启时应用显存保护；其他损坏和来源错误不猜测预算。
 
 统计在重建后、训练启动前执行，不加入素材快速检测。透明图片逐张只读解码，单幅保持512 MiB安全限制；不透明图片只读取头部。支持8／16位 RGBA／灰度 Alpha、混合尺寸及多相机补拍。支持取消；错误、全零有效像素、无有效轨迹、溢出或缺失文件时明确失败，不猜测预算或静默恢复40倍。
 
 ## 保存与兼容
 
-- 沿用可选 `brushTraining.fineSplatBudget` 字段名：保存预算版本、系数、注册数、有效像素数、稀疏点／轨迹／观测数、平均轨迹长度及请求上限。快速／均衡的新预算还记录档位和实际加载分辨率；旧精细档预算不增加空字段，避免改变已有候选身份。
-- 失败、取消和中断统一通过“继续生成”保留原策略及已解析参数，不自动升级预算或刷新重试次数。生成策略版本1的普通精细档仍为40倍稀疏点；版本1–6的快速／均衡仍为各自原预算，v7 仍沿用保存的实际训练分辨率。新建任务统一使用版本8。
-- 旧 PLY 初始化超过公式结果时上调至实际初始化点数，不删点。OOM重试仍仅在原授权及可信计数条件下，使用失败进程点数的80%，不得低于初始化数量。
+- 沿用可选 `brushTraining.fineSplatBudget` 字段名。v3 快照额外记录普通／ERP 像素分项、真实 ERP 父图和面数、两种系数、档位、实际加载分辨率、可信设备容量（未知为空）、硬上限（关闭保护时 `hardwareCap: null`）、真实初始化点数与执行上限；历史数字上限仍按原记录校验，旧预算及可信候选身份不改写。
+- 每次真正启动 Brush（包括旧版本任务的继续生成）更新点数预算；其他保存策略、分辨率、初始化来源及已消耗次数不变。已验证 SfM、可信候选和已提交发布优先复用，不因更新预算重新匹配、重建或训练。
+- 显存保护仅在任务保存的自动重试开启时生效（旧无策略任务沿用其原 planner 授权）。仅使用实际绑定 Brush 的可信显存容量，不借用其他显卡／COLMAP 设备。未知容量采用保守固定100万点。4／6／8／12／16／24 GiB 分别为200／300／400／600／800／1200万点。开启保护时初始化超过硬上限则停止，不能提高上限、删点或换卡；关闭时按公式和真实初始化点数确定上限，不自动补救 OOM。两种模式均保留已消费 OOM 的降点约束；有授权且计数可信的 OOM 重试仍使用失败进程点数的80%，不返还次数。
 - 不修改项目 schema、云端字段、版本号或已有模型；技术日志仅记录计算摘要，不输出逐图路径、GPS或像素数据。
 
 ## English
 
-New ordinary-image/video tasks and ordinary reshoots use generation policy v8 and the formula above, with coefficients 0.2/0.4/0.5 for Fast/Balanced/Detailed. Detailed's v2 formula is unchanged. v8 fixes the load-resolution transfer to the shared executor (1600/1920 by default for Fast/Balanced, native for Detailed) and uses the final geometry-derived training dataset when geometry supervision is active. Only registered training views contribute. Every positive-alpha pixel counts, including semi-transparent edges; fully transparent pixels do not. Fast/Balanced statistics follow the actual Brush load dimensions and resizing rules. Opaque black pixels remain valid. COLMAP's thresholded feature masks are not treated as Brush training masks.
+Policy v9 and budget v3 use the formula above for ordinary, ERP, mixed and imported inputs, including reshoots. Ordinary coefficients are 0.2/0.3/0.4; ERP coefficients are 0.6/0.8/1.0. Only registered views and positive-alpha training pixels at the actual load dimensions contribute. The central 90° region of each 92° ERP face avoids overlapping edges; the original authoritative spherical tracks count physical parent views, not six independent cameras. Mixed tracks are merged by the same sparse point. A valid external ERP model with no original track evidence retains an explicit compatibility request with the same conditional memory protection.
 
-Valid sparse tracks determine mean track length; duplicate references within a track and invalid image/index references do not inflate it. The calculation runs after reconstruction, off the async executor, with sequential bounded image decoding and cancellation. It is not part of input metadata analysis and does not change SfM, training resolution, densification, learning rates, or steps. Panorama and ERP-containing mixed datasets keep their independent budgets.
-
-The optional budget snapshot and resolved preset are saved locally. Continue generation preserves older policies and resolved parameters for failed, cancelled and interrupted tasks; it does not upgrade their recipe or renew retry allowances. New Fast/Balanced snapshots record quality and load resolution, while old Detailed snapshots retain their serialized identity. Initialization is never silently reduced. Authorized OOM retry remains unchanged. This is a maximum, not a trained point count or a PSNR guarantee.
+When the saved automatic retry setting is enabled, the selected Brush adapter's trustworthy memory determines the ceiling of 500,000 splats per GiB (rounded down); unknown capacity uses a conservative 1,000,000-splat ceiling. Initialization above that limit stops before training. When disabled, the formula and actual initialization count determine the limit without this memory cap or automatic OOM retry. Actual training launches, including continuation of older tasks, recompute the point budget; other saved recipe/settings and valid SfM remain intact. Recorded OOM reductions and spent allowances remain binding. Trusted candidates and committed publication recover without additional training. The calculation does not change resolution, SfM, learning rates, steps or densification, and it does not certify quality or peak VRAM usage.
 
 ## 验证 / Verification
 
@@ -54,7 +56,7 @@ Windows verification: 731 Rust tests passed (36 manual/resource tests ignored; t
 
 ### 历史版本2 / Historical v2
 
-以下为2026-10-27精细档首次接入记录。当时“失败后手动重试升级版本2”的行为已由统一继续流程替代；现在继续生成保留保存的策略与预算。下列测试数量和实测仅代表当时版本，不代表本轮三档配方已重新验收。
+以下为2026-10-27精细档首次接入记录。当时“失败后手动重试升级版本2”的行为已由统一继续流程替代；当前实际训练按 v9 点数规则更新预算，其他保存策略继续保留。下列测试数量和实测仅代表当时版本，不代表本轮配方已重新验收。
 
 2026-10-27 Windows 开发环境：
 

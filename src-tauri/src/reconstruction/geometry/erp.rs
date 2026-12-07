@@ -60,6 +60,42 @@ impl Source {
     }
 }
 
+/// Read the same parent/face evidence used by geometry calibration without
+/// materializing calibration points. Legacy panorama-only datasets have no
+/// alias model or `erp/` name prefix.
+pub(crate) fn budget_face_parents(
+    authority: &Model,
+    derived: &Model,
+    manifest_path: &Path,
+    alias_model: Option<&Path>,
+    prefix: &str,
+    cancel: &CancellationToken,
+) -> Result<HashMap<String, u32>> {
+    cancelled(cancel)?;
+    let manifest: Manifest =
+        serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(manifest_path)?))?;
+    let aliases = if let Some(alias_model) = alias_model {
+        read_poses(alias_model)?
+            .into_iter()
+            .map(|p| (p.id, p.name))
+            .collect()
+    } else {
+        let cameras: HashSet<_> = authority
+            .cameras
+            .iter()
+            .filter(|c| c.model_id == 17)
+            .map(|c| c.id)
+            .collect();
+        authority
+            .images
+            .iter()
+            .filter(|i| cameras.contains(&i.pose.camera_id))
+            .map(|i| (i.pose.id, i.pose.name.clone()))
+            .collect()
+    };
+    validate_face_parents(authority, derived, manifest, &aliases, prefix, cancel)
+}
+
 #[derive(Deserialize)]
 struct Manifest {
     faces: Vec<Face>,
@@ -87,40 +123,19 @@ impl FaceAnchors {
         aliases: &HashMap<u32, String>,
         cancel: &CancellationToken,
     ) -> Result<Self> {
-        let inconsistent = || invalid("Inconsistent ERP calibration face mapping");
-        let cameras = authority
-            .cameras
-            .iter()
-            .filter(|c| c.model_id == 17)
-            .map(|c| c.id)
-            .collect::<HashSet<_>>();
-        let parents = authority
-            .images
-            .iter()
-            .filter(|i| cameras.contains(&i.pose.camera_id))
-            .map(|i| (i.pose.id, i))
-            .collect::<HashMap<_, _>>();
-        let views = derived
-            .images
-            .iter()
-            .map(|i| (i.pose.name.as_str(), &i.pose))
-            .collect::<HashMap<_, _>>();
-        if parents.is_empty()
-            || parents.len() != aliases.len()
-            || manifest.faces.len() != parents.len().saturating_mul(6)
-            || views.len() != authority.images.len() - parents.len() + manifest.faces.len()
-        {
-            return Err(inconsistent());
-        }
+        let names = validate_face_parents(authority, derived, manifest, aliases, "erp/", cancel)?;
+        let parents: HashSet<_> = names.values().copied().collect();
         let points = authority
             .points
             .iter()
             .map(|p| (p.id, p.xyz))
             .collect::<HashMap<_, _>>();
-        let mut names = HashMap::new();
-        let mut directions = HashSet::new();
         let mut observed = HashMap::new();
-        for (&id, image) in &parents {
+        for image in authority
+            .images
+            .iter()
+            .filter(|i| parents.contains(&i.pose.id))
+        {
             cancelled(cancel)?;
             let mut seen = HashSet::new();
             let anchors = image
@@ -128,52 +143,95 @@ impl FaceAnchors {
                 .iter()
                 .filter_map(|o| o.point)
                 .filter(|id| seen.insert(*id))
-                .map(|id| points.get(&id).copied().ok_or_else(inconsistent))
+                .map(|id| {
+                    points
+                        .get(&id)
+                        .copied()
+                        .ok_or_else(|| invalid("Inconsistent ERP calibration face mapping"))
+                })
                 .collect::<Result<Vec<_>>>()?;
-            observed.insert(id, anchors);
-        }
-        for face in manifest.faces {
-            cancelled(cancel)?;
-            let id = face.erp_image_id;
-            let parent = &parents.get(&id).ok_or_else(inconsistent)?.pose;
-            if aliases.get(&id) != Some(&face.erp_name) {
-                return Err(inconsistent());
-            }
-            let name = format!("erp/{}", face.image_name);
-            let pose = views.get(name.as_str()).ok_or_else(inconsistent)?;
-            let (_, rotation) = FACES
-                .iter()
-                .find(|(f, _)| *f == face.face)
-                .ok_or_else(inconsistent)?;
-            let pr = transpose(quaternion_matrix(parent.qvec)?);
-            let expected = transpose(pr.map(|col| mat_vec(*rotation, col)));
-            let got = quaternion_matrix(pose.qvec)?;
-            let t = mat_vec(*rotation, parent.tvec);
-            if !expected
-                .iter()
-                .flatten()
-                .zip(got.iter().flatten())
-                .all(|(a, b)| (a - b).abs() < 1e-8)
-                || !t
-                    .iter()
-                    .zip(pose.tvec)
-                    .all(|(a, b)| (a - b).abs() <= 1e-9 * (1.0 + a.abs()))
-                || !directions.insert((id, face.face))
-                || names.insert(name, id).is_some()
-            {
-                return Err(inconsistent());
-            }
-        }
-        for image in &authority.images {
-            if !parents.contains_key(&image.pose.id)
-                && (names.contains_key(&image.pose.name)
-                    || !views.contains_key(image.pose.name.as_str()))
-            {
-                return Err(inconsistent());
-            }
+            observed.insert(image.pose.id, anchors);
         }
         Ok(Self { names, observed })
     }
+}
+
+fn validate_face_parents(
+    authority: &Model,
+    derived: &Model,
+    manifest: Manifest,
+    aliases: &HashMap<u32, String>,
+    prefix: &str,
+    cancel: &CancellationToken,
+) -> Result<HashMap<String, u32>> {
+    let inconsistent = || invalid("Inconsistent ERP calibration face mapping");
+    let cameras = authority
+        .cameras
+        .iter()
+        .filter(|c| c.model_id == 17)
+        .map(|c| c.id)
+        .collect::<HashSet<_>>();
+    let parents = authority
+        .images
+        .iter()
+        .filter(|i| cameras.contains(&i.pose.camera_id))
+        .map(|i| (i.pose.id, i))
+        .collect::<HashMap<_, _>>();
+    let views = derived
+        .images
+        .iter()
+        .map(|i| (i.pose.name.as_str(), &i.pose))
+        .collect::<HashMap<_, _>>();
+    if parents.is_empty()
+        || parents.len() != aliases.len()
+        || manifest.faces.len() != parents.len().saturating_mul(6)
+        || views.len() != authority.images.len() - parents.len() + manifest.faces.len()
+    {
+        return Err(inconsistent());
+    }
+    let mut names = HashMap::new();
+    let mut directions = HashSet::new();
+    for face in manifest.faces {
+        cancelled(cancel)?;
+        let id = face.erp_image_id;
+        let parent = &parents.get(&id).ok_or_else(inconsistent)?.pose;
+        if aliases.get(&id) != Some(&face.erp_name) {
+            return Err(inconsistent());
+        }
+        let name = format!("{prefix}{}", face.image_name);
+        let pose = views.get(name.as_str()).ok_or_else(inconsistent)?;
+        let (_, rotation) = FACES
+            .iter()
+            .find(|(f, _)| *f == face.face)
+            .ok_or_else(inconsistent)?;
+        let pr = transpose(quaternion_matrix(parent.qvec)?);
+        let expected = transpose(pr.map(|col| mat_vec(*rotation, col)));
+        let got = quaternion_matrix(pose.qvec)?;
+        let t = mat_vec(*rotation, parent.tvec);
+        if !expected
+            .iter()
+            .flatten()
+            .zip(got.iter().flatten())
+            .all(|(a, b)| (a - b).abs() < 1e-8)
+            || !t
+                .iter()
+                .zip(pose.tvec)
+                .all(|(a, b)| (a - b).abs() <= 1e-9 * (1.0 + a.abs()))
+            || !directions.insert((id, face.face))
+            || names.insert(name, id).is_some()
+        {
+            return Err(inconsistent());
+        }
+    }
+    for image in &authority.images {
+        if !parents.contains_key(&image.pose.id)
+            && (names.contains_key(&image.pose.name)
+                || !views.contains_key(image.pose.name.as_str()))
+        {
+            return Err(inconsistent());
+        }
+    }
+    Ok(names)
 }
 
 #[cfg(test)]

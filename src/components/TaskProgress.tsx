@@ -35,6 +35,8 @@ function ProgressPercentage({ progress, completed }: { progress: number | null; 
 export function TaskProgress({ importedReconstruction,status, stage, progress, stageProgress, substage, progressUnit, operationAttempt, progressKey, message, elapsedMs, remainingSeconds, runtime, showRuntimePanel = true, logs, historical, cancelling, onCancel, logRef, onLogScroll, rawLogs, logsUnavailable }: Props) {
   const { locale, t, formatDuration } = useI18n();
   const active = ['starting', 'running', 'cancelling'].includes(status);
+  const shimmer = !historical && !cancelling && (status === 'starting' || status === 'running')
+    && !['completed', 'failed', 'cancelled', 'interrupted'].includes(stage ?? '');
   const index = taskStagePosition(stage);
   const knownStage = stage != null;
   const preparing = stage === 'trainingSplats' && isTrainingPreparation(substage);
@@ -63,7 +65,7 @@ export function TaskProgress({ importedReconstruction,status, stage, progress, s
   }, [rawLogs]);
   return <section className={historical ? 'live-process historical' : 'live-process'}>
     <div className="live-heading"><div>{active && <span className="live-dot" />}<strong>{t('progress.title')}</strong></div><ProgressPercentage key={progressKey ?? 'local'} progress={progress} completed={status === 'completed'} /></div>
-    {message && <p className="current-message">{message}</p>}
+    {message && <p className="current-message"><span className={shimmer ? 'current-message-shimmer' : undefined}>{message}</span></p>}
     {operationAttempt != null && operationAttempt > 1 && <p className="runtime-note">{t('progress.operationAttempt', { count: operationAttempt })}</p>}
     {!preparing && runtime?.training && remainingSeconds != null && <p className="training-remaining">{t('runtime.remaining')} {formatClockDuration(remainingSeconds)}</p>}
     {!historical && <div className="process-metrics"><span><small>{t('progress.stage')}</small><b>{stage ? t(stageLabel) : '—'}</b></span><span><small>{t('progress.elapsed')}</small><b>{elapsedMs == null ? '—' : formatDuration(elapsedMs)}</b></span></div>}

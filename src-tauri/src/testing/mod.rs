@@ -56,6 +56,10 @@ pub struct InputFixture {
     pub duration: f64,
     #[serde(default)]
     pub timestamps: Vec<f64>,
+    #[serde(default)]
+    pub reported_frame_count: Option<u64>,
+    #[serde(default)]
+    pub missing_frames: Vec<u64>,
 }
 fn default_count() -> u32 {
     30
@@ -100,6 +104,10 @@ pub struct Scenario {
     pub faults: Vec<Fault>,
     #[serde(default)]
     pub multiple_gpus: bool,
+    /// Explicit, trusted per-device memory for point-limit tests. Unspecified
+    /// fixtures retain their historical ordered-adapter behavior.
+    #[serde(default)]
+    pub gpu_memory_mib: Option<Vec<Option<u64>>>,
     #[serde(default)]
     pub cpu_colmap: bool,
     #[serde(default)]
@@ -109,7 +117,11 @@ pub struct Scenario {
     #[serde(default)]
     pub geometry_webgpu: bool,
     #[serde(default)]
+    pub geometry_bundled: bool,
+    #[serde(default)]
     pub geometry_compute: bool,
+    #[serde(default)]
+    pub sog_sh3_fixture: bool,
     #[serde(default)]
     pub barriers: Vec<lifecycle::Barrier>,
     #[serde(default)]
@@ -137,6 +149,8 @@ pub struct Invocation {
     pub scope: lifecycle::Scope,
     #[serde(default)]
     pub input_lists: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_request: Option<serde_json::Value>,
 }
 pub(super) struct Harness {
     pub root: PathBuf,
@@ -251,6 +265,7 @@ pub async fn publication_checkpoint(path: &Path, phase: &str) -> Result<()> {
             pipeline_operation: None,
             scope: lifecycle::scope(path, None).unwrap_or_default(),
             input_lists: Default::default(),
+            capability_request: None,
         });
         save_evidence(&h.root.join("invocations.json"), &*calls)?;
         (sequence, fault)
@@ -289,17 +304,59 @@ pub fn data_root() -> Result<PathBuf> {
 pub fn engines_root() -> Result<PathBuf> {
     Ok(host()?.root.join("engines"))
 }
+pub fn bundled_geometry() -> bool {
+    HARNESS.get().is_some_and(|h| h.scenario.geometry_bundled)
+}
 pub fn geometry_manifest() -> Option<PathBuf> {
     HARNESS
         .get()
         .filter(|h| h.scenario.geometry)
         .map(|h| h.root.join("engines/geometry/resources.json"))
 }
+/// The ordinary no-engine E2E scenarios own a deterministic mock model rather
+/// than the distributable MoGe weights. Recheck its actual bytes and identity
+/// when the host decides whether an inference failure is safe to isolate.
+/// Bundled scenarios and every production build retain the real model lock.
+pub fn verify_geometry_model_fixture(
+    root: &Path,
+    resources: &ooo_splat_inference::Resources,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let h = host()?;
+    let expected_root = safe_path(&h.root, &h.root.join("engines/geometry"))?;
+    if !h.scenario.geometry
+        || h.scenario.geometry_bundled
+        || resources.bundled
+        || safe_path(&h.root, root)? != expected_root
+    {
+        return Err(invalid("unexpected simulated model resource root"));
+    }
+    let model = resources
+        .models
+        .get(ooo_splat_inference::MOGE2_MODEL_ID)
+        .ok_or_else(|| invalid("missing simulated MoGe model"))?;
+    let graph = model
+        .graphs
+        .get("geometry")
+        .ok_or_else(|| invalid("missing simulated MoGe graph"))?;
+    let expected_path = expected_root.join("model.onnx");
+    if model.graphs.len() != 1
+        || !model.auxiliary.is_empty()
+        || safe_path(&h.root, &graph.path)? != expected_path
+        || graph.sha256 != format!("{:x}", Sha256::digest(artifacts::RESOURCE_FIXTURE))
+        || std::fs::read(&expected_path)? != artifacts::RESOURCE_FIXTURE
+    {
+        return Err(invalid("simulated MoGe graph identity changed"));
+    }
+    Ok(())
+}
 /// Stand-in for the distributable release hash only inside the native E2E host.
 pub fn pinned_geometry_brush_digest(sha: &str) -> bool {
     use sha2::{Digest, Sha256};
     geometry_manifest().is_some()
-        && sha == format!("{:x}", Sha256::digest(artifacts::BRUSH_FIXTURE))
+        && (sha == format!("{:x}", Sha256::digest(artifacts::BRUSH_FIXTURE))
+            || (bundled_geometry()
+                && sha == "799cafcfc6b5fa8181520194977326c6a71c3bba927625830b87be31b2a373e7"))
 }
 pub fn validate_path(root: &Path, path: &Path) -> Result<()> {
     safe_path(root, path).map(|_| ())
@@ -444,13 +501,21 @@ pub fn inventory() -> Result<GpuInventory> {
             .into(),
             device_kind: BrushDeviceKind::DiscreteGpu,
             adapter_index: index,
-            total_memory_mb: Some(8192),
+            total_memory_mb: h
+                .scenario
+                .gpu_memory_mib
+                .as_ref()
+                .and_then(|memory| memory.get(index).copied())
+                .unwrap_or(Some(8192)),
             driver: Some("600.00".into()),
             compute_capability: Some("8.6".into()),
             colmap_compatible: !h.scenario.cpu_colmap,
             colmap_gpu_index: (!h.scenario.cpu_colmap).then_some(index as u32),
             recommended: index == 0,
-            selection_confidence: if h.scenario.geometry_webgpu {
+            selection_confidence: if h.scenario.geometry_webgpu
+                || h.scenario.geometry_bundled
+                || h.scenario.gpu_memory_mib.is_some()
+            {
                 SelectionConfidence::UniqueModel
             } else {
                 SelectionConfidence::Ordered

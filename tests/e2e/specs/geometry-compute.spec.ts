@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 
 const photos = { name: 'photos', kind: 'images' as const, width: 256, height: 256, count: 30 };
+const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const base = { inputs: [photos], geometry: true, geometryWebgpu: true, geometryCompute: true };
 const operation = (s: Snapshot, name: string) => s.calls.filter(c => c.engine === 'geometry' && c.operation === name);
 const training = (s: Snapshot) => s.calls.filter(c => c.engine === 'brush' && c.operation === 'train');
@@ -29,7 +30,10 @@ test.describe('independent GPU compute worker', () => {
     verifyCompleted(app,s);
     const free=operation(s,'free_space'), votes=operation(s,'votes');
     expect(free).toHaveLength(1); expect(votes).toHaveLength(1);
-    expect(s.calls.find(c=>c.engine==='inference')!.sequence).toBeLessThan(free[0].sequence);
+    expect(s.calls.find(c=>c.operation==='predict')!.sequence).toBeLessThan(free[0].sequence);
+    const admission = operation(s, 'check-pair');
+    expect(admission).toHaveLength(1);
+    expect(admission[0].capabilityRequest.map((r:any)=>r.operation.kind)).toEqual(['freeSpace','votes']);
     expect(free[0].sequence).toBeLessThan(training(s)[0].sequence);
     expect(training(s)[0].sequence).toBeLessThan(votes[0].sequence);
     const req=(await requests(s,'free_space'))[0];
@@ -103,16 +107,20 @@ test.describe('manual one-vote preview', () => {
     await rename(depths, offline);
     try {
       const before = await readFile(path.join(project.path, 'project.json'));
-      const trial = await app.page.evaluate(async projectId => {
+      const trial = await app.page.evaluate(async ({projectId, selection}) => {
         const invoke = (window as any).__TAURI_INTERNALS__.invoke;
         const p = await invoke('prepare_gaussian_preview', { projectId });
+        // A model preview owns the optional-probe exclusion until release,
+        // even if a delayed UI request explicitly asks for a fresh check.
+        const capabilityDuringPreview = await invoke('check_geometry_capability', { selection, normalsOnly:false, refresh:true });
         const mask = async (threshold: number) => Array.from(new Uint8Array(await invoke('read_gaussian_culling_mask',
           { projectId, token: p.culling.token, threshold })));
         const initial = await mask(2), strongest = await mask(1);
         const restored = await mask(2), off = await mask(p.culling.maximumThreshold);
         await invoke('release_gaussian_preview', { projectId });
-        return { initial, strongest, restored, off };
-      }, id);
+        return { initial, strongest, restored, off, capabilityDuringPreview };
+      }, {projectId:id, selection:project.state.resolvedHardware.selection});
+      expect(trial.capabilityDuringPreview).toEqual({state:'unavailable',reason:'start'});
       expect(trial.strongest).toEqual(Array.from(expected));
       expect(trial.restored).toEqual(trial.initial);
       expect(trial.off).toEqual(Array(expected.length).fill(0));
@@ -181,31 +189,32 @@ test.describe('geometry compute publication recovery',()=>{
   });
 });
 
-test.describe('geometry allocation retries', () => {
-  test.use({scenario:{...base,name:'geometry-compute-oom',faults:[1,2,3,4].map(occurrence=>({
-    operation:'geometry:free_space', occurrence, outcome:'geometry_oom' as const,
-  }))}});
-  test('halves only the buffer budget, then completes the whole phase on CPU', async ({app})=>{
+test.describe('geometry runtime allocation failure', () => {
+  test.use({scenario:{...base,name:'geometry-compute-oom',faults:[{
+    operation:'geometry:free_space', occurrence:1, outcome:'geometry_oom',
+  }]}});
+  test('disables optional geometry once without retrying compute or consuming training retries', async ({app})=>{
     await app.chooseInputs(); await app.quality('fast');
     const retry=app.page.locator('.planner-switch:not(.geometry-assistance-switch)');
     if (await retry.getAttribute('aria-checked')==='true') await retry.click();
     await expect(retry).toHaveAttribute('aria-checked','false');
     await app.generate(); const s=await app.waitTerminal();
-    verifyCompleted(app,s);
-    const reqs=await requests(s,'free_space');
-    expect(reqs.map(r=>r.budgetBytes)).toEqual([256,128,64,32].map(M=>M*1024*1024));
-    expect(app.task(s).runs.at(-1).run_observations).toMatchObject({
-      freeSpace:{backend:'cpu',fallback:'allocation_oom',executions:5}, oomRetryStarts:0,
-    });
-    expect(new Set(reqs.map(r=>r.jobId)).size).toBe(4);
-    for (const req of reqs) {
-      expect(req.views).toEqual(reqs[0].views);
-      expect(req.operation).toEqual(reqs[0].operation);
-    }
+    expect(training(s)).toHaveLength(1);
     const p=app.project(s);
+    const free=operation(s,'free_space');
+    expect(free).toHaveLength(1);
+    const requestPath=free[0].args[free[0].args.indexOf('--geometry-request')+1];
+    const archiveId=p.state.brushTraining.geometry.rgbFallback.isolation.archiveId;
+    const archived=path.join(p.path,'work/geometry-archive',archiveId,'geometry-compute',path.basename(path.dirname(requestPath)),path.basename(requestPath));
+    expect(JSON.parse(await readFile(archived,'utf8')).budgetBytes).toBe(256*1024*1024);
+    await expect(readFile(requestPath)).rejects.toMatchObject({code:'ENOENT'});
     expect(p.state.generationPolicy.autoRetryEnabled).toBe(false);
-    expect(await readFile(path.join(p.path,'logs/geometry.log'),'utf8')).toContain('free_space backend=cpu reason=AllocationOom');
-    expect(operation(s,'votes')).toHaveLength(1);
+    expect(p.state.brushTraining.oomRetryUsed).toBe(false);
+    expect(p.state.brushTraining.geometry.rgbFallback.failure.kind).toBe('geometry_compute_failed');
+    expect(flags(training(s)[0].args)['--geometry-supervision']).toBe('off');
+    expect(operation(s,'votes')).toHaveLength(0);
+    expect(p.metadata.output.splatCount).toBe(64);
+    expect(app.task(s).result.warning).toContain('深度与法线辅助未能正常运行');
   });
 });
 
@@ -213,28 +222,49 @@ test.describe('geometry compatibility fallback', () => {
   test.use({scenario:{...base,name:'geometry-compute-incompatible',faults:[
     {operation:'geometry:votes',occurrence:1,outcome:'geometry_incompatible'}
   ]}});
-  test('falls back without restarting training',async({app})=>{
+  test('publishes the trusted raw result without restarting training or CPU votes',async({app})=>{
     await generate(app); const s=await app.waitTerminal();
-    verifyCompleted(app,s);
+    expect(training(s)).toHaveLength(1);
     expect(operation(s,'votes')).toHaveLength(1);
-    expect(await readFile(path.join(app.project(s).path,'logs/geometry.log'),'utf8')).toContain('votes backend=cpu reason=AdapterUnavailable');
+    const p=app.project(s);
+    expect(p.metadata.output.splatCount).toBe(64);
+    expect(p.state.brushTraining.geometry.effective.postCull).toBe(true);
+    expect(p.state.brushTraining.geometry.raw.output.splatCount).toBe(64);
+    const tx=JSON.parse(await readFile(path.join(p.path,'work/publish-transaction.json'),'utf8'));
+    expect(tx.identity.geometry).toBeUndefined();
+    expect(tx.identity.geometrySkipReceipt).toMatch(/^[a-f0-9]{64}$/);
+    expect(sha(await readFile(path.join(p.path,'final.ply')))).toBe(p.state.brushTraining.geometry.raw.sha256);
+    expect(app.task(s).result.warning).toContain('浮点剔除未能完成，本次已保留原训练结果。');
+    const culling=await app.page.evaluate(async projectId=>{
+      const invoke=(window as any).__TAURI_INTERNALS__.invoke;
+      const preview=await invoke('prepare_gaussian_preview',{projectId});
+      await invoke('release_gaussian_preview',{projectId});
+      return preview.culling ?? null;
+    },app.task(s).project_id);
+    expect(culling).toBeNull();
+    expect((await app.snapshot()).calls).toEqual(s.calls);
   });
 });
 
 test.describe('geometry failure and continuation', () => {
   test.use({scenario:{...base,name:'geometry-compute-crash',faults:[
-    {operation:'geometry:votes',occurrence:1,outcome:'crash'}
+    {operation:'geometry:votes',occurrence:1,outcome:'crash'},
+    {operation:'publication:committed',occurrence:1,outcome:'io'}
   ]}});
-  test('does not disguise crashes as compatibility, and resumes the frozen raw model',async({app})=>{
+  test('records the vote crash and restores the raw publication warning after restart',async({app})=>{
     await generate(app); const failed=await app.waitTerminal('failed');
     expect(training(failed)).toHaveLength(1);
     expect(operation(failed,'votes')).toHaveLength(1);
     const before=app.project(failed).state.brushTraining.geometry.raw;
-    await app.stop(); await app.start(); await app.continueTask();
-    const s=await app.waitTerminal(); verifyCompleted(app,s);
+    await app.stop(); await app.start();
+    let s=await app.snapshot();
+    if(app.task(s).status!=='completed'){await app.continueTask();s=await app.waitTerminal();}
+    expect(training(s)).toHaveLength(1);
+    expect(app.project(s).metadata.output.splatCount).toBe(64);
     expect(operation(s,'free_space')).toHaveLength(1);
-    expect(operation(s,'votes')).toHaveLength(2);
+    expect(operation(s,'votes')).toHaveLength(1);
     expect(app.project(s).state.brushTraining.geometry.raw.sha256).toBe(before.sha256);
+    expect(app.task(s).result.warning).toContain('浮点剔除未能完成，本次已保留原训练结果。');
   });
 });
 
@@ -249,7 +279,7 @@ test.describe('geometry cancellation before training', () => {
     expect(training(cancelled)).toHaveLength(0);
     await app.continueTask(); const s=await app.waitTerminal();
     verifyCompleted(app,s);
-    expect(s.calls.filter(c=>c.engine==='inference')).toHaveLength(1);
+    expect(s.calls.filter(c=>c.operation==='predict')).toHaveLength(1);
     expect(operation(s,'free_space')).toHaveLength(2);
     const runs = app.task(s).runs;
     expect(runs.at(-2).run_observations.inference.executions).toBe(1);
@@ -264,8 +294,8 @@ test.describe('alpha restriction',()=>{
   test.use({scenario:{...base,name:'geometry-compute-alpha',inputs:[{...photos,alpha:true,transparent:true}]}});
   test('does not start either free-space worker for normal-only assistance',async({app})=>{
     await generate(app); const s=await app.waitTerminal();
-    expect(s.calls.filter(c=>c.engine==='geometry')).toHaveLength(0);
-    expect(s.calls.filter(c=>c.engine==='inference')).toHaveLength(1);
+    expect(s.calls.filter(c=>c.engine==='geometry'&&!c.operation.startsWith('check-'))).toHaveLength(0);
+    expect(s.calls.filter(c=>c.operation==='predict')).toHaveLength(1);
     expect(training(s)).toHaveLength(1);
   });
 });

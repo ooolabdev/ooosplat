@@ -12,7 +12,7 @@ import { THEME_MODES, type AppearanceControl } from "../app/appearance";
 type SettingsSection = "interface" | "hardware" | "updates" | "privacy" | "mcp";
 const sections: SettingsSection[] = ["interface", "hardware", "updates", "privacy", "mcp"];
 
-export function SettingsDialog({ appearance, preferences, telemetryBusy, showRuntimePanel, onTelemetryChange, onRuntimePanelChange, onClose, updatePanel }: {
+export function SettingsDialog({ appearance, preferences, telemetryBusy, showRuntimePanel, onTelemetryChange, onRuntimePanelChange, onClose, updatePanel, onHardwareSaved }: {
   appearance: AppearanceControl;
   updatePanel?: ReactNode;
   preferences: TelemetryPreferences | null;
@@ -21,6 +21,7 @@ export function SettingsDialog({ appearance, preferences, telemetryBusy, showRun
   onTelemetryChange: (enabled: boolean) => void;
   onRuntimePanelChange: (enabled: boolean) => void;
   onClose: () => void;
+  onHardwareSaved?: (hardware: HardwareSettingsView) => void;
 }) {
   const { t } = useI18n();
   const [section, setSection] = useState<SettingsSection>("interface");
@@ -46,7 +47,11 @@ export function SettingsDialog({ appearance, preferences, telemetryBusy, showRun
 
   const saveHardware = async (next: HardwareSettingsView["settings"]) => {
     setHardwareBusy(true); setHardwareError(null);
-    try { setHardware(await setGpuSettings(next)); }
+    try {
+      const saved = await setGpuSettings(next);
+      setHardware(saved);
+      onHardwareSaved?.(saved);
+    }
     catch (error) { setHardwareError(String(error)); }
     finally { setHardwareBusy(false); }
   };
@@ -117,9 +122,6 @@ export function SettingsDialog({ appearance, preferences, telemetryBusy, showRun
                   <option value="" disabled>{hardware.inventory.devices.find(item => item.recommended)?.name ? `${t("gpu.recommended")}: ${hardware.inventory.devices.find(item => item.recommended)!.name}` : t("common.unavailable")}</option>
                   {hardware.inventory.devices.map(device => <option key={device.localDeviceId} value={device.localDeviceId}>{device.name}{device.recommended ? ` · ${t("gpu.recommended")}` : ""}</option>)}
                 </select>
-              </div>
-              <div className="settings-row"><div><strong>{t("settings.askGpu")}</strong><p>{t("settings.askGpuHint")}</p></div>
-                <button type="button" role="switch" aria-checked={hardware.settings.askOnMultipleGpus} aria-label={t("settings.askGpu")} disabled={hardwareBusy || (hardware.settings.askOnMultipleGpus && !hardware.settings.defaultGpu)} className={hardware.settings.askOnMultipleGpus ? "settings-switch enabled" : "settings-switch"} onClick={() => void saveHardware({ ...hardware.settings, askOnMultipleGpus: !hardware.settings.askOnMultipleGpus })}><span /></button>
               </div>
             </> : hardwareBusy ? <p className="settings-unavailable">{t("gpu.scanningDevices")}</p> : null}
             {hardwareError && <p className="settings-unavailable">{hardwareError}</p>}

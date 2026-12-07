@@ -103,6 +103,37 @@ impl std::fmt::Display for GpuCompatibility {
 }
 impl std::error::Error for GpuCompatibility {}
 
+/// Process-local evidence. A returned call (including an error) closes its
+/// interval before any file I/O, cleanup or further native work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NativeStage {
+    Provider,
+    Device,
+    Session,
+    MatMul,
+    Prediction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NativePhase {
+    Enter,
+    Returned,
+    Failed,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeEvent<'a> {
+    pub version: u32,
+    pub job_id: &'a str,
+    pub event: &'a str,
+    pub device: Device,
+    pub stage: NativeStage,
+    pub phase: NativePhase,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelResources {

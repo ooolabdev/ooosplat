@@ -2587,6 +2587,7 @@ fn saved_collection_recipe_for_dataset_rebuild() -> PipelineStateFile {
         requested_max_splats: 1_248_642,
         quality: None,
         training_max_resolution: None,
+        current: None,
     });
     state.reshoot = Some(ReshootState {
         recipe: Some(ReshootRecipe {
@@ -2650,6 +2651,22 @@ fn saved_collection_recipe_for_dataset_rebuild() -> PipelineStateFile {
         entries,
     };
     state
+}
+
+#[test]
+fn moge_cannot_rebind_frozen_inputs_after_rebuild_or_loss_of_the_manifest() {
+    for rebuilt in [false, true] {
+        let mut state = saved_collection_recipe_for_dataset_rebuild();
+        state
+            .generation_policy
+            .as_mut()
+            .unwrap()
+            .geometry_assistance_enabled = Some(true);
+        state.artifact_manifests = Default::default();
+        let original = serde_json::to_vec(&state).unwrap();
+        assert!(bind_collection_training_recipe(&mut state, "changed".into(), rebuilt).is_err());
+        assert_eq!(serde_json::to_vec(&state).unwrap(), original);
+    }
 }
 
 #[test]

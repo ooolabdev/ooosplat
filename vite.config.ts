@@ -26,6 +26,10 @@ export default defineConfig(({ command }) => ({
     // server; scanning every HTML file produces unrelated missing-dependency
     // errors (for example, optional Three.js experiments).
     entries: ["index.html"],
+    // The model codec is first loaded from a dedicated worker. Discovering it
+    // during the first export can otherwise trigger a dev-server page reload,
+    // destroying the active preview/export reservation mid-conversion.
+    include: ["@playcanvas/splat-transform"],
   },
   build: {
     // Phase one is Windows-only; WebView2 tracks Chromium.

@@ -34,7 +34,7 @@ async function convert(format: Exclude<ModelFormat, "ply">) {
             worker.postMessage({ type: "writeReply", exportId: m.exportId, requestId: m.requestId, written: Number(await response.text()) });
           } else if (m.type === "done") {
             if (!encodingStarted || (m.adjustment && !consent)) throw new Error("Unapproved result");
-            await fetch("/result", { method: "POST", body: JSON.stringify({ format, ...m.validation, coordinateAdjustment: m.adjustment, seconds: (performance.now() - started) / 1000 }) });
+            await fetch("/result", { method: "POST", body: JSON.stringify({ format, ...m.validation, coordinateAdjustment: m.adjustment, encodingBackend: m.encodingBackend, seconds: (performance.now() - started) / 1000 }) });
             resolve();
           } else if (m.type === "error") reject(new Error(m.message));
         } catch (error) { reject(error); }

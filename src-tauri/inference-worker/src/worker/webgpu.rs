@@ -25,8 +25,8 @@ pub(super) fn initialize(
     resources: &Resources,
     root: &Path,
     core: &Path,
+    trace: &NativeTrace,
 ) -> Result<Option<Backend>> {
-    let mut init = ort::init_from(core)?.with_name("OOOSplat inference");
     let evidence = Arc::new(Mutex::new(Vec::new()));
     // Revalidate the provider lock even on a persisted CPU fallback. Damage
     // to a qualified resource pack must not be mistaken for incompatibility.
@@ -36,7 +36,12 @@ pub(super) fn initialize(
         .map(|p| resources.verify_asset(root, &p.plugin))
         .transpose()?;
     let Some(expected) = resources.expected_adapter(request)? else {
-        init.commit();
+        trace.call(NativeStage::Provider, || {
+            ort::init_from(core)?
+                .with_name("OOOSplat inference")
+                .commit();
+            Ok(())
+        })?;
         return Ok(None);
     };
     let pack = resources
@@ -44,32 +49,37 @@ pub(super) fn initialize(
         .as_ref()
         .ok_or_else(|| error("WebGPU not configured"))?;
     let plugin = plugin.ok_or_else(|| error("WebGPU plugin missing"))?;
-    let capture = Arc::clone(&evidence);
-    init = init.with_logger(Arc::new(move |level, _, _, location, message| {
-        let lower = message.to_ascii_lowercase();
-        if location.to_ascii_lowercase().contains("webgpu")
-            && lower.starts_with("webgpu ep selected physical adapter index ")
-            && message.len() <= 2048
-        {
-            if let Ok(mut lines) = capture.lock() {
-                if lines.len() < 100 {
-                    lines.push(message.to_owned());
-                }
-            }
-            eprintln!("webgpu_probe: {message}");
-        } else if matches!(level, LogLevel::Error | LogLevel::Fatal) {
-            eprintln!("ort: {message}");
-        }
-    }));
-    init.commit();
-    let env = ort::environment::current()?;
-    env.set_log_level(LogLevel::Info);
     let profile = tempfile::Builder::new()
         .prefix("webgpu-profile-")
         .tempdir_in(&request.output_root)?;
-    let registration = env
-        .register_ep_library("ooo_webgpu", plugin)
-        .map_err(|e| execution_error(request.device, Box::new(e)))?;
+    let (env, registration) = trace.call(NativeStage::Provider, || {
+        let capture = Arc::clone(&evidence);
+        let init = ort::init_from(core)?
+            .with_name("OOOSplat inference")
+            .with_logger(Arc::new(move |level, _, _, location, message| {
+                let lower = message.to_ascii_lowercase();
+                if location.to_ascii_lowercase().contains("webgpu")
+                    && lower.starts_with("webgpu ep selected physical adapter index ")
+                    && message.len() <= 2048
+                {
+                    if let Ok(mut lines) = capture.lock() {
+                        if lines.len() < 100 {
+                            lines.push(message.to_owned());
+                        }
+                    }
+                    eprintln!("webgpu_probe: {message}");
+                } else if matches!(level, LogLevel::Error | LogLevel::Fatal) {
+                    eprintln!("ort: {message}");
+                }
+            }));
+        init.commit();
+        let env = ort::environment::current()?;
+        env.set_log_level(LogLevel::Info);
+        let registration = env
+            .register_ep_library("ooo_webgpu", plugin)
+            .map_err(|e| execution_error(request.device, Box::new(e)))?;
+        Ok((env, registration))
+    })?;
     let backend = Backend {
         registration,
         expected,
@@ -92,36 +102,40 @@ impl Backend {
         builder: SessionBuilder,
         index: u32,
         graph: &Path,
+        trace: &NativeTrace,
     ) -> Result<Session> {
         let env = &self._environment;
         // ORT's convenience iterator returns empty on enumeration errors as
         // well. Our full runtime always lists the CPU: no devices at all is
         // not affirmative evidence that the selected GPU is incompatible.
-        let mut devices = env.devices().peekable();
-        if devices.peek().is_none() {
-            return Err(error("ORT device enumeration failed"));
-        }
-        let mut selected = None;
-        for d in devices {
-            if d.ep()? == PROVIDER {
-                selected = Some(d);
-                break;
+        let mut builder = trace.call(NativeStage::Device, || {
+            let mut devices = env.devices().peekable();
+            if devices.peek().is_none() {
+                return Err(error("ORT device enumeration failed"));
             }
-        }
-        let dev = selected.ok_or(GpuCompatibility::AdapterUnavailable)?;
-        let mut options = vec![(format!("{PROVIDER}.adapterIndex"), index.to_string())];
-        if let Some(backend) = &self.dawn_backend {
-            // Use the platform's qualified native backend. The Windows
-            // pack has no preview Agility SDK and uses system D3D12.
-            options.push((format!("{PROVIDER}.dawnBackendType"), backend.clone()));
-        }
-        let mut builder = builder
-            .with_devices([dev], Some(&options))
-            .map_err(|e| error(e.to_string()))?
-            .with_log_level(LogLevel::Info)
-            .map_err(|e| error(e.to_string()))?
-            .with_profiling(self.profile.path().join("dispatch"))
-            .map_err(|e| error(e.to_string()))?;
+            let mut selected = None;
+            for d in devices {
+                if d.ep()? == PROVIDER {
+                    selected = Some(d);
+                    break;
+                }
+            }
+            let dev = selected.ok_or(GpuCompatibility::AdapterUnavailable)?;
+            let mut options = vec![(format!("{PROVIDER}.adapterIndex"), index.to_string())];
+            if let Some(backend) = &self.dawn_backend {
+                // Use the platform's qualified native backend. The Windows
+                // pack has no preview Agility SDK and uses system D3D12.
+                options.push((format!("{PROVIDER}.dawnBackendType"), backend.clone()));
+            }
+            let builder = builder
+                .with_devices([dev], Some(&options))
+                .map_err(|e| error(e.to_string()))?
+                .with_log_level(LogLevel::Info)
+                .map_err(|e| error(e.to_string()))?
+                .with_profiling(self.profile.path().join("dispatch"))
+                .map_err(|e| error(e.to_string()))?;
+            Ok(builder)
+        })?;
         let before = physical::inventory().ok_or(GpuCompatibility::AdapterUnconfirmed)?;
         if before
             .values()
@@ -131,9 +145,11 @@ impl Backend {
         {
             return Err(GpuCompatibility::AdapterUnconfirmed.into());
         }
-        let session = builder
-            .commit_from_file(graph)
-            .map_err(|e| execution_error(Device::WebGpu { index }, Box::new(e)))?;
+        let session = trace.call(NativeStage::Session, || {
+            builder
+                .commit_from_file(graph)
+                .map_err(|e| execution_error(Device::WebGpu { index }, Box::new(e)))
+        })?;
         let lines = self
             .evidence
             .lock()
@@ -193,6 +209,7 @@ pub(super) fn execution_error(
 ) -> Box<dyn std::error::Error + Send + Sync> {
     if let Some(e) = err.downcast_ref::<ort::Error>() {
         if let Some(reason) = capability_reason(device, e.code(), &e.to_string()) {
+            eprintln!("webgpu_error: {err}");
             return Box::new(reason);
         }
     }

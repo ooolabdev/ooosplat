@@ -4,7 +4,7 @@ fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
         [flag] if flag == "--help" => {
-            println!("ooo-splat-inference --request <manifest.json> (protocol 1, MoGe-2, ONNX Runtime 1.24)\n--probe-webgpu <request.json> (bundled adapter binding)\n--geometry-request <request.json> (geometry-compute protocol 3)");
+            println!("ooo-splat-inference --request <manifest.json> (protocol 1, MoGe-2, ONNX Runtime 1.24)\n--probe-webgpu <request.json> (bundled adapter binding)\n--geometry-request <request.json> (geometry-compute protocol 3)\n--geometry-capability <free.json> <votes.json> (isolated capability fixture)");
             Ok(())
         }
         [flag, path] if flag == "--request" => {
@@ -15,6 +15,12 @@ fn main() {
         }
         [flag, path] if flag == "--geometry-request" => {
             ooo_splat_inference::geometry_gpu::run(&PathBuf::from(path))
+        }
+        [flag, free, votes] if flag == "--geometry-capability" => {
+            ooo_splat_inference::geometry_gpu::run_capability(
+                &PathBuf::from(free),
+                &PathBuf::from(votes),
+            )
         }
         _ => Err(ooo_splat_inference::error(
             "Invalid inference worker arguments",

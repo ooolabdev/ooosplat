@@ -51,10 +51,20 @@ it('keeps ordinary generation and missing historical counts unchanged', async ()
 });
 it('localizes persisted multiline warnings without duplication', async () => {
   localStorage.setItem('ooo-splat-language', 'en');
-  const warning = '部分素材未能参与生成：missing。本次仅使用已连接到同一场景的素材。\nnew-images：补拍画面已加入 1/10 张，部分新增画面未能找到与原场景的联系，效果可能受影响。';
+  const warning = '部分素材未能参与生成：missing。本次仅使用已连接到同一场景的素材。\n深度与法线辅助未能正常运行，本次已按普通方式完成生成。\nnew-images：补拍画面已加入 1/10 张，部分新增画面未能找到与原场景的联系，效果可能受影响。';
   await act(async () => root.render(<LanguageProvider><InputAdoptionWarning warning={warning} /></LanguageProvider>));
-  expect(host.querySelectorAll('.input-adoption-warning')).toHaveLength(2);
+  expect(host.querySelectorAll('.input-adoption-warning')).toHaveLength(3);
+  expect(host.textContent).toContain('Depth and normal assistance could not run. Generation completed using standard RGB training.');
   expect(host.textContent).toContain('Some inputs could not be included: missing.');
   expect(host.textContent).toContain('new-images: Added 1/10 reshoot images.');
   expect(host.textContent).not.toMatch(/补拍|部分/);
+});
+
+it.each([
+  ['zh-CN', '浮点剔除未能完成，本次已保留原训练结果。'],
+  ['en', 'Floater removal could not finish. The original training result was kept.'],
+])('renders the persisted skipped-culling warning in %s', async (locale, expected) => {
+  localStorage.setItem('ooo-splat-language', locale);
+  await act(async () => root.render(<LanguageProvider><InputAdoptionWarning warning="浮点剔除未能完成，本次已保留原训练结果。" /></LanguageProvider>));
+  expect(host.textContent).toBe(expected);
 });

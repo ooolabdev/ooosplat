@@ -9,6 +9,7 @@ interface TaskRefreshSummary { hasActiveTask: boolean }
 
 export function useSharedTasks() {
   const [tasks, setTasks] = useState<Record<string, SharedTask>>({});
+  const [initialSnapshotReady, setInitialSnapshotReady] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const refreshRef = useRef<() => Promise<TaskRefreshSummary | null>>(async () => null);
   const refreshTasks = useCallback(() => refreshRef.current(), []);
@@ -73,7 +74,10 @@ export function useSharedTasks() {
               tracked = undefined;
             }
           }
-          if (!disposed) setSyncError(null);
+          if (!disposed) {
+            setSyncError(null);
+            setInitialSnapshotReady(true);
+          }
           return { hasActiveTask: Boolean(active) };
         } catch (error) {
           if (!disposed) setSyncError(error instanceof Error ? error.message : '无法同步任务状态');
@@ -101,5 +105,5 @@ export function useSharedTasks() {
     document.addEventListener('visibilitychange', focus);
     return () => { disposed = true; unsubscribe?.(); window.clearInterval(timer); window.removeEventListener('focus', focus); document.removeEventListener('visibilitychange', focus); };
   }, []);
-  return { tasks, syncError, refreshTasks };
+  return { tasks, syncError, refreshTasks, initialSnapshotReady };
 }

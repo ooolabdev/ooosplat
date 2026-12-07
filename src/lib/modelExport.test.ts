@@ -137,6 +137,24 @@ describe("token-scoped model exports", () => {
     expect(backend.completeModelExport).toHaveBeenCalledOnce();
   });
 
+  it("does not publish partial SOG output after a worker compute failure", async () => {
+    const op = createModelExport("p", transform, 7, "sog", vi.fn());
+    vi.mocked(backend.startModelEncoding).mockResolvedValue("edit.sog");
+    vi.mocked(backend.writeModelExportChunk).mockResolvedValue(4);
+    await op.prepared;
+    const result = op.export();
+    await tick();
+    const worker = Encoder.instances[0];
+    await beginEncoding(worker);
+    worker.emit({ type: "write", requestId: 1, offset: 0, bytes: new Uint8Array([80, 75, 3, 4]).buffer });
+    await tick();
+    worker.emit({ type: "error", message: "Model encoder worker failed" });
+    await expect(result).rejects.toThrow("Model encoder worker failed");
+    worker.emit({ type: "done", validation: { splatCount: 3, shBands: 3 } });
+    expect(backend.completeModelExport).not.toHaveBeenCalled();
+    expect(backend.cancelModelExport).toHaveBeenCalledExactlyOnceWith("export-1");
+    expect(worker.terminate).toHaveBeenCalledOnce();
+  });
   it("waits for session-bound consent, ignores stale progress and reports only the approved adjustment", async () => {
     const updates = vi.fn(), adjustment = { center: [10000, 2, 3], scale: 1 };
     const op = createModelExport("p", transform, 7, "spz", updates); await op.prepared;

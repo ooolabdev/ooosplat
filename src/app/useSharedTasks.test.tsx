@@ -29,8 +29,10 @@ describe('shared task synchronization', () => {
     let snapshot!: (tasks: SharedTask[]) => void;
     mocks.get.mockImplementation(() => new Promise<SharedTask[]>(resolve => { snapshot = resolve; }));
     await act(async () => { root.render(<Harness />); });
+    expect(latest.initialSnapshotReady).toBe(false);
     expect(mocks.subscribe.mock.invocationCallOrder[0]).toBeLessThan(mocks.get.mock.invocationCallOrder[0]);
     await act(async () => { handler({ task: task(5, 'completed'), events: [], dropped_event_count: 0 }); snapshot([task(3)]); });
+    expect(latest.initialSnapshotReady).toBe(true);
     expect(latest.tasks['task-1'].status).toBe('completed');
   });
   it('updates terminal state without any awaited generation request and ignores delayed old execution events', async () => {

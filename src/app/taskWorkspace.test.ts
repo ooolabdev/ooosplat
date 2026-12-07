@@ -30,6 +30,13 @@ describe("task workspace persistence", () => {
   });
   beforeEach(() => localStorage.clear());
 
+  it('persists concrete device choices independently across generation and reshoot drafts', () => {
+    const first = { ...createGenerationDraft(1), gpuSelection: { localDeviceId:'gpu-0', deviceKind:'discreteGpu' as const, selectionConfidence:'uniqueModel' as const } };
+    const second = { ...createReshootDraft(2,'source','Source','fast'), gpuSelection: { ...first.gpuSelection, localDeviceId:'gpu-1' } };
+    saveTaskWorkspace([first,second], {kind:'draft',id:first.id}, 3);
+    expect(loadTaskWorkspace().drafts.map(d=>d.gpuSelection)).toEqual([first.gpuSelection,second.gpuSelection]);
+  });
+
   it('defaults new and reshoot drafts on but persists an explicit off independently of quality and retry', () => {
     const generation = createGenerationDraft(1);
     const reshoot = createReshootDraft(2, 'source', 'Source', 'balanced');
@@ -63,11 +70,11 @@ describe("task workspace persistence", () => {
   it("creates a standby generation draft by default", () => {
     const workspace = loadTaskWorkspace();
     expect(workspace.drafts).toHaveLength(1);
-    expect(workspace.drafts[0]).toMatchObject({ kind: "generation", running: false, generationPolicyVersion: 8 });
+    expect(workspace.drafts[0]).toMatchObject({ kind: "generation", running: false, generationPolicyVersion: 9 });
     expect(workspace.drafts[0].id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
   });
 
-  it('preserves saved v6 and v7 policies and the current v8 policy on restart', () => {
+  it('preserves saved v6, v7 and v8 policies and the current v9 policy on restart', () => {
     const inputs = { mode: 'materials' as const, items: [{
       id: 'clip', source: { kind: 'video' as const, path: 'C:/clip.mp4' },
       projection: 'perspective' as const, imageMatchingStrategy: 'sequential' as const,
@@ -75,13 +82,15 @@ describe("task workspace persistence", () => {
     }] };
     const previous = { ...createGenerationDraft(1), inputs, generationPolicyVersion: 6 as const, linkedProjectId: 'saved-v6' };
     const savedV7 = { ...createGenerationDraft(2), inputs, generationPolicyVersion: 7 as const, linkedProjectId: 'saved-v7' };
-    const current = { ...createGenerationDraft(3), inputs, linkedProjectId: 'saved-v8' };
-    saveTaskWorkspace([previous, savedV7, current], { kind: 'draft', id: current.id }, 4);
+    const savedV8 = { ...createGenerationDraft(3), inputs, generationPolicyVersion: 8 as const, linkedProjectId: 'saved-v8' };
+    const current = { ...createGenerationDraft(4), inputs, linkedProjectId: 'saved-v9' };
+    saveTaskWorkspace([previous, savedV7, savedV8, current], { kind: 'draft', id: current.id }, 5);
     const restored = loadTaskWorkspace().drafts;
     expect(restored.find(draft => draft.id === previous.id)).toMatchObject({ generationPolicyVersion: 6, inputs });
     expect(restored.find(draft => draft.id === savedV7.id)).toMatchObject({ generationPolicyVersion: 7, inputs });
-    expect(restored.find(draft => draft.id === current.id)).toMatchObject({ generationPolicyVersion: 8, inputs });
-    expect(draftGenerationPolicy(restored.find(draft => draft.id === current.id)!)).toMatchObject({ version: 8 });
+    expect(restored.find(draft => draft.id === savedV8.id)).toMatchObject({ generationPolicyVersion: 8, inputs });
+    expect(restored.find(draft => draft.id === current.id)).toMatchObject({ generationPolicyVersion: 9, inputs });
+    expect(draftGenerationPolicy(restored.find(draft => draft.id === current.id)!)).toMatchObject({ version: 9 });
   });
 
   it("persists source choices but discards stale analysis", () => {

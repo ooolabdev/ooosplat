@@ -9,10 +9,11 @@ import { FrameSamplingControl } from '../components/FrameSamplingControl';
 import { FrameFpsControl } from '../components/FrameFpsControl';
 import { MaterialInputs } from '../components/MaterialInputs';
 import { sourcePath, type GenerationInputs, type ColmapInput } from '../types/inputs';
-import { selectMaterialPaths,selectColmapDatabase,selectColmapFolder,classifyGenerationPaths,inspectMaterialInputs,estimateMaterialInputs,startInputsPipeline,detectMaterialGps,getGpuSettings,setGpuSettings } from '../lib/backend';
+import { selectMaterialPaths,selectColmapDatabase,selectColmapFolder,classifyGenerationPaths,inspectMaterialInputs,estimateMaterialInputs,startInputsPipeline,detectMaterialGps } from '../lib/backend';
 import { EngineStatusPopover } from '../components/EngineStatusPopover';
 import { isProgressEvent, stagePercent } from '../lib/progressState';
 import { TaskProgress } from "../components/TaskProgress";
+import { MapperConnectionHint } from "../components/MapperConnectionHint";
 import { HistoricalTaskProgress } from '../components/HistoricalTaskProgress';
 import { taskIsActive } from "../types/tasks";
 import { SharedTaskDetail } from "../components/SharedTaskDetail";
@@ -23,12 +24,12 @@ import { useGpsDetection } from './useGpsDetection';
 import { useAccelerationRetry } from './useAccelerationRetry';
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import {
-  BellDot, ChevronDown, ChevronRight, CircleAlert, CircleHelp, Clapperboard, Cpu,
+  BellDot, ChevronDown, ChevronRight, CircleAlert, CircleHelp, Clapperboard,
   FolderOpen, Images, Languages, LoaderCircle, Minus, Play, Plus, RotateCcw, Settings2,
-  Send, Upload, X, Zap, Lock,
+  Send, Upload, X, Lock,
 } from "lucide-react";
-import appLogo from "../../assets/app-icon.svg";
 import packageMetadata from "../../package.json";
+import { WindowControls, currentWindowChrome, windowChromeClass } from "../components/WindowControls";
 import { TelemetryPreferences } from "../components/TelemetryPreferences";
 import { SettingsDialog } from "../components/SettingsDialog";
 import { UpdateNoticeDialog, UpdateSettingsRow } from "../components/UpdateNotice";
@@ -58,14 +59,15 @@ import { displayPath } from "../lib/displayPath";
 import { localizePipelineMessage, translate, useI18n, type TranslationKey } from "../i18n";
 import { useAppStore } from "../stores/appStore";
 import { useGaussianTransformStore } from "../stores/gaussianTransformStore";
-import type { EngineStatus, GpuInventory, GpuSelection, InputType, PipelineEvent, PipelineResult, ProjectStatus, ProjectSummary, ProjectTaskDetail, Quality } from "../types/pipeline";
+import type { EngineStatus, GpuSelection, InputType, PipelineEvent, PipelineResult, ProjectStatus, ProjectSummary, ProjectTaskDetail, Quality } from "../types/pipeline";
 import type { TelemetryPreferences as TelemetryPreferencesState } from "../types/telemetry";
 import { createGenerationDraft, createReshootDraft, draftDisplayName, draftGenerationPolicy, loadTaskWorkspace, nextGenerationOrdinal, saveTaskWorkspace, type TaskDraft, type TaskSelection } from "./taskWorkspace";
 import { displayStatusForDraft, draftIsRunnable, draftProjectionReady, firstQueueInputIssue, queuedDraftIds, reorderDrafts, type DraftDisplayStatus } from "./taskQueue";
 import { loadUiPreferences, saveUiPreferences } from "./uiPreferences";
 import { DEFAULT_APPEARANCE, useAppearance, type Appearance } from "./appearance";
 import { GenerationPreflightDialog, type PreflightSession } from '../components/GenerationPreflightDialog';
-import { GpuSelectionDialog, type GpuSelectionResult } from '../components/GpuSelectionDialog';
+import { GenerationGpuSelector, GenerationHardwarePanel, GenerationHardwareSection, capabilityReady, defaultDevice, deviceSelection, selectedDevice } from '../components/GenerationHardwarePanel';
+import { useGenerationHardware } from './useGenerationHardware';
 import { answerIsValid, collectPreflightQuestions,confirmedInputs, imageMatchingStrategy, insufficientImageGeneration, preflightSnapshot, projectionIdentity, resolvedProjection, type PreflightAnswers, type PreflightQuestion } from './generationPreflight';
 
 const GaussianViewer = lazy(() => import("../components/GaussianViewer").then((module) => ({ default: module.GaussianViewer })));
@@ -131,11 +133,6 @@ type FailureDialogState = {
   failureId: string | null;
   engine: string;
 };
-type GpuDialogSession = {
-  inventory: GpuInventory;
-  initialDeviceId: string | null;
-  resolve: (selection: GpuSelection | null) => void;
-};
 
 const withTimeout = <T,>(operation: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> => new Promise<T>((resolve, reject) => {
   const timer = window.setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs);
@@ -170,7 +167,9 @@ function FailureGuidanceDialog({ failure, action, canContinue, onClose, onRetry,
   const deviceLost = failure.kind === "brush_device_lost";
   const generic = failure.kind === "generic";
   const copy = failureCopy(failure.kind, failure.classificationVersion);
-  const title = t(copy.title), description = t(copy.description), tips = copy.tips;
+  const protectionMessage = failure.rawMessage.replace(/^外部进程执行失败：/, "");
+  const memoryProtection = /^初始点数（\d+）超过本次生成的显存保护上限（\d+）。建议降低档位或减少素材量后重新生成。$/.test(protectionMessage);
+  const title = t(copy.title), description = memoryProtection ? localizePipelineMessage(locale, protectionMessage) : t(copy.description), tips = memoryProtection ? [] : copy.tips;
 
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => {
@@ -190,8 +189,9 @@ function FailureGuidanceDialog({ failure, action, canContinue, onClose, onRetry,
         <button type="button" aria-label={t("common.close")} disabled={action !== null} onClick={onClose}><X size={17} /></button>
       </div>
       <p>{description}</p>
+      {failure.kind === "mapper_source" && failure.taskId && failure.runId && <MapperConnectionHint key={`${failure.taskId}:${failure.runId}`} taskId={failure.taskId} runId={failure.runId} />}
       {tips.length > 0 && <><strong>{t("failure.solutions")}</strong><ul>{tips.map((key) => <li key={key}>{t(key)}</li>)}</ul></>}
-      {failure.rawMessage && <details><summary>{t("failure.details")}</summary><pre>{deviceLost ? localizePipelineMessage(locale, failure.rawMessage) : failure.rawMessage}</pre></details>}
+      {failure.rawMessage && <details><summary>{t("failure.details")}</summary><pre>{deviceLost || memoryProtection ? localizePipelineMessage(locale, failure.rawMessage) : failure.rawMessage}</pre></details>}
       <div className="failure-guidance-actions">
         <button type="button" className="secondary" disabled={action !== null || !failure.projectId} onClick={onOpenLogs}>{action === "logs" ? <LoaderCircle className="spin" size={14} /> : <FolderOpen size={14} />}{t("failure.openLogs")}</button>
         <button type="button" className="secondary" disabled={action !== null || !failure.failureId || reportSent} title={!failure.failureId ? t("report.notAvailable") : undefined} onClick={() => setReportOpen(true)}><Send size={14} />{t(reportSent ? "report.sentShort" : "report.open")}</button>
@@ -281,13 +281,12 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   const appearance = useAppearance(initialAppearance);
   const { locale, t, toggleLocale } = useI18n();
   const store = useAppStore();
-  const { tasks: sharedTasks, syncError: taskSyncError, refreshTasks } = useSharedTasks();
+  const { tasks: sharedTasks, syncError: taskSyncError, refreshTasks, initialSnapshotReady } = useSharedTasks();
   const loadGaussian = useGaussianTransformStore((state) => state.load);
   const closeGaussian = useGaussianTransformStore((state) => state.close);
   const isRunning = store.phase === "running" || Object.values(sharedTasks).some(taskIsActive);
   const systemAcceleration = store.colmapAcceleration;
   const systemDetectionTemporary = systemAcceleration?.detectionState === "temporarilyUnavailable";
-  const systemAccelerationWarning = systemDetectionTemporary || Boolean(systemAcceleration && !["nvidiaSmiNotFound", "noNvidiaGpu", "macOsCpuOnly"].includes(systemAcceleration.reasonCode) && systemAcceleration.backend !== "gpu");
   const liveLogRef = useRef<HTMLDivElement>(null);
   const followLiveLogRef = useRef(true);
   const workspaceRef = useRef<HTMLElement>(null);
@@ -347,12 +346,12 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   const [taskWorkspace, setTaskWorkspace] = useState(loadTaskWorkspace);
   const taskWorkspaceRef = useRef(taskWorkspace);
   taskWorkspaceRef.current = taskWorkspace;
+  const restoredTaskSelection = useRef(taskWorkspace.selected.kind === "task" ? taskWorkspace.selected.id : null);
+  const [overviewReady, setOverviewReady] = useState(false);
   const [runGateBusy, setRunGateBusy] = useState(false);
   const [autoRunNext, setAutoRunNext] = useState(false);
   const [preflight, setPreflight] = useState<PreflightSession | null>(null);
   const preflightRef = useRef<PreflightSession | null>(null);
-  const [gpuDialog, setGpuDialog] = useState<GpuDialogSession | null>(null);
-  const gpuDialogRef = useRef<GpuDialogSession | null>(null);
   const queueCheckingRef = useRef(false);
   const queueCompletionRef = useRef<Promise<void> | null>(null);
   const [queueChecking, setQueueChecking] = useState(false);
@@ -360,7 +359,6 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   const queueIssueDraftIdRef = useRef<string | null>(null);
   useEffect(() => () => {
     preflightRef.current?.resolve(null); preflightRef.current = null;
-    gpuDialogRef.current?.resolve(null); gpuDialogRef.current = null;
   }, []);
   const [inputDropActive, setInputDropActive] = useState(false);
   const [advancedSamplingOpen, setAdvancedSamplingOpen] = useState(false);
@@ -389,7 +387,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   const gaussianImportSelectionRef = useRef(gaussianImportSelectionId);
   gaussianImportSelectionRef.current = gaussianImportSelectionId;
   const inputModalOpen = useRef(false);
-  inputModalOpen.current = Boolean(unsupportedInput || gaussianImportSelectionId || preflight || gpuDialog || settingsOpen || failureDialog || showCancellationOverlay || (telemetryPreferences && !telemetryPreferences.consentDecided));
+  inputModalOpen.current = Boolean(unsupportedInput || gaussianImportSelectionId || preflight || settingsOpen || failureDialog || showCancellationOverlay || (telemetryPreferences && !telemetryPreferences.consentDecided));
   const drafts = taskWorkspace.drafts;
   const selectedTask = taskWorkspace.selected;
   const selectedSharedTask = selectedTask.kind === "task" ? sharedTasks[selectedTask.id] : selectedTask.kind === "project" ? Object.values(sharedTasks).find(task => task.project_id === selectedTask.id && !task.project_deleted) : null;
@@ -442,11 +440,33 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     [activeDraftId, autoRunNext, drafts, missingEngines.length, store.projectsRoot],
   );
   const runBusy = isRunning || runGateBusy;
+  const hardware = useGenerationHardware(selectedDraft,
+    initialSnapshotReady && overviewReady && viewMode === "tasks" && !runBusy && !settingsOpen
+      && !openingPreviewProjectId && !closingPreviewProjectId && !selectedDraft?.running && !sharedTasks[selectedDraft?.id ?? ""],
+    settingsOpen);
+  const geometryStatusId = useId();
+  const selectedGenerationDevice = selectedDevice(hardware.hardware, hardware.selection);
+  const assistanceReady = capabilityReady(hardware.capability);
+  const [continuationSelections, setContinuationSelections] = useState<Record<string, GpuSelection>>({});
   useEffect(() => {
     setTaskWorkspace(workspace => workspace.selected.kind === "draft" && sharedTasks[workspace.selected.id]
       ? { ...workspace, selected: { kind: "task", id: workspace.selected.id } }
       : workspace);
   }, [sharedTasks]);
+  useEffect(() => {
+    // Task IDs and catalog project IDs differ. Restore the authoritative
+    // saved task selection before allowing background capability checks.
+    if (!initialSnapshotReady || !overviewReady) return;
+    const id = restoredTaskSelection.current;
+    restoredTaskSelection.current = null;
+    if (!id || (sharedTasks[id] && !sharedTasks[id].project_deleted)) return;
+    setTaskWorkspace(workspace => {
+      if (workspace.selected.kind !== "task" || workspace.selected.id !== id) return workspace;
+      const project = store.projects.find(item => item.workspaceTaskId === id);
+      return { ...workspace, selected: project ? { kind: "project", id: project.id }
+        : { kind: "draft", id: workspace.drafts[0].id } };
+    });
+  }, [initialSnapshotReady, overviewReady, sharedTasks, store.projects]);
 
   const mutateTaskWorkspace = useCallback((updater: (workspace: typeof taskWorkspace) => typeof taskWorkspace) => {
     const next = updater(taskWorkspaceRef.current);
@@ -467,6 +487,12 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       }),
     }));
   }, [mutateTaskWorkspace]);
+
+  useEffect(() => {
+    if (selectedDraft && !selectedDraft.running && !selectedDraft.gpuSelection && selectedGenerationDevice) {
+      updateDraft(selectedDraft.id, { gpuSelection: deviceSelection(selectedGenerationDevice) });
+    }
+  }, [selectedDraft?.id, selectedDraft?.running, selectedDraft?.gpuSelection, selectedGenerationDevice, updateDraft]);
 
   useGpsDetection(drafts, updateDraft);
   useEffect(() => {
@@ -618,51 +644,51 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     return answers;
   }
 
-  const deviceSelection = (device: GpuInventory["devices"][number]): GpuSelection => ({
-    localDeviceId: device.localDeviceId,
-    deviceKind: device.deviceKind,
-    selectionConfidence: device.selectionConfidence,
+  const policyForStart = (draft: TaskDraft, gpu: GpuSelection) => draftGenerationPolicy({
+    ...draft, geometryAssistanceEnabled: Boolean(draft.geometryAssistanceEnabled && hardware.readyFor(draft, gpu)),
   });
+  const chooseDraftDevice = (selection: GpuSelection) => {
+    if (!selectedDraft || selectedDraft.running || runGateBusy) return;
+    queueRevisionRef.current += 1;
+    updateDraft(selectedDraft.id, { gpuSelection: selection, error: null });
+  };
 
-  async function chooseGenerationGpu(saved?: GpuSelection | null): Promise<GpuSelection | null> {
-    const view = await getGpuSettings(true);
-    const savedDevice = saved && view.inventory.devices.find(device => device.localDeviceId === saved.localDeviceId && device.deviceKind === saved.deviceKind);
-    if (savedDevice) return deviceSelection(savedDevice);
-    const savedDeviceUnavailable = Boolean(saved && !savedDevice);
-    if (view.inventory.devices.length === 0) throw new Error(t("common.unavailable"));
-    if (view.inventory.devices.length === 1) return deviceSelection(view.inventory.devices[0]);
-    const defaultDevice = view.settings.defaultGpu && view.inventory.devices.find(device => device.localDeviceId === view.settings.defaultGpu!.localDeviceId && device.deviceKind === view.settings.defaultGpu!.deviceKind);
-    if (!savedDeviceUnavailable && !view.settings.askOnMultipleGpus && defaultDevice) return deviceSelection(defaultDevice);
-    if (gpuDialogRef.current) return null;
-    return new Promise<GpuSelection | null>(resolve => {
-      const session: GpuDialogSession = {
-        inventory: view.inventory,
-        initialDeviceId: defaultDevice?.localDeviceId ?? view.inventory.recommendedDeviceId,
-        resolve,
-      };
-      gpuDialogRef.current = session;
-      setGpuDialog(session);
-    });
-  }
-
-  async function finishGpuSelection(result: GpuSelectionResult | null) {
-    const session = gpuDialogRef.current;
-    if (!session) return;
-    if (result?.remember) {
-      try {
-        await setGpuSettings({ defaultGpu: result.selection, askOnMultipleGpus: false });
-      } catch (error) {
-        store.setError(messageOf(error));
-        gpuDialogRef.current = null;
-        setGpuDialog(null);
-        session.resolve(null);
-        return;
-      }
+  function continuationGpu(key: string, saved?: GpuSelection | null, frozen = false): { ready: boolean; selection?: GpuSelection } {
+    // Never require a new hardware probe merely to reconcile a saved
+    // publication. The backend validates the actual saved route if it needs
+    // to run engines, and no replacement device is supplied here.
+    if (frozen || (saved && selectedDevice(hardware.hardware, saved))) return { ready: true };
+    const selected = continuationSelections[key];
+    if (selectedDevice(hardware.hardware, selected)) return { ready: true, selection: selected };
+    if (!saved && hardware.hardware?.inventory.devices.length === 1) {
+      return { ready: true, selection: deviceSelection(hardware.hardware.inventory.devices[0]) };
     }
-    gpuDialogRef.current = null;
-    setGpuDialog(null);
-    session.resolve(result?.selection ?? null);
+    return { ready: false };
   }
+
+  const resumeContext = selectedSharedTask && !taskIsActive(selectedSharedTask) && selectedSharedTask.status !== "completed"
+    ? { key: `task:${selectedSharedTask.task_id}`, saved: selectedSharedTask.gpu_selection, frozen: Boolean(selectedSharedTask.resolved_hardware) }
+    : !selectedSharedTask && selectedProject && selectedProject.status !== "completed" && selectedProject.status !== "running"
+      && projectDetail?.project.id === selectedProject.id
+      ? { key: `project:${selectedProject.id}`, saved: projectDetail.gpuSelection, frozen: Boolean(projectDetail.resolvedHardware) }
+      : null;
+  const resumeChoice = resumeContext ? continuationGpu(resumeContext.key, resumeContext.saved, resumeContext.frozen) : { ready: true };
+  const needsResumeChoice = Boolean(resumeContext && !resumeContext.frozen && !selectedDevice(hardware.hardware, resumeContext.saved));
+  useEffect(() => {
+    if (!resumeContext || !needsResumeChoice || resumeContext.saved || continuationSelections[resumeContext.key]) return;
+    const device = defaultDevice(hardware.hardware);
+    if (device) setContinuationSelections(current => ({ ...current, [resumeContext.key]: deviceSelection(device) }));
+  }, [resumeContext?.key, resumeContext?.saved, needsResumeChoice, hardware.hardware, continuationSelections]);
+  const resumeHardwareSelector = needsResumeChoice && resumeContext
+    ? <GenerationHardwareSection><GenerationGpuSelector hardware={hardware.hardware}
+      selection={continuationSelections[resumeContext.key] ?? resumeContext.saved}
+      disabled={runBusy} onRefresh={hardware.refresh} onSelect={selection => setContinuationSelections(current => ({ ...current, [resumeContext.key]: selection }))} /></GenerationHardwareSection>
+    : null;
+  const generationHardwarePanel = <GenerationHardwarePanel hardware={hardware.hardware} selection={hardware.selection}
+    status={selectedGenerationDevice ? hardware.hardware?.accelerations?.[selectedGenerationDevice.localDeviceId]
+      ?? (selectedGenerationDevice.recommended ? systemAcceleration : null) : null}
+    capability={hardware.capability} statusId={geometryStatusId} normalsOnly={hardware.onlyNormals}
+    disabled={runGateBusy || Boolean(selectedDraft?.running)} onSelect={chooseDraftDevice} onRefresh={hardware.refresh} />;
 
   function showQueueInputIssue(issue: NonNullable<ReturnType<typeof firstQueueInputIssue>>, starting = false) {
     setAutoQueueEnabled(false);
@@ -1068,7 +1094,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
             : null;
           const selectedExists = workspace.selected.kind === "draft"
             ? drafts.some((draft) => draft.id === workspace.selected.id)
-            : overview.projects.some((project) => project.id === workspace.selected.id);
+            : workspace.selected.kind === "task" || overview.projects.some((project) => project.id === workspace.selected.id);
           const selected = promotedProject
             ? { kind: "project" as const, id: promotedProject.id }
             : selectedExists
@@ -1077,7 +1103,8 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
           return { ...workspace, drafts, selected };
         });
       })
-      .catch((error) => store.setError(messageOf(error)));
+      .catch((error) => store.setError(messageOf(error)))
+      .finally(() => setOverviewReady(true));
     const revision = ++accelerationRequestRevision.current;
     void checkEngines()
       .then((engines) => {
@@ -1673,6 +1700,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     updateDraft(draftId, { error: translate('zh-CN', 'geometry.unavailable'), errorContext: undefined });
     store.setPhase('idle');
     setAutoQueueEnabled(false);
+    hardware.refresh();
     return true;
   };
 
@@ -1728,18 +1756,17 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       if (autoRunNextRef.current) setAutoQueueEnabled(false);
       return;
     }
-    let gpuSelection: GpuSelection | null;
-    try {
-      gpuSelection = await chooseGenerationGpu();
-    } catch (error) {
-      updateDraft(draft.id, { error: messageOf(error) });
-      gpuSelection = null;
-    }
+    const latestDraft = taskWorkspaceRef.current.drafts.find(item => item.id === draft.id) ?? draft;
+    const gpuSelection = hardware.selectionFor(latestDraft);
     if (!gpuSelection) {
+      if (latestDraft.gpuSelection) updateDraft(draft.id, { error: t("gpu.selectedUnavailable") });
+      selectDraft(draft.id);
       releaseRunGate();
       if (autoRunNextRef.current) setAutoQueueEnabled(false);
       return;
     }
+    const executionPolicy = policyForStart(latestDraft, gpuSelection);
+    updateDraft(draft.id, { gpuSelection });
     if (!draft?.inputPath || !draft.plan) { releaseRunGate(); return; }
     clearCancellationFeedback();
     runElapsedOffset.current = 0;
@@ -1764,7 +1791,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     let nextIndex = 0;
     try {
       const options=draft.kind==='reshoot'?{condition:preflightAnswers[`${draft.id}:reshootCondition`] as import('../types/pipeline').ReshootCondition,allowFallback:draft.autoRetryEnabled,sourceIdentity:draft.reshootSource!.sourceIdentity!,inputIdentity:JSON.stringify(Object.values(draft.inputAnalyses??{}).map(a=>a.identity)),projection:'perspective' as const,imageMatchingStrategy:'exhaustive' as const}:undefined;
-      const result = draft.inputs?await startInputsPipeline(confirmedInputs(draft,preflightAnswers),draft.quality,store.projectsRoot,draft.id,draftGenerationPolicy(draft),draft.sourceProjectId,options,gpuSelection):await startPipeline(draft.inputPath, draft.quality, store.projectsRoot, true, draft.id, resolvedProjection(taskWorkspaceRef.current.drafts.find(item => item.id === draft.id) ?? draft), draft.projectionDetection?.sourceIdentity, imageMatchingStrategy(draft, preflightAnswers), draftGenerationPolicy(draft),gpuSelection);
+      const result = draft.inputs?await startInputsPipeline(confirmedInputs(draft,preflightAnswers),draft.quality,store.projectsRoot,draft.id,executionPolicy,draft.sourceProjectId,options,gpuSelection):await startPipeline(draft.inputPath, draft.quality, store.projectsRoot, true, draft.id, resolvedProjection(taskWorkspaceRef.current.drafts.find(item => item.id === draft.id) ?? draft), draft.projectionDetection?.sourceIdentity, imageMatchingStrategy(draft, preflightAnswers), executionPolicy,gpuSelection);
       setLiveElapsedMs((current) => Math.max(current, result.durationMs));
       store.setResult(result);
       store.setPhase("completed");
@@ -1838,10 +1865,20 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     setQueueInputNotice(null);
     const savedTask = Object.values(sharedTasks)
       .find(task => task.project_id === project.id && !task.project_deleted);
-    let gpuSelection: GpuSelection | null = null;
-    try { gpuSelection = await chooseGenerationGpu(savedTask?.gpu_selection); }
-    catch (error) { setProjectActionError({ projectId: project.id, message: messageOf(error), occurredAt: Date.now() }); }
-    if (!gpuSelection) { releaseRunGate(); return; }
+    let detail = projectDetail?.project.id === project.id ? projectDetail : null;
+    if (!savedTask && !detail) {
+      // A row's Continue action can precede the async detail render. Read
+      // the saved selection before allowing any replacement on an old task.
+      try { detail = await getProjectTaskDetail(project.id); }
+      catch (error) {
+        setProjectActionError({ projectId: project.id, message: messageOf(error), occurredAt: Date.now() });
+        selectProject(project); releaseRunGate(); return;
+      }
+    }
+    const choice = continuationGpu(savedTask ? `task:${savedTask.task_id}` : `project:${project.id}`,
+      savedTask?.gpu_selection ?? detail?.gpuSelection, Boolean(savedTask?.resolved_hardware ?? detail?.resolvedHardware));
+    if (!choice.ready) { selectProject(project); releaseRunGate(); return; }
+    const gpuSelection = choice.selection;
     // Bind the displayed execution before any asynchronous refresh. Only old
     // catalog-only projects without a task record use the project-ID adapter.
     const boundRunId = expectedRunId ?? Object.values(sharedTasks)
@@ -2051,8 +2088,10 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       if (latestSource.sourceIdentity !== source.sourceIdentity || latestPlan.sourceIdentity !== finalPlan.sourceIdentity) throw new Error(t('preflight.changed'));
       const current = taskWorkspaceRef.current.drafts.find(item => item.id === draft.id);
       if (!current || current.inputChecking || preflightSnapshot(current) !== preflightSnapshot(confirmedDraft) || useAppStore.getState().projectsRoot !== store.projectsRoot) throw new Error(t('preflight.changed'));
-      gpuSelection = await chooseGenerationGpu();
+      gpuSelection = hardware.selectionFor(current) ?? null;
       if (!gpuSelection) { if (autoRunNextRef.current) setAutoQueueEnabled(false); return; }
+      confirmedDraft = current;
+      updateDraft(draft.id, { gpuSelection });
       preflightPassed = true;
     } catch (error) {
       updateDraft(draft.id, { error: messageOf(error) });
@@ -2082,7 +2121,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
         workspaceTaskId: draft.id,
         quality: confirmedDraft.quality,
         plannerEnabled: true,
-        generationPolicy: draftGenerationPolicy(confirmedDraft),
+        generationPolicy: policyForStart(confirmedDraft, gpuSelection!),
         reshootOptions: {
           condition: reshootAnswers![`${draft.id}:reshootCondition`] as import('../types/pipeline').ReshootCondition,
           cameraRelation: confirmedDraft.reshootSource!.projection === 'equirectangular' ? undefined : reshootAnswers![`${draft.id}:reshootCamera`] as import('../types/pipeline').ReshootCameraRelation,
@@ -2220,17 +2259,16 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       setFailureDialog(null);
       mutateTaskWorkspace(workspace => ({ ...workspace, selected: { kind: 'task', id: failure.taskId! } }));
       clearCancellationFeedback();
-      let gpuSelection: GpuSelection | null = null;
-      try { gpuSelection = await chooseGenerationGpu(sharedTasks[failure.taskId]?.gpu_selection); }
-      catch (error) { store.setError(messageOf(error)); }
-      if (!gpuSelection) {
+      const saved = sharedTasks[failure.taskId];
+      const choice = continuationGpu(`task:${failure.taskId}`, saved?.gpu_selection, Boolean(saved?.resolved_hardware));
+      if (!choice.ready) {
         releaseRunGate();
         setFailureDialogAction(null);
         return;
       }
       store.beginRun();
       try {
-        const result = await continueTaskPipeline(failure.taskId, failure.runId, gpuSelection);
+        const result = await continueTaskPipeline(failure.taskId, failure.runId, choice.selection);
         store.setResult(result);
         store.setPhase('completed');
         await Promise.allSettled([refreshProjects(), refreshTasks()]);
@@ -2321,7 +2359,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   const projectConfigurationDetails = selectedProject && projectDetail
     ? projectDetail.imported
       ? <ImportedProjectDetails detail={projectDetail} onRevealSource={() => void revealImportedSource(selectedProject.id).catch(error => setProjectActionError({ projectId: selectedProject.id, message: messageOf(error), occurredAt: Date.now() }))} onRelink={() => void relinkImportedSource(selectedProject.id)} />
-      : <TaskConfiguration inputs={projectDetail.inputs} generationPolicy={projectDetail.generationPolicy} automaticallyRetried={projectDetail.automaticallyRetried} active={selectedProject.status === "running"} reshootRecipe={projectDetail.reshootRecipe} sourcePath={projectDetail.sourcePath ?? selectedProject.sourceName} projectsRoot={projectDetail.projectsRoot ?? parentPath(selectedProject.projectPath)} inputType={projectDetail.inputType!} quality={selectedProject.quality!} plannerEnabled={projectDetail.plannerEnabled!} completed={selectedProject.status === "completed"} inheritedFrom={selectedProject.status === "completed" ? null : projectDetail.sourceProjectId ? "reshoot" : "resume"} acceleration={systemAcceleration} videoProjection={projectDetail.videoProjection} inputProjection={projectDetail.inputProjection} video={projectDetail.video} imageSequence={projectDetail.imageSequence} estimatedFrames={projectDetail.estimatedFrames} estimate={projectEstimate?.projectId === selectedProject.id ? projectEstimate.value : null} />
+      : <TaskConfiguration inputs={projectDetail.inputs} generationPolicy={projectDetail.generationPolicy} geometryAssistanceEffective={projectDetail.geometryAssistanceEffective} automaticallyRetried={projectDetail.automaticallyRetried} active={selectedProject.status === "running"} reshootRecipe={projectDetail.reshootRecipe} sourcePath={projectDetail.sourcePath ?? selectedProject.sourceName} projectsRoot={projectDetail.projectsRoot ?? parentPath(selectedProject.projectPath)} inputType={projectDetail.inputType!} quality={selectedProject.quality!} plannerEnabled={projectDetail.plannerEnabled!} completed={selectedProject.status === "completed"} inheritedFrom={selectedProject.status === "completed" ? null : projectDetail.sourceProjectId ? "reshoot" : "resume"} acceleration={[...(projectDetail.activityEvents ?? [])].reverse().find(event=>event.acceleration)?.acceleration ?? (selectedProject.status === "completed" ? null : systemAcceleration)} videoProjection={projectDetail.videoProjection} inputProjection={projectDetail.inputProjection} video={projectDetail.video} imageSequence={projectDetail.imageSequence} estimatedFrames={projectDetail.estimatedFrames} estimate={projectEstimate?.projectId === selectedProject.id ? projectEstimate.value : null} />
     : null;
   const historicalTaskProgress = selectedProject && projectDetail
     ? projectDetail.imported || projectDetail.stage == null || projectDetail.progress == null
@@ -2354,9 +2392,13 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   const renderSharedRows = (items: import("../types/tasks").SharedTask[]) => items.map(renderSharedRow);
   const renderCompletedProjectRow = (project: ProjectSummary) => <ProjectRow key={`project:${project.id}`} project={project} selected={selectedTask.kind === "project" && selectedTask.id === project.id} busy={runBusy} previewing={openingPreviewProjectId === project.id} previewDisabled={openingPreviewProjectId !== null || closingPreviewProjectId === project.id} deleting={deletingProjectId === project.id} revealing={revealingProjectId === project.id} onSelect={selectProject} onPreview={(item) => void previewProject(item)} onReshoot={(item) => void openReshoot(item)} onResume={() => undefined} onReveal={(item) => void showProject(item)} onDelete={(item) => void removeProject(item)} />;
 
+  const chrome = currentWindowChrome();
   if (viewMode === "preview") {
     return <main className="app-shell preview-mode">
-      <Suspense fallback={<section className="preview-pane active preview-workspace"><div className="preview-empty"><LoaderCircle className="spin" size={24} /><strong>{t("preview.preparingModule")}</strong></div></section>}>
+      <Suspense fallback={<section className="preview-pane active preview-workspace">
+        {chrome !== "browser" && <header className={`preview-loading-header${windowChromeClass(chrome)}`} data-tauri-drag-region=""><div className="titlebar-drag-space" data-tauri-drag-region="" /><WindowControls chrome={chrome} /></header>}
+        <div className="preview-empty"><LoaderCircle className="spin" size={24} /><strong>{t("preview.preparingModule")}</strong></div>
+      </section>}>
         <GaussianViewer previewSessionId={previewSessionId} onExit={exitPreview} onDisposed={previewRendererDisposed} pipelineRunning={isRunning} />
       </Suspense>
     </main>;
@@ -2364,21 +2406,23 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
 
   return <main className={isResizing ? "app-shell resizing" : "app-shell"}>
     <div className="interface-frame" style={{ "--ui-scale": uiScale / 100, "--ui-size": `${10000 / uiScale}%` } as CSSProperties}>
-    <header className="topbar">
-      <div className="brand-lockup"><span className="brand-mark"><img src={appLogo} alt="" aria-hidden="true" /></span><span className="brand-name">OOO<span>Splat</span></span><span className="version-tag">LOCAL / {packageMetadata.version}</span></div>
-      <div className="topbar-actions">
+    <header className={`topbar${windowChromeClass(chrome)}`} data-tauri-drag-region="">
+      <div className="brand-lockup" data-tauri-drag-region="deep"><span className="brand-name">OOO<span>Splat</span></span><span className="version-tag">LOCAL / {packageMetadata.version}</span></div>
+      <div className="titlebar-drag-space" data-tauri-drag-region="" aria-hidden="true" />
+      <div className="topbar-actions" data-tauri-drag-region="false">
         <button className="settings-action language-action" type="button" title={t("language.switchTo")} aria-label={t("language.switchTo")} onClick={toggleLocale}><Languages size={15} />{t("language.target")}</button>
         {updates.release && <button className="settings-action update-notice-action" type="button" onClick={updates.open}><BellDot size={15} />{t("update.found")}</button>}
         <button className="settings-action" type="button" onClick={() => setSettingsOpen(true)}><Settings2 size={15} />{t("top.settings")}</button>
         <EngineStatusPopover engines={store.engines} />
       </div>
+      <WindowControls chrome={chrome} />
     </header>
 
     <section className="workspace" ref={workspaceRef} style={{ "--left-pane-width": `${leftPanePercent}%` } as CSSProperties}>
       <section className="control-pane" ref={controlPaneRef} aria-label={t("task.console")}>
         <div className="pane-header"><h1>{selectedSharedTask ? basename(selectedSharedTask.input_path) : selectedProject?.name ?? (selectedDraft?.kind === "reshoot" ? draftDisplayName(selectedDraft, t("workspace.newTask"), t("project.reshoot"),t("inputs.mixed")) : t("task.create"))}</h1><span className={(selectedSharedTask ? taskIsActive(selectedSharedTask) : selectedShowsLiveRun) ? "run-state active" : "run-state"}>{selectedSharedTask ? taskStatusLabel(locale,selectedSharedTask.status) : selectedProject ? t(statusKey[selectedProject.status]) : selectedShowsLiveRun ? t("task.running") : t("task.idle")}</span></div>
 
-        {selectedSharedTask && <SharedTaskDetail key={`${selectedSharedTask.task_id}:${selectedSharedTask.run_id}`} task={selectedSharedTask} externalError={projectActionError?.projectId === selectedSharedTask.project_id ? projectActionError.message : null} project={store.projects.find(item => item.id === selectedSharedTask.project_id)} acceleration={systemAcceleration} showRuntimePanel={uiPreferences.showRuntimePanel} canStart={!isRunning && !runGateBusy && missingEngines.length === 0} canContinue={!isRunning && !runGateBusy} onBeforeContinue={() => { setAutoQueueEnabled(false); queueIssueDraftIdRef.current = null; setQueueInputNotice(null); }} onResume={resume} />}
+        {selectedSharedTask && <SharedTaskDetail key={`${selectedSharedTask.task_id}:${selectedSharedTask.run_id}`} task={selectedSharedTask} externalError={projectActionError?.projectId === selectedSharedTask.project_id ? projectActionError.message : null} project={store.projects.find(item => item.id === selectedSharedTask.project_id)} acceleration={systemAcceleration} showRuntimePanel={uiPreferences.showRuntimePanel} canStart={!isRunning && !runGateBusy && missingEngines.length === 0 && resumeChoice.ready} canContinue={!isRunning && !runGateBusy && resumeChoice.ready} gpuSelection={resumeChoice.selection} hardwareSelector={resumeHardwareSelector} onBeforeContinue={() => { setAutoQueueEnabled(false); queueIssueDraftIdRef.current = null; setQueueInputNotice(null); }} onResume={resume} />}
 
         {selectedDraft?.kind === "generation" && <><div className="form-section">
           <div className="field-label-row input-label-row"><label className="field-label">{t("input.label")}</label><CaptureAdviceHelp /></div>
@@ -2406,20 +2450,13 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
               <span><strong>{t("retry.label")}</strong><small>{t("retry.hint")}</small></span>
               <i aria-hidden="true"><span /></i>
             </button>
-            {typeof selectedDraft.geometryAssistanceEnabled === 'boolean' && <GeometryAssistanceSwitch enabled={selectedDraft.geometryAssistanceEnabled} disabled={selectedDraft.running} onChange={changeGeometryAssistance} />}
+            {typeof selectedDraft.geometryAssistanceEnabled === 'boolean' && <GeometryAssistanceSwitch enabled={selectedDraft.geometryAssistanceEnabled && assistanceReady} disabled={selectedDraft.running || !assistanceReady || runGateBusy} statusId={geometryStatusId} onChange={changeGeometryAssistance} />}
           </div>
         </div>
 
-        <div className={`acceleration-status ${systemDetectionTemporary ? "warning" : systemAcceleration?.backend === "gpu" ? "gpu" : systemAccelerationWarning ? "warning" : "cpu"}`} aria-live="polite">
-          <span className="acceleration-icon">{systemAcceleration == null ? <LoaderCircle className="spin" size={17} /> : systemDetectionTemporary || systemAccelerationWarning ? <CircleAlert size={17} /> : systemAcceleration.backend === "gpu" ? <Zap size={17} fill="currentColor" /> : <Cpu size={17} />}</span>
-          <span>
-            <strong>{systemAcceleration == null ? t("gpu.detecting") : systemDetectionTemporary ? t("gpu.temporarilyUnavailable") : systemAcceleration.backend === "gpu" ? t("gpu.enabled") : t("gpu.cpu")}</strong>
-            <small>{systemAcceleration == null ? t("gpu.reading") : systemDetectionTemporary ? `${t("gpu.temporaryHint")}${systemAcceleration.device ? ` · ${systemAcceleration.device.name}` : ""}` : systemAcceleration.backend === "gpu" && systemAcceleration.device ? `${systemAcceleration.device.name}${systemAcceleration.device.totalMemoryMb ? ` · ${t("gpu.memory", { value: (systemAcceleration.device.totalMemoryMb / 1024).toFixed(1) })}` : ""} · ${t("gpu.driver", { value: systemAcceleration.device.driverVersion })} · Compute Capability ${systemAcceleration.device.computeCapability}` : systemAcceleration.reasonCode === "macOsCpuOnly" ? localizePipelineMessage(locale, systemAcceleration.reason) : `${localizePipelineMessage(locale, systemAcceleration.reason)} · ${t("gpu.requirements", { driver: systemAcceleration.requirements.minimumDriverVersion, capability: systemAcceleration.requirements.minimumComputeCapability })}`}</small>
-            {selectedShowsLiveRun && store.taskColmapAcceleration && <small>{t("gpu.currentTask")} · {store.taskColmapAcceleration.backend === "gpu" ? t("gpu.taskGpu", { device: store.taskColmapAcceleration.device?.name ?? "NVIDIA GPU" }) : t("gpu.taskCpu")}</small>}
-          </span>
-        </div>
+        {generationHardwarePanel}
 
-        <button className="primary-action" type="button" disabled={runBusy || queueChecking || !!preflight || selectedDraft.inputChecking || selectedDraft.needsValidation || !draftProjectionReady(selectedDraft) || !selectedDraft.inputPath || !selectedDraft.plan || !store.projectsRoot || missingEngines.length > 0} onClick={() => void generate()}><Play size={16} fill="currentColor" />{t("generate.start")}</button>
+        <button className="primary-action" type="button" disabled={runBusy || queueChecking || !!preflight || !selectedGenerationDevice || selectedDraft.inputChecking || selectedDraft.needsValidation || !draftProjectionReady(selectedDraft) || !selectedDraft.inputPath || !selectedDraft.plan || !store.projectsRoot || missingEngines.length > 0} onClick={() => void generate()}><Play size={16} fill="currentColor" />{t("generate.start")}</button>
         {detailErrorBanner}
         </>}
 
@@ -2452,20 +2489,14 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
                 <span><strong>{t("retry.label")}</strong><small>{t("retry.hint")}</small></span>
                 <i aria-hidden="true"><span /></i>
               </button>
-              {typeof selectedDraft.geometryAssistanceEnabled === 'boolean' && <GeometryAssistanceSwitch enabled={selectedDraft.geometryAssistanceEnabled} disabled={selectedDraft.running} onChange={changeGeometryAssistance} />}
+              {typeof selectedDraft.geometryAssistanceEnabled === 'boolean' && <GeometryAssistanceSwitch enabled={selectedDraft.geometryAssistanceEnabled && assistanceReady} disabled={selectedDraft.running || !assistanceReady || runGateBusy} statusId={geometryStatusId} onChange={changeGeometryAssistance} />}
             </div>
           </div>
 
-          <div className={`acceleration-status ${systemDetectionTemporary ? "warning" : systemAcceleration?.backend === "gpu" ? "gpu" : systemAccelerationWarning ? "warning" : "cpu"}`} aria-live="polite">
-            <span className="acceleration-icon">{systemAcceleration == null ? <LoaderCircle className="spin" size={17} /> : systemDetectionTemporary || systemAccelerationWarning ? <CircleAlert size={17} /> : systemAcceleration.backend === "gpu" ? <Zap size={17} fill="currentColor" /> : <Cpu size={17} />}</span>
-            <span>
-              <strong>{systemAcceleration == null ? t("gpu.detecting") : systemDetectionTemporary ? t("gpu.temporarilyUnavailable") : systemAcceleration.backend === "gpu" ? t("gpu.enabled") : t("gpu.cpu")}</strong>
-              <small>{systemAcceleration == null ? t("gpu.reading") : systemDetectionTemporary ? `${t("gpu.temporaryHint")}${systemAcceleration.device ? ` · ${systemAcceleration.device.name}` : ""}` : systemAcceleration.backend === "gpu" && systemAcceleration.device ? `${systemAcceleration.device.name}${systemAcceleration.device.totalMemoryMb ? ` · ${t("gpu.memory", { value: (systemAcceleration.device.totalMemoryMb / 1024).toFixed(1) })}` : ""} · ${t("gpu.driver", { value: systemAcceleration.device.driverVersion })} · Compute Capability ${systemAcceleration.device.computeCapability}` : systemAcceleration.reasonCode === "macOsCpuOnly" ? localizePipelineMessage(locale, systemAcceleration.reason) : `${localizePipelineMessage(locale, systemAcceleration.reason)} · ${t("gpu.requirements", { driver: systemAcceleration.requirements.minimumDriverVersion, capability: systemAcceleration.requirements.minimumComputeCapability })}`}</small>
-            </span>
-          </div>
+          {generationHardwarePanel}
 
           {!selectedDraft.inputs && selectedDraft.reshootPlan && !selectedDraft.reshootPlan.compatible && <div className="reshoot-plan incompatible"><strong>{selectedDraft.inputPath ? basename(selectedDraft.inputPath) : ""}</strong><span>{selectedDraft.reshootPlan.preparedWidth} × {selectedDraft.reshootPlan.preparedHeight}</span><span>{selectedDraft.reshootPlan.incompatibilityReason}</span></div>}
-          <button className="primary-action" type="button" disabled={runBusy || reshootBusy || !!preflight || selectedDraft.inputChecking || !draftProjectionReady(selectedDraft) || !selectedDraft.reshootPlan?.compatible || !store.projectsRoot || missingEngines.length > 0} onClick={() => void runReshoot()}><Play size={16} fill="currentColor" />{t("generate.start")}</button>
+          <button className="primary-action" type="button" disabled={runBusy || reshootBusy || !!preflight || !selectedGenerationDevice || selectedDraft.inputChecking || !draftProjectionReady(selectedDraft) || !selectedDraft.reshootPlan?.compatible || !store.projectsRoot || missingEngines.length > 0} onClick={() => void runReshoot()}><Play size={16} fill="currentColor" />{t("generate.start")}</button>
           {detailErrorBanner}
         </section>}
 
@@ -2481,7 +2512,8 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
             {projectConfigurationDetails}
             <InputAdoptionWarning inputs={projectDetail?.inputs} />
             {detailErrorBanner}
-            <button className="primary-action" type="button" disabled={runBusy || selectedProject.status === "running"} onClick={() => void resume(selectedProject)}><Play size={16} fill="currentColor" />{t("project.continue")}</button>
+            {resumeHardwareSelector}
+            <button className="primary-action" type="button" disabled={runBusy || !resumeChoice.ready || selectedProject.status === "running"} onClick={() => void resume(selectedProject)}><Play size={16} fill="currentColor" />{t("project.continue")}</button>
             {historicalTaskProgress}
           </div> : detailErrorBanner}
         </section>}
@@ -2567,11 +2599,10 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     </div>}
     {failureDialog && <FailureGuidanceDialog failure={failureDialog} action={failureDialogAction} canContinue={!runBusy} onClose={closeFailureDialog} onRetry={() => void retryFailedProject()} onOpenLogs={() => void openFailureLogs()} />}
     {telemetryPreferences && !telemetryPreferences.consentDecided && <TelemetryPreferences mode="consent" preferences={telemetryPreferences} busy={telemetryBusy} onChange={(enabled) => void changeTelemetryConsent(enabled)} />}
-    {settingsOpen && <SettingsDialog appearance={appearance} preferences={telemetryPreferences} telemetryBusy={telemetryBusy} showRuntimePanel={uiPreferences.showRuntimePanel} onTelemetryChange={(enabled) => void changeTelemetryConsent(enabled)} onRuntimePanelChange={changeRuntimePanelPreference} onClose={closeSettings} updatePanel={<UpdateSettingsRow result={updates.result} busy={updates.busy} failed={updates.failed} cooldownSeconds={updates.cooldownSeconds} onCheck={() => void checkUpdatesManually()} />} />}
-    {unsupportedInput && !settingsOpen && !failureDialog && !showCancellationOverlay && !gaussianImportSelectionId && !gpuDialog && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <UnsupportedInputDialog reason={unsupportedInput} onClose={() => setUnsupportedInput(null)} />}
-    {preflight && !unsupportedInput && !settingsOpen && !failureDialog && !showCancellationOverlay && !gaussianImportSelectionId && !gpuDialog && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <GenerationPreflightDialog key={preflight.questions.map(item => item.snapshot).join('|')} session={preflight} onFinish={finishPreflight} />}
-    {gpuDialog && !unsupportedInput && !settingsOpen && !failureDialog && !showCancellationOverlay && !gaussianImportSelectionId && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <GpuSelectionDialog inventory={gpuDialog.inventory} initialDeviceId={gpuDialog.initialDeviceId} onFinish={(result) => void finishGpuSelection(result)} />}
-    {updates.dialogRequested && updates.release && !unsupportedInput && !gaussianImportSelectionId && !preflight && !gpuDialog && !queueChecking && !settingsOpen && !failureDialog && !showCancellationOverlay && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <UpdateNoticeDialog currentVersion={updates.result!.currentVersion} release={updates.release} onClose={updates.dismiss} />}
+    {settingsOpen && <SettingsDialog appearance={appearance} preferences={telemetryPreferences} telemetryBusy={telemetryBusy} showRuntimePanel={uiPreferences.showRuntimePanel} onTelemetryChange={(enabled) => void changeTelemetryConsent(enabled)} onRuntimePanelChange={changeRuntimePanelPreference} onClose={closeSettings} updatePanel={<UpdateSettingsRow result={updates.result} busy={updates.busy} failed={updates.failed} cooldownSeconds={updates.cooldownSeconds} onCheck={() => void checkUpdatesManually()} />} onHardwareSaved={hardware.adoptHardware} />}
+    {unsupportedInput && !settingsOpen && !failureDialog && !showCancellationOverlay && !gaussianImportSelectionId && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <UnsupportedInputDialog reason={unsupportedInput} onClose={() => setUnsupportedInput(null)} />}
+    {preflight && !unsupportedInput && !settingsOpen && !failureDialog && !showCancellationOverlay && !gaussianImportSelectionId && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <GenerationPreflightDialog key={preflight.questions.map(item => item.snapshot).join('|')} session={preflight} onFinish={finishPreflight} />}
+    {updates.dialogRequested && updates.release && !unsupportedInput && !gaussianImportSelectionId && !preflight && !queueChecking && !settingsOpen && !failureDialog && !showCancellationOverlay && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <UpdateNoticeDialog currentVersion={updates.result!.currentVersion} release={updates.release} onClose={updates.dismiss} />}
     {gaussianImportSelectionId && <GaussianImportDialog selectionId={gaussianImportSelectionId} onClose={() => { gaussianSelectionRevision.current += 1; setGaussianImportSelectionId(null); }} onImported={finishGaussianImport} onUnsupportedInput={reason => { if (gaussianImportSelectionRef.current !== gaussianImportSelectionId) return; gaussianSelectionRevision.current += 1; setGaussianImportSelectionId(null); showUnsupportedInput(reason); }} />}
   </main>;
 }

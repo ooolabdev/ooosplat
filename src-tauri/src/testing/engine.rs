@@ -57,7 +57,10 @@ pub(super) fn operation(spec: &ProcessSpec) -> Result<(String, String)> {
     } else if name.starts_with("brush_app") {
         "brush"
     } else if name.starts_with("ooo-splat-inference") {
-        if args.first().is_some_and(|a| a == "--geometry-request") {
+        if args
+            .first()
+            .is_some_and(|a| a == "--geometry-request" || a == "--geometry-capability")
+        {
             "geometry"
         } else {
             "inference"
@@ -85,7 +88,11 @@ pub(super) fn operation(spec: &ProcessSpec) -> Result<(String, String)> {
             }
             .into(),
             "brush" => "train".into(),
+            "inference" if args.first().is_some_and(|a| a == "--probe-webgpu") => "probe".into(),
             "inference" => "predict".into(),
+            "geometry" if args.first().is_some_and(|a| a == "--geometry-capability") => {
+                "pair".into()
+            }
             "geometry" => {
                 let path = args
                     .get(1)
@@ -103,7 +110,26 @@ pub(super) fn operation(spec: &ProcessSpec) -> Result<(String, String)> {
                 .to_string(),
         }
     };
-    Ok((engine.into(), op))
+    let capability = matches!(engine, "inference" | "geometry")
+        && args
+            .get(1)
+            .is_some_and(|p| is_capability_path(Path::new(p.as_ref())));
+    Ok((
+        engine.into(),
+        if capability {
+            format!("check-{op}")
+        } else {
+            op
+        },
+    ))
+}
+
+pub(super) fn is_capability_path(path: &Path) -> bool {
+    path.components().any(|part| {
+        part.as_os_str()
+            .to_string_lossy()
+            .starts_with("geometry-capability-")
+    })
 }
 fn emit(spec: &ProcessSpec, lifecycle: &Option<ProcessObserver>, event: ProcessUpdate, both: bool) {
     super::lifecycle::observe_process(spec, &event);
@@ -123,11 +149,14 @@ fn help() -> String {
 // Independent adapter grammar. An unmodelled option must never be silently
 // accepted as though the simulated engine had honoured it.
 fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<()> {
+    let operation = operation.strip_prefix("check-").unwrap_or(operation);
     let allowed = match (engine, operation) {
         ("colmap", "help") => "-h --help -version",
         ("brush", "help") => "--help",
+        ("inference", "probe") => "--probe-webgpu",
         ("inference", "predict") => "--request",
         ("geometry", "free_space" | "votes") => "--geometry-request",
+        ("geometry", "pair") => "--geometry-capability",
         ("colmap", "image_undistorter") => "--image_path --input_path --output_path --output_type --copy_policy --max_image_size --max_scale",
         ("colmap", "feature_extractor") => "--database_path --image_path --image_list_path --FeatureExtraction.gpu_index --FeatureExtraction.max_image_size --FeatureExtraction.use_gpu --ImageReader.camera_model --ImageReader.camera_params --ImageReader.existing_camera_id --ImageReader.mask_path --ImageReader.single_camera --SiftExtraction.max_num_features",
         ("colmap", "mapper" | "pose_prior_mapper") => "--database_path --image_path --input_path --output_path --Mapper.ba_global_backend --Mapper.ba_local_backend --Mapper.ba_global_gpu_index --Mapper.ba_global_frames_ratio --Mapper.ba_global_points_ratio --Mapper.ba_refine_focal_length --Mapper.ba_refine_principal_point --Mapper.ba_refine_extra_params --Mapper.constant_camera_list_path --Mapper.fix_existing_frames --Mapper.image_list_path --Mapper.init_image_id1 --Mapper.init_max_forward_motion --Mapper.init_min_tri_angle --Mapper.multiple_models --Mapper.random_seed --Mapper.tri_ignore_two_view_tracks",
@@ -255,6 +284,8 @@ pub async fn execute(
         "--vocab_tree_path",
         "--export-path",
         "--request",
+        "--probe-webgpu",
+        "--geometry-capability",
         "-i",
         "-filter_script:v",
         "-filter_complex_script",
@@ -387,6 +418,28 @@ pub async fn execute(
             pipeline_operation: None,
             scope: scope.clone(),
             input_lists,
+            capability_request: if operation == "check-pair" {
+                Some(serde_json::Value::Array(
+                    args[1..]
+                        .iter()
+                        .map(|arg| {
+                            let path = safe_path(&h.root, Path::new(arg))?;
+                            Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                ))
+            } else if operation.starts_with("check-") {
+                let path = safe_path(
+                    &h.root,
+                    Path::new(
+                        args.get(1)
+                            .ok_or_else(|| invalid("missing capability request"))?,
+                    ),
+                )?;
+                Some(serde_json::from_slice(&std::fs::read(path)?)?)
+            } else {
+                None
+            },
         });
         save_evidence(&h.root.join("invocations.json"), &*calls)?;
         (sequence, fault)
@@ -469,24 +522,41 @@ pub async fn execute(
         if outcome=="io" {return Err(SplatError::Io(std::io::Error::from_raw_os_error(5)));}
         let mut code=0;
         let mut stderr=String::new();
+        let stage = operation.strip_prefix("check-").unwrap_or(&operation);
         let mut stdout=match outcome {
+            _ if engine == "inference" && stage == "probe" => {
+                let result = artifacts::probe_adapter(h, &args, outcome)?;
+                code = result.0; stderr = result.2; result.1
+            },
+            "native_failed" if engine == "inference" && stage == "predict" => {
+                let request: ooo_splat_inference::Request = serde_json::from_slice(&std::fs::read(argument(&args, "--request")?)?)?;
+                code=1; stderr="inference_failed: ORT dispatch failed\n".into();
+                format!("{}\n", json!({"event":"mogeNative","version":1,"jobId":request.job_id,"device":request.device,"stage":"prediction","phase":"failed"}))
+            },
             "geometry_incompatible" | "geometry_oom" if engine=="geometry" => {
                 use ooo_splat_inference::geometry_job as job;
-                let path=safe_path(&h.root,Path::new(argument(&args,"--geometry-request")?))?;
+                let path=safe_path(&h.root,Path::new(argument(&args,if stage=="pair" {"--geometry-capability"} else {"--geometry-request"})?))?;
                 let request=job::Request::read(&path).map_err(invalid)?;
                 let reason=if outcome=="geometry_oom" {job::Fallback::AllocationOom} else {job::Fallback::AdapterUnavailable};
                 code=job::FALLBACK_EXIT;
                 stderr=format!("{}\n",json!({"event":"geometryFallback","version":job::VERSION,"jobId":request.job_id,"reason":reason}));
                 String::new()
             },
-            "webgpu_incompatible" if engine=="inference" && operation=="predict" => {
+            "webgpu_incompatible" | "io_then_incompatible" if engine=="inference" && stage=="predict" => {
                 let path=safe_path(&h.root,Path::new(argument(&args,"--request")?))?;
                 let req:ooo_splat_inference::Request=serde_json::from_reader(std::fs::File::open(path)?)?;
-                if req.device!=(ooo_splat_inference::Device::WebGpu{index:3}) { return Err(invalid("expected the qualified Dawn adapter")); }
+                if !artifacts::matches_fixture_gpu(h, &req) { return Err(invalid("expected the qualified Dawn adapter")); }
                 code=ooo_splat_inference::GPU_INCOMPATIBLE_EXIT;
-                stderr="{\"event\":\"webgpuIncompatible\",\"reason\":\"no_gpu_compute\"}\n".into();String::new()
+                if outcome == "io_then_incompatible" { stderr.push_str("failed to open inference output: access is denied\n"); }
+                stderr.push_str("{\"event\":\"webgpuIncompatible\",\"reason\":\"no_gpu_compute\"}\n");String::new()
             },
             "geometry"=>{code=1;stderr="No good initial image pair found.\nFailed to create any sparse model\n".into();String::new()},
+            "mapper_bad_pair" if engine == "colmap" && operation == "mapper" => {
+                code = 1;
+                stderr = "Finding good initial image pair\nRegistering initial image pair #1 and #2\nGlobal bundle adjustment\nDiscarding reconstruction due to bad initial pair\nFailed to create any sparse model\n".into();
+                String::new()
+            },
+            "disconnected_matches" if engine == "colmap" && matches!(operation.as_str(), "sequential_matcher" | "exhaustive_matcher") => artifacts::disconnected_matches(&args)?,
             "oom" | "oom_unknown" | "oom_legacy" if engine=="brush" && operation=="train" => {
                 code=1; stderr="GPU out of memory: failed to allocate device memory\n".into();
                 match outcome {
@@ -502,7 +572,7 @@ pub async fn execute(
                 safe_path(&h.root,&path)?;artifacts::gaussian(&path,0)?;String::new()
             },
             "crash"=>{code = 0xC0000005_u32 as i32;stderr="engine process terminated abnormally\n".into();String::new()},
-            "success"=>success(h,&engine,&operation,&args,fault.as_ref(),(&scope,gaussian_tag),&device_name)?,
+            "success"=>success(h,&engine,stage,&args,fault.as_ref(),(&scope,gaussian_tag),&device_name)?,
             _=>return Err(invalid(format!("unknown fault outcome {outcome}"))),
         };
         lifecycle::at_scope(scope.clone(), &format!("{engine}:{operation}"), "written", json!({"sequence":sequence})).await?;
@@ -583,6 +653,16 @@ fn success(
             ("brush", "help") if h.scenario.geometry => Ok("--geometry-supervision\n--geometry-orientation\n--geometry-free-space\n--geometry-depth-distortion\n--geometry-orientation-weight\n--geometry-free-space-weight\n--geometry-depth-distortion-weight\n".into()),
             ("inference", "predict") => artifacts::geometry_maps(h,args),
             ("geometry", "free_space" | "votes") => artifacts::geometry_compute(h,args),
+            ("geometry", "pair") => {
+                if args.len() != 3 || !args[1..].iter().all(|p| is_capability_path(Path::new(p))) {
+                    return Err(invalid("invalid isolated compute capability request pair"));
+                }
+                let mut messages = String::new();
+                for path in &args[1..] {
+                    messages.push_str(&artifacts::geometry_compute(h, &["--geometry-request".into(), path.clone()])?);
+                }
+                Ok(messages)
+            },
             ("colmap", "image_undistorter") if h.scenario.geometry => artifacts::undistort(args),
             ("colmap", "feature_extractor") => artifacts::features(args),
             ("colmap", "vocab_tree_retriever") => {
@@ -620,9 +700,10 @@ fn success(
                 let output = PathBuf::from(argument(args, "--export-path")?);
                 let output = output.join(argument(args, "--export-name")?);
                 safe_path(&h.root, &output)?;
-                artifacts::gaussian_tagged(&output, 64, gaussian_tag)?;
+                let points = if h.scenario.sog_sh3_fixture { 8192 } else { 64 };
+                artifacts::gaussian_tagged(&output, points, gaussian_tag)?;
                 let device = device_name;
-                // Deliberately differs from the 64-point published PLY: publication
+                // Deliberately differs from the published PLY: publication
                 // must count the validated file, not borrow a progress-log count.
                 Ok(format!("Created wgpu compute server on device AdapterInfo {{ name: \"{device}\", vendor: 4318 }}\nInitial splats initialized in 1ms: 64\nRefine iter {}, 128 splats.\n",argument(args,"--total-train-iters")?))
             }
@@ -636,7 +717,7 @@ fn success(
                     return Ok((0..count)
                         .map(|n| {
                             format!(
-                                "best_effort_timestamp={}|best_effort_timestamp_time={:.12}\n",
+                                "frame|best_effort_timestamp={}|best_effort_timestamp_time={:.12}\n",
                                 (i.timestamps.get(n).copied().unwrap_or(n as f64 / i.fps)
                                     * 1_000_000.)
                                     .round() as i64,
@@ -645,7 +726,7 @@ fn success(
                         })
                         .collect());
                 }
-                Ok(json!({"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":i.width,"height":i.height,"time_base":"1/1000000","r_frame_rate":format!("{}/1000",(i.fps*1000.).round()),"avg_frame_rate":format!("{}/1000",(i.fps*1000.).round()),"duration":i.duration.to_string(),"nb_frames":count.to_string(),"pix_fmt":if i.alpha{"rgba"}else{"yuv420p"},"side_data_list":if i.erp{vec![json!({"side_data_type":"Spherical Mapping","projection":"equirectangular"})]}else{vec![]}}],"format":{"duration":i.duration.to_string(),"format_name":"mov,mp4"}}).to_string())
+                Ok(json!({"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":i.width,"height":i.height,"time_base":"1/1000000","r_frame_rate":format!("{}/1000",(i.fps*1000.).round()),"avg_frame_rate":format!("{}/1000",(i.fps*1000.).round()),"duration":i.duration.to_string(),"nb_frames":i.reported_frame_count.unwrap_or(count as u64).to_string(),"pix_fmt":if i.alpha{"rgba"}else{"yuv420p"},"side_data_list":if i.erp{vec![json!({"side_data_type":"Spherical Mapping","projection":"equirectangular"})]}else{vec![]}}],"format":{"duration":i.duration.to_string(),"format_name":"mov,mp4"}}).to_string())
             }
             ("ffmpeg", "preview") => {
                 let i = fixture(h, argument(args, "-i")?)?;
@@ -702,6 +783,9 @@ fn extract_scoped(h: &Harness, args: &[String], scope: &lifecycle::Scope) -> Res
             "only exact source-index extraction is supported by this fixture adapter",
         ));
     }
+    // Deliberate fixture-only encoder loss. The requested indices are still
+    // recorded unchanged; production must decide whether this output is legal.
+    indices.retain(|index| !i.missing_frames.contains(index));
     let (width, height) = if let Some((_, tail)) = text.split_once("scale=") {
         let dims = tail
             .split(':')

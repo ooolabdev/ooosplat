@@ -1,5 +1,28 @@
-import { PROJECTION_ORTHOGRAPHIC, PROJECTION_PERSPECTIVE } from "playcanvas";
-import type { ViewerCameraState } from "./ViewerControls";
+import { PROJECTION_ORTHOGRAPHIC, PROJECTION_PERSPECTIVE, type BoundingBox } from "playcanvas";
+import type { ReferenceView, ViewerCameraState, ViewerControls } from "./ViewerControls";
+
+/** Local to one opened preview, not a project setting or a renderer instance. */
+export interface PreviewViewSession {
+  presented: boolean;
+  lastView: ViewerCameraState | null;
+}
+
+export function applyOpeningPreviewView(
+  controls: Pick<ViewerControls, "initializeReferenceView" | "restore">,
+  session: PreviewViewSession,
+  reference: ReferenceView | null,
+  bounds: BoundingBox | null,
+  saved: ViewerCameraState | null,
+) {
+  if (!session.presented && reference && bounds) {
+    controls.initializeReferenceView(reference, bounds);
+  } else {
+    // Imported/no-reference projects keep the existing saved/fit fallback.
+    // Recreating a renderer within an open preview must not reset manual views.
+    const previous = session.lastView ?? saved;
+    if (previous) controls.restore(previous);
+  }
+}
 
 const keyFor = (projectId: string) => `ooo-splat-preview-view-v1:${projectId}`;
 

@@ -166,7 +166,19 @@ pub(super) fn public_checkpoint(raw: &Value) -> Value {
     let reason = raw["reason"].as_str().filter(|code| {
         matches!(
             *code,
-            "legacy_or_unverified_runtime" | "webgpu_adapter_unconfirmed"
+            "legacy_or_unverified_runtime"
+                | "webgpu_adapter_unconfirmed"
+                | "webgpu_adapter_unavailable"
+                | "webgpu_unsupported_operator"
+                | "webgpu_no_gpu_compute"
+                | "webgpu_dxc_compile_failed"
+                | "webgpu_device_factory_unavailable"
+                | "webgpu_probe_fail_fast"
+                | "moge_probe_failed"
+                | "moge_probe_resource_exhausted"
+                | "moge_inference_failed"
+                | "geometry_compute_failed"
+                | "derived_geometry_unavailable"
         )
     });
     json!({"effective":config,"mode":config.map(GeometryMode::from),

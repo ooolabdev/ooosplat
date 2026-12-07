@@ -16,6 +16,9 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("../lib/backend", () => ({
+  getGpuSettings: vi.fn().mockResolvedValue({ settings: { defaultGpu: null, askOnMultipleGpus: true }, inventory: { devices: [], recommendedDeviceId: null } }),
+  checkGeometryCapability: vi.fn().mockResolvedValue({ state: "unavailable", reason: "resources" }),
+  cancelGeometryCapability: vi.fn().mockResolvedValue(undefined),
   cancelPipeline: vi.fn(),
   checkEngines: vi.fn().mockResolvedValue([]),
   checkColmapAcceleration: vi.fn().mockResolvedValue(null),
@@ -215,7 +218,8 @@ describe("App live log", () => {
     expect(plannerSwitch?.getAttribute("aria-checked")).toBe("true");
     expect(plannerSwitch?.disabled).toBe(true);
     expect(plannerSwitch?.textContent).toContain("自动重试");
-    expect(plannerSwitch?.textContent).toContain("若任务失败，允许自动依据当前设备性能，降低画质或改用更耗时的方案。");
+    expect(plannerSwitch?.textContent).toContain("允许自动依据当前设备性能，降低画质或改用更耗时的方案。");
+    expect(plannerSwitch?.textContent).not.toContain("若任务失败");
   });
 
   it("keeps the outer task pane fixed while following fewer than 500 log lines", async () => {

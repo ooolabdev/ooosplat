@@ -236,6 +236,9 @@ pub struct ProjectTaskLogLine {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectTaskDetail {
+    gpu_selection: Option<crate::engines::gpu_selection::GpuSelection>,
+    resolved_hardware: Option<crate::engines::gpu_selection::ResolvedHardwarePlan>,
+    geometry_assistance_effective: Option<bool>,
     inputs: Option<crate::pipeline::inputs::InputCheckpoint>,
     generation_policy: Option<crate::pipeline::generation_policy::GenerationPolicy>,
     automatically_retried: bool,
@@ -289,6 +292,8 @@ pub enum ProjectLocation {
 
 #[derive(Debug, Clone)]
 struct GaussianPreviewSession {
+    _capability_block:
+        std::sync::Arc<crate::pipeline::geometry_supervision::capability::PreviewBlock>,
     culling: Option<CullingPreviewSession>,
     project_id: Uuid,
     asset_paths: Vec<PathBuf>,
@@ -1082,6 +1087,20 @@ fn resolve_checkpoint_brush(
     }
     if let Some(policy) = state.generation_policy.filter(|_| initial_sfm_points > 0) {
         if let Some(panorama) = &state.panorama {
+            if policy.version >= 9 {
+                // The actual ERP parent tracks and face rasters have not been
+                // measured. Estimation must not invent a final point ceiling.
+                let mut estimate = crate::presets::resolve_panorama_training_preset(
+                    quality,
+                    true,
+                    detected_total_memory_mb,
+                    panorama.face_size,
+                    0,
+                )?;
+                estimate.configured_max_splats = None;
+                estimate.preset.max_splats = None;
+                return Ok(estimate);
+            }
             return policy.panorama_training(
                 quality,
                 detected_total_memory_mb,
@@ -1578,6 +1597,12 @@ pub async fn get_project_task_detail(
         .as_ref()
         .map(|output| output.registered_images);
     Ok(ProjectTaskDetail {
+        gpu_selection: state.as_ref().and_then(|s| s.gpu_selection.clone()),
+        resolved_hardware: state.as_ref().and_then(|s| s.resolved_hardware.clone()),
+        geometry_assistance_effective: state
+            .as_ref()
+            .and_then(|s| s.brush_training.geometry.as_ref())
+            .map(|g| g.active()),
         inputs: state.as_ref().and_then(|s| s.inputs.clone()),
         generation_policy: state.as_ref().and_then(|s| s.generation_policy),
         automatically_retried: state
@@ -1668,6 +1693,7 @@ pub async fn set_planner_enabled(enabled: bool) -> std::result::Result<AppSettin
 pub struct HardwareSettingsView {
     pub settings: crate::project::catalog::HardwareSettings,
     pub inventory: crate::engines::gpu_selection::GpuInventory,
+    pub accelerations: std::collections::BTreeMap<String, ColmapAccelerationStatus>,
 }
 
 #[tauri::command]
@@ -1675,13 +1701,16 @@ pub async fn get_gpu_settings(
     app: tauri::AppHandle,
     refresh: Option<bool>,
 ) -> std::result::Result<HardwareSettingsView, SplatError> {
+    let paths = paths_for_app(&app);
     let inventory =
-        crate::engines::gpu_selection::inventory(&paths_for_app(&app), refresh.unwrap_or(false))
-            .await?;
+        crate::engines::gpu_selection::inventory(&paths, refresh.unwrap_or(false)).await?;
+    let accelerations =
+        crate::engines::gpu_selection::preview_accelerations(&paths, &inventory).await;
     let settings = catalog::hardware_settings_for_inventory(&inventory).await?;
     Ok(HardwareSettingsView {
         settings,
         inventory,
+        accelerations,
     })
 }
 
@@ -1695,7 +1724,10 @@ pub async fn set_gpu_settings(
             "A default GPU is required when multi-GPU confirmation is disabled".into(),
         ));
     }
-    let inventory = crate::engines::gpu_selection::inventory(&paths_for_app(&app), true).await?;
+    let paths = paths_for_app(&app);
+    let inventory = crate::engines::gpu_selection::inventory(&paths, true).await?;
+    let accelerations =
+        crate::engines::gpu_selection::preview_accelerations(&paths, &inventory).await;
     let mut hardware = hardware;
     if let Some(selection) = hardware.default_gpu.as_ref() {
         let available = inventory.devices.iter().find(|device| {
@@ -1711,7 +1743,37 @@ pub async fn set_gpu_settings(
     Ok(HardwareSettingsView {
         settings: settings.hardware,
         inventory,
+        accelerations,
     })
+}
+
+#[tauri::command]
+pub async fn check_geometry_capability(
+    app: tauri::AppHandle,
+    selection: crate::engines::gpu_selection::GpuSelection,
+    normals_only: bool,
+    refresh: Option<bool>,
+) -> crate::pipeline::geometry_supervision::capability::View {
+    use crate::pipeline::geometry_supervision::capability;
+    let lock = match crate::tasks::TaskService::desktop_execution_lock() {
+        Ok(lock) => lock,
+        Err(_) => return capability::View::from_result(&Err(capability::Issue::Start)),
+    };
+    let result = capability::check_selection(
+        &paths_for_app(&app),
+        &selection,
+        normals_only,
+        refresh.unwrap_or(false),
+        Some(&lock),
+        true,
+    )
+    .await;
+    capability::View::from_result(&result)
+}
+
+#[tauri::command]
+pub fn cancel_geometry_capability() {
+    crate::pipeline::geometry_supervision::capability::cancel_preview();
 }
 
 #[tauri::command]
@@ -1987,6 +2049,17 @@ pub async fn get_shared_task(
     task_id: Uuid,
 ) -> std::result::Result<crate::tasks::TaskRecord, crate::tasks::ServiceError> {
     state.get(task_id).await
+}
+#[tauri::command]
+pub(crate) async fn get_mapper_connection_hint(
+    state: State<'_, PipelineController>,
+    task_id: Uuid,
+    run_id: Uuid,
+) -> std::result::Result<
+    Option<crate::pipeline::mapper_connection::MapperConnectionHint>,
+    crate::tasks::ServiceError,
+> {
+    Ok(state.mapper_connection_hint(task_id, run_id).await)
 }
 #[tauri::command]
 pub async fn cancel_shared_task(
@@ -2311,6 +2384,9 @@ pub async fn prepare_gaussian_preview(
         ));
     }
     let id = parse_project_id(&project_id)?;
+    let capability_block = std::sync::Arc::new(
+        crate::pipeline::geometry_supervision::capability::suspend_for_viewer().await,
+    );
     let (project_root, path, metadata) = catalog::registered_editable_ply_for_project(id).await?;
     let reference_root = project_root.clone();
     let imported = metadata.imported.is_some();
@@ -2393,6 +2469,7 @@ pub async fn prepare_gaussian_preview(
         None
     };
     *state.active.lock().await = Some(GaussianPreviewSession {
+        _capability_block: capability_block,
         culling,
         project_id: id,
         asset_paths,
@@ -3164,6 +3241,12 @@ mod tests {
                 resolve_checkpoint_brush(&state, Quality::High, Some(8192), 4096, 10_192).unwrap();
             assert_eq!(resolved.preset.total_steps, 45_000);
             assert_eq!(resolved.preset.max_splats, Some(3_000_000));
+            state.generation_policy = Some(Default::default());
+            let current_estimate =
+                resolve_checkpoint_brush(&state, Quality::High, Some(8192), 4096, 10_192).unwrap();
+            assert_eq!(current_estimate.preset.total_steps, 45_000);
+            assert_eq!(current_estimate.preset.max_splats, None);
+            assert_eq!(current_estimate.configured_max_splats, None);
             let old = crate::presets::resolve_brush_training_preset(
                 Quality::Fast,
                 true,

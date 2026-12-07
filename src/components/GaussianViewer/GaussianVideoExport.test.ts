@@ -82,7 +82,7 @@ function createCanvas() {
     shadowColor: "",
     textBaseline: "alphabetic",
   } as unknown as CanvasRenderingContext2D;
-  vi.spyOn(canvas, "getContext").mockReturnValue(context);
+  vi.spyOn(canvas, "getContext").mockImplementation(((type: string) => type === "2d" ? context : null) as typeof canvas.getContext);
   return { canvas, context };
 }
 

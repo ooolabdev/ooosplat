@@ -1,8 +1,11 @@
 //! Reuse supported native training views; derive ERP/compatibility views only.
 use super::*;
 use crate::pipeline::generation_policy::RegisteredTrainingDimensions;
-use crate::reconstruction::direct_input::{read_model, read_undistorted_training_model, Model};
+use crate::reconstruction::direct_input::{
+    self, read_model, read_undistorted_training_model, Model, UndistortionRepair,
+};
 use crate::video::panorama;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Dataset {
@@ -12,6 +15,14 @@ pub(super) struct Dataset {
     pub reference: String,
     #[serde(default)]
     pub derivation_version: u32,
+    /// Converted rasters cannot be compared byte-for-byte with the source.
+    /// The base artifact manifest seals this digest together with the signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_pixel_identity: Option<String>,
+    /// Only present after a proven projection repair. The digest binds the
+    /// evidence to the final binary model (including any merged ERP views).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) undistortion_repair: Option<UndistortionRepairReceipt>,
     /// Invocation-local dimensions, recovered from the validated final model
     /// even on cache hits. Keep the historical on-disk dataset key unchanged.
     #[serde(skip)]
@@ -19,6 +30,49 @@ pub(super) struct Dataset {
 }
 
 const DATASET_DERIVATION_VERSION: u32 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct UndistortionRepairReceipt {
+    model_identity: String,
+    pub(super) repair: UndistortionRepair,
+}
+
+impl Dataset {
+    fn verify_undistortion_repair(&self, model: &Path, cancel: &CancellationToken) -> Result<()> {
+        if let Some(saved) = &self.undistortion_repair {
+            if !saved.repair.changed()
+                || saved.model_identity != derived_model_identity(model, cancel)?
+            {
+                return Err(direct_input::invalid());
+            }
+        }
+        Ok(())
+    }
+}
+
+// Match the existing model identity's ordered file digests. No extra scan
+// for ordinary, anomaly-free datasets, and no global dataset key/version bump.
+fn derived_model_identity(model: &Path, cancel: &CancellationToken) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for name in ["cameras.bin", "images.bin", "points3D.bin"] {
+        hash.update(panorama::fingerprint_cancellable(
+            &model.join(name),
+            cancel,
+        )?);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DatasetReuse {
+    Normal,
+    /// No training/geometry recipe has bound these derived views yet. Reuse
+    /// only content-proven pixels; otherwise run normal dataset preparation.
+    FirstMogeBinding,
+    /// Never change cached files or promote a legacy signature for a frozen recipe.
+    Frozen,
+}
 
 #[cfg(test)]
 fn registered_pixel_identity(
@@ -48,6 +102,66 @@ fn registered_pixel_identity_observed(
         }
     }
     Ok(format!("{:x}", digest.finalize()))
+}
+
+fn model_pixel_identity(
+    model: &Model,
+    images: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<String> {
+    let pixels = model
+        .images
+        .iter()
+        .map(|image| {
+            let name = &image.pose.name;
+            Ok((
+                name.clone(),
+                crate::reconstruction::direct_input::image_path(images, name)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    registered_pixel_identity_observed(pixels, cancel, None)
+}
+
+/// Old native datasets copied or linked the registered frames. Their saved
+/// content key therefore proves both sets of pixels, even on a filesystem
+/// where a file can be replaced without changing its length or timestamp.
+pub(super) fn verify_moge_base_pixels(
+    paths: &ProjectPaths,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let root = paths.brush.join("dataset");
+    let authority = read_model(&paths.colmap.join("authoritative"))?;
+    let source = model_pixel_identity(&authority, &paths.frames, cancel)?;
+    verify_moge_rasters(&root, Some(&source), cancel)
+}
+
+pub(super) fn verify_moge_rasters(
+    root: &Path,
+    actual_source: Option<&str>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let (key, dataset): (String, Dataset) =
+        serde_json::from_slice(&std::fs::read(root.join("inputs-dataset.json"))?)?;
+    let key: serde_json::Value = serde_json::from_str(&key)?;
+    let source = key
+        .get(3)
+        .and_then(|v| v.as_str())
+        .filter(|_| key.get(0).and_then(|v| v.as_str()) == Some("content-bound-dataset-v1"))
+        .ok_or_else(|| {
+            SplatError::Process("Saved MoGe dataset has no content-bound input identity".into())
+        })?;
+    let training = read_model(&root.join("sparse/0"))?;
+    dataset.verify_undistortion_repair(&root.join("sparse/0"), cancel)?;
+    if actual_source.is_some_and(|actual| actual != source)
+        || model_pixel_identity(&training, &root.join("images"), cancel)?
+            != dataset.output_pixel_identity.as_deref().unwrap_or(source)
+    {
+        return Err(SplatError::Process(
+            "Saved MoGe source or training pixels changed".into(),
+        ));
+    }
+    Ok(())
 }
 
 struct PreparationProgress<'a> {
@@ -116,6 +230,82 @@ async fn reuse_prepared_image(source: &Path, destination: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+/// Give every actual conversion its own empty, application-owned input and
+/// output. An earlier partial run (including a text model) must never serve
+/// as the current successful conversion's provenance. Preserve old files.
+async fn undistortion_workspace(paths: &ProjectPaths) -> Result<(PathBuf, PathBuf)> {
+    let run = paths
+        .work
+        .join("undistorted-training")
+        .join(uuid::Uuid::new_v4().to_string());
+    check_owned_derivation_path(&paths.project, &run)?;
+    tokio::fs::create_dir_all(run.parent().expect("derivation parent")).await?;
+    tokio::fs::create_dir(&run).await?;
+    let input = run.join("input");
+    let output = run.join("output");
+    tokio::fs::create_dir(&input).await?;
+    tokio::fs::create_dir(&output).await?;
+    Ok((input, output))
+}
+
+fn check_owned_derivation_path(root: &Path, path: &Path) -> Result<()> {
+    super::training_initialization::owned_path(root, path).map_err(|error| {
+        if error.io_error().is_some() {
+            error
+        } else {
+            direct_input::invalid()
+        }
+    })
+}
+
+fn undistorted_model_root(project: &Path, output: &Path) -> Result<PathBuf> {
+    let direct = output.join("sparse");
+    let nested = direct.join("0");
+    let contains_model = |root: &Path| -> Result<bool> {
+        check_owned_derivation_path(project, root)?;
+        let mut found = false;
+        for name in [
+            "cameras.bin",
+            "images.bin",
+            "points3D.bin",
+            "cameras.txt",
+            "images.txt",
+            "points3D.txt",
+        ] {
+            match std::fs::symlink_metadata(root.join(name)) {
+                Ok(metadata) if metadata.file_type().is_file() => found = true,
+                Ok(_) => return Err(direct_input::invalid()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(found)
+    };
+    match (contains_model(&direct)?, contains_model(&nested)?) {
+        (true, false) => Ok(direct),
+        (false, true) => Ok(nested),
+        // No result or ambiguous locations are not a proven conversion.
+        _ => Err(direct_input::invalid()),
+    }
+}
+
+fn checked_undistortion_raster(
+    images: &Path,
+    name: &str,
+    camera: &ColmapCamera,
+) -> Result<PathBuf> {
+    let path = direct_input::image_path(images, name)?;
+    let (width, height) = image::image_dimensions(&path).map_err(|error| match error {
+        image::ImageError::IoError(error) => SplatError::Io(error),
+        _ => direct_input::invalid(),
+    })?;
+    if (u64::from(width), u64::from(height)) != (camera.width, camera.height) {
+        return Err(direct_input::invalid());
+    }
+    Ok(path)
+}
+
 fn prune(model: &mut Model, keep: impl Fn(&ColmapCamera) -> bool) {
     model.cameras.retain(keep);
     model
@@ -206,29 +396,19 @@ impl PipelineRunner {
         records: &[crate::pipeline::reshoot::PanoramaFrameRecord],
         order: &[String],
     ) -> Result<Dataset> {
-        let executable = self.engines.brush.clone();
-        let native_runtime = crate::presets::spawn_pipeline_blocking(move || {
-            brush::supports_native_colmap(&executable, 0)
-                || crate::pipeline::geometry_supervision::local_brush_support(&executable)
-        })
-        .await
-        .map_err(|error| SplatError::Process(error.to_string()))?;
-        Box::pin(self.input_dataset_with_native_runtime(
+        self.prepare_input_dataset(
             paths,
             model,
             quality,
             records,
             order,
-            native_runtime,
-        ))
-        .await
-        .map_err(|error| {
-            error.with_io_diagnostic(
-            "training_preparation_operation=prepare_training_dataset\npath_role=training_dataset"
+            None,
+            DatasetReuse::Normal,
         )
-        })
+        .await
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn input_dataset_with_native_runtime(
         &self,
@@ -239,6 +419,69 @@ impl PipelineRunner {
         order: &[String],
         native_runtime: bool,
     ) -> Result<Dataset> {
+        self.prepare_input_dataset(
+            paths,
+            model,
+            quality,
+            records,
+            order,
+            Some(native_runtime),
+            DatasetReuse::Normal,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn prepare_input_dataset(
+        &self,
+        paths: &ProjectPaths,
+        model: &Path,
+        quality: Quality,
+        records: &[crate::pipeline::reshoot::PanoramaFrameRecord],
+        order: &[String],
+        native_runtime: Option<bool>,
+        reuse: DatasetReuse,
+    ) -> Result<Dataset> {
+        let native_runtime = if let Some(value) = native_runtime {
+            value
+        } else {
+            let executable = self.engines.brush.clone();
+            crate::presets::spawn_pipeline_blocking(move || {
+                brush::supports_native_colmap(&executable, 0)
+                    || crate::pipeline::geometry_supervision::local_brush_support(&executable)
+            })
+            .await
+            .map_err(|error| SplatError::Process(error.to_string()))?
+        };
+        Box::pin(self.load_or_build_input_dataset(
+            paths,
+            model,
+            quality,
+            records,
+            order,
+            native_runtime,
+            reuse,
+        ))
+        .await
+        .map_err(|error| {
+            error.with_io_diagnostic(
+            "training_preparation_operation=prepare_training_dataset\npath_role=training_dataset"
+        )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn load_or_build_input_dataset(
+        &self,
+        paths: &ProjectPaths,
+        model: &Path,
+        quality: Quality,
+        records: &[crate::pipeline::reshoot::PanoramaFrameRecord],
+        order: &[String],
+        native_runtime: bool,
+        reuse: DatasetReuse,
+    ) -> Result<Dataset> {
+        let reuse_only = reuse == DatasetReuse::Frozen;
         if self.process_manager.child_token().is_cancelled() {
             return Err(SplatError::Cancelled);
         }
@@ -309,22 +552,51 @@ impl PipelineRunner {
             "content-bound-dataset-v1",
             DATASET_DERIVATION_VERSION,
             &model_identity,
-            content_identity,
+            &content_identity,
             order,
             quality,
             crate::video::panorama::CONVERSION_VERSION,
             native_runtime,
         ))?;
         let signature = root.join("inputs-dataset.json");
-        if let Ok(bytes) = tokio::fs::read(&signature).await {
+        let signature_bytes = match tokio::fs::read(&signature).await {
+            Ok(bytes) => Some(bytes),
+            Err(e) if reuse_only => return Err(e.into()),
+            Err(_) => None,
+        };
+        if let Some(bytes) = signature_bytes {
             if let Ok((previous, mut dataset)) = serde_json::from_slice::<(String, Dataset)>(&bytes)
             {
+                if reuse == DatasetReuse::FirstMogeBinding && previous != key {
+                    // A missing legacy output digest is repairable; changed
+                    // registered source pixels for the same model are not.
+                    if let Ok(previous_key) = serde_json::from_str::<serde_json::Value>(&previous) {
+                        if previous_key.get(0).and_then(|v| v.as_str())
+                            == Some("content-bound-dataset-v1")
+                            && previous_key.get(2).and_then(|v| v.as_str())
+                                == Some(model_identity.as_str())
+                            && previous_key
+                                .get(3)
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|saved| saved != content_identity)
+                        {
+                            return Err(SplatError::Process(
+                                "Saved MoGe registered source pixels changed".into(),
+                            ));
+                        }
+                    }
+                }
                 if (previous == key
-                    || previous == old_key
-                    || (dataset.derivation_version == 0 && previous == legacy_key))
+                    || (reuse == DatasetReuse::Normal
+                        && (previous == old_key
+                            || (dataset.derivation_version == 0 && previous == legacy_key))))
                     && dataset.path == root
                 {
                     if let Ok(model) = read_model(&root.join("sparse/0")) {
+                        dataset.verify_undistortion_repair(
+                            &root.join("sparse/0"),
+                            &self.process_manager.child_token(),
+                        )?;
                         let ordinary = authority
                             .images
                             .iter()
@@ -372,20 +644,43 @@ impl PipelineRunner {
                                     })
                             })
                         {
-                            dataset.registered_dimensions =
-                                registered_training_dimensions(&authority, &model)?;
-                            verification.finish();
-                            self.events.training_substage("trainingValidation");
-                            self.events.stage(
-                                PipelineStage::TrainingSplats,
-                                1.,
-                                "已校验并复用训练缓存",
-                            );
-                            return Ok(dataset);
+                            let dimensions = registered_training_dimensions(&authority, &model)?;
+                            let pixels_match = if reuse == DatasetReuse::FirstMogeBinding {
+                                let images = root.join("images");
+                                let cancel = self.process_manager.child_token();
+                                let actual = crate::presets::spawn_pipeline_blocking(move || {
+                                    model_pixel_identity(&model, &images, &cancel)
+                                })
+                                .await
+                                .map_err(|error| SplatError::Process(error.to_string()))??;
+                                actual
+                                    == dataset
+                                        .output_pixel_identity
+                                        .as_deref()
+                                        .unwrap_or(&content_identity)
+                            } else {
+                                true
+                            };
+                            if pixels_match {
+                                dataset.registered_dimensions = dimensions;
+                                verification.finish();
+                                self.events.training_substage("trainingValidation");
+                                self.events.stage(
+                                    PipelineStage::TrainingSplats,
+                                    1.,
+                                    "已校验并复用训练缓存",
+                                );
+                                return Ok(dataset);
+                            }
                         }
                     }
                 }
             }
+        }
+        if reuse_only {
+            return Err(SplatError::Process(
+                "Saved MoGe training dataset cannot be reused without rebuilding".into(),
+            ));
         }
         verification.finish();
         drop(verification);
@@ -412,6 +707,7 @@ impl PipelineRunner {
             points: authority.points.clone(),
         };
         let mut references = HashMap::new();
+        let mut undistortion_repair = None;
         if !normal.images.is_empty() {
             let native = native_runtime
                 && normal
@@ -462,9 +758,8 @@ impl PipelineRunner {
                 }
                 derived = normal;
             } else {
-                let input = paths.work.join("ordinary-training-model");
+                let (input, output) = undistortion_workspace(paths).await?;
                 normal.write(&input)?;
-                let output = paths.work.join("undistorted-training");
                 colmap::undistort_training_images(
                     &self.engines.colmap,
                     &paths.frames,
@@ -480,21 +775,16 @@ impl PipelineRunner {
                     )),
                 )
                 .await?;
-                let model = if output.join("sparse/cameras.bin").is_file() {
-                    output.join("sparse")
-                } else {
-                    output.join("sparse/0")
-                };
-                let (converted, _) = read_undistorted_training_model(&model)?;
+                let cancel = self.process_manager.child_token();
+                crate::reconstruction::geometry::cancelled(&cancel)?;
+                let model = undistorted_model_root(&paths.project, &output)?;
+                let (converted, repair) =
+                    read_undistorted_training_model(&model, &normal, &cancel)?;
                 for (index, image) in converted.images.iter().enumerate() {
                     if self.process_manager.child_token().is_cancelled() {
                         return Err(SplatError::Cancelled);
                     }
-                    let source = paths.frames.join(&image.pose.name);
                     let dest = root.join("images").join(&image.pose.name);
-                    tokio::fs::create_dir_all(dest.parent().unwrap()).await?;
-                    unlink_destination(&dest).await?;
-                    tokio::fs::copy(output.join("images").join(&image.pose.name), &dest).await?;
                     let original = authority
                         .cameras
                         .iter()
@@ -505,6 +795,27 @@ impl PipelineRunner {
                         .iter()
                         .find(|c| c.id == image.pose.camera_id)
                         .ok_or_else(|| SplatError::Process("Missing converted camera".into()))?;
+                    // Establish raster provenance as well as model provenance
+                    // before adopting a repaired conversion. A healthy result
+                    // retains the existing copy/Alpha/manifest validation path.
+                    let (source, converted_image) = if repair.is_some() {
+                        (
+                            checked_undistortion_raster(&paths.frames, &image.pose.name, original)?,
+                            checked_undistortion_raster(
+                                &output.join("images"),
+                                &image.pose.name,
+                                target,
+                            )?,
+                        )
+                    } else {
+                        (
+                            paths.frames.join(&image.pose.name),
+                            output.join("images").join(&image.pose.name),
+                        )
+                    };
+                    tokio::fs::create_dir_all(dest.parent().unwrap()).await?;
+                    unlink_destination(&dest).await?;
+                    tokio::fs::copy(converted_image, &dest).await?;
                     let (source, dest, original, target, cancel) = (
                         source,
                         dest,
@@ -530,6 +841,7 @@ impl PipelineRunner {
                 for p in &mut derived.points {
                     p.track = tracks.get(&p.id).cloned().unwrap_or_default();
                 }
+                undistortion_repair = repair;
             }
         } else {
             for p in &mut derived.points {
@@ -695,6 +1007,53 @@ impl PipelineRunner {
         );
         derived.validate()?;
         derived.write(&root.join("sparse/0"))?;
+        let undistortion_repair = if let Some(repair) = undistortion_repair {
+            let model = root.join("sparse/0");
+            let cancel = self.process_manager.child_token();
+            Some(
+                crate::presets::spawn_pipeline_blocking(move || {
+                    // Bind only a final, strictly readable derived model. No
+                    // repair reader may be used for a saved/cached model.
+                    read_model(&model)?;
+                    Ok::<_, SplatError>(UndistortionRepairReceipt {
+                        model_identity: derived_model_identity(&model, &cancel)?,
+                        repair,
+                    })
+                })
+                .await
+                .map_err(|error| SplatError::Process(error.to_string()))??,
+            )
+        } else {
+            None
+        };
+        let converted = has_erp
+            || !native_runtime
+            || !authority
+                .cameras
+                .iter()
+                .all(|c| matches!(c.model_id, 0 | 1 | 2 | 3 | 4 | 6));
+        let output_pixel_identity = if converted {
+            let pixels = derived
+                .images
+                .iter()
+                .map(|view| {
+                    (
+                        view.pose.name.clone(),
+                        root.join("images").join(&view.pose.name),
+                    )
+                })
+                .collect();
+            let cancel = self.process_manager.child_token();
+            Some(
+                crate::presets::spawn_pipeline_blocking(move || {
+                    registered_pixel_identity_observed(pixels, &cancel, None)
+                })
+                .await
+                .map_err(|e| SplatError::Process(e.to_string()))??,
+            )
+        } else {
+            None
+        };
         let reference = order
             .iter()
             .find_map(|name| references.get(name))
@@ -713,6 +1072,8 @@ impl PipelineRunner {
             max_edge,
             reference,
             derivation_version: DATASET_DERIVATION_VERSION,
+            output_pixel_identity,
+            undistortion_repair,
             registered_dimensions: registered_training_dimensions(&authority, &derived)?,
         };
         crate::project::manager::atomic_write_json(&signature, &(&key, &dataset)).await?;
@@ -1022,6 +1383,156 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn moge_base_checks_pixels_after_restart_even_with_unchanged_file_size_and_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, input) = fixture_paths(temp.path());
+        let model = paths.colmap.join("authoritative");
+        read_model(&input.model).unwrap().write(&model).unwrap();
+        let runner = PipelineRunner::new(
+            default_engine_paths(Some(temp.path().join("no-engines"))),
+            |_| {},
+        );
+        let order = ["normal.png".into(), "second.png".into()];
+        let dataset = runner
+            .prepare_input_dataset(
+                &paths,
+                &model,
+                Quality::Fast,
+                &[],
+                &order,
+                Some(true),
+                DatasetReuse::Normal,
+            )
+            .await
+            .unwrap();
+        let cancel = runner.process_manager.child_token();
+        verify_moge_base_pixels(&paths, &cancel).unwrap();
+        let target = dataset.path.join("images/normal.png");
+        let source = paths.frames.join("normal.png");
+        let original = std::fs::read(&target).unwrap();
+        let modified = std::fs::metadata(&target).unwrap().modified().unwrap();
+        // Break the hard link so the registered source remains unchanged.
+        std::fs::remove_file(&target).unwrap();
+        let mut different = original.clone();
+        let last = different.len() - 1;
+        different[last] ^= 1;
+        std::fs::write(&target, different).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(std::fs::read(source).unwrap(), original);
+        assert!(verify_moge_base_pixels(&paths, &cancel).is_err());
+        let signature = dataset.path.join("inputs-dataset.json");
+        let (_, saved): (String, Dataset) =
+            serde_json::from_slice(&std::fs::read(&signature).unwrap()).unwrap();
+        let weak = serde_json::to_vec(&("unbound-legacy-key", saved)).unwrap();
+        std::fs::write(&signature, &weak).unwrap();
+        assert!(runner
+            .prepare_input_dataset(
+                &paths,
+                &model,
+                Quality::Fast,
+                &[],
+                &order,
+                Some(true),
+                DatasetReuse::Frozen
+            )
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(signature).unwrap(), weak);
+    }
+
+    #[tokio::test]
+    async fn moge_first_binding_recovers_legacy_erp_pixels_without_changing_sfm() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = crate::reconstruction::direct_input::tests::fixture(temp.path(), true);
+        let paths = ProjectPaths::existing(uuid::Uuid::new_v4(), temp.path().join("project"));
+        std::fs::create_dir_all(&paths.frames).unwrap();
+        for name in ["normal.png", "second.png"] {
+            std::fs::copy(input.images.join(name), paths.frames.join(name)).unwrap();
+        }
+        let authority = paths.colmap.join("authoritative");
+        read_model(&input.model).unwrap().write(&authority).unwrap();
+        let original_model = super::super::gps_runner::model_identity(&authority).unwrap();
+        let runner = PipelineRunner::new(
+            default_engine_paths(Some(temp.path().join("no-engines"))),
+            |_| {},
+        );
+        let order = ["second.png".into(), "normal.png".into()];
+        let records = [crate::pipeline::reshoot::PanoramaFrameRecord {
+            prepared_name: "second.png".into(),
+            batch_id: "erp".into(),
+            source_name: "second.png".into(),
+            source_sha256: String::new(),
+            orientation: Some(1),
+            source_index: 0,
+            timestamp_seconds: None,
+            pts: None,
+        }];
+        let prepare = |reuse| {
+            runner.prepare_input_dataset(
+                &paths,
+                &authority,
+                Quality::Fast,
+                &records,
+                &order,
+                Some(true),
+                reuse,
+            )
+        };
+        let original = prepare(DatasetReuse::Normal).await.unwrap();
+        let cancel = runner.process_manager.child_token();
+        let signature = original.path.join("inputs-dataset.json");
+        let source_identity =
+            model_pixel_identity(&read_model(&authority).unwrap(), &paths.frames, &cancel).unwrap();
+        let (key, mut legacy): (String, Dataset) =
+            serde_json::from_slice(&std::fs::read(&signature).unwrap()).unwrap();
+        assert!(legacy.output_pixel_identity.take().is_some());
+        let original_signature = serde_json::to_vec(&(&key, &legacy)).unwrap();
+        std::fs::write(&signature, &original_signature).unwrap();
+        // A frozen recipe must still reject this old weak raster evidence.
+        assert!(verify_moge_base_pixels(&paths, &cancel).is_err());
+        assert_eq!(std::fs::read(&signature).unwrap(), original_signature);
+
+        // Before the first probe binding, recover the disposable derived views
+        // through normal preparation, rather than sealing old unproven bytes.
+        let rebuilt = prepare(DatasetReuse::FirstMogeBinding).await.unwrap();
+        assert_eq!(
+            rebuilt.registered_dimensions,
+            original.registered_dimensions
+        );
+        assert_eq!(rebuilt.reference, original.reference);
+        assert!(rebuilt.output_pixel_identity.is_some());
+        verify_moge_base_pixels(&paths, &cancel).unwrap();
+        let archived = std::fs::read_dir(&rebuilt.path)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("inputs-dataset.previous-")
+            })
+            .unwrap();
+        assert_eq!(std::fs::read(archived).unwrap(), original_signature);
+        assert_eq!(
+            super::super::gps_runner::model_identity(&authority).unwrap(),
+            original_model
+        );
+        assert_eq!(
+            model_pixel_identity(&read_model(&authority).unwrap(), &paths.frames, &cancel).unwrap(),
+            source_identity
+        );
+        assert!(!paths.logs.join("undistort.log").exists());
+        let new_signature = std::fs::read(&signature).unwrap();
+        prepare(DatasetReuse::FirstMogeBinding).await.unwrap();
+        assert_eq!(std::fs::read(&signature).unwrap(), new_signature);
+    }
+
+    #[tokio::test]
     async fn legacy_complete_dataset_is_reused_but_partial_dataset_is_rebuilt() {
         let temp = tempfile::tempdir().unwrap();
         let (paths, input) = fixture_paths(temp.path());
@@ -1067,6 +1578,20 @@ mod tests {
             serde_json::to_vec(&(legacy_key, &saved)).unwrap(),
         )
         .unwrap();
+        let weak_signature = std::fs::read(&signature).unwrap();
+        assert!(runner
+            .prepare_input_dataset(
+                &paths,
+                &input.model,
+                Quality::Fast,
+                &[],
+                &order,
+                Some(false),
+                DatasetReuse::Frozen
+            )
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(&signature).unwrap(), weak_signature);
         let reused = runner
             .input_dataset_with_native_runtime(
                 &paths,
@@ -1489,6 +2014,140 @@ mod tests {
             std::fs::metadata(&signature).unwrap().modified().unwrap(),
             before
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "Bundled COLMAP compatibility conversion of two synthetic images with a linked invalid projection; no SfM or Brush training"]
+    async fn native_compatibility_undistortion_repairs_linked_projection_without_losing_points() {
+        use crate::reconstruction::direct_input::{Observation, Point};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, input) = fixture_paths(temp.path());
+        let mut authority = read_model(&input.model).unwrap();
+        authority.cameras[0].model_id = 2;
+        authority.cameras[0].model = "SIMPLE_RADIAL".into();
+        authority.cameras[0].params = vec![50., 32., 24., 0.08];
+        // The finite but unprojectable pixel reproduces COLMAP's linked NaN
+        // conversion without starting reconstruction or changing source data.
+        authority.images[0].observations.extend([
+            Observation {
+                x: 1e120,
+                y: 24.,
+                point: Some(101),
+            },
+            Observation {
+                x: 1e120,
+                y: 24.,
+                point: None,
+            },
+        ]);
+        authority.images[1].pose.tvec = [-1., 0., 0.];
+        authority.images[1].observations[0].x = 22.;
+        authority.points.extend([
+            Point {
+                id: 101,
+                xyz: [0., 1., 5.],
+                rgb: [23, 45, 67],
+                error: 0.,
+                track: vec![(42, 1)],
+            },
+            Point {
+                id: 102,
+                xyz: [0., 2., 5.],
+                rgb: [12, 23, 34],
+                error: 0.,
+                track: vec![],
+            },
+        ]);
+        authority.validate().unwrap();
+        authority.write(&input.model).unwrap();
+        let cancel = CancellationToken::new();
+        let source_identity = derived_model_identity(&input.model, &cancel).unwrap();
+        let source_pixels = model_pixel_identity(&authority, &paths.frames, &cancel).unwrap();
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let runner = PipelineRunner::new(default_engine_paths(Some(repo.join("engines"))), |_| {});
+        let order = ["normal.png".into(), "second.png".into()];
+        let dataset = runner
+            .input_dataset_with_native_runtime(
+                &paths,
+                &input.model,
+                Quality::Fast,
+                &[],
+                &order,
+                false,
+            )
+            .await
+            .unwrap();
+        let receipt = dataset.undistortion_repair.as_ref().unwrap();
+        assert_eq!(
+            receipt.repair,
+            UndistortionRepair {
+                normalized_unlinked: 1,
+                detached_linked: 1,
+                emptied_tracks: 1,
+                remaining_tracked_points: 1,
+            }
+        );
+        let sparse = dataset.path.join("sparse/0");
+        dataset
+            .verify_undistortion_repair(&sparse, &cancel)
+            .unwrap();
+        let repaired = read_model(&sparse).unwrap();
+        assert_eq!(repaired.points.len(), authority.points.len());
+        for (point, original) in repaired.points.iter().zip(&authority.points) {
+            assert_eq!(
+                (point.id, point.xyz, point.rgb, point.error),
+                (original.id, original.xyz, original.rgb, original.error)
+            );
+        }
+        let first = repaired
+            .images
+            .iter()
+            .find(|image| image.pose.id == 42)
+            .unwrap();
+        assert_eq!(first.observations.len(), 3);
+        assert_eq!(first.observations[0].point, Some(100));
+        for observation in &first.observations[1..] {
+            assert_eq!(
+                (observation.x, observation.y, observation.point),
+                (0., 0., None)
+            );
+        }
+        assert!(repaired
+            .points
+            .iter()
+            .find(|point| point.id == 101)
+            .unwrap()
+            .track
+            .is_empty());
+        assert_eq!(
+            derived_model_identity(&input.model, &cancel).unwrap(),
+            source_identity
+        );
+        assert_eq!(
+            model_pixel_identity(&authority, &paths.frames, &cancel).unwrap(),
+            source_pixels
+        );
+        assert!(!paths.logs.join("colmap.log").exists());
+        assert!(!paths.logs.join("brush.log").exists());
+        let signature = dataset.path.join("inputs-dataset.json");
+        let before = std::fs::read(&signature).unwrap();
+        let cached = runner
+            .input_dataset_with_native_runtime(
+                &paths,
+                &input.model,
+                Quality::Fast,
+                &[],
+                &order,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cached.undistortion_repair, dataset.undistortion_repair);
+        assert_eq!(std::fs::read(&signature).unwrap(), before);
     }
 
     #[test]

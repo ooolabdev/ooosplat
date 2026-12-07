@@ -8,7 +8,7 @@ test.describe('disabled retry authorization continuation',()=>{
   test.use({scenario:{name:'disabled-retry-continue',inputs:[{name:'photos',kind:'images'}],faults:[{operation:'brush:train',occurrence:2,task:1,outcome:'oom'}],barriers:[{id:'train',operation:'training',boundary:'partial',task:1}]}});
   test('continuing cannot enable a saved disabled retry policy',async({app})=>{
     await app.chooseInputs();await app.quality('fast');await app.page.locator('.planner-switch:not(.geometry-assistance-switch)').click();await app.generate();const ref=await app.reference();
-    const expected={version:8,autoRetryEnabled:false,geometryAssistanceEnabled:false,frameSamplingRatio:null,frameSamplingFps:null};
+    const expected={version:9,autoRetryEnabled:false,geometryAssistanceEnabled:false,frameSamplingRatio:null,frameSamplingFps:null};
     const hit=await app.waitHit('train');expect(app.project(await app.snapshot(),ref.taskId).state.generationPolicy).toEqual(expected);
     await interrupt(app,hit,'cancel-restart');const snapshot=await app.waitTerminal('failed',ref.taskId),task=app.task(snapshot,ref.taskId);
     expect(snapshot.calls.filter(c=>c.scope?.taskId===ref.taskId&&c.operation==='train')).toHaveLength(2);
@@ -21,7 +21,7 @@ test.describe('disabled retry authorization continuation',()=>{
 test.describe('concrete GPU continuation',()=>{
   test.use({scenario:{name:'gpu-one-continue',multipleGpus:true,inputs:[{name:'photos',kind:'images'}],barriers:[{id:'training',operation:'training',boundary:'partial',task:1}]}});
   test('a non-default GPU remains pinned in commands and durable runs after restart',async({app})=>{
-    await app.chooseInputs();await app.quality('fast');await app.generate();const dialog=app.page.getByRole('dialog',{name:'选择生成使用的显卡'});await dialog.locator('.gpu-device-option').filter({hasText:'E2E GPU 1'}).locator('input[type=radio]').check();await dialog.locator('input[type=checkbox]').check();await dialog.getByRole('button',{name:'开始生成',exact:true}).click();
+    await app.chooseInputs();await app.quality('fast');await app.selectGpu('e2e-gpu-1');await app.generate();
     const ref=await app.reference();await interrupt(app,await app.waitHit('training'),'cancel-restart');const snapshot=await completed(app,ref.taskId);
     expect(app.task(snapshot,ref.taskId).gpu_selection.localDeviceId).toBe('e2e-gpu-1');
     for(const call of snapshot.calls.filter(c=>c.operation==='train'))expect(Object.fromEntries(call.environment).CUBECL_WGPU_DEFAULT_DEVICE).toBe('DiscreteGpu(1)');

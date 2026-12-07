@@ -213,6 +213,19 @@ impl ArtifactRecorder {
         .await
         .map_err(|error| SplatError::Process(format!("Artifact capture failed: {error}")))??;
         check_cancel(cancel)?;
+        if super::runner::moge_fallback::protects_base(state) {
+            if let Some(original) = state.artifact_manifests.entries.get(TRAINING_DATASET) {
+                if !manifests
+                    .entries
+                    .get(TRAINING_DATASET)
+                    .is_some_and(|m| exact_manifest_match(original, m))
+                {
+                    return Err(untrusted_artifact());
+                }
+            } else if state.brush_training.geometry.is_some() {
+                return Err(untrusted_artifact());
+            }
+        }
         state.artifact_manifests = manifests;
         Ok(())
     }
@@ -2179,6 +2192,79 @@ fn capture_training_dataset_cancellable(
     make_manifest(attempt, upstream, model.images.len() as u64, None, files)
 }
 
+/// Revalidate the saved base dataset against its recorded reconstruction before
+/// authorizing an inference-only transition. Never manufacture a new baseline.
+pub(super) fn verify_moge_transition_base(
+    paths: &ProjectPaths,
+    state: &PipelineStateFile,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let entries = &state.artifact_manifests.entries;
+    let inputs = state.inputs.as_ref().ok_or_else(untrusted_artifact)?;
+    let model = entries.get(RECONSTRUCTION).ok_or_else(untrusted_artifact)?;
+    let upstream = entries
+        .get(if inputs.imported_reconstruction {
+            PREPARED
+        } else {
+            MATCHING
+        })
+        .ok_or_else(untrusted_artifact)?;
+    let base = entries
+        .get(TRAINING_DATASET)
+        .ok_or_else(untrusted_artifact)?;
+    if state.artifact_manifests.version != ARTIFACT_MANIFEST_VERSION
+        || !state.reconstruction_complete
+        || !state.retry_cache_pending.is_empty()
+        || state.database_recovery_pending.is_some()
+        || !inputs.prepared
+        || inputs.reference_image.is_none()
+        || super::legacy_focal_cache::pending_archive(state)
+        || !matches!(
+            super::legacy_focal_cache::confirmed_mismatch(paths, state, cancel)?,
+            super::legacy_focal_cache::Evidence::NoMismatch
+        )
+        || state.bridge_backfill.status == crate::planner::BridgeBackfillStatus::Running
+        || model.artifact_identity != base.upstream_identity
+        || model.upstream_identity != upstream.artifact_identity
+    {
+        return Err(untrusted_artifact());
+    }
+    let actual_model = capture_reconstruction_cancellable(
+        paths,
+        &model.attempt_id,
+        &model.upstream_identity,
+        None,
+        cancel,
+    )?;
+    if model != &actual_model {
+        return Err(untrusted_artifact());
+    }
+    let actual = capture_training_dataset_cancellable(
+        paths,
+        &base.attempt_id,
+        &base.upstream_identity,
+        cancel,
+    )?;
+    if base != &actual {
+        return Err(untrusted_artifact());
+    }
+    Ok(())
+}
+
+pub(super) fn has_training_output(state: &PipelineStateFile) -> bool {
+    state.brush_complete
+        || state.validated_output.is_some()
+        || state
+            .artifact_manifests
+            .entries
+            .contains_key(BRUSH_CANDIDATE)
+        || state
+            .brush_training
+            .geometry
+            .as_ref()
+            .is_some_and(|g| g.raw.is_some())
+}
+
 fn capture_candidate_cancellable(
     paths: &ProjectPaths,
     state: &PipelineStateFile,
@@ -2321,7 +2407,18 @@ pub(super) fn candidate_recipe_identity(state: &PipelineStateFile) -> Result<Str
             Some(name) => serde_json::to_vec(&(recipe, name))?,
             None => serde_json::to_vec(&recipe)?,
         };
-        return Ok(format!("{:x}", Sha256::digest(bytes)));
+        let identity = format!("{:x}", Sha256::digest(bytes));
+        return match geometry.compute_backend {
+            Some(backend) => Ok(format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&(
+                    "geometry-compute-route-v1",
+                    identity,
+                    backend,
+                ))?)
+            )),
+            None => Ok(identity),
+        };
     }
     Ok(identity)
 }
@@ -3734,6 +3831,86 @@ mod tests {
             state,
             candidate,
         }
+    }
+
+    #[tokio::test]
+    async fn moge_unbound_probe_can_record_a_recovered_derivative_but_not_rebind_a_recipe() {
+        let mut f = fixture(false);
+        f.state.generation_policy =
+            Some(crate::pipeline::generation_policy::GenerationPolicy::default().for_new_task());
+        f.state.brush_complete = false;
+        f.state.artifact_manifests.entries.remove(BRUSH_CANDIDATE);
+        std::fs::remove_file(&f.candidate).unwrap();
+        assert!(!super::super::runner::moge_fallback::protects_base(
+            &f.state
+        ));
+        let original = f.state.artifact_manifests.clone();
+        // Simulate normal regeneration of a disposable, unbound training dataset.
+        let signature = f.paths.brush.join("dataset/inputs-dataset.json");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&signature)
+            .unwrap()
+            .write_all(b" ")
+            .unwrap();
+        let cancel = CancellationToken::new();
+        ArtifactRecorder::default()
+            .record(&f.paths, &mut f.state, Some(Uuid::new_v4()), &cancel)
+            .await
+            .unwrap();
+        for name in [PREPARED, FEATURES, MATCHING, RECONSTRUCTION] {
+            let actual = &f.state.artifact_manifests.entries[name];
+            let saved = &original.entries[name];
+            // Recording a new attempt may update its label; the exact
+            // upstream content identity and file evidence must not change.
+            assert!(exact_manifest_match(saved, actual));
+            assert_eq!(saved.files, actual.files);
+        }
+        assert_ne!(
+            f.state.artifact_manifests.entries.get(TRAINING_DATASET),
+            original.entries.get(TRAINING_DATASET)
+        );
+        f.state.brush_training.dataset_identity = Some("dataset-key".into());
+        assert!(super::super::runner::moge_fallback::protects_base(&f.state));
+        let bound = f.state.artifact_manifests.clone();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&signature)
+            .unwrap()
+            .write_all(b" ")
+            .unwrap();
+        assert!(ArtifactRecorder::default()
+            .record(&f.paths, &mut f.state, Some(Uuid::new_v4()), &cancel)
+            .await
+            .is_err());
+        assert_eq!(f.state.artifact_manifests, bound);
+    }
+
+    #[tokio::test]
+    async fn moge_artifact_recapture_cannot_replace_the_saved_base_after_restart() {
+        let mut f = fixture(false);
+        f.state.generation_policy =
+            Some(crate::pipeline::generation_policy::GenerationPolicy::default().for_new_task());
+        f.state.brush_complete = false;
+        f.state.brush_training.dataset_identity = Some("dataset-key".into());
+        f.state.artifact_manifests.entries.remove(BRUSH_CANDIDATE);
+        let original = f.state.artifact_manifests.clone();
+        let signature = f.paths.brush.join("dataset/inputs-dataset.json");
+        // The key and complete files still parse, but even a changed signature
+        // must never become a new baseline for an already-bound MoGe task.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(signature)
+            .unwrap()
+            .write_all(b" ")
+            .unwrap();
+        let cancel = CancellationToken::new();
+        assert!(verify_moge_transition_base(&f.paths, &f.state, &cancel).is_err());
+        assert!(ArtifactRecorder::default()
+            .record(&f.paths, &mut f.state, Some(Uuid::new_v4()), &cancel)
+            .await
+            .is_err());
+        assert_eq!(f.state.artifact_manifests, original);
     }
 
     fn create_database(path: &Path) {

@@ -178,3 +178,42 @@ node scripts/verify-spz-adjustment.mjs <small-standard-real-model.ply>
 SPZ preflight scans every retained Gaussian in PLY coordinate space. Legal models export unchanged. Out-of-range models pause in the existing modal for explicit consent, with Cancel focused by default. Only the export copy is centered and, if needed, uniformly shrunk; logarithmic sizes receive `ln(s)`. Unsafe scaled sizes or nonfinite data fail rather than saturating new values. Cancellation and unsafe scaling were verified to create no output file. Revision/source checks, complete readback and atomic publication remain in place; no intermediate PLY, model JSON sidecar, memory gate or schema change was introduced.
 
 Real production-worker encoding/readback and three-view WebGL2 comparisons passed for a 3,510-point SH3 sample, including translation-only and translation-plus-scaling. These browser-loopback tests are not native Tauri manual acceptance. Native desktop, WebGPU and macOS/Linux remain unverified.
+
+## 0.9.1：SOG 长时间编码（2026-12-06）
+
+用户确认故障表现为持续“导出中”且长时间不完成。此前的开发态首次依赖优化刷新和此问题是两个独立缺陷。锁定转换器 3.10.1 的 SOG 写入器在没有 `createDevice` 时使用 CPU 高维 K-means；真实约 20.9 万点的 SH3 模型曾超过 10 分钟限时。现在对有高阶 SH 且至少 4096 点的 SOG 使用转换器原生 WebGPU 聚类路径。保持 10 轮迭代、原调色板策略、本地 WebP 编码、点数及 SH 阶数，不降点、不换压缩配方。
+
+独立导出 Worker 在 OffscreenCanvas 上建立一次性 PlayCanvas 2.21.4 WebGPU 计算设备，不借用预览设备；没有可用硬件适配器、设备初始化失败或 5 秒内未完成初始化时使用原 CPU 路线。编码阶段的 GPU 验证／资源错误和设备丢失保持失败，终止该次导出，不在已部分写入的文件上切换编解码器。原有取消、完整回读、源身份复核及原子发布仍为必须条件。此实现不更改 CSP、依赖锁或界面文案。
+
+### 完整真实模型编码与回读
+
+无头 Edge 的生产 Worker、严格 CSP、loopback 二进制运输；未裁剪、减点或重训，全部为原始完整 SH3 模型。耗时从启动转换 Worker 到完整编码和全层回读通过，不包含 GUI 的准备及最终发布。禁用 WebGPU 对同一小模型验证 CPU 兼容路径。
+
+| 点数 | CPU 耗时 | WebGPU 耗时 | WebGPU SOG 字节 | 独立最大坐标误差 |
+| ---: | ---: | ---: | ---: | ---: |
+| 19,031 | 15.8531 s | 1.7487 s | 875,002 | 0.000217902 |
+| 214,082 | 未重跑 | 7.7268 s | 5,412,957 | 0.005091391 |
+| 452,318 | 未重跑 | 13.9858 s | 8,900,647 | 0.003687145 |
+
+独立 SOG 读取均保留原点数及 SH3；最大坐标误差分别低于既有量化容差 0.014540656、0.177477987、0.082965853。19,031 点同素材 CPU 和 WebGPU 坐标误差相同，三视角 WebGL2 渲染相对于原始 PLY 的 RGB MAE 分别为 0.293–0.475 / 255 和 0.294–0.483 / 255。小样视觉结果相近，不表示所有场景逐字节一致。此次没有重跑此前超过 10 分钟的 Ballintoy CPU 基线，不将不同模型的用时计算为直接加速倍数。
+
+证据位于 `.cache/model-export-1796554287175`（CPU）、`.cache/model-export-1796554321831`、`.cache/model-export-1796554326118`、`.cache/model-export-1796554336359`（GPU）的 `results.json`／`roundtrip.json`，以及 `.cache/model-render-1796554415043/render.json`。
+
+### 真实桌面回归
+
+Windows 原生 E2E 使用真实 WebView2、Worker、Tauri IPC、编辑数据和发布路径；引擎仅为场景夹具。要求实际 WebGPU 的新增 8192 点 SH3 用例、普通首次导出、编辑后四种格式导出、参考相机重新打开共 4/4 通过，无跳过和重跑，35.4 秒。新用例检查实际 Worker 后端、点数、SH、原始文件哈希；其他单测覆盖 GPU 不可用、软件适配器、初始化超时及迟到资源释放、设备丢失、错误作用域和部分输出禁止发布。报告：`.cache/e2e/artifacts/20261206105249384-a5d098a8-1986-44f3-a3de-5627d7c0a83a/report.json`。
+
+定向前端 34/34，完整前端与诊断测试、app/E2E TS、生产构建通过。Rust 导出会话相关测试 14 通过（3 个显式手动测试未运行），测试夹具 2/2，fmt 与 E2E 特性的全目标 Clippy 通过；本轮未修改生产 Rust 或重新运行全量 Rust。
+
+复现 CPU 对照或指定真实桌面 WebGPU：
+
+```powershell
+$env:SMOKE_FORMATS = "sog"
+$env:SMOKE_DISABLE_WEBGPU = "1"
+node scripts/smoke-model-export.mjs <standard-real-model.ply>
+Remove-Item Env:SMOKE_DISABLE_WEBGPU
+$env:OOOSPLAT_E2E_REQUIRE_SOG_WEBGPU = "1"
+node scripts/playwright-e2e.mjs run preview-export.spec.ts --workers=1 --retries=0
+```
+
+当前实际验收为 Windows/本机 WebGPU。尚未实测 macOS/Linux WebView 和正式安装包；无 WebGPU 的旧设备仍可能需要较长 CPU 聚类时间，不承诺所有设备或超大模型的导出耗时。

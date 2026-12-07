@@ -253,18 +253,23 @@ fn new_registration_warnings(checkpoint: &InputCheckpoint) -> Vec<String> {
 /// results. This is shared by live completion and crash recovery so the task
 /// detail does not lose the warning after restart.
 pub fn source_adoption_warning(checkpoint: &InputCheckpoint) -> Option<String> {
-    let omitted = checkpoint
+    let mut omitted = checkpoint
         .source_adoption
         .iter()
         .filter(|source| !source.adopted)
+        .map(|source| &source.source_id)
         .collect::<Vec<_>>();
+    // Historical input checkpoints predate per-source adoption records.
+    if checkpoint.source_adoption.is_empty() {
+        omitted.extend(&checkpoint.unused);
+    }
     let mut warnings = new_registration_warnings(checkpoint);
     let labels = omitted
         .iter()
-        .map(|source| match &checkpoint.request {
+        .map(|&source_id| match &checkpoint.request {
             GenerationInputs::Materials { items } => items
                 .iter()
-                .find(|item| item.id == source.source_id)
+                .find(|item| &item.id == source_id)
                 .map(|item| {
                     item.source
                         .path()
@@ -273,8 +278,8 @@ pub fn source_adoption_warning(checkpoint: &InputCheckpoint) -> Option<String> {
                         .to_string_lossy()
                         .into_owned()
                 })
-                .unwrap_or_else(|| source.source_id.clone()),
-            GenerationInputs::Colmap { .. } => source.source_id.clone(),
+                .unwrap_or_else(|| source_id.clone()),
+            GenerationInputs::Colmap { .. } => source_id.clone(),
         })
         .collect::<Vec<_>>();
     if !omitted.is_empty() {

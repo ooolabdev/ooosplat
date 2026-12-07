@@ -10,7 +10,7 @@ import type { ErrorReportDraft, ErrorReportReceipt } from "../types/diagnostics"
 import { getCurrentLocale, translate } from "../i18n";
 import { previewAssetUrl } from "./previewAssetUrl";
 
-import type { SharedTask, TaskUpdate, StartReceipt, McpConnection, McpSettings } from "../types/tasks";
+import type { SharedTask, TaskUpdate, StartReceipt, McpConnection, McpSettings, MapperConnectionHint } from "../types/tasks";
 import { taskIsActive } from "../types/tasks";
 
 const inTauri = () => "__TAURI_INTERNALS__" in window;
@@ -126,6 +126,10 @@ export async function setProjectsRoot(projectsRoot: string): Promise<AppSettings
 export async function setPlannerEnabled(enabled: boolean): Promise<AppSettings> { return invoke("set_planner_enabled", { enabled }); }
 export async function getGpuSettings(refresh = false): Promise<HardwareSettingsView> { return invoke("get_gpu_settings", { refresh }); }
 export async function setGpuSettings(hardware: HardwareSettings): Promise<HardwareSettingsView> { return invoke("set_gpu_settings", { hardware }); }
+export async function checkGeometryCapability(selection: GpuSelection, normalsOnly: boolean, refresh = false): Promise<import("../types/pipeline").GeometryCapabilityStatus> {
+  return invoke("check_geometry_capability", { selection, normalsOnly, refresh });
+}
+export async function cancelGeometryCapability(): Promise<void> { return invoke("cancel_geometry_capability"); }
 export async function classifyDroppedInput(path: string): Promise<{ inputType: InputType }> { return invoke("classify_dropped_input", { path }); }
 
 export type NativeInputDragEvent =
@@ -266,6 +270,9 @@ export async function exportPly(result: Pick<PipelineResult, 'finalPly'>): Promi
 
 export async function getSharedTasks(): Promise<SharedTask[]> { return inTauri() ? invoke("get_shared_tasks") : []; }
 export async function getSharedTask(taskId: string): Promise<SharedTask> { return invoke("get_shared_task", { taskId }); }
+export async function getMapperConnectionHint(taskId: string, runId: string): Promise<MapperConnectionHint | null> {
+  return invoke("get_mapper_connection_hint", { taskId, runId });
+}
 export async function startGuiTask(taskId: string, retryFailedRunId?: string, gpuSelection?:GpuSelection|null): Promise<StartReceipt> { return invoke("start_gui_task", { taskId, ...(retryFailedRunId ? {retryFailedRunId} : {}), ...(gpuSelection?{gpuSelection}:{}) }); }
 /** Continue an identified task even when it failed before project creation. */
 export async function continueTaskPipeline(taskId: string, expectedRunId: string, gpuSelection?:GpuSelection|null): Promise<PipelineResult> {

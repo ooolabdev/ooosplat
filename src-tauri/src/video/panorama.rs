@@ -3,7 +3,7 @@
 use crate::{
     error::{Result, SplatError},
     presets::Quality,
-    process::{ProcessManager, ProcessSpec, ProcessUpdate},
+    process::{ProcessManager, ProcessSpec, ProcessStream, ProcessUpdate},
     video::{FramePlan, PlannedFrame, VideoInfo},
 };
 use serde::{Deserialize, Serialize};
@@ -311,42 +311,33 @@ pub struct FrameTime {
 
 /// Stream ffprobe records, not an unbounded JSON document. Keep actual decoder
 /// frame indices/PTS (including VFR); never infer capture times from avg FPS.
-pub async fn actual_frame_plan(
+pub(crate) async fn read_actual_frame_times(
     ffprobe: &Path,
     input: &Path,
-    plan: &mut FramePlan,
     manager: &ProcessManager,
 ) -> Result<Vec<FrameTime>> {
-    let times = Arc::new(Mutex::new(Vec::<FrameTime>::new()));
+    let times = Arc::new(Mutex::new(Vec::<Option<FrameTime>>::new()));
     let target = times.clone();
     let cancellation = manager.clone();
     let observer = Arc::new(move |update| {
-        if let ProcessUpdate::Line { line, .. } = update {
-            let fields: std::collections::HashMap<_, _> =
-                line.split('|').filter_map(|p| p.split_once('=')).collect();
-            if fields.contains_key("best_effort_timestamp")
-                || fields.contains_key("best_effort_timestamp_time")
-            {
-                let pts = fields
-                    .get("best_effort_timestamp")
-                    .and_then(|v| v.parse::<i64>().ok())
-                    .unwrap_or(0);
-                let seconds = fields
-                    .get("best_effort_timestamp_time")
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .unwrap_or(f64::NAN);
-                let mut values = target.lock().unwrap();
-                if values.len() >= 1_000_000 {
-                    cancellation.cancel();
-                    return;
-                }
-                let index = values.len() as u64;
-                values.push(FrameTime {
-                    source_frame_index: index,
-                    pts,
-                    timestamp_seconds: seconds,
-                });
+        if let ProcessUpdate::Line {
+            line,
+            stream: ProcessStream::Stdout,
+            ..
+        } = update
+        {
+            // The section marker preserves the decoder ordinal even when a
+            // frame has no timestamp fields; never silently shift later IDs.
+            if line != "frame" && !line.starts_with("frame|") {
+                return;
             }
+            let mut values = target.lock().unwrap();
+            if values.len() >= 1_000_000 {
+                cancellation.cancel();
+                return;
+            }
+            let index = values.len() as u64;
+            values.push(parse_frame_time(&line, index));
         }
     });
     let result = manager
@@ -363,7 +354,7 @@ pub async fn actual_frame_plan(
                 "-show_entries".into(),
                 "frame=best_effort_timestamp,best_effort_timestamp_time".into(),
                 "-of".into(),
-                "compact=p=0:nk=0".into(),
+                "compact=p=1:nk=0".into(),
                 input.into(),
             ],
             working_directory: None,
@@ -374,11 +365,30 @@ pub async fn actual_frame_plan(
     if !result.success {
         return Err(process_error(result.failure_detail()));
     }
-    let times = times.lock().unwrap();
-    apply_frame_times(plan, &times)
+    let times = std::mem::take(&mut *times.lock().unwrap())
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| process_error("视频帧时间戳不可用、非单调或超出 100 万帧限制"))?;
+    validate_frame_times(&times)?;
+    Ok(times)
 }
 
-fn apply_frame_times(plan: &mut FramePlan, times: &[FrameTime]) -> Result<Vec<FrameTime>> {
+fn parse_frame_time(line: &str, index: u64) -> Option<FrameTime> {
+    let fields: std::collections::HashMap<_, _> = line
+        .split('|')
+        .filter_map(|part| part.split_once('='))
+        .collect();
+    Some(FrameTime {
+        source_frame_index: index,
+        pts: fields.get("best_effort_timestamp")?.parse().ok()?,
+        timestamp_seconds: fields.get("best_effort_timestamp_time")?.parse().ok()?,
+    })
+}
+
+pub(crate) fn apply_frame_times(
+    plan: &mut FramePlan,
+    times: &[FrameTime],
+) -> Result<Vec<FrameTime>> {
     validate_frame_times(times)?;
     if plan.selected_frames.is_empty() {
         let count = plan.estimated_frames.min(times.len() as u64).max(1) as usize;
@@ -1579,6 +1589,29 @@ mod tests {
         let mut backwards = times;
         backwards[2].timestamp_seconds = 9.;
         assert!(apply_frame_times(&mut plan, &backwards).is_err());
+    }
+
+    #[test]
+    fn frame_time_parser_never_invents_missing_pts() {
+        assert!(parse_frame_time("frame|best_effort_timestamp_time=1.0", 1).is_none());
+        assert!(parse_frame_time(
+            "frame|best_effort_timestamp=N/A|best_effort_timestamp_time=N/A",
+            1
+        )
+        .is_none());
+        let first = parse_frame_time(
+            "frame|best_effort_timestamp=10|best_effort_timestamp_time=0.5",
+            0,
+        )
+        .unwrap();
+        let second = parse_frame_time(
+            "frame|best_effort_timestamp=10|best_effort_timestamp_time=0.5",
+            1,
+        )
+        .unwrap();
+        assert_eq!(second.source_frame_index, 1);
+        assert_eq!(second.pts, first.pts);
+        validate_frame_times(&[first, second]).unwrap();
     }
 
     fn fixture(root: &Path) -> (PathBuf, PathBuf, PathBuf, PanoramaCheckpoint) {

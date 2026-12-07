@@ -14,7 +14,7 @@
 
 本轮收口：外部Gaussian来源按已登记的COLMAP资产校验，不要求伪造内部`state.json`；没有可信坐标证据时不用于旧PLY初始化。缺策略字段的旧任务按实际保存参数判断，不一概拒绝，也不猜测缺失配方。继续关闭自动队列；新增画面的总体／逐来源低注册率单独提示，不被旧画面覆盖。补拍素材框提前拒绝COLMAP直接训练输入。上述路径的自动测试、真实引擎及桌面验收分别记录，不因已修改代码就宣称跨设备画质已通过。
 
-Generation, reshoots, direct COLMAP training and continuation share one artifact-driven processing flow backed by the existing `state.json`, not a new Ticket file. Failed, cancelled and interrupted tasks all use Continue generation. Each explicit continuation creates a `continue` run record but preserves the saved policy, actual route/recipe, OOM-lowered cap, Bridge results and consumed fallback allowances. Historical `resume`/`retry` records are unchanged. Consumed allowances do not renew, and app restart does not start work automatically. Incomplete Brush training restarts from its recorded initialization, not optimizer state; validated candidates/committed outputs recover publication without training again.
+Generation, reshoots, direct COLMAP training and continuation share one artifact-driven processing flow backed by the existing `state.json`, not a new Ticket file. Failed, cancelled and interrupted tasks all use Continue generation. Each explicit continuation creates a `continue` run record but preserves the saved policy, actual route and non-point recipe, OOM-lowered cap, Bridge results and consumed fallback allowances. Actual training recomputes the current point budget. Historical `resume`/`retry` records are unchanged. Consumed allowances do not renew, and app restart does not start work automatically. Incomplete Brush training restarts from its recorded initialization, not optimizer state; validated candidates/committed outputs recover publication without training again.
 
 本轮自动化与尚未完成的原生验收见统一继续验证记录。以下2026-10-30及更早章节保留当时的接口、配方和实测上下文；当前默认参数及授权以[生成策略说明](GENERATION_POLICY.md)为准，不能将历史“自动优化”、1000万上限或微调倍率解释为新任务行为。
 
@@ -47,9 +47,9 @@ New reshoots accept ordered mixed sources, with camera-relation and image-order 
 
 ## 训练参数
 
-新建任务使用普通／全景正常生成的参数解析器和任务配置快照，不再使用补拍倍率。质量档位、策略、硬件及实际训练数据决定完整配方；自动重试只控制有损降点或换方案授权，不切换基础优化策略。视频使用公共画面准备和逐素材计划。旧任务按其保存的策略及实际参数执行。
+新建任务使用普通／全景正常生成的参数解析器和任务配置快照，不再使用补拍倍率。质量档位、策略、硬件及实际训练数据决定完整配方；自动重试控制显存保护及有损降点或换方案授权，不切换基础优化策略。视频使用公共画面准备和逐素材计划。旧任务按保存的其他策略及实际参数执行，下一次训练更新点数预算。
 
-第一选项仍可从可信的未编辑PLY初始化，并新建优化器；正常预算解析使用实际旧PLY点数，不再用稀疏点数代替。当前精细普通预算使用有效像素公式，含ERP训练面使用权威重建稀疏点数×40，不乘六；初始化点数保护及数值范围校验保持不变，不再描述为统一1000万硬上限。旧图与新图共同训练，不冻结旧Gaussian，不保证仅改变新增区域。完整配方可能比历史微调耗时更长。
+第一选项仍可从可信的未编辑PLY初始化，并新建优化器；正常预算解析使用实际旧PLY点数，不再用稀疏点数代替。全部档位及投影使用[统一有效像素预算](FINE_SPLAT_BUDGET.md)；开启自动重试才按所选 Brush 显卡应用每 GiB 50 万点保护，真实初始化超过硬上限时停止，不能抬高上限或删点。关闭时按公式和初始化点数限制训练，并保留已发生的降点。旧图与新图共同训练，不冻结旧Gaussian，不保证仅改变新增区域。完整配方可能比历史微调耗时更长。
 
 以下为**历史配方**，只供已有任务恢复和旧实测记录解读；缺少新策略字段的任务保留它，新任务不再采用：
 

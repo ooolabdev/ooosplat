@@ -10,7 +10,7 @@ use crate::{
     },
 };
 
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 /// The largest actual prepared view of each projection, considering only
 /// registered images. ERP sizes refer to the derived cube faces, never to the
@@ -33,7 +33,7 @@ impl RegisteredTrainingDimensions {
 }
 
 /// Creation always normalizes the requested version. A replay of a lost v7
-/// create response must still return the existing task, not start a new v8
+/// create response must still return the existing task, not start a new v9
 /// task or turn an otherwise identical request into a conflict. Only ignore
 /// the normalized transition; every other field must be exactly identical.
 pub(crate) fn matches_creation_intent(
@@ -55,10 +55,11 @@ pub(crate) fn matches_creation_intent(
         .and_then(|v| v.as_u64());
     let mut replay = current.clone();
     if saved_version != current_version {
-        if saved_version != Some(7) || current_version != Some(u64::from(VERSION)) {
+        if !matches!(saved_version, Some(7 | 8)) || current_version != Some(u64::from(VERSION)) {
             return false;
         }
-        replay[policy_key]["version"] = serde_json::json!(7);
+        replay[policy_key]["version"] =
+            serde_json::json!(saved_version.expect("accepted legacy version"));
     }
     // An omitted new preference is not a request to change an already
     // registered legacy task. Explicitly choosing a mode is a new intent.
@@ -540,6 +541,7 @@ mod tests {
             .unwrap(),
             quality: None,
             training_max_resolution: None,
+            current: None,
         }
     }
     fn budget_for(

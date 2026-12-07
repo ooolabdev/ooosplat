@@ -14,6 +14,7 @@ interface Props {
   inputs?:import('../types/inputs').SavedInputs|null;
   gpsAssistance?: import('../types/inputs').GpsAssistanceSummary | null;
   generationPolicy?: import('../types/pipeline').GenerationPolicy | null;
+  geometryAssistanceEffective?: boolean | null;
   automaticallyRetried?: boolean;
   sourcePath: string;
   projectsRoot: string;
@@ -49,7 +50,7 @@ function savedFramePlan(frames: import('../types/inputs').SavedInputs['sources']
   };
 }
 
-export function TaskConfiguration({ inputs,gpsAssistance = inputs?.gpsAssistance,generationPolicy, automaticallyRetried, sourcePath, projectsRoot, inputType, quality, plannerEnabled, completed, active = false, acceleration, video, imageSequence, inheritedFrom, videoProjection, inputProjection, reshootRecipe }: Props) {
+export function TaskConfiguration({ inputs,gpsAssistance = inputs?.gpsAssistance,generationPolicy, geometryAssistanceEffective, automaticallyRetried, sourcePath, projectsRoot, inputType, quality, plannerEnabled, completed, active = false, acceleration, video, imageSequence, inheritedFrom, videoProjection, inputProjection, reshootRecipe }: Props) {
   const { locale, t } = useI18n();
   const [samplingOpen,setSamplingOpen]=useState(false);
   const temporary = acceleration?.detectionState === 'temporarilyUnavailable';
@@ -90,13 +91,13 @@ export function TaskConfiguration({ inputs,gpsAssistance = inputs?.gpsAssistance
             : null)}
         <div className="quality-list" role="radiogroup" aria-label={t('quality.label')}>{(['fast', 'balanced', 'high'] as const).map(value => <button key={value} type="button" role="radio" disabled aria-checked={quality === value} className={quality === value ? 'quality-option selected' : 'quality-option'}><span className="radio-mark"><span /></span><span><strong>{t(`quality.${value}`)}</strong><small>{t(`quality.${value}Hint`)}</small></span></button>)}</div>
         <button className="planner-switch" type="button" role="switch" aria-checked={generationPolicy?.autoRetryEnabled ?? plannerEnabled} disabled><span><strong>{t(generationPolicy ? 'retry.label' : 'planner.label')}</strong><small>{t(generationPolicy ? 'retry.hint' : 'planner.hint')}</small></span><i aria-hidden="true"><span /></i></button>
-        {typeof generationPolicy?.geometryAssistanceEnabled === 'boolean' && <GeometryAssistanceSwitch enabled={generationPolicy.geometryAssistanceEnabled} disabled />}
+        {typeof generationPolicy?.geometryAssistanceEnabled === 'boolean' && <GeometryAssistanceSwitch enabled={geometryAssistanceEffective ?? generationPolicy.geometryAssistanceEnabled} disabled />}
         {completed && automaticallyRetried && <p className="field-note">{t('retry.used')}</p>}
       </div>
     </div>
-    <div className={`acceleration-status ${temporary ? 'warning' : acceleration?.backend === 'gpu' ? 'gpu' : warning ? 'warning' : 'cpu'}`} aria-live="polite">
+    {(!completed || acceleration) && <div className={`acceleration-status ${temporary ? 'warning' : acceleration?.backend === 'gpu' ? 'gpu' : warning ? 'warning' : 'cpu'}`} aria-live="polite">
       <span className="acceleration-icon">{acceleration == null ? <LoaderCircle className="spin" size={17} /> : temporary || warning ? <CircleAlert size={17} /> : acceleration.backend === 'gpu' ? <Zap size={17} fill="currentColor" /> : <Cpu size={17} />}</span>
       <span><strong>{acceleration == null ? t('gpu.detecting') : temporary ? t('gpu.temporarilyUnavailable') : acceleration.backend === 'gpu' ? t(completed ? 'gpu.enabledCompleted' : 'gpu.enabled') : t('gpu.cpu')}</strong><small>{acceleration == null ? t('gpu.reading') : temporary ? t('gpu.temporaryHint') : localizePipelineMessage(locale, acceleration.reason)}</small></span>
-    </div>
+    </div>}
   </div>;
 }

@@ -26,13 +26,13 @@ test.describe('100 photos', () => {
 test.describe('multiple GPUs', () => {
   test.use({ scenario: { name: 'gpu', multipleGpus: true, inputs: [{ name: 'photos', kind: 'images' }] } });
   test('selection is a concrete device and binds both engines', async ({ app }) => {
-    await app.chooseInputs(); await app.quality('fast'); await app.generate();
-    const dialog = app.page.getByRole('dialog', { name: '选择生成使用的显卡' });
-    await expect(dialog).toBeVisible();
-    await expect(dialog.locator('.gpu-device-option').filter({hasText:'E2E GPU 0'}).locator('input[type=radio]')).toBeChecked();
+    await app.chooseInputs(); await app.quality('fast');
+    const selector = app.gpuSelector();
+    await expect(selector).toHaveAttribute('data-device-id','e2e-gpu-0');
     expect((await app.snapshot()).tasks).toHaveLength(0);
-    await dialog.locator('.gpu-device-option').filter({hasText:'E2E GPU 1'}).locator('input[type=radio]').check();
-    await dialog.getByRole('button', { name: '开始生成', exact: true }).click();
+    await app.selectGpu('e2e-gpu-1');
+    await app.generate();
+    await expect(app.page.locator('.gpu-selection-dialog')).toHaveCount(0);
     const s = await app.waitTerminal();
     const train = s.calls.find(c => c.operation === 'train')!;
     expect(Object.fromEntries(train.environment).CUBECL_WGPU_DEFAULT_DEVICE).toBe('DiscreteGpu(1)');

@@ -669,6 +669,18 @@ pub fn execute(
     let start = Instant::now();
     let inputs = request.inputs()?;
     let mut gpu = Gpu::open(&request.device, request.budget_bytes)?;
+    execute_on_device(request, inputs, &mut gpu, cancel, progress, start)
+}
+
+fn execute_on_device(
+    request: &Request,
+    inputs: job::Inputs,
+    gpu: &mut Gpu,
+    cancel: &CancellationToken,
+    progress: impl FnMut(u64, u64),
+    start: Instant,
+) -> Result<(Output, Stats)> {
+    gpu.stats = Stats::default();
     fs::create_dir(&inputs.output)?;
     let report = |stage: &str, current: usize, total: usize| {
         println!(
@@ -684,7 +696,7 @@ pub fn execute(
             schedule::free(
                 &scene,
                 &inputs.output,
-                &mut Streaming::new(&mut gpu, false)?,
+                &mut Streaming::new(gpu, false)?,
                 cancel,
                 progress,
                 &mut stats,
@@ -696,7 +708,7 @@ pub fn execute(
                 &scene,
                 inputs.source.as_ref().unwrap(),
                 &inputs.output.join("votes.bin"),
-                &mut Streaming::new(&mut gpu, true)?,
+                &mut Streaming::new(gpu, true)?,
                 cancel,
                 progress,
                 &mut stats,
@@ -715,7 +727,66 @@ pub fn execute(
     gpu.check()?;
     core::cancelled(cancel)?;
     gpu.stats.elapsed_ms = start.elapsed().as_millis() as u64;
-    Ok((output, gpu.stats))
+    Ok((output, std::mem::take(&mut gpu.stats)))
+}
+
+/// Capability checks use the same dispatch and receipt implementation as
+/// normal jobs, but share the expensive short-lived device initialization.
+/// This entry point is restricted to a bounded pair of isolated tiny jobs.
+pub fn run_capability(free: &Path, votes: &Path) -> Result<()> {
+    let free = Request::read(free)?;
+    let votes = Request::read(votes)?;
+    if !matches!(free.operation, Operation::FreeSpace)
+        || !matches!(
+            votes.operation,
+            Operation::Votes {
+                count: 1..=1024,
+                ..
+            }
+        )
+        || free.views.len() > 8
+        || free.budget_bytes != job::MIN_BUDGET
+        || free.budget_bytes != votes.budget_bytes
+        || free.job_id == votes.job_id
+        || free.device != votes.device
+        || free.resource_manifest != votes.resource_manifest
+        || free.resource_sha256 != votes.resource_sha256
+        || free.project_root != votes.project_root
+        || free.dataset_relative != votes.dataset_relative
+        || free.policy != votes.policy
+        || crate::identity(&free.views)? != crate::identity(&votes.views)?
+        || free
+            .views
+            .iter()
+            .any(|v| v.camera.width > 320 || v.camera.height > 320)
+    {
+        return Err(error("Invalid geometry capability request pair"));
+    }
+    free.verify_worker()?;
+    let free_inputs = free.inputs()?;
+    let vote_inputs = votes.inputs()?;
+    let start = Instant::now();
+    let mut gpu = Gpu::open(&free.device, free.budget_bytes)?;
+    let cancel = CancellationToken::new();
+    let (output, stats) = execute_on_device(
+        &free,
+        free_inputs,
+        &mut gpu,
+        &cancel,
+        |a, b| free.progress(a, b),
+        start,
+    )?;
+    free.seal(free.device.name.clone(), output, stats)?;
+    let (output, stats) = execute_on_device(
+        &votes,
+        vote_inputs,
+        &mut gpu,
+        &cancel,
+        |a, b| votes.progress(a, b),
+        Instant::now(),
+    )?;
+    votes.seal(votes.device.name.clone(), output, stats)?;
+    Ok(())
 }
 
 pub fn run(path: &Path) -> Result<()> {

@@ -5,6 +5,14 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { detectSystemLocale, LanguageProvider, localizePipelineMessage, readInitialLocale, translate, useI18n } from ".";
 
+it('localizes the agreed initial memory-limit suggestion with both actual counts', () => {
+  const message = '初始点数（4000001）超过本次生成的显存保护上限（4000000）。建议降低档位或减少素材量后重新生成。';
+  const english = 'The initial splat count (4000001) exceeds the memory protection limit (4000000) for this run. Try a lower quality preset or use less input material and generate again.';
+  expect(localizePipelineMessage('zh-CN', message)).toBe(message);
+  expect(localizePipelineMessage('en', message)).toBe(english);
+  expect(localizePipelineMessage('en', `外部进程执行失败：${message}`)).toBe(english);
+});
+
 it('localizes the confirmed disconnected-reshoot stop without inventing a successful result', () => {
   const message = '补拍素材未能与原场景建立联系，已停止生成。';
   const english = 'The reshoot inputs could not be connected to the original scene. Generation has stopped.';

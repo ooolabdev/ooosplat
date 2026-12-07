@@ -248,6 +248,30 @@ pub async fn resolve(
     if selected.device_kind != selection.device_kind {
         return Err(SplatError::Process("GPU_SELECTION_CHANGED".into()));
     }
+    Ok(selected_hardware(selected, &automatic))
+}
+
+pub(crate) async fn preview_accelerations(
+    paths: &EnginePaths,
+    inventory: &GpuInventory,
+) -> std::collections::BTreeMap<String, ColmapAccelerationStatus> {
+    let automatic = check_colmap_acceleration_cached(paths).await;
+    inventory
+        .devices
+        .iter()
+        .map(|selected| {
+            (
+                selected.local_device_id.clone(),
+                selected_hardware(selected, &automatic).1,
+            )
+        })
+        .collect()
+}
+
+fn selected_hardware(
+    selected: &GpuDeviceOption,
+    automatic: &ColmapAccelerationStatus,
+) -> (ResolvedHardwarePlan, ColmapAccelerationStatus) {
     let colmap_backend = if selected.colmap_compatible {
         ColmapBackend::Gpu
     } else {
@@ -278,10 +302,10 @@ pub async fn resolve(
             compute_capability: selected.compute_capability.clone().unwrap_or_default(),
             total_memory_mb: selected.total_memory_mb,
         }),
-        requirements: automatic.requirements,
+        requirements: automatic.requirements.clone(),
         detected_nvidia_device_count: automatic.detected_nvidia_device_count,
     };
-    Ok((
+    (
         ResolvedHardwarePlan {
             selection: selected.selection(),
             device_name: selected.name.clone(),
@@ -306,7 +330,7 @@ pub async fn resolve(
             selection_confidence: selected.selection_confidence,
         },
         acceleration,
-    ))
+    )
 }
 
 async fn probe_brush_adapters(executable: &Path) -> Result<Vec<AdapterRecord>> {

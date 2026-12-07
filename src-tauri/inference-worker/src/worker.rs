@@ -7,13 +7,54 @@ mod moge2;
 mod probe;
 mod webgpu;
 
+struct NativeTrace {
+    job: String,
+    device: Device,
+    probe: bool,
+}
+
+impl NativeTrace {
+    fn call<T>(&self, stage: NativeStage, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let emit = |phase| -> Result<()> {
+            let event = NativeEvent {
+                version: PROTOCOL_VERSION,
+                event: if self.probe {
+                    "probeNative"
+                } else {
+                    "mogeNative"
+                },
+                job_id: &self.job,
+                device: self.device,
+                stage,
+                phase,
+            };
+            let mut out = io::stdout().lock();
+            serde_json::to_writer(&mut out, &event)?;
+            writeln!(out)?;
+            out.flush()?;
+            Ok(())
+        };
+        if self.probe {
+            emit(NativePhase::Enter)?;
+        }
+        let result = f();
+        if result.is_err() {
+            emit(NativePhase::Failed)?;
+        } else if self.probe {
+            emit(NativePhase::Returned)?;
+        }
+        result
+    }
+}
+
 pub struct Runtime {
+    trace: NativeTrace,
     device: Device,
     webgpu: Option<webgpu::Backend>,
 }
 
 impl Runtime {
-    fn new(request: &Request, resources: &Resources) -> Result<Self> {
+    fn new(request: &Request, resources: &Resources, probe: bool) -> Result<Self> {
         let root = request
             .resource_manifest
             .parent()
@@ -28,7 +69,12 @@ impl Runtime {
             resources.verify_asset(root, asset)?;
         }
         let runtime = resources.verify_asset(root, &resources.runtime)?;
-        let backend = webgpu::initialize(request, resources, root, &runtime)?;
+        let trace = NativeTrace {
+            job: request.job_id.clone(),
+            device: request.device,
+            probe,
+        };
+        let backend = webgpu::initialize(request, resources, root, &runtime, &trace)?;
         match request.device {
             Device::Cuda { .. } if !resources.cuda => {
                 return Err(error("Unverified CUDA provider"))
@@ -41,6 +87,7 @@ impl Runtime {
         Ok(Self {
             device: request.device,
             webgpu: backend,
+            trace,
         })
     }
 
@@ -55,7 +102,7 @@ impl Runtime {
                     .webgpu
                     .as_ref()
                     .ok_or_else(|| error("Missing WebGPU binding"))?;
-                return backend.session(builder, index, graph);
+                return backend.session(builder, index, graph, &self.trace);
             }
             Device::Cuda { index } => builder
                 .with_execution_providers([ep::CUDA::default()
@@ -72,7 +119,10 @@ impl Runtime {
                     .error_on_failure()])
                 .map_err(|e| error(e.to_string()))?,
         };
-        Ok(builder.commit_from_file(graph)?)
+        self.trace.call(
+            NativeStage::Session,
+            || Ok(builder.commit_from_file(graph)?),
+        )
     }
 }
 
@@ -114,7 +164,7 @@ pub fn run(path: &Path) -> Result<()> {
     {
         return Err(error("Inference output must be separate from inputs"));
     }
-    let runtime = Runtime::new(&request, &resources)?;
+    let runtime = Runtime::new(&request, &resources, false)?;
     let result = run_model(&request, &graphs, &input_root, &output_root, &runtime);
     finish(runtime, result)
 }
@@ -139,7 +189,13 @@ pub fn probe_webgpu(path: &Path) -> Result<()> {
         .expected_adapter(&request)?
         .ok_or(GpuCompatibility::AdapterUnconfirmed)?;
     std::fs::create_dir_all(&request.output_root)?;
-    let runtime = Runtime::new(&request, &resources)?;
+    let d3d12 = cfg!(windows)
+        && resources
+            .webgpu
+            .as_ref()
+            .and_then(|p| p.dawn_backend.as_deref())
+            == Some("D3D12");
+    let runtime = Runtime::new(&request, &resources, d3d12)?;
     let result = probe::run(&request, &runtime);
     finish(runtime, result)?;
     println!(
@@ -207,7 +263,7 @@ fn run_model(
                     }
                     let start = std::time::Instant::now();
                     let maps = model
-                        .predict(&source, image.camera, *normals)
+                        .predict(&source, image.camera, *normals, &runtime.trace)
                         .map_err(|e| webgpu::execution_error(request.device, e))?;
                     if let Some(backend) = &runtime.webgpu {
                         backend.verify_execution(&mut model.session, &request.job_id)?;

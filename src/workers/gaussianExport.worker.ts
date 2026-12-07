@@ -3,7 +3,8 @@ import webpWasmUrl from "@playcanvas/splat-transform/lib/webp.wasm?url";
 import type { ModelWorkerStart, SpzAdjustment } from "../lib/modelExportTypes";
 import { validateDecodedLayer } from "../lib/modelExportValidation";
 import { createSpzBounds, includeSpzChunk, planSpzAdjustment, assertSpzAdjustmentSizes, adjustedSpzSource } from "../lib/spzAdjustment";
-// Already inside a dedicated worker: avoid extra WASM heaps and GPU contention.
+import { createSogComputeDevice } from "./sogComputeDevice";
+// Already inside a dedicated worker: avoid extra WASM heaps.
 WorkerQueue.maxWorkers = 0;
 WebPCodec.wasmUrl = webpWasmUrl;
 const CHUNK = 1024000;
@@ -70,6 +71,7 @@ async function run(message: ModelWorkerStart) {
     let encodingSource = sources[0];
     let adjustment: SpzAdjustment | null = null;
     let filename = "";
+    let encodingBackend: "cpu" | "webgpu" = "cpu";
     const pool = createChunkDataPool({ maxPooledBytes: 0 });
     try {
         if (message.format === "spz") {
@@ -96,7 +98,14 @@ async function run(message: ModelWorkerStart) {
         }
         // The host creates the output only after preflight and explicit consent.
         filename = await rpc<string>("encode", {});
-        await writeSource({ filename, outputFormat: message.format === "compressedPly" ? "compressed-ply" : message.format === "sog" ? "sog-bundle" : "spz", source: encodingSource, pool, options: { iterations: 10, spzVersion: 4, webpEffort: 6 } }, outputFS);
+        const compute = message.format === "sog" && message.shBands > 0 && message.splatCount >= 4096 ? await createSogComputeDevice() : undefined;
+        const write = () => writeSource({ filename, outputFormat: message.format === "compressedPly" ? "compressed-ply" : message.format === "sog" ? "sog-bundle" : "spz", source: encodingSource, pool, options: { iterations: 10, spzVersion: 4, webpEffort: 6 }, ...(compute ? { createDevice: async () => compute.device } : {}) }, outputFS);
+        try {
+            if (compute) {
+                await compute.checked(write);
+                encodingBackend = "webgpu";
+            } else await write();
+        } finally { compute?.close(); }
     }
     finally {
         await Promise.all(sources.map(source => source.close()));
@@ -137,7 +146,7 @@ async function run(message: ModelWorkerStart) {
         await Promise.all(decoded.map(source => source.close()));
         validationPool.destroy();
     }
-    self.postMessage({ type: "done", exportId, validation: { splatCount: result.numGaussians, shBands: result.shBands }, adjustment });
+    self.postMessage({ type: "done", exportId, validation: { splatCount: result.numGaussians, shBands: result.shBands }, adjustment, encodingBackend });
 }
 self.onmessage = (event: MessageEvent) => {
     const m = event.data;

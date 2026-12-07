@@ -2,13 +2,21 @@
 
 本说明对应当前源码的新策略，不代表旧安装包或已存在的中断快照已经改变。
 
+## 统一点数预算（v9） / Unified point budget (v9)
+
+- 普通、全景及混合素材共用实际训练像素与真实平均轨迹长度公式。快速／均衡／精细普通系数为 0.2／0.3／0.4，全景为 0.6／0.8／1.0；六面只计中心 90° 区域，轨迹按原始真实 ERP 父图去重。混合素材使用加权分项，不把整个场景按全景系数计算。
+- 自动重试开启时，所有档位及输入均受实际选中 Brush 显卡的每 GiB 50 万点硬上限限制；未知容量使用保守100万点。初始化超过硬上限时停止。关闭时不应用该显存上限或自动 OOM 重试，仍保留真实初始化点数和已消耗 OOM 重试预算。具体公式见[全素材有效像素预算](FINE_SPLAT_BUDGET.md)。
+- 新建任务使用 v9；无论旧任务保存的策略版本为何，下一次真正启动训练时都更新点数预算。保留其他已保存参数、初始化来源、有效重建及补救次数。已有可信候选和已提交发布仍优先恢复，不重新训练。
+
+New admissions use v9. Every actual training launch recalculates the projection-aware pixel budget. Only when the saved automatic retry setting is enabled does it apply the selected Brush GPU's 500,000-splats-per-GiB limit (1,000,000 when capacity is unknown). Ordinary coefficients are 0.2/0.3/0.4 and ERP coefficients 0.6/0.8/1.0. Other saved parameters, valid SfM, initialization, and consumed OOM reductions remain binding. Trusted candidates and committed publication keep their zero-training recovery. See the [full budget specification](FINE_SPLAT_BUDGET.md).
+
 ## 训练分辨率传递修复（v8） / Training-resolution correction (v8)
 
 - 新建普通任务和补拍的默认训练长边上限为 1600／1920／原始训练尺寸；低分辨率不放大。全景六面保持 512／768／ERP 宽度的四分之一（均不超过素材允许尺寸）。混合素材按实际采用的普通视图与六面计算一个可同时满足两类限制的 Brush 上限。自定义配置无法兼容时明确失败，不覆盖上限。
 - 只以最终已注册的训练图片和相机为依据。MoGe 需要去畸变时，先确定实际转换后的训练数据集，再保存完整训练配方。普通素材在该分辨率下重新计算有效像素预算，自由空间网格、几何监督和 Brush 共用实际加载分辨率。SfM、步数、增密、学习率、系数及补救规则不变。
-- v8 仅用于新创建的任务；v1–7 的历史任务保持实际配方及既有解析规则，即使尚未训练。继续生成不自动修正旧任务的分辨率或刷新补救次数。已有可信候选和已提交发布先恢复。
+- v8 起的新任务使用这套分辨率解析规则；v1–7 历史任务仍保留保存的实际分辨率与既有解析规则。继续生成不自动修正旧任务的分辨率或刷新补救次数，点数预算按上述 v9 统一规则更新。
 
-New v8 work orders use the actual registered training views to resolve one Brush load limit. Ordinary Fast/Balanced cap the long edge at 1600/1920 by default; Detailed stays at native training resolution. ERP faces retain the existing 512/768/floor(width/4) limits without upscaling. A mixed dataset must satisfy both projections. Geometry preparation and ordinary effective-pixel budgeting use the selected training dataset and its saved limit. Existing v1–7 tasks retain their original behavior and resolved recipes; this change does not alter SfM, training schedules, coefficients or rescue allowances.
+Work orders from v8 use the actual registered training views to resolve one Brush load limit. Ordinary Fast/Balanced cap the long edge at 1600/1920 by default; Detailed stays at native training resolution. ERP faces retain the existing 512/768/floor(width/4) limits without upscaling. A mixed dataset must satisfy both projections. Geometry preparation and effective-pixel budgeting use the selected training dataset and its saved limit. Existing v1–7 tasks retain their saved resolution behavior; point limits update according to the v9 rule above.
 
 ## 深度与法线辅助（Beta） / Depth and normal assistance (Beta)
 
@@ -53,7 +61,7 @@ The shared SfM implementation restores the 0.7.1 native single-input matchers an
 
 ## 默认配置
 
-原自动优化的重建、闭环和自动补帧成为默认行为；“自动重试”只授权改变预期方案的重试，默认开启。关闭不会关闭补帧或后端兼容回退。
+原自动优化的重建、闭环和自动补帧成为默认行为；“自动重试”控制显存保护及改变预期方案的受控重试，默认开启。关闭不会关闭补帧或后端兼容回退。
 
 | 档位 | 默认保留帧率 | 普通素材训练 | 全景 ERP／六面 |
 |---|---:|---|---|
@@ -65,11 +73,9 @@ The shared SfM implementation restores the 0.7.1 native single-input matchers an
 
 策略版本3中，仅手动抽帧改为总量最多1.2倍：首次实际抽取`N`帧、源视频可用`T`帧时，最多新增`min(N / 5 向下取整, T − N)`帧。100%不新增。当时的默认档位仍使用9／12／15 FPS候选预算。初始注册率低于80%、存在有效初始模型时，按未注册区间优先级从源帧范围按需选取，不再受旧候选池密度限制；不提前枚举或抽取全部源帧。只尝试一轮，保存预算及选择，续跑不重复扩大。
 
-候选范围与允许新增量分开记录，不代表全部抽取。策略版本5起，用户手动修改某段视频的设置后，该段沿用20%规则，按首次实际帧数冻结，不跨段挪用；未修改的默认配置仍走正常Bridge路径。界面显示的保留比例仅描述首次计划，不包含可能发生的Bridge补帧。整个多素材任务至多一轮联合Bridge，恢复不增加预算；统一补拍仅为新增视频来源执行同一Bridge，不修改旧画面或转移预算。视频保存真实PTS索引并复用，不按平均FPS伪造时间。GUI、CLI和MCP的新任务默认使用版本8，抽帧规则与版本6相同；显式旧全局FPS继续按兼容目标帧率解释。旧任务中断续跑保持保存策略。1.2倍仅表示帧数预算，不保证耗时或成功率。[旧单素材验证](MANUAL_BRIDGE_V3.md)及新输入说明。
+候选范围与允许新增量分开记录，不代表全部抽取。策略版本5起，用户手动修改某段视频的设置后，该段沿用20%规则，按首次实际帧数冻结，不跨段挪用；未修改的默认配置仍走正常Bridge路径。界面显示的保留比例仅描述首次计划，不包含可能发生的Bridge补帧。整个多素材任务至多一轮联合Bridge，恢复不增加预算；统一补拍仅为新增视频来源执行同一Bridge，不修改旧画面或转移预算。视频保存真实PTS索引并复用，不按平均FPS伪造时间。GUI、CLI和MCP的新任务默认使用版本9，抽帧规则与版本6相同；显式旧全局FPS继续按兼容目标帧率解释。旧任务中断续跑保持保存的抽帧策略。1.2倍仅表示帧数预算，不保证耗时或成功率。[旧单素材验证](MANUAL_BRIDGE_V3.md)及新输入说明。
 
-精细档不按显存分档：普通30000步，阈值0.0015、选择比例0.15、截止24000；全景45000步，阈值0.001、比例0.30、截止38000；Refine均为200步。策略版本2的普通素材采用[有效像素预算](FINE_SPLAT_BUDGET.md)：`round(0.5 × sqrt(2462476 × 0.063362106 × X_eff / meanTrackLength))`；仅统计已注册训练图片，扣除 Alpha 为零的像素，半透明像素仍计入。全景继续使用最终有效球面 COLMAP 稀疏点数×40，不乘六，不保留原1000万硬上限。旧 PLY 初始化超过预算时仅提高至初始化点数，不丢点。上限不是增密目标；数量溢出和引擎数值范围仍校验。旧版本任务续跑保持原快照及原预算。
-
-策略版本7将同一公式扩展到普通素材快速／均衡档，系数分别为0.2／0.4；普通精细档仍为0.5。快速／均衡按实际 Brush 加载尺寸统计有效像素，Alpha 大于零才计入；不改变训练分辨率、步数、学习率或增密参数。全景及含ERP训练面的混合素材保持独立预算。版本1–6的快速／均衡任务及已保存的实际训练配置继续按原快照运行，不因继续生成升级预算。
+精细档训练步数和增密日程不按显存分档：普通30000步，阈值0.0015、选择比例0.15、截止24000；全景45000步，阈值0.001、比例0.30、截止38000；Refine均为200步。v9 点数预算涵盖全部档位、实际注册普通及 ERP 素材，Alpha 大于零才计入。显存硬上限不会提高至超过设备预算的初始化数量。公式和兼容细节见[有效像素预算](FINE_SPLAT_BUDGET.md)。
 
 原分辨率仅针对训练，不取消 SfM 特征尺寸限制。保留512 MiB单图解码等安全保护；无法处理时失败，不暗中缩小。
 
@@ -99,7 +105,7 @@ New tasks freeze BA policy v5: both global growth ratios are 1.30 across Mapper 
 - 仅使用失败进程自身的 `Training failed:` 记录；不使用训练进度行或计划增密数 `target_splats`。未报告、计数冲突、无法降低、或新上限低于初始化点数时不消耗重试机会。分辨率、训练步数、学习率及增密参数不变，从原初始化重新训练，不恢复旧优化器。
 - 补拍的全量重建／重新训练回退也受此开关约束，保留明确原因和各类一次的原限制。OOM不触发算法回退；取消、崩溃、DeviceLost、资源限制和文件错误不冒充 OOM。
 - 完成详情仅在实际执行了受控重试时显示“已自动重试”；只有勾选或发生 Caspar→Ceres 兼容回退不显示。
-- 草稿保存独立重试开关和比例；任务保存策略、抽帧、真实参数和重试消耗。失败、取消和中断统一为“继续生成”：新增 `continue` 运行记录，但保留原策略、实际路线和配方、OOM降低后的上限及各项已消耗次数，不恢复初始方案、不自动升级。旧 `resume`／`retry` 历史不改写。
+- 草稿保存独立重试开关和比例；任务保存策略、抽帧、真实参数和重试消耗。失败、取消和中断统一为“继续生成”：新增 `continue` 运行记录，保留其他保存策略及实际路线、OOM降低后的上限和各项已消耗次数；实际训练前更新点数预算，不恢复初始方案。旧 `resume`／`retry` 历史不改写。
 - 继续生成先恢复发布事务，再校验成果；有效候选只需校验发布。未完成训练从本次初始化重新启动，不恢复优化器。剩余补救次数为零仍可主动继续未完成步骤，但失败后不再自动降点或换方案。缺失／损坏只失效相关成果及下游，权限、磁盘和数据库占用保持真实错误；已发布模型和编辑成果不归档或覆盖。
 - 工作单继续保存在现有 `state.json`，不新增 Ticket 文件。首次、补拍、导入重建和继续生成共用公共处理流程，根据有效成果决定下一步；补拍只增加源快照、增量约束和新增素材成功条件。
 - 点击继续生成关闭本机自动队列，只执行当前任务。卡片和详情采用相同准入规则；纯发布恢复不要求全套引擎或原素材存在，真正需要外部素材时仍执行权限及身份检查。
@@ -112,15 +118,13 @@ Previous optimization behavior is standard, independently of Automatic retry. Po
 
 Policy v3 changes only manual sampling: for `N` initially selected frames from `T` source frames, add at most `min(floor(N/5), T-N)`. The initial indices remain unchanged. Default sampling retains the 9/12/15 FPS candidate pools. Below 80% initial registration with a valid initial model, one bridge attempt searches unregistered intervals lazily across source indices, independently of the old pool. It does not extract all candidates, and resume cannot renew the frozen budget. Panorama bridges reuse the bounded real PTS index already probed during generation, including VFR and nonzero start times. Candidate availability is not the extraction budget or the number of training views.
 
-New admission uses v8 with the same frame rules as v6; continuing failed, cancelled or interrupted work preserves its saved version and snapshot. A manually changed rate freezes at most 20% extra frames for that clip, with one joint Bridge attempt and no cross-clip transfer. The retention percentage shown before generation describes the initial plan only. Unmodified defaults retain the normal Bridge path. The 1.2× ceiling controls frame counts, not time or success. Legacy global FPS/ratio fields keep their prior semantics. See the unified input boundaries and validation; the previous [v3 native record](MANUAL_BRIDGE_V3.md) remains historical.
+New admission uses v9 with the same frame rules as v6; continuing failed, cancelled or interrupted work preserves its saved frame selection. A manually changed rate freezes at most 20% extra frames for that clip, with one joint Bridge attempt and no cross-clip transfer. The retention percentage shown before generation describes the initial plan only. Unmodified defaults retain the normal Bridge path. The 1.2× ceiling controls frame counts, not time or success. Legacy global FPS/ratio fields keep their prior semantics. See the unified input boundaries and validation; the previous [v3 native record](MANUAL_BRIDGE_V3.md) remains historical.
 
-Detailed uses source-resolution training, including native ERP and width/4 cubemap faces at 92°. SfM feature limits and the 512 MiB image decode guard remain. Policy version 2 uses the [effective-pixel budget](FINE_SPLAT_BUDGET.md) for ordinary media: `round(0.5 × sqrt(2462476 × 0.063362106 × X_eff / meanTrackLength))`. Only registered training views contribute; zero-alpha pixels are excluded, while positive semi-transparent pixels count. Panoramas retain 40× the final valid spherical sparse point count, without VRAM tiers or the old 10M cap. A larger trusted PLY initialization raises the effective ceiling without discarding points. Saved older runs retain their original policy. This is a ceiling, not a promised final count.
-
-Policy v7 extends the same ordinary-media formula to Fast and Balanced with coefficients 0.2 and 0.4; Detailed remains at 0.5. Fast/Balanced count positive-alpha pixels at the actual Brush load dimensions without changing resolution, steps, learning rates or densification. Panorama and ERP-containing mixed datasets retain their separate budgets. Existing v1–6 Fast/Balanced tasks and saved resolved recipes are not upgraded by Continue generation.
+Detailed uses source-resolution training, including native ERP and width/4 cubemap faces at 92°. SfM feature limits and the 512 MiB image decode guard remain. v9 uses the [effective-pixel budget](FINE_SPLAT_BUDGET.md) for all projections and quality levels. Only registered, positive-alpha pixels at the actual Brush load dimensions contribute. The hard cap is based on the selected adapter; an initialization above it stops training without dropping points. The formula changes the ceiling, not previously saved non-point parameters or promised final quality.
 
 Only verified GPU OOM may retry once at 80% of the confirmed splat count in that invocation’s terminal stderr report (never a progress line or the attempted growth target). Missing counts, ineffective reductions, or ceilings below initialization fail without guessing. Other training settings remain unchanged. Reshoot algorithm fallbacks also require this switch; compatibility fallbacks and backfill remain standard. Continuing preserves consumed allowances instead of renewing them. Completed details mark actual controlled retries, not permission alone.
 
-Failed, cancelled and interrupted tasks use one Continue generation flow and a new `continue` run record, preserving the saved policy, actual route, training parameters, OOM-lowered cap and consumed remedy allowances. Historical `resume`/`retry` records are unchanged. Zero remaining allowances do not prevent an explicit continuation of unfinished work; they prevent further automatic quality/route changes. Valid candidates recover publication without training again, and incomplete training restarts from its recorded initialization rather than restoring optimizer state. Restarting the app does not automatically continue a task.
+Failed, cancelled and interrupted tasks use one Continue generation flow and a new `continue` run record, preserving the saved policy, actual route, non-point training parameters, OOM-lowered cap and consumed remedy allowances. Actual training recalculates the point budget. Historical `resume`/`retry` records are unchanged. Valid candidates recover publication without training again, and incomplete training restarts from its recorded initialization rather than restoring optimizer state. Restarting the app does not automatically continue a task.
 
 The work order remains in the existing `state.json`, not a new Ticket file. First generation, reshoots, imported reconstruction and continuation share the same artifact-driven processing flow. Invalid caches are archived behind a durable reuse barrier; operational I/O errors are not treated as cache corruption. Source files, published models and edits remain protected. All preset tiers enable two-view triangulation only for actual transparent training images, including video frames. MCP `resume_task` accepts failed/cancelled/interrupted tasks; `start_task.retry_failed_run_id` remains a compatibility alias with the same preservation rules.
 

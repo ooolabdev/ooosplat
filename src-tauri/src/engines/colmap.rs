@@ -231,6 +231,8 @@ pub(crate) async fn run_colmap(
         .first()
         .map(|arg| arg.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let connection_request =
+        crate::pipeline::mapper_connection::AttemptRequest::from_args(&args, working_directory);
     // Collect evidence before the process capture/display limits. This wrapper
     // is invocation-local, so an appended log or a previous seed cannot decide
     // whether the current failure is safe to treat as a geometric rejection.
@@ -274,16 +276,27 @@ pub(crate) async fn run_colmap(
     if output.success {
         Ok(())
     } else {
-        Err(SplatError::EngineProcess(Box::new(
-            crate::failure::EngineProcessFailure::from_output_with_evidence(
-                crate::pipeline::PipelineEngine::Colmap,
-                &operation,
-                &output,
-                &evidence
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
-            ),
-        )))
+        let evidence = evidence.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let mut failure = crate::failure::EngineProcessFailure::from_output_with_evidence(
+            crate::pipeline::PipelineEngine::Colmap,
+            &operation,
+            &output,
+            &evidence,
+        );
+        if failure.is_mapper_geometry_failure() {
+            if let Some(request) = connection_request {
+                let pairs = evidence.mapper_rejected_pairs().to_vec();
+                let capture = crate::presets::spawn_pipeline_blocking(move || {
+                    crate::pipeline::mapper_connection::capture_attempt(request, &pairs)
+                });
+                if let Ok(Ok(Some(attempt))) =
+                    tokio::time::timeout(std::time::Duration::from_millis(500), capture).await
+                {
+                    failure.mapper_connection = Some(Box::new(attempt));
+                }
+            }
+        }
+        Err(SplatError::EngineProcess(Box::new(failure)))
     }
 }
 

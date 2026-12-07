@@ -1,5 +1,24 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "OOOSplat",
+        "width": 1500,
+        "height": 850,
+        "minWidth": 1100,
+        "minHeight": 680,
+        "decorations": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": { "x": 16, "y": 20 },
+        "resizable": true,
+        "fullscreen": false,
+        "backgroundColor": "#eef1f5"
+      }
+    ]
+  },
   "bundle": {
     "targets": ["app", "dmg"],
     "resources": {

@@ -35,6 +35,8 @@ it('shows the independent saved assistance choice in read-only details without i
     expect(control.textContent).toContain('Beta');
     expect(control.previousElementSibling?.classList.contains('planner-switch')).toBe(true);
   }
+  await act(async () => root.render(<LanguageProvider><TaskConfiguration {...props} completed generationPolicy={{ ...policy, geometryAssistanceEnabled: true }} geometryAssistanceEffective={false}/></LanguageProvider>));
+  expect(host.querySelector('.geometry-assistance-switch')?.getAttribute('aria-checked')).toBe('false');
 });
 
 it.each([{ completed: true, active: false }, { completed: false, active: false }, { completed: false, active: true }])(
@@ -46,7 +48,9 @@ it.each([{ completed: true, active: false }, { completed: false, active: false }
     expect(host.querySelector('.media-source-heading > .source-attribute-tags .alpha-source-status')?.getAttribute('title')).toBe('检测到 Alpha 通道');
     expect(host.querySelector('.media-source-status')?.textContent).toContain('1920 × 1080 · 30 FPS');
     expect(host.textContent).not.toMatch(/预计帧数|预计时长|COLMAP Mask|素材时长/);
-    expect(host.querySelector('.acceleration-status')).not.toBeNull();
+    // Completed historical tasks without actual acceleration evidence must
+    // not display a status inferred from today's hardware.
+    expect(Boolean(host.querySelector('.acceleration-status'))).toBe(!state.completed);
   });
 
 it('shows the saved per-source header, not an unrelated aggregate or inferred mask result', async () => {

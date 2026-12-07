@@ -18,7 +18,16 @@ struct VoteReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     candidate_identity: Option<String>,
     maximum: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skipped_failure: Option<supervision::MogeFailure>,
 }
+
+type FinishedGeometry = (
+    PathBuf,
+    ProjectOutput,
+    Option<GeometryPublication>,
+    Option<String>,
+);
 
 fn load_vote_receipt(
     root: &Path,
@@ -43,12 +52,22 @@ fn load_vote_receipt(
             && saved.prepared_identity == prepared
         {
             match (&saved.votes, &saved.votes_sha256) {
-                (None, None) if saved.maximum == 0 => return Ok(Some(saved)),
-                (Some(relative), Some(expected))
-                    if version == 1
-                        || saved.candidate_identity.as_ref().is_some_and(|s| {
-                            s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
+                (None, None)
+                    if saved.maximum == 0
+                        && saved.skipped_failure.as_ref().is_none_or(|f| {
+                            f.kind == supervision::MogeFailureKind::GeometryComputeFailed
+                                && !f.detail.is_empty()
+                                && saved.candidate_identity.is_none()
                         }) =>
+                {
+                    return Ok(Some(saved))
+                }
+                (Some(relative), Some(expected))
+                    if saved.skipped_failure.is_none()
+                        && (version == 1
+                            || saved.candidate_identity.as_ref().is_some_and(|s| {
+                                s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
+                            })) =>
                 {
                     let votes = supervision::owned(root, relative)?;
                     match votes.metadata() {
@@ -108,6 +127,15 @@ impl PipelineRunner {
             // shared Brush startup will bind an explicit off flag if supported.
             return Ok(None);
         }
+        if state
+            .brush_training
+            .geometry
+            .as_ref()
+            .is_some_and(|g| g.rgb_fallback.is_some())
+        {
+            Box::pin(self.resume_rgb_fallback(manager, paths, state, base)).await?;
+            return Ok(None);
+        }
         if state.brush_training.geometry.is_none() {
             let requested = state.configuration.as_ref().and_then(|c| c.geometry);
             let alpha = if choice == Some(true) {
@@ -133,12 +161,17 @@ impl PipelineRunner {
                 } else {
                     requested
                 };
-                let mut resolved = supervision::resolve(
+                let (mut resolved, failure) = supervision::resolve(
                     requested,
                     &self.engines.brush,
                     state.resolved_hardware.as_ref(),
                     &self.process_manager,
                     &paths.logs,
+                    state
+                        .brush_training
+                        .capability_route
+                        .as_ref()
+                        .or(self.geometry_admission.as_ref()),
                 )
                 .await?;
                 if let Some(alpha) = alpha {
@@ -155,8 +188,17 @@ impl PipelineRunner {
                         );
                     }
                 }
+                if let Some(failure) = failure {
+                    let recipe =
+                        resolved.ok_or_else(|| geometry::invalid("Missing probe recipe"))?;
+                    state.brush_training.geometry = Some(recipe);
+                    state.brush_training.capability_route = None;
+                    Box::pin(self.disable_moge(manager, paths, state, base, None, failure)).await?;
+                    return Ok(None);
+                }
                 resolved
             };
+            state.brush_training.capability_route = None;
             manager
                 .write_state_for_training(&paths.state, state)
                 .await?;
@@ -221,13 +263,18 @@ impl PipelineRunner {
             .cameras
             .iter()
             .all(|c| matches!(c.model_id, 0 | 1));
-        let derived = Box::pin(self.input_dataset_with_native_runtime(
+        let derived = Box::pin(self.prepare_input_dataset(
             &derived_paths,
             model,
             quality,
             records,
             names,
-            native,
+            Some(native),
+            if frozen_recipe && super::moge_fallback::protects_base(state) {
+                super::input_dataset::DatasetReuse::Frozen
+            } else {
+                super::input_dataset::DatasetReuse::Normal
+            },
         ))
         .await?;
         let converted_path = derived.path.join("sparse/0");
@@ -257,6 +304,35 @@ impl PipelineRunner {
                 .await?;
             return Ok(None);
         }
+        // A proven projection repair can remove every ordinary observation
+        // while retaining the authoritative initialization points. Only when
+        // the separately validated ordinary dataset still has usable tracks
+        // is this an auxiliary-only preparation failure.
+        if !derived.has_erp
+            && derived
+                .undistortion_repair
+                .as_ref()
+                .is_some_and(|receipt| receipt.repair.remaining_tracked_points == 0)
+            && converted.points.iter().all(|point| point.track.is_empty())
+            && base_model
+                .points
+                .iter()
+                .any(|point| !point.track.is_empty())
+        {
+            Box::pin(self.disable_moge(
+                manager,
+                paths,
+                state,
+                base,
+                None,
+                supervision::MogeFailure {
+                    kind: supervision::MogeFailureKind::DerivedGeometryUnavailable,
+                    detail: "No usable auxiliary tracks after verified projection repair".into(),
+                },
+            ))
+            .await?;
+            return Ok(None);
+        }
         Ok(Some(derived))
     }
 
@@ -271,17 +347,17 @@ impl PipelineRunner {
         authority: &Path,
         max_resolution: u32,
         verify_saved_budget: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<supervision::MogeFailure>> {
+        let strict_raster = state
+            .generation_policy
+            .is_some_and(|policy| policy.uses_registered_training_resolution());
+        let base_identity = read_training_dataset_identity(&base.path).await?;
         let mut checkpoint = state
             .brush_training
             .geometry
             .clone()
             .filter(|checkpoint| checkpoint.active())
             .ok_or_else(|| geometry::invalid("Missing selected geometry training recipe"))?;
-        let strict_raster = state
-            .generation_policy
-            .is_some_and(|policy| policy.uses_registered_training_resolution());
-        let base_identity = read_training_dataset_identity(&base.path).await?;
         let mut compute = crate::pipeline::geometry_compute::Context::resolve(
             &self.engines,
             self.resolved_hardware()
@@ -296,50 +372,42 @@ impl PipelineRunner {
             )
             .await?;
         compute.policy = state.generation_policy.and_then(|p| p.geometry_view_policy);
+        compute.backend = checkpoint.compute_backend;
         self.events.training_substage("trainingPreparation");
-        let prepared = loop {
-            match supervision::prepare(
-                &checkpoint,
-                &paths.project,
-                &derived.path,
-                base_identity.clone(),
-                (derived.has_erp && checkpoint.effective.needs_calibration()).then(|| {
-                    geometry::erp::Source {
-                        model: authority.to_owned(),
-                        manifest: paths
-                            .work
-                            .join("geometry-training-preparation/panorama-training/manifest.json"),
-                    }
-                }),
-                max_resolution,
-                &paths.logs,
-                &self.process_manager,
-                Some(&self.events),
-                strict_raster,
-                &compute,
-            )
-            .await?
-            {
-                supervision::Preparation::Ready(value) => break value,
-                supervision::Preparation::CpuRequired(reason) => {
-                    if !matches!(
-                        checkpoint.device,
-                        ooo_splat_inference::Device::WebGpu { .. }
-                    ) || checkpoint.raw.is_some()
-                    {
-                        return Err(geometry::invalid("Cannot change frozen training inputs"));
-                    }
-                    geometry::cancelled(&self.process_manager.child_token())?;
-                    checkpoint.device = ooo_splat_inference::Device::Cpu;
-                    checkpoint.expected_adapter = None;
-                    checkpoint.prepared = None;
-                    checkpoint.reason = Some(format!("webgpu_{reason}"));
-                    state.brush_training.geometry = Some(checkpoint.clone());
-                    // Barrier before any CPU work. Per-image identities include the device.
-                    manager
-                        .write_state_for_training(&paths.state, state)
-                        .await?;
+        let prepared = match Box::pin(supervision::prepare(
+            &checkpoint,
+            &paths.project,
+            &derived.path,
+            base_identity.clone(),
+            (derived.has_erp && checkpoint.effective.needs_calibration()).then(|| {
+                geometry::erp::Source {
+                    model: authority.to_owned(),
+                    manifest: paths
+                        .work
+                        .join("geometry-training-preparation/panorama-training/manifest.json"),
                 }
+            }),
+            max_resolution,
+            &paths.logs,
+            &self.process_manager,
+            Some(&self.events),
+            strict_raster,
+            &compute,
+        ))
+        .await?
+        {
+            supervision::Preparation::Ready(value) => value,
+            supervision::Preparation::Isolated(failure) => return Ok(Some(failure)),
+            supervision::Preparation::CpuRequired { reason, detail } => {
+                // GPU->CPU selection belongs to the preflight, not to
+                // a potentially expensive reconstruction/training run.
+                if let Some(hardware) = state.resolved_hardware.as_ref() {
+                    supervision::capability::invalidate(&hardware.selection);
+                }
+                return Ok(Some(supervision::MogeFailure {
+                    kind: supervision::MogeFailureKind::InferenceFailed,
+                    detail: format!("WebGPU runtime computation failed: {reason}\n{detail}"),
+                }));
             }
         };
         // A resumed v8 recipe may have been frozen before its first inference
@@ -349,7 +417,11 @@ impl PipelineRunner {
         // the first invocation (which just measured the selected dataset).
         if strict_raster
             && verify_saved_budget
-            && !derived.has_erp
+            && (!derived.has_erp
+                || state
+                    .brush_training
+                    .fine_splat_budget
+                    .is_some_and(|b| b.current.is_some()))
             && checkpoint.prepared.as_ref() != Some(&prepared)
         {
             let saved = state
@@ -359,14 +431,35 @@ impl PipelineRunner {
             let root = derived.path.clone();
             let quality = state.preset;
             let cancel = self.process_manager.child_token();
+            let input = crate::pipeline::splat_budget::BudgetInput {
+                project: paths.project.clone(),
+                authority: authority.to_owned(),
+                dataset: root.clone(),
+                has_erp: derived.has_erp,
+                quality,
+                max_resolution,
+                proven_opaque: state.actual_transparency == Some(false),
+                external_input: state
+                    .inputs
+                    .as_ref()
+                    .is_some_and(|i| i.imported_reconstruction),
+                memory_mib: saved
+                    .current
+                    .and_then(|d| d.protection)
+                    .and_then(|p| p.memory_mib),
+            };
             let actual = supervision::blocking(move || {
-                crate::pipeline::splat_budget::calculate_for_quality(
-                    &root.join("sparse/0"),
-                    &root.join("images"),
-                    quality,
-                    max_resolution,
-                    &cancel,
-                )
+                if saved.current.is_some() {
+                    crate::pipeline::splat_budget::calculate_current(&input, &cancel)
+                } else {
+                    crate::pipeline::splat_budget::calculate_for_quality(
+                        &root.join("sparse/0"),
+                        &root.join("images"),
+                        quality,
+                        max_resolution,
+                        &cancel,
+                    )
+                }
             })
             .await?;
             if !saved.matches_measurement(actual, quality, max_resolution)? {
@@ -392,7 +485,7 @@ impl PipelineRunner {
             None,
             None,
         );
-        Ok(())
+        Ok(None)
     }
 
     /// Checkpoint the validated Brush output before any postprocessing or
@@ -496,14 +589,14 @@ impl PipelineRunner {
         state: &mut PipelineStateFile,
         candidate: &Path,
         output: ProjectOutput,
-    ) -> Result<(PathBuf, ProjectOutput, Option<GeometryPublication>)> {
+    ) -> Result<FinishedGeometry> {
         if !state
             .brush_training
             .geometry
             .as_ref()
             .is_some_and(|g| g.effective.post_cull)
         {
-            return Ok((candidate.to_owned(), output, None));
+            return Ok((candidate.to_owned(), output, None, None));
         }
         let cancel = self.process_manager.child_token();
         let checking = super::application_activity::ApplicationActivity::begin_logged(
@@ -517,7 +610,7 @@ impl PipelineRunner {
             .freeze_geometry_raw(manager, paths, state, candidate, &output)
             .await?
         else {
-            return Ok((candidate.to_owned(), output, None));
+            return Ok((candidate.to_owned(), output, None, None));
         };
         let checkpoint = state
             .brush_training
@@ -599,6 +692,7 @@ impl PipelineRunner {
             )
             .await;
             compute.policy = prepared.view_policy;
+            compute.backend = checkpoint.compute_backend;
             let result = crate::pipeline::geometry_compute::votes(
                 &compute,
                 &paths.project,
@@ -613,6 +707,13 @@ impl PipelineRunner {
                 activity.clone(),
             )
             .await?;
+            let (result, skipped_failure) = match result {
+                Ok(value) => (value, None),
+                Err(failure) => {
+                    supervision::log(&log_path, format!("post_cull skipped: {}", failure.detail));
+                    ((None, None, None), Some(failure))
+                }
+            };
             supervision::log(
                 &log_path,
                 format!(
@@ -629,6 +730,7 @@ impl PipelineRunner {
                 votes_sha256: result.1,
                 candidate_identity: result.2,
                 maximum: result.0.unwrap_or(0),
+                skipped_failure,
             };
             crate::project::manager::atomic_write_json(&receipt_path, &saved).await?;
             if saved.votes.is_some() {
@@ -636,6 +738,13 @@ impl PipelineRunner {
             }
             saved
         };
+        if receipt.skipped_failure.is_some() {
+            // Receipt already binds the failure to the exact prepared data
+            // and raw training output. Neither recipe nor candidate changes.
+            let marker = ooo_splat_inference::identity(&receipt)
+                .map_err(|e| SplatError::Process(e.to_string()))?;
+            return Ok((original, raw.output, None, Some(marker)));
+        }
         let (Some(votes_path), Some(votes_sha256)) = (receipt.votes, receipt.votes_sha256) else {
             supervision::log(
                 &log_path,
@@ -653,7 +762,7 @@ impl PipelineRunner {
                 None,
                 None,
             );
-            return Ok((original, raw.output, None));
+            return Ok((original, raw.output, None, None));
         };
         let filtering = super::application_activity::ApplicationActivity::begin_logged(
             &self.events,
@@ -709,7 +818,7 @@ impl PipelineRunner {
         let mut output = raw.output;
         output.file_size = info.file_size;
         output.splat_count = info.splat_count;
-        Ok((filtered, output, Some(descriptor)))
+        Ok((filtered, output, Some(descriptor), None))
     }
 }
 
@@ -810,16 +919,18 @@ mod real_smoke {
             geometry::GeometryConfig::default,
             |(_, checkpoint, _, _)| checkpoint.effective,
         );
-        let mut checkpoint = supervision::resolve(
+        let (checkpoint, failure) = supervision::resolve(
             Some(geometry_config),
             &engines.brush,
             hardware,
             &process,
             &logs,
+            None,
         )
         .await
-        .unwrap()
         .unwrap();
+        assert!(failure.is_none());
+        let mut checkpoint = checkpoint.unwrap();
         assert!(checkpoint.active());
         assert!(checkpoint.effective.post_cull);
         if let Some((_, saved, _, _)) = &frozen {
@@ -889,8 +1000,11 @@ mod real_smoke {
             .unwrap()
             {
                 supervision::Preparation::Ready(p) => p,
-                supervision::Preparation::CpuRequired(r) => {
-                    panic!("Unexpected reference backend: {r}")
+                supervision::Preparation::Isolated(failure) => {
+                    panic!("Unexpected inference failure: {failure:?}")
+                }
+                supervision::Preparation::CpuRequired { reason, detail } => {
+                    panic!("Unexpected reference backend: {reason}: {detail}")
                 }
             },
         );

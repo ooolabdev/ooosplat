@@ -36,6 +36,32 @@ function setup(width = 1200, height = 800) {
 }
 
 describe("ViewerControls", () => {
+  it("applies the initial training camera while controls stay disabled and does not steal focus", () => {
+    const initial = setup(), manual = setup();
+    const button = document.createElement("button");
+    document.body.append(initial.canvas, manual.canvas, button);
+    try {
+      const bounds = new BoundingBox(new Vec3(3, -2, 1), new Vec3(2, 3, 4));
+      const reference = { position: new Vec3(8, 4, 13), forward: new Vec3(-.2, -.1, -1).normalize(),
+        up: Vec3.UP.clone(), fov: 67, projectionOffset: [.07, -.03] as [number, number], projectionScaleX: 1.2 };
+      initial.controls.setSceneBounds(bounds); manual.controls.setSceneBounds(bounds);
+      initial.controls.enabled = false;
+      button.focus();
+      initial.controls.initializeReferenceView(reference, bounds);
+      expect(initial.controls.enabled).toBe(false);
+      expect(document.activeElement).toBe(button);
+      expect(initial.onViewChange).not.toHaveBeenCalled();
+      manual.controls.locate(reference, bounds, false);
+      expect(initial.controls.snapshot()).toEqual(manual.controls.snapshot());
+      expect(initial.entity.getPosition().distance(reference.position)).toBeLessThan(1e-5);
+      expect(initial.entity.forward.dot(reference.forward)).toBeCloseTo(1);
+      expect(initial.camera.fov).toBe(67);
+    } finally {
+      initial.controls.destroy(); manual.controls.destroy();
+      initial.canvas.remove(); manual.canvas.remove(); button.remove();
+    }
+  });
+
   it.each(["perspective", "orthographic"])("pans at the current %s pixel scale immediately after repeated zoom, without orbiting", projection => {
     const { controls, canvas, camera } = setup();
     if (projection === "orthographic") {

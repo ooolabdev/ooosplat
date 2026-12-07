@@ -85,7 +85,8 @@ const server = createServer(async (req, res) => {
   } catch (error) { res.statusCode = 500; res.end(String(error)); }
 });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-const browser = spawn(process.argv[3] ?? "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", ["--headless=new", "--no-first-run", "--disable-background-networking", "--disable-sync", "--disable-extensions", `--user-data-dir=${path.join(out, "profile")}`, `http://127.0.0.1:${server.address().port}`], { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
+const cpuOnly = process.env.SMOKE_DISABLE_WEBGPU === "1";
+const browser = spawn(process.argv[3] ?? "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", ["--headless=new", "--no-first-run", "--disable-background-networking", "--disable-sync", "--disable-extensions", ...(cpuOnly ? ["--disable-gpu", "--disable-webgpu"] : []), `--user-data-dir=${path.join(out, "profile")}`, `http://127.0.0.1:${server.address().port}`], { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
 let browserDiagnostics = "";
 browser.stderr.on("data", bytes => { browserDiagnostics = (browserDiagnostics + bytes.toString()).slice(-4096); });
 const timer = setTimeout(() => finish("Browser conversion timed out"), 10 * 60_000);
@@ -97,4 +98,5 @@ try {
   console.log(out);
   if (error) throw new Error(error);
   if (results.length !== fixture.formats.length || (fixture.formats.includes("sog") && ![...resources].some(p => p.endsWith(".wasm")))) throw new Error("Missing codec or local WASM verification");
+  if (cpuOnly && results.some(r => r.encodingBackend !== "cpu")) throw new Error("CPU compatibility smoke unexpectedly used WebGPU");
 } finally { clearTimeout(timer); browser.kill(); server.closeAllConnections(); server.close(); }

@@ -951,6 +951,7 @@ mod tests {
         let failure = |termination, kind, detail: &str| EngineProcessFailure {
             brush_failure_reason: None,
             mapper_geometry_failure: false,
+            mapper_connection: None,
             confirmed_failure_splats: None,
             engine: PipelineEngine::Colmap,
             operation: "mapper".into(),

@@ -1,6 +1,6 @@
 # 自动优化参数配置
 
-> 当前新任务采用[默认生成与自动重试策略](GENERATION_POLICY.md)。下文显存分档、关闭优化配置和旧 OOM 降级字段仍用于兼容历史快照；新精细档使用原分辨率，普通素材采用[有效像素预算（k=0.5）](FINE_SPLAT_BUDGET.md)，全景保留稀疏点数×40。自动重试只授权减点或补拍方案回退。快速／均衡沿用现有优化配方。
+> 当前新任务采用[默认生成与自动重试策略](GENERATION_POLICY.md)。下文显存分档、关闭优化配置和旧 OOM 降级字段仍用于兼容历史快照；普通、全景及混合素材各档统一采用[有效像素预算](FINE_SPLAT_BUDGET.md)。开启自动重试才应用显存保护，并允许符合条件的减点或补拍方案回退。其他生成配方保持原策略。
 
 OOOSplat 的重建与训练档位集中定义在 [`config/pipeline-optimization.json`](../config/pipeline-optimization.json)。Rust 代码只负责执行和校验流程，档位参数、显存阈值、Bridge 阈值、Caspar 数据量阈值及 High 的 OOM 降级目标均从该文件读取。
 

@@ -8,8 +8,10 @@ interface Props {
   warning?: string | null;
 }
 
-const isAdoptionWarning = (value: string) => value.startsWith('部分素材未能参与生成：')
+const isResultWarning = (value: string) => value.startsWith('部分素材未能参与生成：')
   || value.startsWith('Some inputs could not be included:')
+  || value === '深度与法线辅助未能正常运行，本次已按普通方式完成生成。'
+  || value === '浮点剔除未能完成，本次已保留原训练结果。'
   || /补拍画面已加入 [\d,]+\/[\d,]+ 张/.test(value)
   || /Added [\d,]+\/[\d,]+ reshoot images\./.test(value);
 
@@ -38,7 +40,7 @@ export function InputAdoptionWarning({ inputs, warning }: Props) {
     ? [t('inputs.unused', {
       names: unused.map(id => inputLabel(inputs, id)).join(locale === 'zh-CN' ? '、' : ', '),
     })] : [];
-  const savedMessages = (warning ?? '').split(/\r?\n/).filter(isAdoptionWarning);
+  const savedMessages = (warning ?? '').split(/\r?\n/).filter(isResultWarning);
   for (const saved of savedMessages) {
     // The omitted-source message above already uses stable saved source labels.
     if (unused.length && /^(部分素材未能参与生成：|Some inputs could not be included:)/.test(saved)) continue;

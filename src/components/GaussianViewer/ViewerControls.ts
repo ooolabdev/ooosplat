@@ -240,15 +240,7 @@ export class ViewerControls {
     this.updateCamera();
   }
 
-  locate(reference: ReferenceView, bounds: BoundingBox, animate = true) {
-    if (this.destroyed || !this.enabled) return;
-    this.stopRoaming();
-    this.cancelGesture();
-    const startPosition = this.cameraEntity.getPosition().clone();
-    const startRotation = this.cameraEntity.getRotation().clone();
-    const startFov = this.camera.fov;
-    const startHeight = this.camera.orthoHeight;
-    const startDistance = this.distance;
+  private referenceDestination(reference: ReferenceView, bounds: BoundingBox): ViewerCameraState {
     const depth = bounds.center.clone().sub(reference.position).dot(reference.forward);
     const distance = depth > 0.0001 ? depth : Math.max(bounds.halfExtents.length(), 0.01);
     const destination = this.snapshot();
@@ -269,6 +261,26 @@ export class ViewerControls {
     destination.fov = reference.fov;
     destination.projectionOffset = [...reference.projectionOffset];
     destination.projectionScaleX = reference.projectionScaleX;
+    return destination;
+  }
+
+  // Opening a preview applies the same camera as Locate, before the first
+  // visible frame. Controls stay disabled and no canvas focus is requested.
+  initializeReferenceView(reference: ReferenceView, bounds: BoundingBox) {
+    if (!this.destroyed) this.restore(this.referenceDestination(reference, bounds));
+  }
+
+  locate(reference: ReferenceView, bounds: BoundingBox, animate = true) {
+    if (this.destroyed || !this.enabled) return;
+    this.stopRoaming();
+    this.cancelGesture();
+    const startPosition = this.cameraEntity.getPosition().clone();
+    const startRotation = this.cameraEntity.getRotation().clone();
+    const startFov = this.camera.fov;
+    const startHeight = this.camera.orthoHeight;
+    const startDistance = this.distance;
+    const destination = this.referenceDestination(reference, bounds);
+    const distance = destination.distance;
     this.restore(destination);
     // A button click transfers focus away from the canvas. Return it synchronously,
     // never at animation completion where it could steal a newer dialog's focus.

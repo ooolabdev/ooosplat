@@ -37,6 +37,7 @@ mod geometry_runner;
 mod input_dataset;
 #[path = "inputs_runner.rs"]
 mod inputs_runner;
+pub(crate) use inputs_runner::recorded_collection_alpha_channel;
 #[path = "legacy_bridge_recovery.rs"]
 mod legacy_bridge_recovery;
 #[path = "legacy_work_order.rs"]
@@ -44,6 +45,8 @@ mod legacy_work_order;
 #[cfg(test)]
 #[path = "mapper_progress_tests.rs"]
 mod mapper_progress_tests;
+#[path = "moge_fallback.rs"]
+pub(super) mod moge_fallback;
 #[path = "prepared_recovery.rs"]
 mod prepared_recovery;
 #[cfg(test)]
@@ -69,6 +72,7 @@ mod terminal_persistence;
 pub(crate) use terminal_persistence::TerminalSaveContext;
 #[path = "training_initialization.rs"]
 mod training_initialization;
+pub(super) use training_initialization::owned_path;
 #[path = "working_database.rs"]
 mod working_database;
 
@@ -76,7 +80,7 @@ use crate::{
     engines::{
         brush, colmap,
         ffmpeg::{
-            extract_additional_frames, extract_selected_frames, extract_uniform_frames,
+            extract_additional_frames, extract_initial_selected_frames, extract_uniform_frames,
             validate_extraction,
         },
         ffprobe::probe_video,
@@ -169,6 +173,21 @@ pub struct PipelineResult {
     pub(crate) source_duration_seconds: Option<f64>,
 }
 
+fn result_warning(primary: Option<String>, additional: Option<&str>) -> Option<String> {
+    let mut lines = Vec::new();
+    for line in primary
+        .as_deref()
+        .into_iter()
+        .chain(additional)
+        .flat_map(str::lines)
+    {
+        if !line.is_empty() && !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 /// Rebuild the public result from the committed publication plus durable local
 /// views. Both Runner recovery and TaskService startup use this shape so a
 /// crash cannot leave a completed task with only a partial `ProjectOutput`.
@@ -195,10 +214,29 @@ pub(crate) fn pipeline_result_from_publication(
             .committed_at
             .or(metadata.completed_at)
             .unwrap_or_else(Utc::now),
-        warning: state
-            .inputs
-            .as_ref()
-            .and_then(crate::pipeline::inputs::source_adoption_warning),
+        warning: result_warning(
+            state
+                .inputs
+                .as_ref()
+                .and_then(crate::pipeline::inputs::source_adoption_warning),
+            ((publication.transaction.committed_at.is_some()
+                && publication.transaction.identity.geometry.is_none()
+                && publication
+                    .transaction
+                    .identity
+                    .rgb_fallback
+                    .is_some_and(|id| !id.is_nil()))
+            .then_some(moge_fallback::WARNING))
+            .or_else(|| {
+                (publication.transaction.committed_at.is_some()
+                    && publication
+                        .transaction
+                        .identity
+                        .geometry_skip_receipt
+                        .is_some())
+                .then_some("浮点剔除未能完成，本次已保留原训练结果。")
+            }),
+        ),
         logs_directory: project_root.join("logs"),
         source_duration_seconds: state.video.as_ref().map(|video| video.duration),
     }
@@ -224,7 +262,7 @@ pub struct ReshootSourceInfo {
     pub imported: bool,
     /// Cheap saved evidence for planning geometry assistance. Not a new
     /// externally supplied source setting or an authoritative Alpha scan.
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) source_alpha_channel: Option<bool>,
 }
 
@@ -689,6 +727,7 @@ pub struct PipelineRunner {
     terminal_save_diagnostics: terminal_persistence::Diagnostics,
     current_acceleration: Arc<std::sync::Mutex<Option<crate::engines::ColmapAccelerationStatus>>>,
     gpu_selection: Option<crate::engines::gpu_selection::GpuSelection>,
+    geometry_admission: Option<super::geometry_supervision::capability::Route>,
     resolved_hardware:
         Arc<std::sync::Mutex<Option<crate::engines::gpu_selection::ResolvedHardwarePlan>>>,
     automatic_retry_this_run: AtomicBool,
@@ -799,6 +838,7 @@ impl PipelineRunner {
             terminal_save_diagnostics: Default::default(),
             current_acceleration: Arc::new(std::sync::Mutex::new(None)),
             gpu_selection: None,
+            geometry_admission: None,
             resolved_hardware: Arc::new(std::sync::Mutex::new(None)),
             automatic_retry_this_run: AtomicBool::new(false),
             elapsed_offset_ms: AtomicU64::new(0),
@@ -825,6 +865,14 @@ impl PipelineRunner {
         self
     }
 
+    pub(crate) fn with_geometry_admission(
+        mut self,
+        admission: Option<super::geometry_supervision::capability::Route>,
+    ) -> Self {
+        self.geometry_admission = admission;
+        self
+    }
+
     pub fn resolved_hardware(&self) -> Option<crate::engines::gpu_selection::ResolvedHardwarePlan> {
         self.resolved_hardware
             .lock()
@@ -832,11 +880,25 @@ impl PipelineRunner {
             .clone()
     }
 
-    pub(crate) fn save_hardware_plan(&self, state: &mut PipelineStateFile) {
+    pub(crate) fn save_hardware_plan(&self, state: &mut PipelineStateFile) -> Result<()> {
         if let Some(plan) = self.resolved_hardware() {
+            let admission = state
+                .brush_training
+                .capability_route
+                .as_ref()
+                .or(self.geometry_admission.as_ref());
+            if admission.is_some_and(|route| route.selection != plan.selection) {
+                return Err(SplatError::Process("Saved geometry device changed".into()));
+            }
+            if state.brush_training.geometry.is_none()
+                && state.brush_training.capability_route.is_none()
+            {
+                state.brush_training.capability_route = self.geometry_admission.clone();
+            }
             state.gpu_selection = Some(plan.selection.clone());
             state.resolved_hardware = Some(plan);
         }
+        Ok(())
     }
 
     fn invocation_input_access(&self) -> Option<super::access::InvocationAccess> {
@@ -1723,13 +1785,16 @@ impl PipelineRunner {
 
         self.events
             .stage(PipelineStage::PlanningFrames, 0.0, "正在规划均匀抽帧");
-        let mut plan = if let Some(policy) = self.policy() {
-            policy.frame_plan_for_material(&video, quality, frame_removal_fps)?
-        } else if planner_enabled {
-            QualityV2FrameSelection.create_plan(&video, &quality.preset())
-        } else {
-            UniformRatioFrameSelection.create_plan(&video, &quality.preset())
+        let build_plan = |video: &VideoInfo| -> Result<FramePlan> {
+            if let Some(policy) = self.policy() {
+                policy.frame_plan_for_material(video, quality, frame_removal_fps)
+            } else if planner_enabled {
+                Ok(QualityV2FrameSelection.create_plan(video, &quality.preset()))
+            } else {
+                Ok(UniformRatioFrameSelection.create_plan(video, &quality.preset()))
+            }
         };
+        let mut plan = build_plan(&video)?;
         self.record_material_frame_plan(
             quality,
             &video,
@@ -1756,13 +1821,21 @@ impl PipelineRunner {
                 None,
                 None,
             );
-            let times = crate::video::panorama::actual_frame_plan(
+            let actual_times = crate::video::panorama::read_actual_frame_times(
                 &self.engines.ffprobe,
                 input,
-                &mut plan,
                 &self.process_manager,
             )
             .await?;
+            // Metadata is an estimate, not an integrity obligation. This
+            // initial plan has not been adopted, so reuse the same policy over
+            // the actual frame range without another decode or extraction.
+            let actual_total = actual_times.len() as u64;
+            if video.total_frames != actual_total {
+                video.total_frames = actual_total;
+                plan = build_plan(&video)?;
+            }
+            let times = crate::video::panorama::apply_frame_times(&mut plan, &actual_times)?;
             self.events
                 .panorama_phase
                 .store(u64::from(panorama), Ordering::Relaxed);
@@ -1833,7 +1906,7 @@ impl PipelineRunner {
             ObserverMode::Ffmpeg,
         );
         let extraction = if planner_enabled || panorama {
-            extract_selected_frames(
+            extract_initial_selected_frames(
                 &self.engines.ffmpeg,
                 input,
                 output,
@@ -1870,6 +1943,16 @@ impl PipelineRunner {
                     extraction.width, extraction.height, expected.0, expected.1
                 )));
             }
+        }
+        if let Some(indices) = extraction.source_indices.as_deref() {
+            adopt_initial_video_frames(&mut plan, &video, indices)?;
+            self.record_material_frame_plan(
+                quality,
+                &video,
+                &plan,
+                self.reshoot_options.is_some(),
+                frame_removal_fps,
+            );
         }
         self.events.stage(
             PipelineStage::ExtractingFrames,
@@ -2207,7 +2290,7 @@ impl PipelineRunner {
             .write_metadata(&paths.metadata, &metadata)
             .await?;
         let mut state = project_manager.read_state(&paths.state).await?;
-        self.save_hardware_plan(&mut state);
+        self.save_hardware_plan(&mut state)?;
         state.video_projection = self.video_projection;
         if state.input_type == ProjectInputType::Images {
             state.image_matching_strategy = self.image_matching_strategy;
@@ -2607,7 +2690,7 @@ impl PipelineRunner {
             .write_metadata(&paths.metadata, &metadata)
             .await?;
         let mut state = project_manager.read_state(&paths.state).await?;
-        self.save_hardware_plan(&mut state);
+        self.save_hardware_plan(&mut state)?;
         if source_metadata.imported.is_some() {
             state.planner_enabled = self.planner_enabled;
         } else {
@@ -3050,7 +3133,7 @@ impl PipelineRunner {
             .geometry
             .as_ref()
             .is_some_and(|g| g.effective.post_cull);
-        let (candidate, output, geometry) = if has_postprocessing {
+        let (candidate, output, geometry, geometry_skip_receipt) = if has_postprocessing {
             // Geometry work owns its own operation and quiet notices. Rebind
             // the publication activity once that work has really finished.
             drop(activity);
@@ -3112,6 +3195,14 @@ impl PipelineRunner {
             &paths.project.join("final.ply"),
             output,
             crate::pipeline::publication::PublicationIdentity {
+                rgb_fallback: state
+                    .brush_training
+                    .geometry
+                    .as_deref()
+                    .and_then(|g| g.rgb_fallback.as_ref())
+                    .filter(|_| moge_fallback::authorized_rgb(state))
+                    .map(|rgb| rgb.isolation.archive_id),
+                geometry_skip_receipt,
                 geometry,
                 run_id: self.execution_run_id,
                 attempt_id: attempt,
@@ -3165,7 +3256,7 @@ impl PipelineRunner {
             .stage(PipelineStage::Completed, 1., "全部处理完成");
         let mut result =
             pipeline_result_from_publication(&paths.project, metadata, state, &publication);
-        result.warning = warning.or(result.warning);
+        result.warning = result_warning(warning, result.warning.as_deref());
         Ok(result)
     }
 
@@ -3472,6 +3563,84 @@ impl PipelineRunner {
                 )
                 .await;
         }
+        Box::pin(self.check_saved_moge_output(&paths, &state)).await?;
+        let preserve_moge_base = moge_fallback::protects_base(&state);
+        let unbound_probe_resume = moge_fallback::awaiting_first_probe_binding(&state)
+            && (state
+                .inputs
+                .as_ref()
+                .is_some_and(|i| i.reference_image.is_some())
+                || state
+                    .artifact_manifests
+                    .entries
+                    .contains_key("trainingDataset"));
+        if unbound_probe_resume {
+            // No geometry checkpoint was ever written in the old probe-failed
+            // case. A detached auxiliary archive/result is not such a case.
+            moge_fallback::check_no_output(&paths, &state)?;
+            for entry in [
+                "geometry-inference",
+                "geometry-compute",
+                "brush/geometry",
+                "geometry-training-preparation",
+                "geometry-archive",
+            ] {
+                if paths.work.join(entry).try_exists()? {
+                    return Err(SplatError::Process(
+                        "Saved MoGe auxiliary data has no matching recipe".into(),
+                    ));
+                }
+            }
+        }
+        let preserve_moge_device =
+            preserve_moge_base || (unbound_probe_resume && state.resolved_hardware.is_some());
+        let early_acceleration = if preserve_moge_device && acceleration.is_none() {
+            let detected = self.verify_pipeline_engines().await?;
+            self.events.acceleration(detected.clone());
+            Some(detected)
+        } else {
+            None
+        };
+        if unbound_probe_resume && preserve_moge_device {
+            moge_fallback::verify_hardware(&state, self.resolved_hardware().as_ref())?;
+        }
+        let verified_moge_base = if preserve_moge_base {
+            // Run the ordinary upstream validation once on a copy. Rejected
+            // inputs must never reach its archive/rebuild paths for this recipe.
+            let mut verified = state.clone();
+            crate::pipeline::artifacts::normalize_collection_cancellable(
+                &paths,
+                &mut verified,
+                self.execution_run_id,
+                &self.process_manager.child_token(),
+            )
+            .await?;
+            if !verified.reconstruction_complete
+                || !verified.retry_cache_pending.is_empty()
+                || verified.artifact_manifests.entries.get("trainingDataset")
+                    != state.artifact_manifests.entries.get("trainingDataset")
+            {
+                return Err(SplatError::Process(
+                    "Saved MoGe reconstruction or training dataset is no longer trusted".into(),
+                ));
+            }
+            // Prove the untouched saved recipe. Only then may an official
+            // bundle upgrade record an intent or archive derived receipts.
+            if verified.brush_training != state.brush_training
+                || verified.artifact_manifests != state.artifact_manifests
+            {
+                return Err(SplatError::Process(
+                    "Saved MoGe evidence was invalidated during cache verification".into(),
+                ));
+            }
+            let id =
+                Box::pin(self.verify_moge_resume(&project_manager, &paths, &mut state)).await?;
+            let first_binding = state.brush_training.dataset_identity.is_none();
+            state.brush_training.dataset_identity.get_or_insert(id);
+            Some(first_binding)
+        } else {
+            None
+        };
         if state.inputs.is_none()
             && legacy_bridge_recovery::recover_pending(
                 &paths,
@@ -3514,7 +3683,9 @@ impl PipelineRunner {
         self.reconcile_legacy_focal_cache(&project_manager, &paths, &mut state)
             .await?;
         let normalization_activity = self.observed_activity("正在检查可复用结果");
-        let artifacts_changed = if state.inputs.is_some() {
+        let artifacts_changed = if let Some(changed) = verified_moge_base {
+            changed
+        } else if state.inputs.is_some() {
             crate::pipeline::artifacts::normalize_collection_cancellable(
                 &paths,
                 &mut state,
@@ -3613,7 +3784,7 @@ impl PipelineRunner {
             project_manager.write_state(&paths.state, &state).await?;
         }
         let detected;
-        let acceleration = match acceleration {
+        let acceleration = match acceleration.or(early_acceleration.as_ref()) {
             Some(value) => value,
             None => {
                 detected = self.verify_pipeline_engines().await?;
@@ -3622,7 +3793,9 @@ impl PipelineRunner {
             }
         };
         let previous_hardware = state.resolved_hardware.clone();
-        self.save_hardware_plan(&mut state);
+        if !preserve_moge_device {
+            self.save_hardware_plan(&mut state)?;
+        }
         if state.resolved_hardware != previous_hardware {
             project_manager.write_state(&paths.state, &state).await?;
         }
@@ -5143,6 +5316,80 @@ impl PipelineRunner {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn prepare_current_splat_budget(
+        &self,
+        paths: &ProjectPaths,
+        state: &mut PipelineStateFile,
+        quality: Quality,
+        authority: &Path,
+        dataset: &Path,
+        has_erp: bool,
+        template: ResolvedBrushTrainingPreset,
+        sparse: u64,
+        initial: u64,
+        acceleration: &crate::engines::ColmapAccelerationStatus,
+    ) -> Result<ResolvedBrushTrainingPreset> {
+        let launch = brush::BrushGpuLaunchPolicy::from_hardware_plan(
+            acceleration,
+            self.resolved_hardware().as_ref(),
+        );
+        let memory = launch.known_training_memory_mb(acceleration);
+        let input = super::splat_budget::BudgetInput {
+            project: paths.project.clone(),
+            authority: authority.to_owned(),
+            dataset: dataset.to_owned(),
+            has_erp,
+            quality,
+            max_resolution: template.preset.max_resolution,
+            proven_opaque: state.actual_transparency == Some(false),
+            external_input: state
+                .inputs
+                .as_ref()
+                .is_some_and(|inputs| inputs.imported_reconstruction),
+            memory_mib: memory,
+        };
+        let cancel = self.process_manager.child_token();
+        let budget = crate::presets::spawn_pipeline_blocking(move || {
+            super::splat_budget::calculate_current(&input, &cancel)
+        }).await.map_err(|e| SplatError::Process(e.to_string()))?.map_err(|error| {
+            error.with_io_diagnostic("training_preparation_operation=calculate_splat_budget\npath_role=training_images_and_model\nio_substep=read_and_validate")
+        })?;
+        if budget.sparse_points != sparse {
+            return Err(SplatError::Process(
+                "Splat budget does not match the resolved training recipe".into(),
+            ));
+        }
+        let protection_enabled = super::splat_budget::memory_protection_enabled(state);
+        let resolved = super::splat_budget::apply_current_budget(
+            &mut state.brush_training,
+            budget,
+            template,
+            memory,
+            initial,
+            protection_enabled,
+        )?;
+        let details = state
+            .brush_training
+            .fine_splat_budget
+            .and_then(|b| b.current)
+            .expect("current budget");
+        let protection = details.protection.expect("bound memory protection");
+        self.events.send(
+            PipelineStage::TrainingSplats, Some(PipelineEngine::System), EventKind::Log,
+            EventLevel::Info, None, false,
+            format!("[SplatBudget] version={} k={:.6} effectivePixels={} registeredImages={} meanTrackLength={:.6} maxSplats={} ordinaryPixels={} erpPixels={} erpViews={} erpFaces={} memoryMiB={:?} hardwareCap={} actualMaxSplats={} legacyNoTracks={}",
+                budget.version, budget.coefficient, budget.effective_pixels, budget.registered_images,
+                budget.mean_track_length, budget.requested_max_splats, details.ordinary_pixels,
+                details.erp_pixels, details.erp_views, details.erp_faces, protection.memory_mib,
+                protection.hardware_cap.map_or_else(|| "off".into(), |cap| cap.to_string()),
+                protection.effective_max_splats, details.legacy_no_tracks),
+            None, None, None,
+        );
+        Ok(resolved)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_fine_splat_budget(
         &self,
         state: &mut PipelineStateFile,
@@ -5241,7 +5488,21 @@ impl PipelineRunner {
                     choice == Some(false),
                 ));
         }
-        if choice == Some(true)
+        if state
+            .brush_training
+            .geometry
+            .as_ref()
+            .is_some_and(|g| g.rgb_fallback.is_some())
+        {
+            moge_fallback::verify_rgb_launch(
+                paths,
+                state,
+                dataset,
+                &self.process_manager.child_token(),
+            )
+            .await
+            .map_err(geometry_failure)?;
+        } else if choice == Some(true)
             && !state
                 .brush_training
                 .geometry
@@ -5320,6 +5581,28 @@ impl PipelineRunner {
             acceleration,
             self.resolved_hardware().as_ref(),
         );
+        let launch_memory = gpu_launch_policy.known_training_memory_mb(acceleration);
+        let protection_enabled = super::splat_budget::memory_protection_enabled(state);
+        let launch_limit = super::splat_budget::verify_launch_limit(
+            &state.brush_training,
+            resolved,
+            launch_memory,
+            initial_sfm_points,
+            quality,
+            protection_enabled,
+        )?;
+        let check_candidate_limit = |candidate: PathBuf, limit: u32| -> Result<PathBuf> {
+            // Invalid/partial files are still classified by the existing full
+            // candidate validator. A readable over-limit result cannot publish.
+            if inspect_gaussian_ply(&candidate)
+                .is_ok_and(|info| info.splat_count > u64::from(limit))
+            {
+                return Err(SplatError::Process(
+                    "Splat budget does not match the resolved training recipe".into(),
+                ));
+            }
+            Ok(candidate)
+        };
         self.events.send(
             PipelineStage::TrainingSplats,
             Some(PipelineEngine::Brush),
@@ -5412,14 +5695,13 @@ impl PipelineRunner {
         }
 
         match first {
-            Ok(candidate) => Ok(candidate),
+            Ok(candidate) => check_candidate_limit(candidate, launch_limit),
             Err(error)
                 if error.is_brush_oom()
-                    && state.generation_policy.map_or(
-                        state.planner_enabled
-                            && (quality == Quality::High || resolved.panorama.is_some()),
-                        |p| p.auto_retry_enabled,
-                    )
+                    && protection_enabled
+                    && (state.generation_policy.is_some()
+                        || quality == Quality::High
+                        || resolved.panorama.is_some())
                     && !state.brush_training.oom_retry_used =>
             {
                 let count = match &error {
@@ -5449,6 +5731,26 @@ impl PipelineRunner {
                 state.brush_training.oom_retry_used = true;
                 state.brush_training.oom_retry_source_count = count;
                 state.brush_training.resolved = Some(downgraded);
+                let retry_limit = downgraded.preset.max_splats.ok_or_else(|| {
+                    SplatError::Process(
+                        "Splat budget does not match the resolved training recipe".into(),
+                    )
+                })?;
+                if let Err(check_error) =
+                    super::splat_budget::record_retry_limit(&mut state.brush_training, retry_limit)
+                        .and_then(|()| {
+                            super::splat_budget::verify_launch_limit(
+                                &state.brush_training,
+                                downgraded,
+                                launch_memory,
+                                initial_sfm_points,
+                                quality,
+                                protection_enabled,
+                            )
+                        })
+                {
+                    return Err(check_error.with_previous_attempt(error));
+                }
                 if let Err(write_error) = project_manager
                     .write_state_for_training(&paths.state, state)
                     .await
@@ -5542,7 +5844,9 @@ impl PipelineRunner {
                     }
                     self.mark_automatic_retry();
                 }
-                retried.map_err(|retry_error| retry_error.with_previous_attempt(error))
+                retried
+                    .and_then(|candidate| check_candidate_limit(candidate, retry_limit))
+                    .map_err(|retry_error| retry_error.with_previous_attempt(error))
             }
             Err(error) => Err(error),
         }
@@ -8584,6 +8888,52 @@ fn relative_model_path(paths: &ProjectPaths, model: &Path) -> String {
         .replace('\\', "/")
 }
 
+/// Freeze the actual initially accepted subset, never a shorter positional
+/// zip of the old plan. Only called after a successful exact initial extract.
+fn adopt_initial_video_frames(
+    plan: &mut FramePlan,
+    video: &VideoInfo,
+    indices: &[u64],
+) -> Result<()> {
+    let actual = indices.iter().copied().collect::<HashSet<_>>();
+    let planned = plan
+        .selected_frames
+        .iter()
+        .map(|f| f.source_frame_index)
+        .collect::<HashSet<_>>();
+    if actual.is_empty() || actual.len() != indices.len() || !actual.is_subset(&planned) {
+        return Err(SplatError::Process("Missing source frame mapping".into()));
+    }
+    if actual.len() == planned.len() {
+        return Ok(());
+    }
+    let old_maximum = plan.rescue_max_frames;
+    plan.selected_frames
+        .retain(|f| actual.contains(&f.source_frame_index));
+    // Unavailable planned outputs must not be included in the explicit pool
+    // of available candidates. The lazy manual source range keeps its real
+    // frame count and uses the existing budget calculation on the new base.
+    plan.candidate_frames.retain(|f| {
+        !planned.contains(&f.source_frame_index) || actual.contains(&f.source_frame_index)
+    });
+    plan.estimated_frames = plan.selected_frames.len() as u64;
+    plan.retention_ratio = plan.estimated_frames as f64 / video.total_frames.max(1) as f64;
+    plan.sampling_fps = plan.estimated_frames as f64 / video.duration.max(f64::EPSILON);
+    if let Some(total) = plan.bridge_source_frames {
+        plan.use_manual_bridge_budget(total);
+        // The existing 20% formula is monotone in the initial count, so the
+        // total permitted frames cannot grow because an output was missing.
+        if plan.rescue_max_frames > old_maximum {
+            return Err(SplatError::Process(
+                "Invalid manual bridge checkpoint".into(),
+            ));
+        }
+    } else {
+        plan.rescue_max_frames = old_maximum.min(plan.candidate_frames.len() as u64);
+    }
+    Ok(())
+}
+
 fn update_frame_checkpoint(state: &mut PipelineStateFile, prepared: &PreparedFrames) {
     if let Some(frames) = state.frames.as_mut() {
         frames.extracted_frames = Some(prepared.extracted_frames);
@@ -8811,6 +9161,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn current_launch_budget_uses_bound_brush_device_and_saved_retry_switch() {
+        use crate::engines::gpu_selection::{
+            BaBackendPlan, BrushDeviceKind, GpuSelection, ResolvedHardwarePlan, SelectionConfidence,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let (paths, authority) = legacy_work_order::tests::retained_dataset(root.path());
+        let dataset = paths.brush.join("dataset");
+        let runner = PipelineRunner::new(
+            EnginePaths::from_root(root.path().join("missing-engines")),
+            |_| {},
+        );
+        let acceleration: crate::engines::ColmapAccelerationStatus =
+            serde_json::from_value(serde_json::json!({
+                "backend":"gpu","detectionState":"ready","reasonCode":"gpuReady","reason":"fixture",
+                "device":{"index":0,"name":"Different COLMAP GPU","driverVersion":"580.00",
+                    "computeCapability":"8.6","totalMemoryMb":24576},
+                "requirements":{"minimumDriverVersion":"580.00","minimumComputeCapability":"7.5"}
+            }))
+            .unwrap();
+        let hardware = ResolvedHardwarePlan {
+            selection: GpuSelection {
+                local_device_id: "chosen-brush-gpu".into(),
+                device_kind: BrushDeviceKind::DiscreteGpu,
+                selection_confidence: SelectionConfidence::UniqueModel,
+            },
+            device_name: "Chosen Brush GPU".into(),
+            device_vendor: "fixture".into(),
+            brush_device: "DiscreteGpu(1)".into(),
+            brush_total_memory_mb: Some(2),
+            colmap_backend: crate::engines::ColmapBackend::Cpu,
+            colmap_gpu_index: None,
+            ba_backend: BaBackendPlan::Ceres,
+            device_summary: "fixture".into(),
+            selection_confidence: SelectionConfidence::UniqueModel,
+        };
+        *runner.resolved_hardware.lock().unwrap() = Some(hardware);
+        let quality = Quality::Fast;
+        let template = crate::presets::resolve_brush_training_preset(quality, true, Some(2), 64, 1);
+        let mut template = template;
+        template.preset.max_resolution = 64;
+        for enabled in [false, true] {
+            let mut state = PipelineStateFile::created(quality);
+            state.planner_enabled = !enabled;
+            state.generation_policy = Some(super::super::generation_policy::GenerationPolicy {
+                auto_retry_enabled: enabled,
+                ..Default::default()
+            });
+            let actual = runner
+                .prepare_current_splat_budget(
+                    &paths,
+                    &mut state,
+                    quality,
+                    &authority,
+                    &dataset,
+                    false,
+                    template,
+                    1,
+                    1,
+                    &acceleration,
+                )
+                .await
+                .unwrap();
+            let budget = state.brush_training.fine_splat_budget.unwrap();
+            assert!(budget.requested_max_splats > 976);
+            let expected = if enabled {
+                976
+            } else {
+                budget.requested_max_splats
+            };
+            assert_eq!(actual.preset.max_splats, Some(expected));
+            assert_eq!(actual.detected_total_memory_mb, Some(2));
+            assert_eq!(
+                super::super::splat_budget::verify_launch_limit(
+                    &state.brush_training,
+                    actual,
+                    Some(2),
+                    1,
+                    quality,
+                    enabled,
+                )
+                .unwrap(),
+                expected
+            );
+            // An over-cap warm initialization is refused only for the
+            // automatically protected task.
+            let next = runner
+                .prepare_current_splat_budget(
+                    &paths,
+                    &mut state,
+                    quality,
+                    &authority,
+                    &dataset,
+                    false,
+                    template,
+                    1,
+                    10_000,
+                    &acceleration,
+                )
+                .await;
+            if enabled {
+                assert!(next.is_err());
+                assert_eq!(state.brush_training.resolved, Some(actual));
+            } else {
+                assert_eq!(next.unwrap().preset.max_splats, Some(10_000));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn fast_balanced_budget_is_saved_once_and_resolved_recipes_remain_authoritative() {
         let root = tempfile::tempdir().unwrap();
         let runner =
@@ -8923,6 +9382,7 @@ mod tests {
             requested_max_splats: 2_220_679,
             quality: None,
             training_max_resolution: None,
+            current: None,
         };
         state.brush_training.fine_splat_budget = Some(budget);
         let mut resumed: PipelineStateFile =
@@ -9031,6 +9491,128 @@ mod tests {
                 std::fs::read(paths.project.join("edit.ply")).unwrap(),
                 b"edited"
             );
+        }
+    }
+
+    #[test]
+    fn initial_video_shortfall_adopts_real_indices_without_expanding_bridge_budget() {
+        let video = VideoInfo {
+            duration: 10.,
+            fps: 10.,
+            total_frames: 100,
+            width: 64,
+            height: 48,
+            codec: "h264".into(),
+            rotation: 0,
+            pixel_format: "yuv420p".into(),
+            has_alpha: false,
+        };
+        let selected = (0..100)
+            .step_by(2)
+            .map(|source_frame_index| PlannedFrame {
+                source_frame_index,
+                timestamp_seconds: 5. + source_frame_index as f64 / video.fps,
+            })
+            .collect::<Vec<_>>();
+        let mut plan = FramePlan {
+            estimated_frames: 50,
+            selected_frames: selected.clone(),
+            candidate_frames: selected,
+            ..Default::default()
+        };
+        plan.use_manual_bridge_budget(video.total_frames);
+        let original_maximum = plan.rescue_max_frames;
+        let actual = plan
+            .selected_frames
+            .iter()
+            .map(|f| f.source_frame_index)
+            .filter(|i| ![2, 10, 12, 30, 40].contains(i))
+            .collect::<Vec<_>>();
+        adopt_initial_video_frames(&mut plan, &video, &actual).unwrap();
+        assert_eq!(plan.estimated_frames, 45);
+        assert_eq!(
+            plan.selected_frames
+                .iter()
+                .map(|f| f.source_frame_index)
+                .collect::<Vec<_>>(),
+            actual
+        );
+        assert_eq!(plan.selected_frames[1].timestamp_seconds, 5.4);
+        assert_eq!(plan.rescue_max_frames, 54);
+        assert!(plan.rescue_max_frames <= original_maximum);
+        assert!(adopt_initial_video_frames(&mut plan, &video, &[999]).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "Runs bundled FFmpeg/FFprobe on a 10-frame synthetic video; no SfM or training"]
+    async fn native_initial_video_corrects_metadata_frame_count() {
+        use crate::process::ProcessSpec;
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let engines = EnginePaths::from_root(workspace.join("engines"));
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("sample.mkv");
+        let manager = ProcessManager::new();
+        let generated = manager
+            .run(ProcessSpec {
+                executable: engines.ffmpeg.clone(),
+                args: vec![
+                    "-v".into(),
+                    "error".into(),
+                    "-f".into(),
+                    "lavfi".into(),
+                    "-i".into(),
+                    "testsrc2=size=64x48:rate=10:duration=1".into(),
+                    "-c:v".into(),
+                    "ffv1".into(),
+                    "-y".into(),
+                    input.clone().into_os_string(),
+                ],
+                working_directory: Some(temp.path().to_path_buf()),
+                log_path: None,
+                observer: None,
+            })
+            .await
+            .unwrap();
+        assert!(generated.success, "{}", generated.failure_detail());
+        let original = probe_video(&engines.ffprobe, &input, None, &manager)
+            .await
+            .unwrap();
+        let runner =
+            PipelineRunner::new(engines, |_| {}).with_generation_policy(Some(Default::default()));
+        for estimate in [7, 15] {
+            let mut video = original.clone();
+            video.total_frames = estimate;
+            let root = temp.path().join(format!("estimate-{estimate}"));
+            std::fs::create_dir_all(&root).unwrap();
+            let prepared = runner
+                .prepare_frames(
+                    &input,
+                    Quality::Fast,
+                    &root.join("frames"),
+                    &root.join("colmap_frames"),
+                    &root.join("masks"),
+                    None,
+                    true,
+                    Some(video),
+                    Some((64, 48)),
+                    false,
+                    Some(0.),
+                )
+                .await
+                .unwrap();
+            assert_eq!(prepared.video.as_ref().unwrap().total_frames, 10);
+            assert_eq!(prepared.extracted_frames, 10);
+            assert_eq!(
+                prepared
+                    .plan
+                    .selected_frames
+                    .iter()
+                    .map(|f| f.source_frame_index)
+                    .collect::<Vec<_>>(),
+                (0..10).collect::<Vec<_>>()
+            );
+            assert_eq!(prepared.plan.rescue_max_frames, 10);
+            assert!(root.join("frames/frame_0000000009.jpg").is_file());
         }
     }
 
@@ -9206,7 +9788,7 @@ mod tests {
                     None,
                     true,
                     Some(video),
-                    panorama.then_some((128, 64)),
+                    Some((128, 64)),
                     panorama,
                     None,
                 )

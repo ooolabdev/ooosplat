@@ -13,6 +13,7 @@ use std::{
     io::{BufRead, BufReader, Read, Seek},
     path::{Component, Path, PathBuf},
 };
+use tokio_util::sync::CancellationToken;
 
 pub fn invalid() -> SplatError {
     SplatError::Process(INVALID_COLMAP.into())
@@ -195,119 +196,313 @@ fn parse<T: std::str::FromStr>(s: &str) -> Result<T> {
     s.parse().map_err(|_| invalid())
 }
 pub fn read_model(path: &Path) -> Result<Model> {
-    read_model_with_observation_policy(path, ObservationPolicy::Strict).map(|(model, _)| model)
-}
-
-/// Reads an application-owned `image_undistorter` result. COLMAP may retain
-/// out-of-bounds, unlinked observations as NaN; Brush never consumes those
-/// coordinates, but their vector slots must remain stable for point2D indices.
-pub(crate) fn read_undistorted_training_model(path: &Path) -> Result<(Model, u64)> {
-    let result = read_model_with_observation_policy(path, ObservationPolicy::UndistortedTraining)?;
-    if result.1 > 0 {
-        tracing::warn!(
-            normalized_unlinked_observations = result.1,
-            "Normalized unlinked non-finite observations in COLMAP undistorter output"
-        );
+    let (binary, text) = model_formats(path)?;
+    let model = read_model_format(path, binary)?;
+    model.validate()?;
+    if binary && text {
+        let other = read_model_format(path, false)?;
+        if !same_model(&model, &other, false) {
+            return Err(invalid());
+        }
     }
-    Ok(result)
+    Ok(model)
 }
 
-#[derive(Clone, Copy)]
-enum ObservationPolicy {
-    Strict,
-    UndistortedTraining,
+/// Evidence of coordinate loss, not a new point set or a successful calibration.
+/// `remaining_tracked_points` describes the ordinary subset before ERP faces
+/// are added. A caller needing tracks must still enforce its own valid-support
+/// requirement; malformed models and I/O/cancellation never return this value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UndistortionRepair {
+    pub normalized_unlinked: u64,
+    pub detached_linked: u64,
+    pub emptied_tracks: u64,
+    pub remaining_tracked_points: u64,
 }
 
-fn read_model_with_observation_policy(
+impl UndistortionRepair {
+    pub(crate) fn changed(self) -> bool {
+        self.normalized_unlinked != 0 || self.detached_linked != 0
+    }
+}
+
+/// Only for a freshly successful, application-owned `image_undistorter`
+/// invocation, with the exact strictly validated input subset it consumed.
+/// COLMAP can return a non-finite 2D projection without clearing its point ID.
+/// Prove the original bidirectional graph and its provenance *before* repair.
+pub(crate) fn read_undistorted_training_model(
     path: &Path,
-    policy: ObservationPolicy,
-) -> Result<(Model, u64)> {
+    source: &Model,
+    cancel: &CancellationToken,
+) -> Result<(Model, Option<UndistortionRepair>)> {
+    check_cancel(cancel)?;
+    let (binary, text) = model_formats(path)?;
+    let mut model = read_model_format(path, binary)?;
+    let mut other = if binary && text {
+        Some(read_model_format(path, false)?)
+    } else {
+        None
+    };
+    let has_non_finite = |model: &Model| {
+        model.images.iter().any(|i| {
+            i.observations
+                .iter()
+                .any(|o| !o.x.is_finite() || !o.y.is_finite())
+        })
+    };
+    // Healthy conversions retain the historical strict read and assembly
+    // path. Only a repair needs the additional source/graph proof.
+    if !has_non_finite(&model) && !other.as_ref().is_some_and(has_non_finite) {
+        if other
+            .as_ref()
+            .is_some_and(|other| !same_model(&model, other, false))
+        {
+            return Err(invalid());
+        }
+        model.validate()?;
+        check_cancel(cancel)?;
+        return Ok((model, None));
+    }
+    source.validate()?;
+    if binary {
+        // The camera-only reader historically doesn't consume trailing
+        // bytes; never authorize a repair in a damaged representation.
+        let camera_bytes = 8 + model
+            .cameras
+            .iter()
+            .map(|c| 24 + c.params.len() as u64 * 8)
+            .sum::<u64>();
+        if std::fs::metadata(path.join("cameras.bin"))?.len() != camera_bytes {
+            return Err(invalid());
+        }
+    }
+    validate_undistorted_derivation(source, &model)?;
+    if let Some(other) = other.as_ref() {
+        validate_undistorted_derivation(source, other)?;
+        // Checking only after normalization would hide a NaN versus a finite
+        // (0,0) observation, different bad slots, or different point links.
+        if !same_model(&model, other, true) {
+            return Err(invalid_model("Conflicting raw undistorter representations"));
+        }
+    }
+    let repair = normalize_undistorted_observations(&mut model, cancel)?;
+    model.validate()?;
+    if let Some(other) = other.as_mut() {
+        let other_repair = normalize_undistorted_observations(other, cancel)?;
+        other.validate()?;
+        if repair != other_repair || !same_model(&model, other, false) {
+            return Err(invalid_model(
+                "Conflicting normalized undistorter representations",
+            ));
+        }
+    }
+    check_cancel(cancel)?;
+    tracing::warn!(
+        normalized_unlinked_observations = repair.normalized_unlinked,
+        detached_linked_observations = repair.detached_linked,
+        emptied_tracks = repair.emptied_tracks,
+        remaining_tracked_points = repair.remaining_tracked_points,
+        "Repaired non-finite observations in derived COLMAP undistorter output"
+    );
+    Ok((model, Some(repair)))
+}
+
+fn check_cancel(cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        Err(SplatError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn model_formats(path: &Path) -> Result<(bool, bool)> {
     // The lower-level binary/text readers choose a representation using
     // `is_file()`. Probe every candidate first so a permission error cannot be
     // mistaken for a missing binary model and silently fall back to text.
-    for name in [
-        "cameras.bin",
-        "images.bin",
-        "points3D.bin",
-        "cameras.txt",
-        "images.txt",
-        "points3D.txt",
-    ] {
-        match std::fs::symlink_metadata(path.join(name)) {
-            Ok(metadata) if !metadata.file_type().is_file() => return Err(invalid()),
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+    let presence = |names: [&str; 3]| -> Result<[bool; 3]> {
+        let mut result = [false; 3];
+        for (i, name) in names.into_iter().enumerate() {
+            result[i] = match std::fs::symlink_metadata(path.join(name)) {
+                Ok(metadata) if metadata.file_type().is_file() => true,
+                Ok(_) => return Err(invalid()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error.into()),
+            };
         }
-    }
-    for name in [
-        "cameras.bin",
-        "images.bin",
-        "points3D.bin",
-        "cameras.txt",
-        "images.txt",
-        "points3D.txt",
-    ] {
-        if let Ok(stat) = std::fs::symlink_metadata(path.join(name)) {
-            if !stat.file_type().is_file() {
-                return Err(invalid());
-            }
-        }
-    }
-    let binary = ["cameras.bin", "images.bin", "points3D.bin"].map(|n| path.join(n).is_file());
-    let text = ["cameras.txt", "images.txt", "points3D.txt"].map(|n| path.join(n).is_file());
+        Ok(result)
+    };
+    let binary = presence(["cameras.bin", "images.bin", "points3D.bin"])?;
+    let text = presence(["cameras.txt", "images.txt", "points3D.txt"])?;
     if !binary.iter().all(|b| *b) && (binary.iter().any(|b| *b) || !text.iter().all(|b| *b)) {
         return Err(invalid());
     }
     if text.iter().any(|b| *b) && !text.iter().all(|b| *b) {
         return Err(invalid());
     }
-    let mut model = read_model_format(path, binary[0])?;
-    let normalized = normalize_observations(&mut model, policy)?;
-    if binary[0] && text[0] {
-        let mut text_model = read_model_format(path, false)?;
-        normalize_observations(&mut text_model, policy)?;
-        if !same_model(&model, &text_model) {
-            return Err(invalid());
-        }
-    }
-    model.validate()?;
-    Ok((model, normalized))
+    Ok((binary[0], text[0]))
 }
 
-fn normalize_observations(model: &mut Model, policy: ObservationPolicy) -> Result<u64> {
-    if matches!(policy, ObservationPolicy::Strict) {
-        return Ok(0);
+fn close(a: f64, b: f64) -> bool {
+    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9 * (1. + a.abs().max(b.abs()))
+}
+
+fn validate_undistorted_derivation(source: &Model, model: &Model) -> Result<()> {
+    // Ignore *only* non-finite observation coordinates. All references, point
+    // properties, poses, duplicates and reciprocal tracks must already hold.
+    model.validate_structure(true)?;
+    if source.images.len() != model.images.len()
+        || source.points.len() != model.points.len()
+        || source.cameras.len() != model.cameras.len()
+    {
+        return Err(invalid_model("Undistorter changed model membership"));
     }
-    let mut normalized = 0_u64;
+    for camera in &source.cameras {
+        let focal_count = match camera.model_id {
+            0 | 2 | 3 | 8 | 9 => 1,
+            1 | 4 | 5 | 6 | 7 | 10 | 11 => 2,
+            _ => return Err(invalid_model("Invalid undistorter source camera")),
+        };
+        let (_, parameter_count) =
+            super::colmap_model::camera_model(camera.model_id).ok_or_else(invalid)?;
+        if camera.params.len() as u64 != parameter_count
+            || camera.params.iter().any(|v| !v.is_finite())
+            || camera.params.iter().take(focal_count).any(|v| *v <= 0.)
+            || camera.width == 0
+            || camera.height == 0
+        {
+            return Err(invalid_model("Invalid undistorter source camera"));
+        }
+    }
+    let cameras = source.cameras.iter().map(|c| c.id).collect::<HashSet<_>>();
+    for camera in &model.cameras {
+        // Only camera calibration and the 2D coordinates may change. The
+        // undistorted camera must have a valid pinhole projection.
+        let positive_focals = match (camera.model_id, camera.params.as_slice()) {
+            (0, [f, _, _]) => *f > 0.,
+            (1, [fx, fy, _, _]) => *fx > 0. && *fy > 0.,
+            _ => false,
+        };
+        if !cameras.contains(&camera.id)
+            || !positive_focals
+            || u32::try_from(camera.width).is_err()
+            || u32::try_from(camera.height).is_err()
+        {
+            return Err(invalid_model("Invalid undistorter camera mapping"));
+        }
+    }
+    let images = source
+        .images
+        .iter()
+        .map(|i| (i.pose.id, i))
+        .collect::<BTreeMap<_, _>>();
+    for image in &model.images {
+        let original = images
+            .get(&image.pose.id)
+            .ok_or_else(|| invalid_model("Unknown undistorter image"))?;
+        if image.pose.name != original.pose.name
+            || image.pose.camera_id != original.pose.camera_id
+            || !image
+                .pose
+                .qvec
+                .iter()
+                .chain(&image.pose.tvec)
+                .zip(original.pose.qvec.iter().chain(&original.pose.tvec))
+                .all(|(a, b)| close(*a, *b))
+            || image.observations.len() != original.observations.len()
+            || !image
+                .observations
+                .iter()
+                .zip(&original.observations)
+                .all(|(a, b)| a.point == b.point)
+        {
+            return Err(invalid_model(
+                "Undistorter changed image, pose or observation slots/associations",
+            ));
+        }
+    }
+    let points = source
+        .points
+        .iter()
+        .map(|p| (p.id, p))
+        .collect::<BTreeMap<_, _>>();
+    for point in &model.points {
+        let original = points
+            .get(&point.id)
+            .ok_or_else(|| invalid_model("Unknown undistorter point"))?;
+        if point.rgb != original.rgb
+            || !close(point.error, original.error)
+            || !point
+                .xyz
+                .iter()
+                .zip(original.xyz)
+                .all(|(a, b)| close(*a, b))
+            || point.track.len() != original.track.len()
+        {
+            return Err(invalid_model(
+                "Undistorter changed sparse point properties or tracks",
+            ));
+        }
+        // The two independently valid reciprocal graphs have identical
+        // image slots and point IDs above, hence exactly the same tracks even
+        // if COLMAP serialized their elements in a different order.
+    }
+    Ok(())
+}
+
+fn normalize_undistorted_observations(
+    model: &mut Model,
+    cancel: &CancellationToken,
+) -> Result<UndistortionRepair> {
+    let mut repair = UndistortionRepair {
+        normalized_unlinked: 0,
+        detached_linked: 0,
+        emptied_tracks: 0,
+        remaining_tracked_points: 0,
+    };
+    let mut detached = HashSet::new();
     for image in &mut model.images {
+        check_cancel(cancel)?;
         for (index, observation) in image.observations.iter_mut().enumerate() {
             if observation.x.is_finite() && observation.y.is_finite() {
                 continue;
             }
-            if observation.point.is_some() {
-                tracing::warn!(
-                    image_id = image.pose.id,
-                    observation_index = index,
-                    "Linked COLMAP undistorter observation is non-finite"
-                );
-                return Err(SplatError::Diagnostic {
-                    source: Box::new(invalid()),
-                    detail: format!(
-                        "training_preparation_operation=validate_undistorted_training_model\nimage_id={}\nobservation_index={}\nlinked_to_point=true\nreason=non_finite_observation",
-                        image.pose.id, index
-                    ),
-                });
+            if observation.point.take().is_some() {
+                detached.insert((image.pose.id, u32::try_from(index).map_err(|_| invalid())?));
+                repair.detached_linked += 1;
+            } else {
+                repair.normalized_unlinked += 1;
             }
             observation.x = 0.;
             observation.y = 0.;
-            normalized = normalized.saturating_add(1);
         }
     }
-    Ok(normalized)
+    let mut removed = 0;
+    for point in &mut model.points {
+        check_cancel(cancel)?;
+        let before = point.track.len();
+        if !detached.is_empty() {
+            point.track.retain(|entry| !detached.contains(entry));
+        }
+        removed += (before - point.track.len()) as u64;
+        if !point.track.is_empty() {
+            repair.remaining_tracked_points += 1;
+        } else if before != 0 {
+            repair.emptied_tracks += 1;
+        }
+    }
+    if removed != repair.detached_linked {
+        return Err(invalid_model(
+            "Undistorter repair did not remove exact reciprocal tracks",
+        ));
+    }
+    Ok(repair)
 }
-fn same_model(a: &Model, b: &Model) -> bool {
-    let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * (1. + a.abs().max(b.abs()));
+fn same_model(a: &Model, b: &Model, raw_undistorted: bool) -> bool {
+    let same_coordinate = |a: f64, b: f64| {
+        close(a, b)
+            || (raw_undistorted && ((a.is_nan() && b.is_nan()) || (a.is_infinite() && a == b)))
+    };
     if a.cameras.len() != b.cameras.len()
         || a.images.len() != b.images.len()
         || a.points.len() != b.points.len()
@@ -351,11 +546,9 @@ fn same_model(a: &Model, b: &Model) -> bool {
                 .zip(j.pose.qvec.iter().chain(j.pose.tvec.iter()))
                 .all(|(a, b)| close(*a, *b))
             || i.observations.len() != j.observations.len()
-            || !i
-                .observations
-                .iter()
-                .zip(&j.observations)
-                .all(|(a, b)| a.point == b.point && close(a.x, b.x) && close(a.y, b.y))
+            || !i.observations.iter().zip(&j.observations).all(|(a, b)| {
+                a.point == b.point && same_coordinate(a.x, b.x) && same_coordinate(a.y, b.y)
+            })
         {
             return false;
         }
@@ -546,6 +739,10 @@ fn read_model_format(path: &Path, use_binary: bool) -> Result<Model> {
 }
 impl Model {
     pub fn validate(&self) -> Result<()> {
+        self.validate_structure(false)
+    }
+
+    fn validate_structure(&self, allow_non_finite_observations: bool) -> Result<()> {
         if self.images.is_empty() || self.points.is_empty() {
             return Err(invalid_model("empty model"));
         }
@@ -589,13 +786,14 @@ impl Model {
                 return Err(invalid_model("invalid camera reference/pose"));
             }
             for (index, o) in image.observations.iter().enumerate() {
-                if !o.x.is_finite() || !o.y.is_finite() {
+                if !allow_non_finite_observations && (!o.x.is_finite() || !o.y.is_finite()) {
                     return Err(invalid_model("invalid observation"));
                 }
                 if let Some(id) = o.point {
+                    let index = u32::try_from(index).map_err(|_| invalid())?;
                     if !points
                         .get(&id)
-                        .is_some_and(|p| p.track.contains(&(image.pose.id, index as u32)))
+                        .is_some_and(|p| p.track.contains(&(image.pose.id, index)))
                     {
                         return Err(invalid_model("missing reciprocal observation"));
                     }
@@ -1621,111 +1819,352 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn undistorter_binary_model_normalizes_only_unlinked_non_finite_observations() {
-        let root = tempfile::tempdir().unwrap();
-        let input = fixture(root.path(), false);
+    fn undistortion_source(root: &Path) -> ColmapInput {
+        let input = fixture(root, false);
+        let mut source = read_model(&input.model).unwrap();
+        source.cameras[0].model_id = 2;
+        source.cameras[0].model = "SIMPLE_RADIAL".into();
+        source.cameras[0].params = vec![50., 32., 24., 0.08];
+        let observation = |x, y, point| Observation { x, y, point };
+        source.images[0]
+            .observations
+            .insert(0, observation(4., 4., None));
+        source.points[0].track[0].1 = 1;
+        source.images[0]
+            .observations
+            .push(observation(12., 14., Some(101)));
+        source.images[0]
+            .observations
+            .push(observation(16., 18., Some(103)));
+        source.images[1]
+            .observations
+            .push(observation(16., 18., Some(103)));
+        for (id, track) in [
+            (101, vec![(42, 2)]),
+            (103, vec![(42, 3), (5, 1)]),
+            (104, vec![]),
+        ] {
+            source.points.push(Point {
+                id,
+                xyz: [0.2, 0.4, id as f64 / 20.],
+                rgb: [1, 2, 3],
+                error: 0.1,
+                track,
+            });
+        }
+        source.validate().unwrap();
+        source.write(&input.model).unwrap();
+        input
+    }
+
+    fn raw_undistortion(input: &ColmapInput) -> Model {
         let mut model = read_model(&input.model).unwrap();
-        model.images[0].observations.insert(
-            0,
-            Observation {
-                x: f64::NAN,
-                y: f64::NAN,
-                point: None,
+        model.cameras[0].model_id = 1;
+        model.cameras[0].model = "PINHOLE".into();
+        model.cameras[0].params = vec![50., 50., 32., 24.];
+        model.images[0].observations[0].x = f64::INFINITY;
+        model.images[0].observations[1].x = f64::NAN;
+        model.images[0].observations[2].y = f64::NEG_INFINITY;
+        model
+    }
+
+    fn write_text_model(model: &Model, root: &Path) {
+        use std::fmt::Write;
+        std::fs::create_dir_all(root).unwrap();
+        let mut cameras = String::new();
+        for c in &model.cameras {
+            write!(cameras, "{} {} {} {}", c.id, c.model, c.width, c.height).unwrap();
+            for v in &c.params {
+                write!(cameras, " {v}").unwrap();
+            }
+            cameras.push('\n');
+        }
+        let mut images = String::new();
+        for i in &model.images {
+            write!(images, "{}", i.pose.id).unwrap();
+            for v in i.pose.qvec.iter().chain(&i.pose.tvec) {
+                write!(images, " {v}").unwrap();
+            }
+            writeln!(images, " {} {}", i.pose.camera_id, i.pose.name).unwrap();
+            for o in &i.observations {
+                write!(
+                    images,
+                    "{} {} {} ",
+                    o.x,
+                    o.y,
+                    o.point.map_or_else(|| "-1".into(), |p| p.to_string())
+                )
+                .unwrap();
+            }
+            images.push('\n');
+        }
+        let mut points = String::new();
+        for p in &model.points {
+            write!(
+                points,
+                "{} {} {} {} {} {} {} {}",
+                p.id, p.xyz[0], p.xyz[1], p.xyz[2], p.rgb[0], p.rgb[1], p.rgb[2], p.error
+            )
+            .unwrap();
+            for (id, index) in &p.track {
+                write!(points, " {id} {index}").unwrap();
+            }
+            points.push('\n');
+        }
+        for (name, contents) in [
+            ("cameras.txt", cameras),
+            ("images.txt", images),
+            ("points3D.txt", points),
+        ] {
+            std::fs::write(root.join(name), contents).unwrap();
+        }
+    }
+
+    #[test]
+    fn undistorter_binary_text_and_both_repair_exact_slots_and_keep_initial_points() {
+        let root = tempfile::tempdir().unwrap();
+        let input = undistortion_source(root.path());
+        let source = read_model(&input.model).unwrap();
+        let cancel = CancellationToken::new();
+        for (binary, text) in [(true, false), (false, true), (true, true)] {
+            let raw = raw_undistortion(&input);
+            let dir = root.path().join(format!("raw-{binary}-{text}"));
+            if binary {
+                raw.write(&dir).unwrap();
+            }
+            if text {
+                write_text_model(&raw, &dir);
+            }
+            assert!(read_model(&dir).is_err());
+            let (fixed, repair) = read_undistorted_training_model(&dir, &source, &cancel).unwrap();
+            assert_eq!(
+                repair,
+                Some(UndistortionRepair {
+                    normalized_unlinked: 1,
+                    detached_linked: 2,
+                    emptied_tracks: 1,
+                    remaining_tracked_points: 2
+                })
+            );
+            assert_eq!(fixed.images[0].observations.len(), 4);
+            for observation in &fixed.images[0].observations[..3] {
+                assert_eq!(
+                    (observation.x, observation.y, observation.point),
+                    (0., 0., None)
+                );
+            }
+            let survivor = &fixed.images[0].observations[3];
+            assert_eq!(
+                (survivor.x, survivor.y, survivor.point),
+                (16., 18., Some(103))
+            );
+            assert_eq!(fixed.images[1].observations[0].point, Some(100));
+            assert_eq!(fixed.points[0].track, vec![(5, 0)]);
+            assert!(fixed.points[1].track.is_empty());
+            assert_eq!(fixed.points[2].track, vec![(42, 3), (5, 1)]);
+            assert!(fixed.points[3].track.is_empty());
+            for (p, original) in fixed.points.iter().zip(&source.points) {
+                assert_eq!(
+                    (p.id, p.xyz, p.rgb, p.error),
+                    (original.id, original.xyz, original.rgb, original.error)
+                );
+            }
+            fixed.validate().unwrap();
+            let final_dir = root.path().join(format!("fixed-{binary}-{text}"));
+            fixed.write(&final_dir).unwrap();
+            assert!(read_model(&final_dir).is_ok());
+            // Repair is in memory only; neither the source nor raw result is written.
+            assert!(read_model(&dir).is_err());
+            assert!(same_model(
+                &source,
+                &read_model(&input.model).unwrap(),
+                false
+            ));
+        }
+    }
+
+    #[test]
+    fn finite_undistortion_retains_existing_strict_path_without_source_repair_checks() {
+        let root = tempfile::tempdir().unwrap();
+        let input = undistortion_source(root.path());
+        let source = read_model(&input.model).unwrap();
+        let mut output = read_model(&input.model).unwrap();
+        // Historical finite path permits omission of an already untracked
+        // point; the training assembly keeps the authoritative point set.
+        output.points.pop().unwrap();
+        let raw = root.path().join("finite");
+        output.write(&raw).unwrap();
+        let (model, repair) =
+            read_undistorted_training_model(&raw, &source, &CancellationToken::new()).unwrap();
+        assert!(repair.is_none());
+        assert!(same_model(&model, &read_model(&raw).unwrap(), false));
+    }
+
+    #[test]
+    fn undistorter_dual_formats_reject_raw_anomaly_disagreement_even_if_zeroed_slots_match() {
+        let root = tempfile::tempdir().unwrap();
+        let input = undistortion_source(root.path());
+        let source = read_model(&input.model).unwrap();
+        let variants: [fn(&mut Model); 4] = [
+            |m| {
+                m.images[0].observations[0].x = 0.;
+                m.images[0].observations[0].y = 0.;
             },
-        );
-        model.points[0].track[0].1 = 1;
-        model.write(&input.model).unwrap();
-
-        assert!(read_model(&input.model).is_err());
-        let (converted, normalized) = read_undistorted_training_model(&input.model).unwrap();
-        assert_eq!(normalized, 1);
-        assert_eq!(converted.images[0].observations.len(), 2);
-        assert_eq!(converted.images[0].observations[0].x, 0.);
-        assert_eq!(converted.images[0].observations[0].y, 0.);
-        assert_eq!(converted.points[0].track[0], (42, 1));
-        assert_eq!(converted.images[0].observations[1].point, Some(100));
-        converted.validate().unwrap();
-    }
-
-    #[test]
-    fn undistorter_text_model_normalizes_without_shifting_tracks() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path();
-        std::fs::write(dir.join("cameras.txt"), "7 PINHOLE 64 48 50 50 32 24\n").unwrap();
-        std::fs::write(
-            dir.join("images.txt"),
-            "42 1 0 0 0 0 0 0 7 normal.png\nNaN NaN -1 32 24 100\n5 1 0 0 0 0 0 0 7 second.png\n32 24 100\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("points3D.txt"),
-            "100 0 0 5 128 128 128 0 42 1 5 0\n",
-        )
-        .unwrap();
-
-        assert!(read_model(dir).is_err());
-        let (converted, normalized) = read_undistorted_training_model(dir).unwrap();
-        assert_eq!(normalized, 1);
-        assert_eq!(converted.points[0].track, vec![(42, 1), (5, 0)]);
-        assert_eq!(converted.images[0].observations[0].point, None);
-        assert_eq!(converted.images[0].observations[1].point, Some(100));
-        converted.validate().unwrap();
-    }
-
-    #[test]
-    fn undistorter_normalizes_complete_binary_and_text_representations_before_comparison() {
-        let root = tempfile::tempdir().unwrap();
-        let input = fixture(root.path(), false);
-        let mut model = read_model(&input.model).unwrap();
-        model.images[0].observations.insert(
-            0,
-            Observation {
-                x: f64::NAN,
-                y: f64::NAN,
-                point: None,
+            |m| {
+                m.images[0].observations[1].x = 32.;
+                m.images[0].observations[1].y = f64::NAN;
             },
-        );
-        model.points[0].track[0].1 = 1;
-        model.write(&input.model).unwrap();
-        std::fs::write(
-            input.model.join("cameras.txt"),
-            "7 PINHOLE 64 48 50 50 32 24\n",
-        )
-        .unwrap();
-        std::fs::write(
-            input.model.join("images.txt"),
-            "42 1 0 0 0 0 0 0 7 normal.png\nNaN NaN -1 32 24 100\n5 1 0 0 0 0 0 0 7 second.png\n32 24 100\n",
-        )
-        .unwrap();
-        std::fs::write(
-            input.model.join("points3D.txt"),
-            "100 0 0 5 128 128 128 0 42 1 5 0\n",
-        )
-        .unwrap();
-
-        assert!(read_model(&input.model).is_err());
-        let (converted, normalized) = read_undistorted_training_model(&input.model).unwrap();
-        assert_eq!(normalized, 1);
-        assert_eq!(converted.points[0].track, vec![(42, 1), (5, 0)]);
+            |m| {
+                m.images[0].observations[1].point = None;
+                m.points[0].track.remove(0);
+            },
+            |m| {
+                m.images[0].observations[0].x = f64::NEG_INFINITY;
+            },
+        ];
+        for (index, mutate) in variants.into_iter().enumerate() {
+            let dir = root.path().join(format!("conflicting-{index}"));
+            let mut raw = raw_undistortion(&input);
+            raw.write(&dir).unwrap();
+            mutate(&mut raw);
+            write_text_model(&raw, &dir);
+            assert!(
+                read_undistorted_training_model(&dir, &source, &CancellationToken::new()).is_err(),
+                "variant {index}"
+            );
+        }
     }
 
     #[test]
-    fn undistorter_model_rejects_linked_non_finite_observation_with_context() {
+    fn undistorter_repair_rejects_invalid_associations_or_noncoordinate_changes() {
         let root = tempfile::tempdir().unwrap();
-        let input = fixture(root.path(), false);
-        let mut model = read_model(&input.model).unwrap();
-        model.images[0].observations[0].x = f64::NAN;
-        model.write(&input.model).unwrap();
+        let input = undistortion_source(root.path());
+        let source = read_model(&input.model).unwrap();
+        let variants: [fn(&mut Model); 15] = [
+            |m| m.points[0].track.clear(),
+            |m| m.images[0].observations[1].point = None,
+            |m| m.points[0].track.push((42, 1)),
+            |m| m.points[0].track[0].1 = 999,
+            |m| m.images[0].observations[1].point = Some(999),
+            // Even a self-consistent relinking is not a projection-only change.
+            |m| {
+                m.points[1].id = 999;
+                m.images[0].observations[2].point = Some(999);
+            },
+            |m| {
+                m.points.pop();
+            },
+            |m| m.points[1].xyz[0] = f64::NAN,
+            |m| m.points[1].error = -1.,
+            |m| m.points[1].rgb[0] = 123,
+            |m| m.points[1].xyz[0] = 10.,
+            |m| m.images[0].pose.name = "different.png".into(),
+            |m| m.images[0].pose.tvec[0] = 1.,
+            |m| m.images[0].pose.qvec[0] = 2.,
+            |m| m.cameras[0].params[0] = 0.,
+        ];
+        for (index, mutate) in variants.into_iter().enumerate() {
+            let dir = root.path().join(format!("invalid-{index}"));
+            let mut raw = raw_undistortion(&input);
+            mutate(&mut raw);
+            raw.write(&dir).unwrap();
+            assert!(
+                read_undistorted_training_model(&dir, &source, &CancellationToken::new()).is_err(),
+                "variant {index}"
+            );
+        }
+        let dir = root.path().join("broken-camera-file");
+        raw_undistortion(&input).write(&dir).unwrap();
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("cameras.bin"))
+            .unwrap()
+            .write_all(b"trailing")
+            .unwrap();
+        assert!(read_undistorted_training_model(&dir, &source, &CancellationToken::new()).is_err());
+        let dir = root.path().join("bad-source");
+        raw_undistortion(&input).write(&dir).unwrap();
+        let mut damaged_source = read_model(&input.model).unwrap();
+        damaged_source.images[0].observations[1].x = f64::NAN;
+        assert!(
+            read_undistorted_training_model(&dir, &damaged_source, &CancellationToken::new())
+                .is_err()
+        );
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            read_undistorted_training_model(&dir, &source, &cancel),
+            Err(SplatError::Cancelled)
+        ));
+    }
 
-        let error = read_undistorted_training_model(&input.model).err().unwrap();
-        let detail = error.to_string();
-        assert!(detail.contains("validate_undistorted_training_model"));
-        assert!(detail.contains("image_id=42"));
-        assert!(detail.contains("observation_index=0"));
-        assert!(detail.contains("linked_to_point=true"));
-        assert!(!detail.contains(&root.path().to_string_lossy().to_string()));
-        assert!(read_model(&input.model).is_err());
+    #[test]
+    fn undistorter_repair_budget_and_calibration_use_only_surviving_tracks() {
+        use crate::{pipeline::splat_budget, reconstruction::geometry};
+        let root = tempfile::tempdir().unwrap();
+        let input = undistortion_source(root.path());
+        let source = read_model(&input.model).unwrap();
+        let cancel = CancellationToken::new();
+        let raw_path = root.path().join("raw");
+        let mut raw = raw_undistortion(&input);
+        raw.write(&raw_path).unwrap();
+        let (fixed, _) = read_undistorted_training_model(&raw_path, &source, &cancel).unwrap();
+        let dir = root.path().join("fixed");
+        fixed.write(&dir).unwrap();
+        for quality in [
+            crate::presets::Quality::Fast,
+            crate::presets::Quality::Balanced,
+            crate::presets::Quality::High,
+        ] {
+            let budget =
+                splat_budget::calculate_for_quality(&dir, &input.images, quality, 64, &cancel)
+                    .unwrap();
+            assert_eq!(
+                (
+                    budget.sparse_points,
+                    budget.tracked_points,
+                    budget.observations
+                ),
+                (4, 2, 3)
+            );
+            assert_eq!(budget.mean_track_length, 1.5);
+            assert_eq!(
+                budget
+                    .validated_ceiling_for_quality(4, quality, 64)
+                    .unwrap(),
+                budget.requested_max_splats
+            );
+        }
+        let views = geometry::views(&fixed).unwrap();
+        for view in &views {
+            let path = dir.join("depths").join(view.depth_name());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            image::ImageBuffer::from_pixel(64, 48, image::Luma([32768_u16]))
+                .save(path)
+                .unwrap();
+        }
+        let calibration = geometry::calibrate(&fixed, &views, &dir, None, &cancel).unwrap();
+        assert_eq!(calibration[&views[0].key()].points, 1);
+        assert_eq!(calibration[&views[1].key()].points, 2);
+        // Retain the authoritative initialization points even if no usable
+        // track survives. The existing budget validity requirement still fails.
+        for observation in raw.images.iter_mut().flat_map(|i| &mut i.observations) {
+            if observation.point.is_some() {
+                observation.y = f64::NAN;
+            }
+        }
+        let empty_raw = root.path().join("empty-raw");
+        raw.write(&empty_raw).unwrap();
+        let (empty, repair) =
+            read_undistorted_training_model(&empty_raw, &source, &cancel).unwrap();
+        assert_eq!(empty.points.len(), 4);
+        assert_eq!(repair.unwrap().remaining_tracked_points, 0);
+        assert!(empty.points.iter().all(|p| p.track.is_empty()));
+        let empty_dir = root.path().join("empty-fixed");
+        empty.write(&empty_dir).unwrap();
+        assert!(read_model(&empty_dir).is_ok());
+        assert!(splat_budget::calculate(&empty_dir, &input.images, &cancel).is_err());
     }
     #[test]
     fn imported_validation_rejects_missing_dimensions_tracks_poses_and_unsupported_camera() {

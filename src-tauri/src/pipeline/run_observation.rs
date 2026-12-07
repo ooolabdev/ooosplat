@@ -47,6 +47,12 @@ pub enum FallbackReason {
     NoGpuCompute,
     IncompatibleLimits,
     AllocationOom,
+    DxcCompileFailed,
+    DeviceFactoryUnavailable,
+    ProbeFailFast,
+    ProbeFailed,
+    ProbeResourceExhausted,
+    InferenceFailed,
 }
 impl FallbackReason {
     pub(crate) fn from_code(s: &str) -> Option<Self> {
@@ -63,6 +69,12 @@ impl FallbackReason {
             "no_gpu_compute" => Self::NoGpuCompute,
             "IncompatibleLimits" => Self::IncompatibleLimits,
             "AllocationOom" => Self::AllocationOom,
+            "dxc_compile_failed" => Self::DxcCompileFailed,
+            "device_factory_unavailable" => Self::DeviceFactoryUnavailable,
+            "probe_fail_fast" => Self::ProbeFailFast,
+            "moge_probe_failed" => Self::ProbeFailed,
+            "moge_probe_resource_exhausted" => Self::ProbeResourceExhausted,
+            "moge_inference_failed" => Self::InferenceFailed,
             _ => return None,
         })
     }

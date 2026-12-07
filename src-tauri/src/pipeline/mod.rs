@@ -16,6 +16,7 @@ pub mod input_admission;
 pub mod input_discovery;
 pub mod inputs;
 pub(crate) mod legacy_focal_cache;
+pub(crate) mod mapper_connection;
 pub mod progress;
 pub mod publication;
 pub mod reshoot;

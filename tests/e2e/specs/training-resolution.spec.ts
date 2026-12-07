@@ -31,25 +31,32 @@ function verifyRecipe(app: NativeApp, result: Snapshot, quality: Tier, edge: num
   for (const call of calls) expect(Number(flags(call.args)['--max-resolution'])).toBe(edge);
   const actual = flags(calls.at(-1)!.args);
   const resolved = project.state.brushTraining.resolved;
-  expect(project.state.generationPolicy.version).toBe(8);
+  expect(project.state.generationPolicy.version).toBe(9);
   expect(resolved.preset.maxResolution).toBe(edge);
   expect(project.state.brushTraining.initialResolved.preset.maxResolution).toBe(edge);
   expect(Number(actual['--total-train-iters'])).toBe(withErp ? panorama[quality].steps : ordinary[quality].steps);
-  if (withErp) {
-    expect(project.state.brushTraining.fineSplatBudget).toBeUndefined();
-    expect(Number(actual['--max-splats'])).toBe(panorama[quality].cap);
-  } else if (pixelArea != null) {
-    const budget = project.state.brushTraining.fineSplatBudget;
-    // The fixture gives every sparse track exactly one observation per view.
-    // The view count cancels in the formula; derive the independent expected
-    // ceiling from the approved raster size, not any production planner.
-    expect(budget.effectivePixels).toBe(pixelArea * project.metadata.output.registeredImages);
-    expect(budget.coefficient).toBe(ordinary[quality].coefficient);
-    const cap = Math.round(ordinary[quality].coefficient * Math.sqrt(2462476 * .063362106 * pixelArea));
-    expect(budget.requestedMaxSplats).toBe(cap);
-    if (quality !== 'high') expect(budget.trainingMaxResolution).toBe(edge);
-    expect(Number(actual['--max-splats'])).toBe(cap);
-  }
+  const budget = project.state.brushTraining.fineSplatBudget;
+  // Independent physical-view statistics. The 92° face border overlaps its
+  // neighbors; count only pixel centers in the central 90° square.
+  const face = expected[quality].face;
+  const focal = face / (2 * Math.tan(46 * Math.PI / 180));
+  const core = Math.ceil(face / 2 + focal - .5) - Math.ceil(face / 2 - focal - .5);
+  const views = project.metadata.output.registeredImages;
+  const erpViews = withErp ? 3 : 0;
+  const ordinaryPixels = (pixelArea ?? 0) * (views - erpViews);
+  const erpPixels = erpViews * 6 * core * core;
+  const ko = ordinary[quality].coefficient, ke = panorama[quality].coefficient;
+  const requested = Math.round(Math.sqrt(2462476 * .063362106 * (ko * ko * ordinaryPixels + ke * ke * erpPixels) / views));
+  // These fixtures use an ordered (not physical-identity verified) adapter.
+  const cap = Math.min(requested, 1_000_000);
+  expect(budget.version).toBe(3);
+  expect(budget.effectivePixels).toBe(ordinaryPixels + erpPixels);
+  expect(budget.registeredImages).toBe(views);
+  expect(budget.meanTrackLength).toBe(views);
+  expect(budget.current).toMatchObject({ ordinaryPixels, erpPixels, erpViews, erpFaces: erpViews * 6, ordinaryCoefficient: ko, erpCoefficient: ke, protection: { hardwareCap: 1_000_000, memoryMib: null, effectiveMaxSplats: cap } });
+  expect(budget.requestedMaxSplats).toBe(requested);
+  expect(budget.trainingMaxResolution).toBe(edge);
+  expect(Number(actual['--max-splats'])).toBe(cap);
   return project;
 }
 
@@ -120,7 +127,7 @@ for (const quality of ['fast', 'balanced', 'high'] as const) {
       await expect(app.page.locator('.preflight-dialog')).toHaveCount(0);
       await expect.poll(async () => (await app.snapshot()).tasks.find(task => task.task_id === app.taskId)?.status, { timeout: 120_000 }).toMatch(/^(completed|failed|cancelled)$/);
       const result = await app.waitTerminal();
-      const project = verifyRecipe(app, result, quality, limit.edge, true);
+      const project = verifyRecipe(app, result, quality, limit.edge, true, limit.edge * limit.height);
       await verifyGeometryRasters(project, quality, limit.edge);
     });
   });
@@ -147,7 +154,7 @@ test.describe('large geometry training continuation after OOM', () => {
     expect(trains.map(c => flags(c.args)['--max-resolution'])).toEqual(['1600', '1600', '1600']);
     expect(trains.slice(1).map(c => flags(c.args)['--max-splats'])).toEqual(['800', '800']);
     expect(after.calls.filter(c => c.operation === 'mapper')).toHaveLength(1);
-    expect(after.calls.filter(c => c.engine === 'inference')).toHaveLength(1);
+    expect(after.calls.filter(c => c.operation === 'predict')).toHaveLength(1);
     const project = app.project(after);
     expect(project.state.brushTraining.initialResolved).toEqual(recipe.initialResolved);
     expect(project.state.brushTraining.fineSplatBudget).toEqual(recipe.fineSplatBudget);

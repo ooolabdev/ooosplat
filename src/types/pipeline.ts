@@ -1,5 +1,5 @@
 export type Quality = "fast" | "balanced" | "high";
-export interface GenerationPolicy { version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8; autoRetryEnabled: boolean; geometryAssistanceEnabled?: boolean; frameSamplingRatio: number | null; frameSamplingFps?:number|null; }
+export interface GenerationPolicy { version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9; autoRetryEnabled: boolean; geometryAssistanceEnabled?: boolean; frameSamplingRatio: number | null; frameSamplingFps?:number|null; }
 export type EngineKind = "ffmpeg" | "ffprobe" | "colmap" | "brush";
 export type RunPhase = "idle" | "analyzing" | "running" | "completed" | "failed" | "cancelled";
 export type ProjectStatus = "running" | "completed" | "failed" | "cancelled" | "interrupted";
@@ -101,6 +101,7 @@ export interface ReshootOptions {
   imageMatchingStrategy: ImageMatchingStrategy;
 }
 export interface ReshootSourceInfo {
+  sourceAlphaChannel?: boolean;
   sourceIdentity?: string;
   projection?: "perspective" | "equirectangular";
   warmAvailable?: boolean;
@@ -243,7 +244,12 @@ export interface GpuDeviceOption {
 }
 export interface GpuInventory { devices: GpuDeviceOption[]; recommendedDeviceId: string | null; }
 export interface HardwareSettings { defaultGpu: GpuSelection | null; askOnMultipleGpus: boolean; }
-export interface HardwareSettingsView { settings: HardwareSettings; inventory: GpuInventory; }
+export interface HardwareSettingsView { settings: HardwareSettings; inventory: GpuInventory; accelerations?: Record<string, ColmapAccelerationStatus>; }
+export type GeometryCapabilityReason = "resources" | "device" | "capacity" | "start" | "output" | "timeout";
+export interface GeometryCapabilityStatus {
+  state: "gpu" | "cpu" | "mixed" | "unavailable" | "timeout";
+  reason: GeometryCapabilityReason | null;
+}
 export interface AppSettings { schemaVersion: number; projectsRoot: string; plannerEnabled: boolean; hardware: HardwareSettings; }
 export interface ProjectOverview { projectsRoot: string; plannerEnabled: boolean; projects: ProjectSummary[]; }
 export interface AppRuntimeStatus {
@@ -258,6 +264,9 @@ export interface AppRuntimeStatus {
 
 export interface ProjectTaskLogLine { source: string; message: string; }
 export interface ProjectTaskDetail {
+  gpuSelection?: GpuSelection | null;
+  resolvedHardware?: { selection: GpuSelection; deviceName: string } | null;
+  geometryAssistanceEffective?: boolean | null;
   activityEvents?: PipelineEvent[] | null;
   activityJournalPersisted?: boolean;
   logsUnavailable?: boolean;

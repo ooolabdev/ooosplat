@@ -22,8 +22,44 @@ use crate::{
 pub const VERSION: u32 = 1;
 pub const COEFFICIENT: f64 = 0.5;
 pub const TIER_VERSION: u32 = 2;
+pub const CURRENT_VERSION: u32 = 3;
 const TANGO_SCALE: f64 = 2_462_476.0 * 0.063_362_106;
 const DECODE_LIMIT: u64 = 512 * 1024 * 1024;
+
+mod current;
+pub(crate) use current::{
+    apply_current_budget, calculate_current, memory_protection_enabled, record_retry_limit,
+    verify_launch_limit, verify_saved_launch_limit, BudgetInput,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryProtection {
+    pub memory_mib: Option<u64>,
+    /// The cap actually applied to this launch. Old v3 snapshots contain a
+    /// number; an explicit null means the saved automatic-retry switch was off.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub hardware_cap: Option<u32>,
+    pub initial_points: u64,
+    pub effective_max_splats: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_max_splats: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurrentBudgetDetails {
+    pub ordinary_pixels: u64,
+    pub erp_pixels: u64,
+    pub erp_views: u64,
+    pub erp_faces: u64,
+    pub ordinary_coefficient: f64,
+    pub erp_coefficient: f64,
+    /// A legally imported spherical model can lack all original tracks.
+    pub legacy_no_tracks: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection: Option<MemoryProtection>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,14 +77,24 @@ pub struct FineSplatBudget {
     pub quality: Option<Quality>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub training_max_resolution: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<CurrentBudgetDetails>,
 }
 
 impl FineSplatBudget {
     pub fn validated_ceiling(self, sparse_points: u64) -> Result<u32> {
+        if self.version == CURRENT_VERSION {
+            return self.validated_ceiling_for_quality(
+                sparse_points,
+                Quality::High,
+                self.training_max_resolution.ok_or_else(invalid)?,
+            );
+        }
         if self.version != VERSION
             || self.coefficient != COEFFICIENT
             || self.quality.is_some()
             || self.training_max_resolution.is_some()
+            || self.current.is_some()
         {
             return Err(invalid());
         }
@@ -64,6 +110,9 @@ impl FineSplatBudget {
         quality: Quality,
         max_resolution: u32,
     ) -> Result<u32> {
+        if self.version == CURRENT_VERSION {
+            return current::validate_current(self, sparse_points, quality, max_resolution);
+        }
         if quality == Quality::High {
             return self.validated_ceiling(sparse_points);
         }
@@ -72,6 +121,7 @@ impl FineSplatBudget {
             || self.quality != Some(quality)
             || self.training_max_resolution != Some(max_resolution)
             || max_resolution == 0
+            || self.current.is_some()
         {
             return Err(invalid());
         }
@@ -90,10 +140,22 @@ impl FineSplatBudget {
     ) -> Result<bool> {
         self.validated_ceiling_for_quality(measured.sparse_points, quality, max_resolution)?;
         measured.validated_ceiling_for_quality(measured.sparse_points, quality, max_resolution)?;
-        Ok(Self {
+        let mut left = Self {
             mean_track_length: measured.mean_track_length,
             ..self
-        } == measured)
+        };
+        let mut right = measured;
+        if left.version == CURRENT_VERSION && right.version == CURRENT_VERSION {
+            left.coefficient = right.coefficient;
+        }
+        // A measurement describes the views, not a particular launch's VRAM
+        // or consumed retry. Validate protection first, then compare rasters.
+        for budget in [&mut left, &mut right] {
+            if let Some(details) = budget.current.as_mut() {
+                details.protection = None;
+            }
+        }
+        Ok(left == right)
     }
 
     fn validate_values(self, sparse_points: u64) -> Result<u32> {
@@ -319,6 +381,18 @@ fn effective_pixels(
     max_resolution: Option<u32>,
     cancel: &CancellationToken,
 ) -> Result<((u32, u32), u64)> {
+    effective_pixels_region(path, max_resolution, None, false, cancel)
+}
+
+/// Crop only the budget's pixel count, not the training raster. Pinhole
+/// centers use the same half-pixel convention as panorama::render_face.
+fn effective_pixels_region(
+    path: &Path,
+    max_resolution: Option<u32>,
+    core: Option<[f64; 4]>,
+    proven_opaque: bool,
+    cancel: &CancellationToken,
+) -> Result<((u32, u32), u64)> {
     check(cancel)?;
     let decoder = ImageReader::open(path)?
         .with_guessed_format()?
@@ -338,10 +412,33 @@ fn effective_pixels(
     } else {
         dimensions
     };
-    if !decoder.color_type().has_alpha() {
+    let rect = if let Some([fx, fy, cx, cy]) = core {
+        let bounds = |size: u32, source: u32, f: f64, center: f64| -> Result<(usize, usize)> {
+            if !f.is_finite() || f <= 0. || !center.is_finite() {
+                return Err(invalid());
+            }
+            let scale = f64::from(size) / f64::from(source);
+            let index = |x: f64| ((x * scale - 0.5).ceil()).clamp(0., f64::from(size)) as usize;
+            Ok((index(center - f), index(center + f)))
+        };
+        let (left, right) = bounds(output_dimensions.0, dimensions.0, fx, cx)?;
+        let (top, bottom) = bounds(output_dimensions.1, dimensions.1, fy, cy)?;
+        if right <= left || bottom <= top {
+            return Err(invalid());
+        }
+        (left, top, right, bottom)
+    } else {
+        (
+            0,
+            0,
+            output_dimensions.0 as usize,
+            output_dimensions.1 as usize,
+        )
+    };
+    if proven_opaque || !decoder.color_type().has_alpha() {
         return Ok((
             dimensions,
-            u64::from(output_dimensions.0) * u64::from(output_dimensions.1),
+            (rect.2 - rect.0) as u64 * (rect.3 - rect.1) as u64,
         ));
     }
     let mut decoded =
@@ -364,15 +461,21 @@ fn effective_pixels(
     }
     let mut count = 0_u64;
     macro_rules! count {
-        ($buffer:expr, $channels:expr, $alpha:expr) => {
-            for chunk in $buffer.as_raw().chunks(8192 * $channels) {
-                check(cancel)?;
-                count += chunk
-                    .chunks_exact($channels)
-                    .filter(|p| p[$alpha] > 0)
-                    .count() as u64;
+        ($buffer:expr, $channels:expr, $alpha:expr) => {{
+            let stride = $buffer.width() as usize * $channels;
+            for y in rect.1..rect.3 {
+                for chunk in $buffer.as_raw()
+                    [y * stride + rect.0 * $channels..y * stride + rect.2 * $channels]
+                    .chunks(8192 * $channels)
+                {
+                    check(cancel)?;
+                    count += chunk
+                        .chunks_exact($channels)
+                        .filter(|p| p[$alpha] > 0)
+                        .count() as u64;
+                }
             }
-        };
+        }};
     }
     match decoded {
         DynamicImage::ImageRgba8(v) => count!(v, 4, 3),
@@ -614,6 +717,7 @@ fn calculate_internal(
         },
         quality: tier.map(|(quality, _)| quality),
         training_max_resolution: tier.map(|(_, max)| max),
+        current: None,
     })
 }
 

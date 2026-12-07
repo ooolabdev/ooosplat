@@ -220,7 +220,10 @@ impl BrushGpuLaunchPolicy {
             expected_device_name: Some(hardware.device_name.clone()),
             force_first_discrete_gpu: false,
             explicit_cubecl_device: Some(hardware.brush_device.clone()),
-            known_memory_mb: hardware.brush_total_memory_mb,
+            known_memory_mb: (hardware.selection_confidence
+                != crate::engines::gpu_selection::SelectionConfidence::Ordered)
+                .then_some(hardware.brush_total_memory_mb)
+                .flatten(),
             // Inventory probing does not hide adapters. Preserve that exact
             // set and ordering for execution; the explicit CubeCL selector
             // chooses the requested device.

@@ -42,7 +42,10 @@ test.describe('mixed ordinary and ERP', () => {
     for (const call of features) expect(flags(call.args)['--ImageReader.mask_path']).toBeUndefined();
     const args = flags(s.calls.find(c => c.operation === 'train')!.args);
     expect(Number(args['--total-train-iters'])).toBe(panorama.high.steps);
-    expect(Number(args['--max-splats'])).toBe(1280);
+    expect(Number(args['--max-splats'])).toBe(22315);
+    const budget = app.project(s).state.brushTraining.fineSplatBudget;
+    expect(budget.current).toMatchObject({ ordinaryPixels: 30 * 96 * 64, erpPixels: 30 * 6 * 30 * 30, erpViews: 30, erpFaces: 180 });
+    expect(budget.meanTrackLength).toBe(60);
     expect(flags(s.calls.find(c => c.operation === 'mapper')!.args)['--Mapper.ba_global_backend']).toBe('CERES');
   });
 });

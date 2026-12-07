@@ -34,7 +34,11 @@ for (const quality of ['fast', 'balanced', 'high'] as const) {
       expect(Number(actual['--growth-select-fraction'])).toBeCloseTo(expected.fraction, 10);
       expect(Number(actual['--growth-stop-iter'])).toBe(expected.stop);
       expect(app.project(snapshot).state.inputs.sources[0].names).toHaveLength(30);
-      if (quality === 'high') expect(Number(actual['--max-splats'])).toBe(32 * 40);
+      expect(Number(actual['--max-splats'])).toBe(expected.cap);
+      const budget = app.project(snapshot).state.brushTraining.fineSplatBudget;
+      expect(budget.version).toBe(3);
+      expect(budget.current).toMatchObject({ erpViews: 30, erpFaces: 180, ordinaryPixels: 0, erpPixels: 30 * 6 * 30 * 30, erpCoefficient: expected.coefficient });
+      expect(budget.meanTrackLength).toBe(30);
       expect(snapshot.calls.filter(c => c.operation === 'mapper').every(c => flags(c.args)['--Mapper.ba_global_backend'] === 'CERES')).toBe(true);
     });
   });
@@ -76,5 +80,27 @@ test.describe('all frames', () => {
     await app.generate(); const s = await app.waitTerminal();
     expect(app.project(s).state.inputs.request.items[0].frameRemovalFps).toBe(0);
     expect(app.project(s).state.inputs.sources[0].names).toHaveLength(300);
+  });
+});
+
+test.describe('initial video frame shortfall', () => {
+  const missing = [10, 20, 30, 40, 50, 60, 70, 80, 90, 99];
+  test.use({ scenario: { name: 'initial-video-shortfall', inputs: [{ name: 'shortfall.mov', kind: 'video', fps: 10, duration: 10, alpha: true, transparent: true, reportedFrameCount: 120, missingFrames: missing }] } });
+  test('corrects the reported count and adopts the actual 90 paired frames without re-extraction', async ({ app }) => {
+    await app.chooseInputs();
+    await app.page.getByRole('button', { name: '更多设置', exact: true }).click();
+    const slider = app.page.locator('.frame-sampling-track input');
+    await slider.focus(); await slider.press('End');
+    await app.generate(); const snapshot = await app.waitTerminal();
+    const source = app.project(snapshot).state.inputs.sources[0];
+    const expected = Array.from({ length: 100 }, (_, n) => n).filter(n => !missing.includes(n));
+    expect(source.video.totalFrames).toBe(100);
+    expect(source.frames.initialExtractedFrames).toBe(90);
+    expect(source.names).toHaveLength(90);
+    expect(source.frames.selectedFrames.map((frame: any) => frame.sourceFrameIndex)).toEqual(expected);
+    expect(source.panoramaRecords.map((frame: any) => frame.sourceIndex)).toEqual(expected);
+    expect(source.panoramaRecords.map((frame: any) => frame.pts)).toEqual(expected.map(n => n * 100_000));
+    expect(snapshot.calls.filter(call => call.operation === 'timestamps')).toHaveLength(1);
+    expect(snapshot.calls.filter(call => call.operation === 'extract')).toHaveLength(1);
   });
 });

@@ -180,6 +180,19 @@ pub(super) fn report_text(text: &str, private: &[String]) -> String {
             Some("imageComplete" | "geometryActivity" | "geometryProgress" | "backendVerified") => {
                 continue
             }
+            Some("probeNative" | "mogeNative") => {
+                let event = json.as_ref().unwrap();
+                let stage = serde_json::from_value::<ooo_splat_inference::NativeStage>(
+                    event["stage"].clone(),
+                );
+                let phase = serde_json::from_value::<ooo_splat_inference::NativePhase>(
+                    event["phase"].clone(),
+                );
+                match (stage, phase) {
+                    (Ok(stage), Ok(phase)) => format!("inference native call {stage:?} {phase:?}"),
+                    _ => continue,
+                }
+            }
             Some("geometryIoFailure") => json
                 .as_ref()
                 .and_then(|v| v["osError"].as_i64())

@@ -136,6 +136,20 @@ it("keeps topbar controls frameless and changes only color on hover, preserving 
   expect(rule("button:focus-visible")).toContain("outline: 2px solid");
 });
 
+it("uses a frameless hardware selector with a viewport popup and the integrated caption controls", () => {
+  const css = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  const selector = css.match(/^\.generation-gpu-trigger\s*\{[^}]+\}/m)?.[0];
+  expect(selector).toContain("background: transparent");
+  expect(selector).toContain("border: 0");
+  expect(css.match(/^\.generation-gpu-menu\s*\{[^}]+\}/m)?.[0]).toContain("position: fixed");
+  expect(css.match(/^\.generation-gpu-selector\s*\{[^}]+\}/m)?.[0]).toContain("grid-template-columns: minmax(0, 1fr)");
+  expect(css).not.toContain(".brand-mark");
+  const caption = css.match(/^\.window-control\s*\{[^}]+\}/m)?.[0];
+  expect(caption).toContain("background: transparent");
+  expect(caption).toContain("border: 0");
+  expect(css).toContain("calc(96px / var(--ui-scale, 1))");
+});
+
 it("rounds only standalone preview action buttons and gives update text an intrinsic-width column", () => {
   const css = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
   expect(css).toContain('.preview-header-actions > button, .preview-export-menu > button:not(.export-menu-dismiss) { border-radius: 5px; }');

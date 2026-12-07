@@ -909,6 +909,34 @@ impl TaskService {
             .cloned()
             .ok_or_else(|| ServiceError::new("TASK_NOT_FOUND", "任务不存在"))
     }
+    /// Desktop-only lookup of locally captured visual evidence for a failed run.
+    /// The caller cannot supply an arbitrary project path or read an active run.
+    pub(crate) async fn mapper_connection_hint(
+        &self,
+        task_id: Uuid,
+        run_id: Uuid,
+    ) -> Option<crate::pipeline::mapper_connection::MapperConnectionHint> {
+        let task = self.get(task_id).await.ok()?;
+        if task.project_deleted
+            || !task.runs.iter().any(|run| {
+                run.run_id == run_id
+                    && run.ended_at.is_some()
+                    && run.error.as_ref().is_some_and(|error| {
+                        error.classification.as_deref() == Some("mapper_source")
+                    })
+            })
+        {
+            return None;
+        }
+        let project = task.project_path?;
+        let registered = crate::project::catalog::registered_project_path(task.project_id?)
+            .await
+            .ok()?;
+        if project != registered {
+            return None;
+        }
+        crate::pipeline::mapper_connection::read_terminal_hint(&project, task_id, run_id).await
+    }
     pub async fn all(&self) -> Result<Vec<TaskRecord>> {
         self.initialize().await?;
         self.refresh_activity_logs();
@@ -1036,6 +1064,49 @@ impl TaskService {
         })
         .await
         .map_err(|error| ServiceError::new("CREATE_FAILED", error.to_string()))?
+    }
+
+    async fn admission_normals_only(
+        &self,
+        engines: &EnginePaths,
+        inputs: Option<&crate::pipeline::inputs::GenerationInputs>,
+        quality: Quality,
+        policy: crate::pipeline::generation_policy::GenerationPolicy,
+        source: Option<Uuid>,
+    ) -> Result<bool> {
+        use crate::pipeline::inputs::{inspect_material, GenerationInputs};
+        if let Some(GenerationInputs::Materials { items }) = inputs {
+            for item in items {
+                let analysis = inspect_material(engines, item, quality, policy).await?;
+                if analysis.video.is_some_and(|v| v.has_alpha)
+                    || analysis.image_sequence.is_some_and(|v| v.has_alpha)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        if let Some(source) = source {
+            let root = self
+                .records()
+                .tasks
+                .values()
+                .find(|t| t.project_id == Some(source))
+                .and_then(|t| t.project_path.clone());
+            if let Some(root) = root {
+                // Only a positive, saved Alpha fact can reduce admission.
+                // Unknown historical data still requires full capability.
+                if let Ok(bytes) = read_durable_json_bytes(root.join("state.json")).await {
+                    if let Ok(state) =
+                        serde_json::from_slice::<Box<crate::project::PipelineStateFile>>(&bytes)
+                    {
+                        return Ok(crate::pipeline::runner::recorded_collection_alpha_channel(
+                            &state,
+                        ) == Some(true));
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1229,10 +1300,32 @@ impl TaskService {
             ));
         }
         let configuration = (*crate::presets::pipeline_optimization_config()).clone();
-        crate::pipeline::geometry_supervision::require_admission(
+        let requested_gpu = parameters
+            .as_ref()
+            .and_then(|p| p.get("gpuSelection"))
+            .filter(|v| !v.is_null())
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?;
+        let normals_only = if policy.geometry_assistance_enabled == Some(true) {
+            self.admission_normals_only(
+                &engines,
+                inputs.as_ref(),
+                quality,
+                policy,
+                source_project_id,
+            )
+            .await?
+        } else {
+            false
+        };
+        let geometry_admission = crate::pipeline::geometry_supervision::require_admission(
             Some(policy),
             configuration.geometry,
-            &engines.brush,
+            &engines,
+            requested_gpu.as_ref(),
+            normals_only,
+            &self.run_lock_path,
         )
         .await?;
         let now = Utc::now();
@@ -1276,12 +1369,7 @@ impl TaskService {
                 .map(serde_json::from_value)
                 .transpose()?,
             automatically_retried: false,
-            gpu_selection: parameters
-                .as_ref()
-                .and_then(|p| p.get("gpuSelection"))
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()?,
+            gpu_selection: requested_gpu.or_else(|| geometry_admission.map(|route| route.selection)),
             resolved_hardware: None,
             actual_configuration: None,
             status: TaskStatus::Created,
@@ -1317,6 +1405,57 @@ impl TaskService {
         Ok(task)
     }
 
+    async fn imported_project_result(
+        root: &Path,
+        metadata: &crate::project::ProjectMetadata,
+        checkpoint: &crate::project::PipelineStateFile,
+        status: TaskStatus,
+    ) -> Result<(TaskStatus, Option<Value>)> {
+        use crate::pipeline::publication::{self, CommittedPublicationStatus};
+        let path = root.join("work").join(publication::TRANSACTION_FILE_NAME);
+        if let Some(transaction) = publication::load_transaction(root, &path).await? {
+            return Ok(
+                match publication::committed_transaction_status(root, transaction).await? {
+                    CommittedPublicationStatus::Available(publication) => {
+                        let result = crate::pipeline::runner::pipeline_result_from_publication(
+                            root,
+                            metadata,
+                            checkpoint,
+                            &publication,
+                        );
+                        (TaskStatus::Completed, Some(serde_json::to_value(result)?))
+                    }
+                    CommittedPublicationStatus::ArtifactUnavailable(_)
+                        if status == TaskStatus::Completed =>
+                    {
+                        (TaskStatus::Interrupted, None)
+                    }
+                    CommittedPublicationStatus::ArtifactUnavailable(_) => (status, None),
+                    CommittedPublicationStatus::None if status == TaskStatus::Completed => {
+                        (TaskStatus::Interrupted, None)
+                    }
+                    CommittedPublicationStatus::None => (status, None),
+                },
+            );
+        }
+        // Older projects have no transaction. Preserve their established
+        // output shape and adoption warning after the catalog's PLY check.
+        if status != TaskStatus::Completed {
+            return Ok((status, None));
+        }
+        let mut result = metadata
+            .output
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()?;
+        if let (Some(inputs), Some(result)) = (&checkpoint.inputs, &mut result) {
+            if let Some(warning) = crate::pipeline::inputs::source_adoption_warning(inputs) {
+                result["warning"] = Value::String(warning);
+            }
+        }
+        Ok((status, result))
+    }
+
     pub async fn import_projects(&self) -> Result<()> {
         self.initialize().await?;
         let overview = catalog::get_overview().await?;
@@ -1332,16 +1471,22 @@ impl TaskService {
             }
             let (path, mut metadata) = match catalog::load_registered_project(summary.id).await {
                 Ok(v) => v,
+                Err(e)
+                    if e.io_error()
+                        .is_some_and(|io| io.kind() != std::io::ErrorKind::NotFound) =>
+                {
+                    return Err(e.into())
+                }
                 Err(_) => continue,
             };
             let checkpoint: crate::project::PipelineStateFile =
-                match read_durable_json_bytes(path.join("state.json"))
-                    .await
-                    .ok()
-                    .and_then(|b| serde_json::from_slice(&b).ok())
-                {
-                    Some(s) => s,
-                    None => continue,
+                match read_durable_json_bytes(path.join("state.json")).await {
+                    Ok(bytes) => match serde_json::from_slice(&bytes) {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
                 };
             let status = match summary.status {
                 ProjectStatus::Completed => TaskStatus::Completed,
@@ -1349,6 +1494,8 @@ impl TaskService {
                 ProjectStatus::Cancelled => TaskStatus::Cancelled,
                 _ => TaskStatus::Interrupted,
             };
+            let (status, result) =
+                Self::imported_project_result(&path, &metadata, &checkpoint, status).await?;
             if status == TaskStatus::Interrupted && metadata.status == ProjectStatus::Running {
                 metadata.status = ProjectStatus::Interrupted;
                 atomic_write_json(&path.join("project.json"), &metadata).await?;
@@ -1370,47 +1517,6 @@ impl TaskService {
             }
             let id = summary.workspace_task_id.unwrap_or_else(Uuid::new_v4);
             let run_id = Uuid::new_v4();
-            let mut result = metadata
-                .output
-                .as_ref()
-                .map(serde_json::to_value)
-                .transpose()?;
-            if let (Some(inputs), Some(result)) = (checkpoint.inputs.as_ref(), result.as_mut()) {
-                let mut unused = inputs.unused.clone();
-                for source in &inputs.source_adoption {
-                    if !source.adopted && !unused.contains(&source.source_id) {
-                        unused.push(source.source_id.clone());
-                    }
-                }
-                if !unused.is_empty() {
-                    let labels = unused
-                        .iter()
-                        .map(|source_id| match &inputs.request {
-                            crate::pipeline::inputs::GenerationInputs::Materials { items } => items
-                                .iter()
-                                .find(|item| &item.id == source_id)
-                                .and_then(|item| item.source.path().file_name())
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| source_id.clone()),
-                            _ => source_id.clone(),
-                        })
-                        .collect::<Vec<_>>();
-                    if let Some(object) = result.as_object_mut() {
-                        object.insert(
-                            "warning".into(),
-                            serde_json::Value::String(format!(
-                                "部分素材未能参与生成：{}。本次仅使用已连接到同一场景的素材。",
-                                labels.join("、")
-                            )),
-                        );
-                    }
-                }
-            }
-            if let (Some(inputs), Some(result)) = (checkpoint.inputs.as_ref(), result.as_mut()) {
-                if let Some(warning) = crate::pipeline::inputs::source_adoption_warning(inputs) {
-                    result["warning"] = Value::String(warning);
-                }
-            }
             let task = TaskRecord {
                 ordinary_image_preparation_version: checkpoint.ordinary_image_preparation_version,
                 camera_grouping_policy_version: checkpoint.camera_grouping_policy_version,
@@ -1447,7 +1553,11 @@ impl TaskService {
                     .unwrap_or_else(|| (*crate::presets::pipeline_optimization_config()).clone()),
                 actual_configuration: Some(actual_snapshot(serde_json::to_value(&checkpoint)?)),
                 status,
-                stage: Some(checkpoint.stage),
+                stage: Some(if status == TaskStatus::Completed {
+                    PipelineStage::Completed
+                } else {
+                    checkpoint.stage
+                }),
                 substage: None,
                 operation: None,
                 revision: 1,
@@ -1463,19 +1573,23 @@ impl TaskService {
                 total: None,
                 unit: None,
                 eta_seconds: None,
-                error: metadata.failure_message.as_ref().map(|message| TaskError {
-                    code: "pipeline_failed".into(),
-                    message: message.clone(),
-                    failed_stage: None,
-                    engine: None,
-                    exit_code: None,
-                    classification: None,
-                    classification_is_heuristic: false,
-                    classification_version: None,
-                    termination: None,
-                    failure_id: None,
-                    log_sources: registered.keys().cloned().collect(),
-                }),
+                error: metadata
+                    .failure_message
+                    .as_ref()
+                    .filter(|_| status != TaskStatus::Completed)
+                    .map(|message| TaskError {
+                        code: "pipeline_failed".into(),
+                        message: message.clone(),
+                        failed_stage: None,
+                        engine: None,
+                        exit_code: None,
+                        classification: None,
+                        classification_is_heuristic: false,
+                        classification_version: None,
+                        termination: None,
+                        failure_id: None,
+                        log_sources: registered.keys().cloned().collect(),
+                    }),
                 result,
                 runs: vec![TaskRun {
                     run_id,
@@ -1515,6 +1629,7 @@ impl TaskService {
                     // on this work order, even across process/run boundaries.
                     existing.automatically_retried |= task.automatically_retried;
                     existing.result = task.result;
+                    existing.error = task.error;
                     existing.revision += 1;
                     if let Some(run) = existing.runs.last_mut() {
                         for (source, log) in task.runs[0].logs.clone() {
@@ -1892,13 +2007,40 @@ impl TaskService {
             task.actual_configuration = Some(actual_snapshot(serde_json::to_value(&saved)?));
             continuation_state = Some(saved);
         }
+        let mut geometry_admission = None;
         if !continuing || task.project_id.is_none() {
-            crate::pipeline::geometry_supervision::require_admission(
+            let policy = task.generation_policy.unwrap_or_default();
+            let normals_only = if policy.geometry_assistance_enabled == Some(true) {
+                let inputs = task
+                    .request_parameters
+                    .as_ref()
+                    .and_then(|v| v.get("inputs"))
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()?;
+                self.admission_normals_only(
+                    &engines,
+                    inputs.as_ref(),
+                    task.quality,
+                    policy,
+                    task.source_project_id,
+                )
+                .await?
+            } else {
+                false
+            };
+            geometry_admission = crate::pipeline::geometry_supervision::require_admission(
                 task.generation_policy,
                 task.configuration.geometry,
-                &engines.brush,
+                &engines,
+                task.gpu_selection.as_ref(),
+                normals_only,
+                &self.run_lock_path,
             )
             .await?;
+            if let Some(route) = geometry_admission.as_ref() {
+                task.gpu_selection = Some(route.selection.clone());
+            }
             if task
                 .request_parameters
                 .as_ref()
@@ -1986,6 +2128,8 @@ impl TaskService {
         if let Some(parent) = self.run_lock_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let preview_guard =
+            crate::pipeline::geometry_supervision::capability::quiesce_preview().await;
         let run_lock = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1998,6 +2142,7 @@ impl TaskService {
                 format!("Generation execution is locked: {error}"),
             )
         })?;
+        drop(preview_guard);
         if task.project_id.is_none() {
             let reserved = crate::project::creation::ProjectCreationIntent::reserve(&task, run_id)?;
             if let Some(previous) = &task.creation_intent {
@@ -2129,6 +2274,7 @@ impl TaskService {
             .with_invocation_access(self.invocation_access.clone())
             .with_camera_grouping_policy_version(task.camera_grouping_policy_version)
             .with_ordinary_image_preparation_version(task.ordinary_image_preparation_version)
+            .with_geometry_admission(geometry_admission)
             .with_gpu_selection(task.gpu_selection.clone().or_else(|| {
                 task.request_parameters
                     .as_ref()
@@ -2677,6 +2823,10 @@ impl TaskService {
         let error = match &result {
             Ok(_) => None,
             Err(e) => {
+                if let Some(project) = context.project_path.as_ref() {
+                    crate::pipeline::mapper_connection::store_terminal_hint(e, project, id, run)
+                        .await;
+                }
                 let error = crate::commands::PipelineCommandError::from_runner(e, &runner);
                 let preparation = runner.preparation_diagnostic_context().filter(|context| {
                     error.failed_stage.is_none()

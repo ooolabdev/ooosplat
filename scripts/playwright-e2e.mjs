@@ -28,6 +28,12 @@ if (mode === 'report') {
   await mkdir(path.join(root, '.cache/e2e/runs'), { recursive: true });
   const runId = `${new Date().toISOString().replace(/[^0-9]/g, '')}-${randomUUID()}`;
   env.OOOSPLAT_E2E_REPORT_RUN = runId;
+  if (process.argv.slice(3).some(arg => /moge-fallback\.spec(?:\.ts)?/i.test(arg))) {
+    env.OOOSPLAT_E2E_REQUIRE_BUNDLE = '1';
+  }
+  if (process.argv.slice(3).some(arg => /preview-export\.spec(?:\.ts)?/i.test(arg))) {
+    env.OOOSPLAT_E2E_REQUIRE_PREVIEW = '1';
+  }
   const config = await readFile(path.join(root, 'src-tauri/tauri.e2e.conf.json'), 'utf8');
   await run('cargo', ['build', '--manifest-path', 'src-tauri/Cargo.toml', '--features', 'e2e', '--bin', 'ooo-splat-e2e', '--bin', 'splatstudio-e2e'], { TAURI_CONFIG: config });
   // Refuse another frontend, including another E2E run. Never connect to it or

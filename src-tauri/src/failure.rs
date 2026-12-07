@@ -45,6 +45,8 @@ pub struct EngineFailureEvidence {
     mapper: Vec<String>,
     mapper_terminal: bool,
     mapper_operational_error: bool,
+    mapper_pending_pair: Option<(u32, u32)>,
+    mapper_rejected_pairs: Vec<(u32, u32)>,
     gpu_initialization_started: bool,
     gpu_initialization_completed: bool,
     brush_final_iteration: Option<u64>,
@@ -121,6 +123,38 @@ impl TerminalSplatCount {
 }
 
 impl EngineFailureEvidence {
+    pub(crate) fn mapper_rejected_pairs(&self) -> &[(u32, u32)] {
+        &self.mapper_rejected_pairs
+    }
+
+    fn observe_mapper_pair(&mut self, line: &str) {
+        if let Some(rest) = line
+            .split_once("Registering initial image pair #")
+            .map(|(_, rest)| rest)
+        {
+            self.mapper_pending_pair = rest.split_once(" and #").and_then(|(a, b)| {
+                let a: u32 = a.trim().parse().ok()?;
+                let digits = b.split(|c: char| !c.is_ascii_digit()).next()?;
+                let b: u32 = digits.parse().ok()?;
+                (a > 0 && b > 0 && a != b && a < 2_147_483_647 && b < 2_147_483_647)
+                    .then_some((a, b))
+            });
+        } else if line.contains("Discarding reconstruction due to bad initial pair") {
+            if let Some(pair) = self.mapper_pending_pair.take() {
+                if self.mapper_rejected_pairs.len() < 8
+                    && !self.mapper_rejected_pairs.contains(&pair)
+                {
+                    self.mapper_rejected_pairs.push(pair);
+                }
+            }
+        } else if line.contains("Finding good initial image pair")
+            || line.contains("No good initial image pair")
+            || line.contains("Discarding reconstruction")
+            || line.contains("Registering image #")
+        {
+            self.mapper_pending_pair = None;
+        }
+    }
     pub(crate) fn observe_brush_line(&mut self, stream: crate::process::ProcessStream, line: &str) {
         if matches!(stream, crate::process::ProcessStream::Stderr) {
             self.brush_terminal_count.observe(line);
@@ -141,6 +175,7 @@ impl EngineFailureEvidence {
     }
 
     pub fn observe(&mut self, line: &str) {
+        self.observe_mapper_pair(line);
         fn keep(lines: &mut Vec<String>, line: &str, matched: bool) {
             if matched && lines.len() < 4 {
                 let line: String = line.chars().take(512).collect();
@@ -214,6 +249,8 @@ pub struct EngineProcessFailure {
     pub previous_attempts: Vec<EngineProcessFailure>,
     /// A narrow execution decision, not the heuristic mapper_source UI kind.
     pub mapper_geometry_failure: bool,
+    /// Local-only connection evidence. Never included in error detail or reports.
+    pub(crate) mapper_connection: Option<Box<crate::pipeline::mapper_connection::MapperAttempt>>,
     pub brush_failure_reason: Option<BrushFailureReason>,
 }
 
@@ -387,6 +424,7 @@ impl EngineProcessFailure {
                 && !output.termination.abnormal()
                 && evidence.mapper_terminal
                 && !evidence.mapper_operational_error,
+            mapper_connection: None,
             brush_failure_reason,
         }
     }
@@ -779,6 +817,26 @@ fn mapper_source(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mapper_pair_requires_an_explicit_rejection_in_the_same_attempt() {
+        let mut evidence = super::EngineFailureEvidence::default();
+        evidence.observe(
+            "I20261113 incremental_pipeline.cc:492] Registering initial image pair #8 and #7",
+        );
+        evidence.observe("Global bundle adjustment");
+        assert!(evidence.mapper_rejected_pairs().is_empty());
+        evidence.observe("Discarding reconstruction due to bad initial pair");
+        evidence.observe("Finding good initial image pair");
+        evidence.observe("=> No good initial image pair found.");
+        evidence.observe("Registering initial image pair #8 and #9");
+        evidence.observe("Registering image #12");
+        evidence.observe("Discarding reconstruction due to bad initial pair");
+        evidence.observe("Failed to create any sparse model");
+        assert_eq!(evidence.mapper_rejected_pairs(), &[(8, 7)]);
+        let mut fresh = super::EngineFailureEvidence::default();
+        fresh.observe("Discarding reconstruction due to bad initial pair");
+        assert!(fresh.mapper_rejected_pairs().is_empty());
+    }
     use super::*;
 
     #[test]
