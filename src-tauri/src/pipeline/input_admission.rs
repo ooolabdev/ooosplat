@@ -206,6 +206,7 @@ mod tests {
     fn explicit_colmap_is_rejected_before_reading_any_model() {
         let input = GenerationInputs::Colmap {
             input: super::super::inputs::ColmapInput {
+                masks: None,
                 model: "missing-model".into(),
                 images: "missing-images".into(),
                 database: None,
@@ -296,6 +297,7 @@ mod tests {
             ensure_new_paths_supported(&paths).unwrap();
         }
         let item = super::super::inputs::MaterialInput {
+            masks: None,
             id: "one-image".into(),
             source: InputSource::Images {
                 paths: vec![first.clone()],

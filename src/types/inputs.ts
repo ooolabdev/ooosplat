@@ -6,9 +6,19 @@ export type InputSource = {
     kind: 'images';
     paths: string[];
 };
+export type MaskSource =
+    | { kind: 'sourceAlpha' }
+    | { kind: 'external'; source: InputSource; identity?: string | null };
+/** An absent record retains the previous source-alpha interpretation. */
+export interface MaterialMasks {
+    background: MaskSource | null;
+    foreground: MaskSource | null;
+}
+export type MaskRole = keyof MaterialMasks;
 export interface MaterialInput {
     id: string;
     source: InputSource;
+    masks?: MaterialMasks | null;
     identity?: string | null;
     projection: VideoProjection;
     imageMatchingStrategy: ImageMatchingStrategy;
@@ -21,6 +31,7 @@ export interface MaterialInput {
 export interface ColmapInput {
     model: string;
     images: string;
+    masks?: MaterialMasks | null;
     database?: string | null;
     identity?: string | null;
 }
@@ -59,6 +70,7 @@ export interface FrameSamplingRange {
 export interface MaterialAnalysis {
     id: string;
     identity: string;
+    masks?: MaterialMasks | null;
     legacyIdentity?:string|null;
     video: VideoInfo | null;
     imageSequence: ImageSequenceInfo | null;
@@ -84,6 +96,8 @@ export interface ColmapInspection {
     cameraCount: number;
     hasErp: boolean;
     reshootEligible: boolean;
+    sourceHasAlpha?: boolean | null;
+    masks?: MaterialMasks | null;
 }
 export interface InputsInspection {
     materials: MaterialAnalysis[];

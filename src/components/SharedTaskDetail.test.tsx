@@ -6,8 +6,8 @@ import { LanguageProvider } from '../i18n';
 import { mergeTask, type SharedTask } from '../types/tasks';
 import type { ProjectSummary, ReshootRecipeSummary } from '../types/pipeline';
 
-const mocks = vi.hoisted(() => ({ logs: vi.fn(), detail: vi.fn(), start: vi.fn(), cancel: vi.fn() }));
-vi.mock('../lib/backend', () => ({ readSharedTaskLogs: mocks.logs, getProjectTaskDetail: mocks.detail, startGuiTask: mocks.start, cancelSharedTask: mocks.cancel }));
+const mocks = vi.hoisted(() => ({ logs: vi.fn(), detail: vi.fn(), start: vi.fn(), cancel: vi.fn(), hint: vi.fn(), snapshot: vi.fn() }));
+vi.mock('../lib/backend', () => ({ readSharedTaskLogs: mocks.logs, getProjectTaskDetail: mocks.detail, startGuiTask: mocks.start, cancelSharedTask: mocks.cancel, getMapperConnectionHint: mocks.hint, getSharedTask: mocks.snapshot }));
 import { SharedTaskDetail } from './SharedTaskDetail';
 
 const task = (overrides: Partial<SharedTask> = {}): SharedTask => ({
@@ -28,13 +28,18 @@ let root: Root, container: HTMLDivElement;
 const resume = vi.fn();
 const render = async (value: SharedTask) => { await act(async () => root.render(<LanguageProvider><SharedTaskDetail key={`${value.task_id}:${value.run_id}`} task={value} project={value.project_id ? project : null} onResume={resume} showRuntimePanel={false} /></LanguageProvider>)); };
 const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === text);
+const originalDecode = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'decode');
 beforeEach(() => {
   (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   window.localStorage.setItem('ooo-splat-language', 'zh-CN');
-  vi.resetAllMocks(); mocks.logs.mockResolvedValue(page()); mocks.detail.mockRejectedValue(new Error('No checkpoint'));
+  vi.resetAllMocks(); mocks.logs.mockResolvedValue(page()); mocks.detail.mockRejectedValue(new Error('No checkpoint')); mocks.hint.mockResolvedValue(null); mocks.snapshot.mockResolvedValue(null);
+  Object.defineProperty(HTMLImageElement.prototype, 'decode', { configurable: true, value: vi.fn().mockResolvedValue(undefined) });
   container = document.createElement('div'); document.body.append(container); root = createRoot(container);
 });
-afterEach(async () => { await act(async () => root.unmount()); container.remove(); window.localStorage.clear(); });
+afterEach(async () => { await act(async () => root.unmount()); container.remove(); window.localStorage.clear();
+  if (originalDecode) Object.defineProperty(HTMLImageElement.prototype, 'decode', originalDecode);
+  else Reflect.deleteProperty(HTMLImageElement.prototype, 'decode');
+});
 
 it('shows new retry consent without waiting for a project detail and marks only actual completed retries', async () => {
   await render(task({generation_policy:{version:1,autoRetryEnabled:false,frameSamplingRatio:.5},status:'created',stage:null,project_id:null}));
@@ -43,6 +48,37 @@ it('shows new retry consent without waiting for a project detail and marks only 
   expect(container.textContent).not.toContain('已自动重试');
   await render(task({generation_policy:{version:1,autoRetryEnabled:true,frameSamplingRatio:.5},status:'completed',automatically_retried:true,project_id:null}));
   expect(container.textContent).toContain('已自动重试');
+});
+
+it('keeps the saved assistance switch visible when an older checkpoint omits the setting', async () => {
+  const policy = { version: 8 as const, autoRetryEnabled: true, frameSamplingRatio: null };
+  mocks.detail.mockResolvedValue({ project, generationPolicy: policy });
+  const unfinished = task({ status: 'failed', stage: 'reconstructing', project_id: project.id,
+    generation_policy: { ...policy, geometryAssistanceEnabled: true } });
+  await render(unfinished);
+  expect(container.querySelector('.geometry-assistance-switch')?.getAttribute('aria-checked')).toBe('true');
+  await render({ ...unfinished, runs: [{ run_id: unfinished.run_id!, kind: 'initial', run_observations: { geometryMode: 'off' } }] });
+  expect(container.querySelector('.geometry-assistance-switch')?.getAttribute('aria-checked')).toBe('false');
+});
+
+it('loads the full deferred historical tail on selection without overwriting current state or accepting an old run', async () => {
+  const event = (message: string, sequence: number, runId = 'run-1') => ({
+    sequence, kind:'log', level:'info', stage:'trainingSplats', engine:'brush', message, taskId:'agent-1', runId,
+  }) as import('../types/pipeline').PipelineEvent;
+  const historical = task({ status:'failed', stage:'trainingSplats', recent_events_deferred:true });
+  let resolveOld!: (value:SharedTask)=>void;
+  mocks.snapshot.mockImplementationOnce(()=>new Promise(resolve=>{resolveOld=resolve;}));
+  await render(historical);
+  expect(mocks.snapshot).toHaveBeenCalledWith(historical.task_id);
+  const next = task({ ...historical, run_id:'run-2', revision:4, status:'cancelled' });
+  mocks.snapshot.mockResolvedValueOnce(task({ ...next, status:'running', revision:3,
+    recent_events:[event('restored-current-history',2,'run-2'),event('wrong-run-history',3)] }));
+  await render(next);
+  expect(container.querySelector('.live-log')?.textContent).toContain('restored-current-history');
+  expect(container.querySelector('.live-log')?.textContent).not.toContain('wrong-run-history');
+  expect(button('继续生成')).toBeDefined();
+  await act(async()=>resolveOld(task({...historical,recent_events:[event('late-old-history',100)]})));
+  expect(container.querySelector('.live-log')?.textContent).not.toContain('late-old-history');
 });
 
 describe('restored shared task detail', () => {
@@ -178,7 +214,21 @@ describe('restored shared task detail', () => {
     const rows = container.querySelectorAll<HTMLButtonElement>('.material-row-main');
     await act(async () => rows[1].click());
     expect(container.querySelector('.gps-source-hint')).toBeNull();
-    expect(container.querySelector('.material-inspector select')).toBeNull();
+    expect(container.querySelector('.material-inspector .video-type-select')).toBeNull();
+    expect([...container.querySelectorAll<HTMLButtonElement>('.material-inspector .material-mask-trigger')].map(select => [select.value, select.disabled]))
+      .toEqual([['unknown', true], ['unknown', true]]);
+  });
+  it('shows the immutable mask request when a failed creation has no project detail', async () => {
+    mocks.detail.mockResolvedValue(null);
+    await render(task({status:'failed',project_id:null,project_path:null,saved_mask_inputs:{mode:'materials',items:[{
+      id:'mask-source',source:{kind:'imageFolder',path:'E:/photos'},projection:'perspective',imageMatchingStrategy:'exhaustive',
+      masks:{background:{kind:'sourceAlpha'},foreground:{kind:'external',source:{kind:'imageFolder',path:'E:/foreground'},identity:'frozen'}},
+    }]}}));
+    const controls=[...container.querySelectorAll<HTMLButtonElement>('.material-mask-trigger')];
+    expect(controls).toHaveLength(2);
+    expect(controls[0].value).toBe('source-alpha');
+    expect(controls[1].querySelector('.material-mask-value')?.textContent).toBe('foreground');
+    expect(controls.every(control=>control.disabled)).toBe(true);
   });
   it('shows localized quiet notices as system logs without inventing counts', async () => {
     localStorage.setItem('ooo-splat-language', 'en');
@@ -250,10 +300,12 @@ describe('restored shared task detail', () => {
   it('shows the saved projection in the readonly media box without re-detecting input', async () => {
     mocks.detail.mockResolvedValue({ project, inputType: 'video', videoProjection: 'equirectangular', video: null, imageSequence: null });
     await render(task({ project_id: project.id, status: 'cancelled' }));
-    expect(container.querySelector('.source-input-card .media-source-copy > strong')?.textContent).toBe('全景视频');
+    expect(container.querySelector('.source-input-card .media-source-type-line > strong')?.textContent).toBe('全景视频');
     expect(container.querySelector('.source-input-card .media-source-status')?.textContent).not.toContain('本任务按');
     expect(container.querySelector('.source-input-card .media-source-metadata')).toBeNull();
-    expect(container.querySelector('.source-input-card select')).toBeNull();
+    expect(container.querySelector('.source-input-card .video-type-select')).toBeNull();
+    expect([...container.querySelectorAll<HTMLButtonElement>('.source-input-card .material-mask-trigger')].map(select => [select.value, select.disabled]))
+      .toEqual([['unknown', true], ['unknown', true]]);
   });
   it.each(['zh-CN', 'en'])('uses only preset progress captions for every stage in %s', async locale => {
     window.localStorage.setItem('ooo-splat-language', locale);
@@ -302,7 +354,40 @@ describe('restored shared task detail', () => {
     expect(container.textContent).not.toContain('错误分类为启发式判断');
     await render(task({ status: 'failed', error: { ...error, classification: 'brush_dataset', classification_version: undefined, classification_is_heuristic: true } }));
     expect(container.querySelector('.inline-error .compact-error')?.textContent).toBe('生成所需图片读取不完整');
-    expect(container.textContent).toContain('错误分类为启发式判断');
+    expect(container.textContent).not.toContain('错误分类为启发式判断');
+  });
+
+  it('places the current verified Mapper hint above saved configuration and never shows a stale or recovered pair', async () => {
+    const error = { code: 'pipeline_failed', message: 'Failed to create any sparse model', failed_stage: 'reconstructing', engine: 'colmap', exit_code: 1, failure_id: null,
+      classification: 'mapper_source', classification_version: 1, classification_is_heuristic: true };
+    mocks.hint.mockResolvedValueOnce({ taskId: 'agent-1', runId: 'run-1', kind: 'initialization', views: [
+      { name: 'clip.mp4', source: null, timestampMs: 3792, thumbnail: [255,216,255,217] },
+      { name: 'clip.mp4', source: null, timestampMs: 3458, thumbnail: [255,216,255,217] },
+    ] });
+    await render(task({ status: 'failed', project_id: project.id, error }));
+    const detail = container.querySelector('.shared-task-detail')!;
+    const failure = detail.querySelector('.task-failure-detail')!;
+    const configuration = detail.querySelector('.project-configuration-detail')!;
+    expect(failure.compareDocumentPosition(configuration) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(failure.querySelector('.inline-error')?.textContent).toContain('无法从素材中还原拍摄空间');
+    expect(failure.querySelector('.mapper-connection-hint')?.textContent).toContain('clip.mp4 · 0:03.792');
+    expect(failure.querySelectorAll('img')).toHaveLength(2);
+    expect(failure.textContent).not.toContain('启发式判断');
+    expect(mocks.hint).toHaveBeenCalledWith('agent-1', 'run-1');
+    await render(task({ status: 'running', run_id: 'run-2', error: null }));
+    expect(container.querySelector('.mapper-connection-hint')).toBeNull();
+    await render(task({ status: 'completed', run_id: 'run-2', error: null }));
+    expect(container.querySelector('.mapper-connection-hint')).toBeNull();
+    await render(task({ status: 'failed', run_id: 'run-3', error: { ...error, classification: 'mapper_storage' } }));
+    expect(container.querySelector('.mapper-connection-hint')).toBeNull();
+    expect(mocks.hint).toHaveBeenCalledTimes(1);
+  });
+
+  it('removes the English heuristic footnote without hiding the actual error', async () => {
+    localStorage.setItem('ooo-splat-language', 'en');
+    await render(task({ status: 'failed', error: { code: 'pipeline_failed', message: 'device lost', failed_stage: 'trainingSplats', engine: 'brush', exit_code: 2, failure_id: null, classification: 'brush_gpu', classification_is_heuristic: true } }));
+    expect(container.querySelector('.inline-error .compact-error')).not.toBeNull();
+    expect(container.textContent).not.toContain('Error classification is heuristic');
   });
 
   it('uses the original configuration, timeline and log layout with frozen settings and observed counters', async () => {
@@ -354,7 +439,7 @@ describe('restored shared task detail', () => {
     await act(async () => container.querySelector<HTMLElement>('.inline-error .compact-error')!.focus());
     expect(document.querySelector('.error-detail-tooltip')?.textContent).toBe('device lost');
     expect(container.querySelectorAll('.stage-timeline li')[5].className).toBe('failed');
-    expect(container.textContent).toContain('启发式判断');
+    expect(container.textContent).not.toContain('启发式判断');
   });
 
   it.each(['failed', 'cancelled', 'interrupted'] as const)('offers GUI continuation for %s without depending on a successful detail read', async status => {

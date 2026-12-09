@@ -314,6 +314,7 @@ fn collection_feature_limits_match_071_for_ordinary_and_erp_inputs() {
 
 fn matching_item(id: &str, strategy: crate::project::ImageMatchingStrategy) -> MaterialInput {
     MaterialInput {
+        masks: None,
         id: id.into(),
         source: InputSource::ImageFolder {
             path: PathBuf::from(id),
@@ -463,6 +464,7 @@ fn collection_pair_order_uses_real_database_ids_and_refuses_missing_names() {
 
 fn preparation_source(id: &str, names: &[&str], version: Option<u32>) -> SourceCheckpoint {
     SourceCheckpoint {
+        mask_preparation: None,
         feature_mask_names: None,
         id: id.into(),
         identity: format!("saved-{id}"),
@@ -703,6 +705,8 @@ async fn inherited_preparation_policies_are_bound_to_frozen_batches_and_remain_h
     }
     let batches = vec![
         FrozenReshootSourceBatch {
+            mask_preparation: None,
+            legacy_masked_alpha: false,
             id: "old-video".into(),
             identity: "old".into(),
             names: vec!["old.png".into()],
@@ -714,6 +718,8 @@ async fn inherited_preparation_policies_are_bound_to_frozen_batches_and_remain_h
             ordinary_image_preparation_version: None,
         },
         FrozenReshootSourceBatch {
+            mask_preparation: None,
+            legacy_masked_alpha: false,
             id: "new-photos".into(),
             identity: "new".into(),
             names: vec!["new.png".into()],
@@ -843,6 +849,8 @@ fn geometry_alpha_detection_uses_channel_presence_and_original_batch_metadata() 
         .unwrap();
     let cancel = tokio_util::sync::CancellationToken::new();
     let mut batch = FrozenReshootSourceBatch {
+        mask_preparation: None,
+        legacy_masked_alpha: false,
         id: "original".into(),
         identity: "source".into(),
         names: vec!["opaque-alpha.png".into()],
@@ -949,6 +957,7 @@ async fn shared_image_preparation_records_source_before_engine_failure_and_resto
         path: images.clone(),
     };
     let item = MaterialInput {
+        masks: None,
         id: "new-images".into(),
         identity: Some(source.identity().unwrap()),
         source,
@@ -970,7 +979,7 @@ async fn shared_image_preparation_records_source_before_engine_failure_and_resto
     let policy = crate::pipeline::generation_policy::GenerationPolicy::default();
     let mut state = manager.read_state(&paths.state).await.unwrap();
     state.generation_policy = Some(policy);
-    let metrics = PlannerEffectivenessTracker::default();
+    let metrics = PlannerEffectivenessTracker::for_collection();
     let (telemetry, captured) =
         crate::telemetry::TelemetryService::recording(root.path().join("telemetry.json"));
     telemetry.enable_for_test().await;
@@ -1044,7 +1053,7 @@ async fn shared_image_preparation_records_source_before_engine_failure_and_resto
         old_artifacts
     );
     std::fs::rename(&images, root.path().join("moved-images")).unwrap();
-    let restored_metrics = PlannerEffectivenessTracker::default();
+    let restored_metrics = PlannerEffectivenessTracker::for_collection();
     let restored = PipelineRunner::new(
         EnginePaths::from_root(root.path().join("no-engines")),
         |_| {},
@@ -1132,8 +1141,83 @@ fn single_new_source_observation_requires_its_saved_identity_and_ignores_the_see
 }
 
 #[test]
+fn collection_frame_metrics_require_one_identity_bound_representable_source() {
+    let make_item = |id: &str| {
+        serde_json::from_value::<MaterialInput>(serde_json::json!({
+        "id":id,"source":{"kind":"imageFolder","path":"unused"},"identity":format!("{id}-identity"),
+    })).unwrap()
+    };
+    let make_source = |id: &str, dimensions: Vec<(u32, u32)>| {
+        serde_json::from_value::<SourceCheckpoint>(serde_json::json!({
+            "id":id,"identity":format!("{id}-identity"),"projection":"perspective",
+            "names":[],"originals":[],"video":null,"frames":null,"dimensions":dimensions,
+            "imageSequence":{"imageCount":2,"width":32,"height":24,"hasAlpha":false,
+                "requiresLargeSequenceConfirmation":false}
+        }))
+        .unwrap()
+    };
+    let one = make_item("one");
+    let mut checkpoint = InputCheckpoint::new(GenerationInputs::Materials {
+        items: vec![one.clone()],
+    });
+    checkpoint.sources = vec![make_source("one", vec![(32, 24)])];
+    let tracker = PlannerEffectivenessTracker::for_collection();
+    let runner = PipelineRunner::new(default_engine_paths(None), |_| {})
+        .with_effectiveness_tracker(tracker.clone());
+    // The normal per-source callback may arrive later and must not override.
+    runner.restore_collection_metrics(&checkpoint, Quality::Fast, None);
+    tracker.record_frame_plan(PlannerFramePlanMetrics::images(900, 500, 11));
+    assert_eq!(tracker.snapshot().frame_plan.unwrap().source_width, 32);
+
+    checkpoint.sources[0] = make_source("one", vec![(32, 24), (24, 32)]);
+    let tracker = PlannerEffectivenessTracker::for_collection();
+    let runner = PipelineRunner::new(default_engine_paths(None), |_| {})
+        .with_effectiveness_tracker(tracker.clone());
+    runner.restore_collection_metrics(&checkpoint, Quality::Fast, None);
+    tracker.record_frame_plan(PlannerFramePlanMetrics::images(32, 24, 2));
+    assert!(tracker.snapshot().frame_plan.is_none());
+
+    // A previous scalar checkpoint and the last source's metrics cannot
+    // represent a multi-input collection, even if one source matches exactly.
+    checkpoint.request = GenerationInputs::Materials {
+        items: vec![one.clone(), make_item("two")],
+    };
+    checkpoint.telemetry = Some(crate::pipeline::effectiveness::CollectionTelemetry {
+        source_id: Some("one".into()),
+        source_identity: Some("one-identity".into()),
+        frame_plan: Some(PlannerFramePlanMetrics::images(32, 24, 2)),
+        ..Default::default()
+    });
+    runner.restore_collection_metrics(&checkpoint, Quality::Fast, None);
+    runner.observe_collection_frame(
+        &mut checkpoint,
+        &one,
+        "one-identity",
+        PlannerFramePlanMetrics::images(32, 24, 2),
+    );
+    assert!(tracker.snapshot().frame_plan.is_none());
+
+    // A stale source argument with the same ID cannot bind a new scalar.
+    checkpoint.request = GenerationInputs::Materials {
+        items: vec![one.clone()],
+    };
+    checkpoint.telemetry = None;
+    let mut stale = one;
+    stale.identity = Some("stale".into());
+    runner.observe_collection_frame(
+        &mut checkpoint,
+        &stale,
+        "stale",
+        PlannerFramePlanMetrics::images(32, 24, 2),
+    );
+    assert!(tracker.snapshot().frame_plan.is_none());
+    assert!(checkpoint.telemetry.is_none());
+}
+
+#[test]
 fn source_mask_requirement_preserves_alpha_when_old_frame_fields_default_to_false() {
     let mut source = SourceCheckpoint {
+        mask_preparation: None,
         feature_mask_names: None,
         id: "video".into(),
         identity: "saved".into(),
@@ -1426,6 +1510,7 @@ async fn a_validated_candidate_continues_to_publication_without_engines_or_dispo
     checkpoint.imported_reconstruction = true;
     checkpoint.reference_image = Some(names[0].clone());
     checkpoint.sources.push(SourceCheckpoint {
+        mask_preparation: None,
         feature_mask_names: None,
         id: "imported".into(),
         identity: "snapshot".into(),
@@ -1738,6 +1823,7 @@ async fn native_joint_erp_and_ordinary_reconstruction_from_real_pixels() {
         let source = InputSource::ImageFolder { path };
         let identity = source.identity().unwrap();
         MaterialInput {
+            masks: None,
             id: id.into(),
             source,
             identity: Some(identity),
@@ -2351,6 +2437,7 @@ async fn collection_continuation_preserves_material_settings_actual_brush_and_co
     std::fs::write(paths.colmap.join("database.db"), b"compatible").unwrap();
     std::fs::write(paths.brush.join("partial"), b"failed training").unwrap();
     let material = MaterialInput {
+        masks: None,
         id: "video-a".into(),
         source: InputSource::Video {
             path: root.path().join("video.mp4"),

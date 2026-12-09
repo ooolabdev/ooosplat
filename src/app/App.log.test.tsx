@@ -17,7 +17,10 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("../lib/backend", () => ({
   getGpuSettings: vi.fn().mockResolvedValue({ settings: { defaultGpu: null, askOnMultipleGpus: true }, inventory: { devices: [], recommendedDeviceId: null } }),
-  checkGeometryCapability: vi.fn().mockResolvedValue({ state: "unavailable", reason: "resources" }),
+  checkGeometryCapabilities: vi.fn().mockResolvedValue({
+    full: { state: "unavailable", reason: "resources" },
+    normalsOnly: { state: "unavailable", reason: "resources" },
+  }),
   cancelGeometryCapability: vi.fn().mockResolvedValue(undefined),
   cancelPipeline: vi.fn(),
   checkEngines: vi.fn().mockResolvedValue([]),

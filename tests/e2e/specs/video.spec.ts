@@ -66,6 +66,12 @@ test.describe('29.97 FPS with nonzero VFR timestamps', () => {
     const extraction = s.calls.find(c => c.operation === 'extract')!;
     expect(extraction.args.filter(arg => arg === 'passthrough')).toHaveLength(1);
     expect(extraction.args).toContain('-stats_enc_pre');
+    await app.selectTask();
+    await app.page.locator('.shared-task-detail .more-settings-button').click();
+    const fps=app.page.locator('.shared-task-detail .frame-sampling-control.disabled');
+    await expect(fps.locator('.frame-sampling-head strong')).toHaveText('调整帧率');
+    const gray=await fps.locator('output').evaluate(element=>getComputedStyle(element).color);
+    await expect(fps.locator('.frame-sampling-head strong')).toHaveCSS('color',gray);
   });
 });
 test.describe('all frames', () => {

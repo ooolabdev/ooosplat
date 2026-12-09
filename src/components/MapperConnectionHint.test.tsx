@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { LanguageProvider } from '../i18n';
 import type { MapperConnectionHint as Hint } from '../types/tasks';
-import { MapperConnectionHint } from './MapperConnectionHint';
+import { MapperConnectionHint, prepareMapperConnectionHint } from './MapperConnectionHint';
 
 const mock = vi.hoisted(() => ({ get: vi.fn() }));
 vi.mock('../lib/backend', () => ({ getMapperConnectionHint: mock.get }));
@@ -16,12 +16,21 @@ const hint: Hint = {
     { name: 'clip.mp4', source: null, timestampMs: 62004, thumbnail: [255, 216, 255, 217] },
   ],
 };
+const originalDecode = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'decode');
+const decode = vi.fn<() => Promise<void>>();
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   localStorage.setItem('ooo-splat-language', 'zh-CN');
   mock.get.mockReset();
+  decode.mockReset().mockResolvedValue(undefined);
+  Object.defineProperty(HTMLImageElement.prototype, 'decode', { configurable: true, value: decode });
 });
-afterEach(() => localStorage.clear());
+afterEach(() => {
+  if (originalDecode) Object.defineProperty(HTMLImageElement.prototype, 'decode', originalDecode);
+  else Reflect.deleteProperty(HTMLImageElement.prototype, 'decode');
+  vi.useRealTimers();
+  localStorage.clear();
+});
 
 it('shows one proven pair with local thumbnails, original labels and the approved next step', async () => {
   mock.get.mockResolvedValue(hint);
@@ -64,4 +73,42 @@ it('ignores a late response from the prior run', async () => {
     expect(container.textContent).toContain('尝试使用这两张画面建立场景未成功。');
     expect(container.textContent).not.toContain('这两张画面所在的部分未能建立有效连接。');
   } finally { await act(async () => root.unmount()); }
+});
+
+it('shares an in-flight pair, waits for both decodes, and retains names when a JPEG cannot be decoded', async () => {
+  mock.get.mockResolvedValue(hint);
+  let finishSecond!: () => void;
+  decode.mockRejectedValueOnce(new Error('bad JPEG')).mockImplementationOnce(() => new Promise(resolve => { finishSecond = resolve; }));
+  const request = prepareMapperConnectionHint('task', 'run');
+  expect(prepareMapperConnectionHint('task', 'run')).toBe(request);
+  let settled = false;
+  void request.then(() => { settled = true; });
+  await vi.waitFor(() => expect(decode).toHaveBeenCalledTimes(2));
+  expect(settled).toBe(false);
+  finishSecond();
+  const prepared = await request;
+  expect(mock.get).toHaveBeenCalledTimes(1);
+  expect(prepared?.hint.views).toEqual(hint.views);
+  expect(prepared?.thumbnails[0]).toBeNull();
+  expect(prepared?.thumbnails[1]?.src).toMatch(/^data:image\/jpeg;base64,/);
+});
+
+it('uses a bounded deadline for optional evidence and never adopts a late result', async () => {
+  vi.useFakeTimers();
+  let finish!: (value: Hint) => void;
+  mock.get.mockImplementationOnce(() => new Promise<Hint>(resolve => { finish = resolve; }));
+  const request = prepareMapperConnectionHint('task', 'run');
+  await vi.advanceTimersByTimeAsync(8_000);
+  await expect(request).resolves.toBeNull();
+  finish(hint);
+  await Promise.resolve();
+  expect(decode).not.toHaveBeenCalled();
+
+  mock.get.mockResolvedValueOnce(hint);
+  decode.mockImplementation(() => new Promise(() => {}));
+  const withNames = prepareMapperConnectionHint('task', 'run');
+  await vi.advanceTimersByTimeAsync(8_000);
+  const prepared = await withNames;
+  expect(prepared?.hint.views).toEqual(hint.views);
+  expect(prepared?.thumbnails).toEqual([null, null]);
 });

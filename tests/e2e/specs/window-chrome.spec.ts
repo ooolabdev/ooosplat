@@ -9,6 +9,7 @@ test('one titlebar retains native window actions, scaled layout and preview cont
   await expect(header).toHaveCount(1);
   await expect(controls.getByRole('button')).toHaveCount(3);
   await expect(header.locator('.brand-name')).toHaveText('OOOSplat');
+  await expect(header.locator('.version-tag')).not.toContainText('LOCAL');
   await expect(header.locator('.brand-mark, .brand-lockup img')).toHaveCount(0);
   expect(await nativeState(app, 'is_decorated')).toBe(false);
   expect(await nativeState(app, 'is_resizable')).toBe(true);
@@ -18,11 +19,24 @@ test('one titlebar retains native window actions, scaled layout and preview cont
       const brand = element.querySelector('.brand-lockup')!.getBoundingClientRect();
       const actions = element.querySelector('.topbar-actions')!.getBoundingClientRect();
       const buttons = element.querySelector('.window-controls')!.getBoundingClientRect();
+      const frame = element.closest('.interface-frame')!;
+      const scale = Number.parseFloat(getComputedStyle(frame).getPropertyValue('--ui-scale'));
+      const frameRect = frame.getBoundingClientRect();
+      const workspace = frame.querySelector('.workspace')!.getBoundingClientRect();
+      const taskTitle = frame.querySelector('.control-pane > .pane-header > h1')!.getBoundingClientRect();
       return { fits: brand.left >= headerRect.left - 1 && brand.right <= actions.left + 1
         && actions.right <= buttons.left + 1 && buttons.right <= headerRect.right + 1,
-        clickable: [...element.querySelectorAll('.window-controls button')].every(button => button.getBoundingClientRect().width >= 28) };
+        clickable: [...element.querySelectorAll('.window-controls button')].every(button => {
+          const bounds = button.getBoundingClientRect();
+          return bounds.width >= 28 && bounds.height >= 38 * scale - 1;
+        }),
+        standardHeight: Math.abs(headerRect.height - 40 * scale) < 1,
+        brandAligned: Math.abs(brand.left - taskTitle.left) < 1,
+        backgroundMatches: getComputedStyle(element).backgroundColor === getComputedStyle(frame.querySelector('.control-pane')!).backgroundColor,
+        verticalFits: [brand, actions, buttons].every(bounds => bounds.top >= headerRect.top - 1 && bounds.bottom <= headerRect.bottom + 1),
+        workspaceFills: Math.abs(workspace.top - headerRect.bottom) < 1 && Math.abs(workspace.bottom - frameRect.bottom) < 1 };
     });
-    expect(layout).toEqual({ fits: true, clickable: true });
+    expect(layout).toEqual({ fits: true, clickable: true, standardHeight: true, brandAligned: true, backgroundMatches: true, verticalFits: true, workspaceFills: true });
   };
   await assertLayout();
   await info.attach('integrated-titlebar', { body:await app.page.screenshot(), contentType:'image/png' });

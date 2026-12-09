@@ -5,13 +5,13 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 export const workspace = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-export const brushCommit = "262406cdce65afd80dd95749587c1a6bfdedbd58";
-export const brushTag = "ooo-v1.1.0";
+export const brushCommit = "9a811038d3727917220a8d26f251f13364fc7ba8";
+export const brushTag = "ooo-v1.2.0";
 export const brushVersion = "brush-cli 1.0.0";
 export const requiredBrushFlags = ["--total-train-iters", "--max-resolution", "--refine-every", "--max-splats",
   "--growth-grad-threshold", "--growth-select-fraction", "--growth-stop-iter", "--growth-start-iter", "--sh-degree", "--export-every", "--export-path", "--export-name",
   "--geometry-supervision", "--geometry-orientation", "--geometry-free-space", "--geometry-depth-distortion",
-  "--geometry-orientation-weight", "--geometry-free-space-weight", "--geometry-depth-distortion-weight"];
+  "--geometry-orientation-weight", "--geometry-free-space-weight", "--geometry-depth-distortion-weight", "--foreground-masks"];
 const metadataFiles = ["LICENSE", "BUILDINFO.json", "UPSTREAM-SHA256SUMS", "UPSTREAM-README.md", "INSTALL-INFO.json"];
 const platforms = {
   windows: { host: "win32", arch: "x64", target: "x86_64-pc-windows-msvc", sourceBinary: "brush-cli.exe", viewer: "brush.exe",
@@ -35,7 +35,7 @@ export function brushLock(platform, base = workspace) {
   const manifest = JSON.parse(fs.readFileSync(path.join(base, details.manifest), "utf8"));
   const entry = platform === "linux" ? manifest.brush : manifest.engines.find(engine => engine.name === "Brush");
   const lock = { ...details, ...entry, archiveSha256: entry.archiveSha256 ?? entry.sourceSha256 };
-  if (lock.version !== "1.1.0" || lock.releaseTag !== brushTag || lock.commit !== brushCommit || lock.target !== details.target) {
+  if (lock.version !== "1.2.0" || lock.releaseTag !== brushTag || lock.commit !== brushCommit || lock.target !== details.target) {
     throw new Error(`Invalid pinned OOOBrush identity in ${details.manifest}`);
   }
   for (const key of ["archiveSha256", "binarySha256", "runtimeBinarySha256", "buildInfoSha256", "licenseSha256"]) {

@@ -6,6 +6,15 @@ export interface FailureContext {
   failureKind?: PipelineFailureKind;
 }
 
+export const projectPathTooLongMessage = "项目路径过长，请选择层级较少的保存位置，或缩短项目名称。";
+
+// Match only the application's own path-budget rejection, not arbitrary
+// process output or a generic I/O failure.
+export function projectPathBudgetErrorLine(message: string): string | undefined {
+  const first = message.split(/\r?\n/, 1)[0];
+  return first === projectPathTooLongMessage || first === `文件读写失败：${projectPathTooLongMessage}` ? first : undefined;
+}
+
 export interface ProcessTermination {
   exitCode: number | null;
   windowsStatus?: string;

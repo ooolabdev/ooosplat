@@ -912,6 +912,59 @@ fn ordinary_sfm_pixels(
     Ok((rgb, alpha))
 }
 
+/// Explicit mask-aware preparation keeps the old premultiplication rule but
+/// omits a completely ineffective feature mask. Preserve orientation-1 camera
+/// metadata on JPEG as well as PNG when the pixel coordinates are unchanged.
+pub(crate) fn write_mask_aware_sfm_png(
+    source: Option<&Path>,
+    composed: &DynamicImage,
+    rgb_path: &Path,
+    mask_path: Option<&Path>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    use image::{ImageDecoder, ImageEncoder};
+    use std::io::Write;
+    let (rgb, alpha) = ordinary_sfm_pixels(composed, cancel)?;
+    if let Some(metadata) = source
+        .map(|path| {
+            super::png_camera_metadata::PngCameraMetadata::read(path, rgb.dimensions(), cancel)
+        })
+        .transpose()?
+        .flatten()
+    {
+        metadata.encode(&rgb, rgb_path, cancel)?;
+    } else {
+        let mut output = std::io::BufWriter::new(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(rgb_path)?,
+        );
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut output);
+        if let Some(path) = source {
+            // PNG camera chunks are handled above. For a JPEG decoded at its
+            // original coordinates, copy its TIFF EXIF block into the PNG.
+            let mut decoder = image::ImageReader::open(path)?
+                .with_guessed_format()?
+                .into_decoder()
+                .map_err(derivative_image_error)?;
+            if let Some(exif) = decoder.exif_metadata().map_err(derivative_image_error)? {
+                encoder
+                    .set_exif_metadata(exif)
+                    .map_err(|error| SplatError::Process(error.to_string()))?;
+            }
+        }
+        rgb.write_with_encoder(encoder)
+            .map_err(derivative_image_error)?;
+        output.flush()?;
+    }
+    ensure_not_cancelled(Some(cancel))?;
+    if let Some(path) = mask_path {
+        save_mask(&alpha, path)?;
+    }
+    ensure_not_cancelled(Some(cancel))
+}
+
 /// Deep validation of a versioned ordinary-photo derivative. Legacy binary
 /// masks and videos retain their existing validator, never this soft rule.
 pub(crate) fn validate_ordinary_sfm_derivatives(

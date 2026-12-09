@@ -107,11 +107,11 @@ In Windows PowerShell, use `npm.cmd` when forwarding extra arguments, for exampl
 `npm.cmd run build:local -- --no-bundle`.
 Normal `npm run tauri -- build` and release CI retain strict verification.
 
-## OOOBrush ooo-v1.1.0
+## OOOBrush ooo-v1.2.0
 
 All three platforms download the precompiled headless `brush-cli` from
-[OOOBrush ooo-v1.1.0](https://github.com/ooolabdev/OOOBrush/releases/tag/ooo-v1.1.0),
-commit `262406cdce65afd80dd95749587c1a6bfdedbd58`. The release's viewer
+[OOOBrush ooo-v1.2.0](https://github.com/ooolabdev/OOOBrush/releases/tag/ooo-v1.2.0),
+commit `9a811038d3727917220a8d26f251f13364fc7ba8`. The release's viewer
 `brush` is not installed or bundled. For path compatibility the CLI is renamed:
 
 | Platform | Installed CLI | Release metadata |
@@ -122,11 +122,12 @@ commit `262406cdce65afd80dd95749587c1a6bfdedbd58`. The release's viewer
 
 `npm run setup:brush` prepares Brush independently of COLMAP/FFmpeg;
 `npm run verify:brush` checks the raw installed CLI. The release tag is
-`ooo-v1.1.0` even though `--version` still prints `brush-cli 1.0.0`.
+`ooo-v1.2.0` even though `--version` still prints `brush-cli 1.0.0`.
 The macOS package preserves the upstream signed Brush bytes and verifies both
 the signature and the runtime digest in the final bundle inventory.
 Installation verifies the locked archive SHA-256, every internal checksum,
-source commit/target, binary hash, license, actual version/help and runtime
+source commit/target, binary hash, license, actual version/help (including
+`--foreground-masks`) and runtime
 dependencies before replacement. An invalid cached archive is rejected; remove
 only the affected archive from `.cache/engines/ooobrush/<release-tag>/` before retrying.
 Do not delete a live `*.install.lock`; an interrupted setup may leave one that

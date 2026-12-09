@@ -1,8 +1,9 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Clapperboard, FilePlus2, FolderPlus, Images, LoaderCircle, Upload, X } from 'lucide-react';
 import { localizePipelineMessage, useI18n } from '../i18n';
 import { displayPath } from '../lib/displayPath';
-import { MediaSourceStatus } from './MediaSourceStatus';
+import { MediaRetryButton, MediaSourceStatus } from './MediaSourceStatus';
+import { MaterialMaskSelectors } from './MaterialMaskSelectors';
 import {
   sourcePath,
   type ColmapDiscovery,
@@ -10,6 +11,8 @@ import {
   type GenerationInputs,
   type MaterialAnalysis,
   type MaterialInput,
+  type MaterialMasks,
+  type MaskRole,
 } from '../types/inputs';
 import type { ImageMatchingStrategy, VideoProjection } from '../types/pipeline';
 
@@ -30,9 +33,16 @@ interface Props {
   onProjection?: (id: string, value: VideoProjection) => void;
   onImageMatchingStrategy?: (id: string, value: ImageMatchingStrategy) => void;
   onRetry?: () => void;
-  onColmapField?: (field: keyof ColmapInput) => void;
+  onColmapField?: (field: 'model' | 'images' | 'database') => void;
   onColmapModel?: (model: string) => void;
   onColmapImages?: (model: string, images: string) => void;
+  /** Supplied only by a mask-capable generation/detail owner. */
+  maskControls?: {
+    colmapHasAlpha?: boolean | null;
+    onChange?: (id: string, selection: MaterialMasks) => void;
+    onAdd?: (id: string, role: MaskRole, directory: boolean) => void;
+    onInspectorChange?: () => void;
+  };
 }
 
 const nameOf = (path: string) => path.split(/[\\/]/).at(-1) || path;
@@ -95,19 +105,19 @@ function ImageOrderQuestion({ item, count, disabled, onChange }: {
   </fieldset>;
 }
 
-function MaterialInspector({ id, item, analysis, error, checking, disabled, readOnly, onProjection, onRetry, onImageMatchingStrategy }: {
+function MaterialInspector({ id, item, analysis, error, checking, disabled, readOnly, onProjection, onRetry, onImageMatchingStrategy, maskControls }: {
   id?: string;
   item: MaterialInput;
   analysis?: MaterialAnalysis;
   error?: string | null;
-} & Pick<Props, 'checking' | 'disabled' | 'readOnly' | 'onProjection' | 'onRetry' | 'onImageMatchingStrategy'>) {
+} & Pick<Props, 'checking' | 'disabled' | 'readOnly' | 'onProjection' | 'onRetry' | 'onImageMatchingStrategy' | 'maskControls'>) {
   const { t } = useI18n();
   const images = item.source.kind !== 'video';
   const count = analysis?.imageSequence?.imageCount ?? (item.source.kind === 'images' ? item.source.paths.length : 0);
   const currentAnalysis = analysis && (!item.identity || item.identity === analysis.identity
     || item.identity === `legacy:${analysis.legacyIdentity ?? ''}`) ? analysis : undefined;
-  return <div id={id} className="material-inspector">
-    <MediaSourceStatus inputType={images ? 'images' : 'video'}
+  const retry = error && !readOnly ? onRetry : undefined;
+  const mediaStatus = <MediaSourceStatus inputType={images ? 'images' : 'video'}
       checking={!analysis && !error && checking} error={error}
       historical={readOnly} gpsDetected={analysis?.gpsDetected} gpsFallback={analysis?.gpsFallback} detection={analysis?.projectionDetection ?? null}
       alphaDetected={!checking && !error
@@ -116,7 +126,17 @@ function MaterialInspector({ id, item, analysis, error, checking, disabled, read
       metadataSummary={materialMetadataSummary(currentAnalysis, value => t('inputs.count', { count: value }),
         item.source.kind === 'images' ? item.source.paths.length : undefined)}
       projection={item.projection} disabled={disabled}
-      onProjectionChange={value => onProjection?.(item.id, value)} onRetry={onRetry} />
+      onProjectionChange={value => onProjection?.(item.id, value)} onRetry={maskControls ? undefined : retry} />;
+  return <div id={id} className="material-inspector">
+    {maskControls ? <div className={`material-inspector-mask-row${retry ? ' has-retry' : ''}`}>
+      {mediaStatus}
+      <MaterialMaskSelectors saved={item.masks}
+      sourceHasAlpha={images ? currentAnalysis?.imageSequence?.hasAlpha : currentAnalysis?.video?.hasAlpha}
+      disabled={disabled} readOnly={readOnly}
+      onChange={selection => maskControls.onChange?.(item.id, selection)}
+      onAdd={maskControls.onAdd ? (role, directory) => maskControls.onAdd?.(item.id, role, directory) : undefined} />
+      {retry && <MediaRetryButton disabled={disabled} onRetry={retry} />}
+    </div> : mediaStatus}
     {!readOnly && images && count > 100 && analysis && !error && <ImageOrderQuestion item={item} count={count} disabled={disabled}
       onChange={value => onImageMatchingStrategy?.(item.id, value)} />}
     {item.source.kind === 'images' && <details className="material-members">
@@ -126,11 +146,11 @@ function MaterialInspector({ id, item, analysis, error, checking, disabled, read
   </div>;
 }
 
-function ColmapInspector({ id, input, disabled, readOnly, checking, onColmapField }: {
+function ColmapInspector({ id, input, disabled, readOnly, checking, error, onRetry, onColmapField, maskControls }: {
   id?: string;
   input: ColmapInput;
-} & Pick<Props, 'disabled' | 'readOnly' | 'checking' | 'onColmapField'>) {
-  const { t } = useI18n();
+} & Pick<Props, 'disabled' | 'readOnly' | 'checking' | 'error' | 'onRetry' | 'onColmapField' | 'maskControls'>) {
+  const { locale, t } = useI18n();
   return <div id={id} className="material-inspector colmap-inspector">
     {(['model', 'images', 'database'] as const).map(field => <button className="colmap-path" key={field} type="button"
       disabled={disabled || readOnly} onClick={() => onColmapField?.(field)}>
@@ -138,7 +158,15 @@ function ColmapInspector({ id, input, disabled, readOnly, checking, onColmapFiel
     </button>)}
     <p className="field-note">{t('inputs.databaseHint')}</p>
     {checking ? <div className="material-inline-state"><LoaderCircle size={15} className="spin" />{t('inputs.checkingColmap')}</div>
+      : error ? <div className="material-error" role="alert"><span>{localizePipelineMessage(locale, error)}</span>
+        {!readOnly && onRetry && <MediaRetryButton disabled={disabled} onRetry={onRetry} />}</div>
       : input.identity ? <div className="material-imported"><strong>{t('inputs.imported')}</strong><small>{t('inputs.skip')}</small></div> : null}
+    {maskControls && <div className="material-inspector-mask-row colmap-mask-row">
+      <MaterialMaskSelectors saved={input.masks} sourceHasAlpha={maskControls.colmapHasAlpha}
+        disabled={disabled || checking} readOnly={readOnly}
+        onChange={selection => maskControls.onChange?.('colmap', selection)}
+        onAdd={maskControls.onAdd ? (role, directory) => maskControls.onAdd?.('colmap', role, directory) : undefined} />
+    </div>}
   </div>;
 }
 
@@ -170,7 +198,7 @@ function ColmapDiscoveryInspector({ id, discovery, disabled, onColmapModel, onCo
 }
 
 export function MaterialInputs({ inputs, discovery, analyses, errors = {}, checking, disabled, dragActive = false, readOnly = false, colmapBlocked = false, error,
-  onFiles, onFolders, onRemove, onProjection, onImageMatchingStrategy, onRetry, onColmapField, onColmapModel, onColmapImages }: Props) {
+  onFiles, onFolders, onRemove, onProjection, onImageMatchingStrategy, onRetry, onColmapField, onColmapModel, onColmapImages, maskControls }: Props) {
   const { locale, t } = useI18n();
   const inspectorId = useId();
   const list = useRef<HTMLDivElement>(null);
@@ -193,19 +221,25 @@ export function MaterialInputs({ inputs, discovery, analyses, errors = {}, check
     })?.id ?? null;
   }, [analyses, checking, colmapUnavailable, discovery, error, errors, inputs, items]);
   const [activeId, setActiveId] = useState<string | null>(() => issueId ?? itemIds[0] ?? null);
+  const onInspectorChange = maskControls?.onInspectorChange;
+  const activate = useCallback((id: string | null) => {
+    if (id === activeId) return;
+    onInspectorChange?.();
+    setActiveId(id);
+  }, [activeId, onInspectorChange]);
   useEffect(() => {
     let frame: number | null = null;
     if (issueId && autoFocusedIssue.current !== issueId) {
       autoFocusedIssue.current = issueId;
-      setActiveId(issueId);
+      activate(issueId);
       frame = requestAnimationFrame(() => [...(list.current?.querySelectorAll<HTMLElement>('[data-material-id]') ?? [])]
         .find(element => element.dataset.materialId === issueId)?.scrollIntoView?.({ block: 'nearest' }));
     } else {
       if (!issueId) autoFocusedIssue.current = null;
-      if (!activeId || !itemIds.includes(activeId)) setActiveId(itemIds[0] ?? null);
+      if (!activeId || !itemIds.includes(activeId)) activate(itemIds[0] ?? null);
     }
     return () => { if (frame !== null) cancelAnimationFrame(frame); };
-  }, [activeId, issueId, itemIds]);
+  }, [activate, activeId, issueId, itemIds]);
   const unresolvedMaterialCount = items.filter(item => {
     const analysis = analyses[item.id];
     return !!errors[item.id] || !analysis || item.projection === 'auto' || ((analysis.imageSequence?.imageCount ?? 0) > 100 && !item.confirmedImageOrder);
@@ -218,7 +252,7 @@ export function MaterialInputs({ inputs, discovery, analyses, errors = {}, check
   const remove = (id: string) => {
     if (activeId === id) {
       const index = itemIds.indexOf(id);
-      setActiveId(itemIds[index + 1] ?? itemIds[index - 1] ?? null);
+      activate(itemIds[index + 1] ?? itemIds[index - 1] ?? null);
     }
     onRemove?.(id);
   };
@@ -244,7 +278,7 @@ export function MaterialInputs({ inputs, discovery, analyses, errors = {}, check
       {total > 0 && <div className="material-list" ref={list}>
       {discovery && <div className="material-list-entry" data-material-id="colmap-discovery">
         <div className={`material-row needs-action${activeId === 'colmap-discovery' ? ' active' : ''}`}>
-          <button type="button" className="material-row-main" aria-pressed={activeId === 'colmap-discovery'} aria-expanded={activeId === 'colmap-discovery'} aria-controls={activeId === 'colmap-discovery' ? inspectorId : undefined} onClick={() => setActiveId('colmap-discovery')}><Images size={18} />
+          <button type="button" className="material-row-main" aria-pressed={activeId === 'colmap-discovery'} aria-expanded={activeId === 'colmap-discovery'} aria-controls={activeId === 'colmap-discovery' ? inspectorId : undefined} onClick={() => activate('colmap-discovery')}><Images size={18} />
             <span className="material-row-copy"><strong>{t('inputs.colmapReconstruction')}</strong><small>{discovery.models.length > 1 ? t('inputs.multipleColmapModels') : displayPath(discovery.models[0]?.model || '')}</small></span>
             <span className="material-row-type">{t('inputs.needsChoice')}</span></button>
           <button type="button" className="material-remove" disabled={disabled} aria-label={t('common.close')} onClick={() => remove('colmap-discovery')}><X size={15} /></button>
@@ -257,7 +291,7 @@ export function MaterialInputs({ inputs, discovery, analyses, errors = {}, check
 
       {inputs?.mode === 'colmap' && <div className="material-list-entry" data-material-id="colmap">
         <div className={`material-row${colmapUnavailable ? ' needs-action' : checking ? ' checking' : error ? ' error' : inputs.input.identity ? ' ready' : ' needs-action'}${activeId === 'colmap' ? ' active' : ''}`}>
-          <button type="button" className="material-row-main" aria-pressed={activeId === 'colmap'} aria-expanded={activeId === 'colmap'} aria-controls={activeId === 'colmap' ? inspectorId : undefined} onClick={() => setActiveId('colmap')}><Images size={18} />
+          <button type="button" className="material-row-main" aria-pressed={activeId === 'colmap'} aria-expanded={activeId === 'colmap'} aria-controls={activeId === 'colmap' ? inspectorId : undefined} onClick={() => activate('colmap')}><Images size={18} />
             <span className="material-row-copy"><strong>{t('inputs.colmapReconstruction')}</strong><small>{displayPath(inputs.input.model)}</small></span>
             <span className="material-row-type">{t('inputs.imported')}</span></button>
           {!readOnly && <button type="button" className="material-remove" disabled={disabled} aria-label={t('common.close')} onClick={() => remove('colmap')}><X size={15} /></button>}
@@ -265,7 +299,7 @@ export function MaterialInputs({ inputs, discovery, analyses, errors = {}, check
         {activeId === 'colmap' && (colmapUnavailable
           ? <div id={inspectorId} className="material-inspector colmap-inspector" role="status"><p className="field-note">{t('input.colmapDisabled')}</p></div>
           : <ColmapInspector id={inspectorId} input={inputs.input} checking={checking}
-            disabled={disabled} readOnly={readOnly} onColmapField={onColmapField} />)}
+            disabled={disabled || !!dragActive} readOnly={readOnly} error={error} onRetry={onRetry} onColmapField={onColmapField} maskControls={maskControls} />)}
       </div>}
 
       {items.map(item => {
@@ -279,7 +313,7 @@ export function MaterialInputs({ inputs, discovery, analyses, errors = {}, check
         const name = itemName(item, count, t);
         return <div className="material-list-entry material-item" data-material-id={item.id} key={item.id}>
           <div className={`material-row ${state}${activeId === item.id ? ' active' : ''}`}>
-            <button type="button" className="material-row-main" aria-pressed={activeId === item.id} aria-expanded={activeId === item.id} aria-controls={activeId === item.id ? inspectorId : undefined} onClick={() => setActiveId(item.id)}>
+            <button type="button" className="material-row-main" aria-pressed={activeId === item.id} aria-expanded={activeId === item.id} aria-controls={activeId === item.id ? inspectorId : undefined} onClick={() => activate(item.id)}>
               <ItemIcon size={18} /><span className="material-row-copy"><strong>{name}</strong>
                 <small>{item.source.kind === 'images' ? t('inputs.count', { count: count ?? item.source.paths.length }) : displayPath(path)}</small></span>
               <span className="material-row-meta"><strong>{t(typeKey(item, analysis, readOnly))}</strong></span>
@@ -287,15 +321,15 @@ export function MaterialInputs({ inputs, discovery, analyses, errors = {}, check
             {!readOnly && <button type="button" className="material-remove" disabled={disabled} aria-label={`${t('common.close')} ${name}`} onClick={() => remove(item.id)}><X size={15} /></button>}
           </div>
           {activeId === item.id && <MaterialInspector id={inspectorId} item={item} analysis={analysis} error={itemError} readOnly={readOnly}
-            checking={!errors[item.id] && !error && checking} disabled={disabled} onProjection={onProjection}
-            onRetry={onRetry} onImageMatchingStrategy={onImageMatchingStrategy} />}
+            checking={!errors[item.id] && !error && checking} disabled={disabled || !!dragActive} onProjection={onProjection}
+            onRetry={onRetry} onImageMatchingStrategy={onImageMatchingStrategy} maskControls={maskControls} />}
         </div>;
       })}
       </div>}
 
       {error && !Object.keys(errors).length && inputs?.mode !== 'colmap' && !discovery && <div className="material-error">
         <span>{localizePipelineMessage(locale, error)}</span>
-        {!readOnly && <button type="button" disabled={disabled || checking} onClick={onRetry}>{t('common.retry')}</button>}
+        {!readOnly && onRetry && <MediaRetryButton disabled={disabled || checking} onRetry={onRetry} />}
       </div>}
 
     </div>

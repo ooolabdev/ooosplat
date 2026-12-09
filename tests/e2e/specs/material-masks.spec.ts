@@ -1,0 +1,280 @@
+import { test, expect, e2eExecutable, type NativeApp } from '../fixtures/native';
+import { readFile, readdir, writeFile } from 'node:fs/promises';
+import { criticalHashes } from '../fixtures/lifecycle';
+import { connectNativeMcp } from '../fixtures/mcp';
+import { spawn } from 'node:child_process';
+import path from 'node:path';
+
+async function selectMask(app: NativeApp, role: '背景遮罩' | '前景遮罩', index: number, folder: boolean) {
+  const source = (await app.snapshot()).inputs[index];
+  await app.page.evaluate(paths => (window as any).__e2eDialogResults.push(paths), [source]);
+  const control = app.page.getByRole('combobox', { name: role, exact: true });
+  await control.click();
+  await app.page.locator(`.material-mask-menu [data-mask-key="${folder ? 'add-folder' : 'add-files'}"]`).click();
+  await expect(app.page.locator('.material-row.checking')).toHaveCount(0);
+  await expect.poll(async () => !['none','add-files','add-folder','unknown',null].includes(await control.getAttribute('value'))).toBe(true);
+}
+
+async function pixel(app: NativeApp, file: string, x: number, y: number) {
+  const data = (await readFile(file)).toString('base64');
+  return app.page.evaluate(async ({data,x,y}) => {
+    const img = new Image(); img.src = `data:image/png;base64,${data}`; await img.decode();
+    const canvas = document.createElement('canvas'); canvas.width = img.width; canvas.height = img.height;
+    const ctx = canvas.getContext('2d')!; ctx.drawImage(img,0,0);
+    return [...ctx.getImageData(x,y,1,1).data];
+  }, {data,x,y});
+}
+
+test.describe('material mask selector layout', () => {
+  test.use({scenario: {name:'material-mask-layout', inputs:[
+    ...Array.from({length:6}, (_, i) => ({kind:'images' as const, name:`photos-${i}`, count:3, width:256, height:256, alpha:i===0, transparent:i===0})),
+    {kind:'images', name:'wrong-mask', count:3, width:320, height:256},
+    {kind:'images', name:'valid-mask', count:3, width:256, height:256},
+  ]}});
+  test('material list grows and gray mask dropdowns fit both themes and enlarged UI', async ({app}, info) => {
+    await app.chooseInputs([0,1,2,3,4,5], false);
+    await app.page.locator('.material-row-main').first().click();
+    const list = app.page.locator('.material-list');
+    const inspector = app.page.locator('.material-inspector');
+    const trigger = app.page.getByRole('combobox', {name:'背景遮罩',exact:true});
+    const menu = app.page.getByRole('listbox', {name:'背景遮罩',exact:true});
+    await expect(list.locator('.material-item')).toHaveCount(6);
+    await expect(list).toHaveCSS('overflow-y', 'visible');
+    await expect(list).toHaveCSS('max-height', 'none');
+    await expect(inspector.locator('.media-source-type-line > .source-attribute-tags .alpha-source-status')).toBeVisible();
+    await expect(trigger).toHaveAttribute('value', 'source-alpha');
+    await expect(trigger).toHaveCSS('border-top-width', '0px');
+    const checkGray = async () => {
+      const detail = inspector.locator('.media-source-metadata');
+      const style = await detail.evaluate(element => ({color:getComputedStyle(element).color, size:getComputedStyle(element).fontSize}));
+      await expect(inspector.locator('.material-mask-label').first()).toHaveCSS('font-size', style.size);
+      await expect(trigger).toHaveCSS('color', style.color);
+      await expect(trigger).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+      await trigger.click();
+      await expect(menu).toBeVisible();
+      await expect(menu.getByRole('option')).toHaveText(['无','本素材透明通道','添加文件','添加文件夹']);
+      await expect(menu.locator('[data-mask-key="add-files"] svg, [data-mask-key="add-folder"] svg')).toHaveCount(0);
+      for (const option of await menu.getByRole('option').all()) await expect(option).toHaveCSS('color', style.color);
+      expect(await menu.evaluate(element => {
+        const rect=element.getBoundingClientRect();
+        return element.parentElement===document.body && rect.left>=0 && rect.top>=0 && rect.right<=innerWidth+1 && rect.bottom<=innerHeight+1;
+      })).toBe(true);
+    };
+    await checkGray();
+    await info.attach('light-mask-dropdown', {body:await app.page.screenshot(),contentType:'image/png'});
+    await trigger.press('Escape');
+    await expect(menu).toHaveCount(0);
+    await app.page.getByRole('button',{name:'设置',exact:true}).click();
+    await app.page.getByRole('combobox',{name:'外观',exact:true}).selectOption('dark');
+    await expect(app.page.locator('html')).toHaveAttribute('data-theme','dark');
+    await app.page.getByRole('button',{name:'关闭设置',exact:true}).click();
+    await app.page.locator('.zoom-trigger').click();
+    for(let n=0;n<4;n++) await app.page.locator('.zoom-controls > button').last().click();
+    await expect(app.page.locator('.zoom-trigger')).toHaveText('140%');
+    await app.page.locator('.zoom-trigger').click();
+    await checkGray();
+    await info.attach('dark-mask-dropdown-140', {body:await app.page.screenshot(),contentType:'image/png'});
+    await trigger.press('Escape');
+    await selectMask(app,'背景遮罩',7,true);
+    await expect(trigger.locator('.material-mask-value')).toHaveText('valid-mask');
+    await trigger.click();
+    await expect(menu.getByRole('option', {name:'valid-mask',exact:true})).toBeVisible();
+    await menu.getByRole('option', {name:'无',exact:true}).click();
+    await expect(trigger).toHaveAttribute('value','none');
+    await expect(app.page.locator('.material-row.checking')).toHaveCount(0);
+    await trigger.click();
+    await expect(menu.getByRole('option', {name:'valid-mask',exact:true})).toHaveCount(0);
+    await trigger.press('Escape');
+    await selectMask(app,'背景遮罩',7,true);
+    await expect(trigger.locator('.material-mask-value')).toHaveText('valid-mask');
+    const source = (await app.snapshot()).inputs[6];
+    await app.page.evaluate(paths => (window as any).__e2eDialogResults.push(paths), [source]);
+    await trigger.click();
+    await menu.getByRole('option',{name:'添加文件夹',exact:true}).click();
+    const retry = inspector.locator('.media-retry');
+    await expect(retry).toBeVisible();
+    await expect(retry).toHaveText('');
+    await expect(retry).toHaveAttribute('aria-label','重新检测');
+    expect(await retry.evaluate(element => {
+      const row=element.parentElement!;
+      const selectors=row.querySelector('.material-mask-selectors')!;
+      return row.lastElementChild===element && element.getBoundingClientRect().left>=selectors.getBoundingClientRect().right-1;
+    })).toBe(true);
+  });
+});
+
+test.describe('dual roles and normals-only geometry', () => {
+  test.use({scenario: {name:'dual-material-masks', geometry:true, inputs:[
+    {kind:'images',name:'photos',count:30,width:256,height:256,alpha:true,transparent:true},
+    {kind:'images',name:'background-mask',count:30,width:256,height:256},
+  ]}});
+  test('foreground ignores independently of soft background alpha and is scoped to normal assistance', async ({app}) => {
+    await app.chooseInputs([0]); await app.quality('fast');
+    const background=app.page.getByRole('combobox',{name:'背景遮罩',exact:true});
+    const foreground=app.page.getByRole('combobox',{name:'前景遮罩',exact:true});
+    await expect(background).toHaveAttribute('value', 'source-alpha');
+    await foreground.click();
+    await app.page.locator('.material-mask-menu [data-mask-key="source-alpha"]').click();
+    await expect(background).toHaveAttribute('value', 'none');
+    await selectMask(app,'背景遮罩',1,true);
+    await app.setGeometryAssistance(true);
+    await app.generate(); const done=await app.waitTerminal();
+    const {state,path:project}=app.project(done);
+    const source=state.inputs.sources[0], name=source.names[0];
+    expect(state.inputs.request.items[0].masks.foreground).toEqual({kind:'sourceAlpha'});
+    expect(state.inputs.request.items[0].masks.background.identity).toBeTruthy();
+    expect(source.maskPreparation.views[name]).toMatchObject({backgroundAlpha:true,backgroundTransparent:true});
+    expect(source.maskPreparation.views[name].foregroundSha256).toBeTruthy();
+    const train=done.calls.filter(c=>c.operation==='train'); expect(train).toHaveLength(1);
+    expect(train[0].args).toContain('--foreground-masks'); expect(train[0].args).not.toContain('--alpha-mode');
+    expect(state.brushTraining.geometry.alphaChannelRestricted).toBe(true);
+    expect(state.brushTraining.geometry.effective).toMatchObject({orientation:true,freeSpace:false,depthDistortion:false,postCull:false});
+    const dataset=path.join(project,'work/brush/geometry/dataset');
+    const alpha=await pixel(app,path.join(dataset,'images',name),40,100);
+    expect(alpha[3]).toBeGreaterThan(0); expect(alpha[3]).toBeLessThan(255);
+    expect((await pixel(app,path.join(dataset,'foreground_masks',`${name}.png`),40,100))[0]).toBe(0);
+    expect((await pixel(app,path.join(dataset,'foreground_masks',`${name}.png`),180,100))[0]).toBe(255);
+    const signature=JSON.parse(await readFile(path.join(dataset,'inputs-dataset.json'),'utf8'))[1];
+    expect(signature.mask_training.foreground[name]).toBeTruthy();
+    const requestName=(await readdir(path.join(project,'work/geometry-inference'))).find(n=>n.startsWith('request-'))!;
+    const request=JSON.parse(await readFile(path.join(project,'work/geometry-inference',requestName),'utf8'));
+    expect(request.inputRoot).not.toBe(path.join(dataset,'images'));
+    expect(await pixel(app,path.join(request.inputRoot,name),40,100)).toEqual([0,0,0,0]);
+  });
+});
+
+test.describe('reshoot preserves inherited strict foreground',()=>{
+  test.use({scenario:{name:'reshoot-dual-mask-inheritance',inputs:[
+    {kind:'images',name:'base',count:30,width:40,height:32},
+    {kind:'images',name:'base-mask',count:30,width:40,height:32,alpha:true,transparent:true},
+    {kind:'images',name:'new-background',count:30,width:40,height:32,alpha:true,transparent:true},
+  ]}});
+  test('inherits the previous foreground, keeps new alpha as background, and never alters the ancestor',async({app})=>{
+    await app.chooseInputs([0]); await selectMask(app,'前景遮罩',1,true); await app.quality('fast'); await app.generate();
+    const base=await app.waitTerminal(); const parent=app.task(base); const old=app.project(base);
+    const before=await criticalHashes(old.path);
+    const oldName=old.state.inputs.sources[0].names[0];
+    await app.reshoot(parent.task_id); await app.chooseInputs([2]); await app.generate(); await app.answerReshoot('appearance','unsure');
+    const child=await app.reference(parent.task_id);
+    const done=await app.waitTerminal('completed',child.taskId); const project=app.project(done,child.taskId);
+    const dataset=path.join(project.path,'work/brush/dataset');
+    const inherited=project.state.inputs.sources.find((s:any)=>s.id==='__source');
+    expect(inherited.maskPreparation.views[oldName].foregroundSha256).toBe(old.state.inputs.sources[0].maskPreparation.views[oldName].foregroundSha256);
+    expect(await readFile(path.join(dataset,'foreground_masks',`${oldName}.png`))).toEqual(await readFile(path.join(old.path,'work/foreground_masks',`${oldName}.png`)));
+    const newName=project.state.inputs.sources.find((s:any)=>s.id!=='__source').names[0];
+    await expect(readFile(path.join(dataset,'foreground_masks',`${newName}.png`))).rejects.toMatchObject({code:'ENOENT'});
+    expect((await readFile(path.join(dataset,'images',newName)))[25]).toBe(6);
+    expect(done.calls.filter(c=>c.operation==='train').at(-1)!.args).toContain('--foreground-masks');
+    expect(await criticalHashes(old.path)).toEqual(before);
+  });
+});
+
+test.describe('foreground-only continuation', () => {
+  test.use({scenario:{name:'foreground-resume',inputs:[
+    {kind:'images',name:'photos',count:30,width:40,height:32},
+    {kind:'images',name:'foreground-mask',count:30,width:40,height:32,alpha:true,transparent:true},
+  ],faults:[{operation:'brush:train',occurrence:1,outcome:'success',gate:'before-finish'}]}});
+  test('retains mask identity and actual dataset on continue without changing RGB into alpha',async({app})=>{
+    await app.chooseInputs([0]); await selectMask(app,'前景遮罩',1,true); await app.quality('fast'); await app.generate();
+    await expect.poll(async()=>(await app.snapshot()).pending).toContain('before-finish');
+    await app.cancelTask(); const cancelled=await app.waitTerminal('cancelled');
+    const project=app.project(cancelled); const source=project.state.inputs.sources[0];
+    const dataset=path.join(project.path,'work/brush/dataset'); const first=source.names[0];
+    const signature=await readFile(path.join(dataset,'inputs-dataset.json'),'utf8');
+    expect((await readFile(path.join(dataset,'images',first)))[25]).toBe(2); // RGB, not RGBA
+    expect(cancelled.calls.filter(c=>c.operation==='train')[0].args).toContain('--foreground-masks');
+    await app.continueTask(); const done=await app.waitTerminal();
+    expect(done.calls.filter(c=>c.operation==='train')).toHaveLength(2);
+    expect(done.calls.filter(c=>c.operation==='feature_extractor')).toHaveLength(cancelled.calls.filter(c=>c.operation==='feature_extractor').length);
+    expect(app.project(done).state.inputs.sources[0].maskPreparation).toEqual(source.maskPreparation);
+    expect(await readFile(path.join(dataset,'inputs-dataset.json'),'utf8')).toBe(signature);
+  });
+});
+
+for (const shifted of [false,true]) {
+  test.describe(`actual video timestamp alignment: ${shifted?'wrong':'matching'}`,()=>{
+    const times=Array.from({length:30},(_,i)=>i/30);
+    test.use({scenario:{name:`video-mask-${shifted}`,inputs:[
+      {kind:'video',name:'source.mp4',fps:30,duration:1,width:40,height:32,timestamps:times},
+      {kind:'video',name:'foreground.mov',fps:30,duration:1,width:40,height:32,alpha:true,transparent:true,timestamps:times.map((t,i)=>shifted&&i===11?t+0.005:t)},
+    ]}});
+    test('requires exact source-frame mapping, never the nominal frame-count tolerance',async({app})=>{
+      await app.chooseInputs([0]); await selectMask(app,'前景遮罩',1,false); await app.quality('fast'); await app.generate();
+      const done=await app.waitTerminal(shifted?'failed':'completed');
+      if(shifted){
+        expect(done.calls.filter(c=>c.operation==='feature_extractor'||c.operation==='train')).toHaveLength(0);
+        expect((app.task(done).error as {message?:string}|null)?.message).toContain('遮罩视频与原视频不同步');
+      }else{
+        expect(done.calls.filter(c=>c.operation==='extract')).toHaveLength(2);
+        expect(done.calls.find(c=>c.operation==='train')!.args).toContain('--foreground-masks');
+        const source=app.project(done).state.inputs.sources[0];
+        expect(source.panoramaRecords.every((r:any)=>source.maskPreparation.views[r.preparedName]&&r.pts!=null)).toBe(true);
+      }
+    });
+  });
+}
+
+test.describe('frozen video mask Bridge',()=>{
+  const times=Array.from({length:150},(_,i)=>i/30);
+  test.use({scenario:{name:'foreground-mask-bridge',inputs:[
+    {kind:'video',name:'clip.mp4',fps:30,duration:5,width:40,height:32,timestamps:times},
+    {kind:'video',name:'mask.mov',fps:30,duration:5,width:40,height:32,alpha:true,transparent:true,timestamps:times},
+  ],faults:[{operation:'colmap:mapper',occurrence:1,outcome:'success',registered:18}]}});
+  test('adopts exactly the same extra source indices and foreground identities',async({app})=>{
+    await app.chooseInputs([0]); await selectMask(app,'前景遮罩',1,false); await app.quality('fast'); await app.generate();
+    const done=await app.waitTerminal(); const project=app.project(done);
+    const source=project.state.inputs.sources[0];
+    expect(source.bridgeFrames.length).toBeGreaterThan(0);
+    expect(source.names.length).toBe(source.frames.initialExtractedFrames+source.bridgeFrames.length);
+    expect(Object.keys(source.maskPreparation.views).sort()).toEqual([...source.names].sort());
+    expect(source.panoramaRecords.every((r:any)=>r.pts!=null&&Math.abs(r.timestampSeconds-times[r.sourceIndex])<0.0000011)).toBe(true);
+    expect(done.calls.filter(c=>c.operation==='extract')).toHaveLength(4);
+    expect(done.calls.filter(c=>c.operation==='mapper')).toHaveLength(2);
+    expect(done.calls.find(c=>c.operation==='train')!.args).toContain('--foreground-masks');
+  });
+});
+
+test.describe('MCP and CLI mask recipe parity',()=>{
+  test.use({scenario:{name:'mask-shared-entrypoints',inputs:[
+    {kind:'images',name:'photos',count:30,width:40,height:32},
+    {kind:'images',name:'mask',count:30,width:40,height:32,alpha:true,transparent:true},
+  ]}});
+  test('both transports reach the actual strict dataset with the same effective pixel budget',async({app})=>{
+    const [source,mask]=(await app.snapshot()).inputs;
+    const inputs={mode:'materials',items:[{id:'photos',source:{kind:'imageFolder',path:source},projection:'perspective',masks:{background:null,foreground:{kind:'external',source:{kind:'imageFolder',path:mask}}}}]};
+    const client=await connectNativeMcp(app);
+    const preview=await client.call('inspect_generation_input',{inputs,quality:'fast',generation_policy:{geometryAssistanceEnabled:true}});
+    expect(preview.geometry_assistance.planned_mode).toBe('normals_only');
+    const generation_policy={geometryAssistanceEnabled:false};
+    const preflight=await client.call('inspect_generation_input',{inputs,quality:'fast',generation_policy});
+    const created=await client.call('create_generation_task',{inputs,quality:'fast',generation_policy,client_request_id:'mask-entrypoint',preflight_id:preflight.preflight_id,input_source_identity:preflight.input_source_identity,gpu_selection:{localDeviceId:'e2e-gpu-0',deviceKind:'discreteGpu',selectionConfidence:'ordered'},answers:{}});
+    await client.call('start_task',{task_id:created.task_id});
+    const mcp=await app.waitTerminal('completed',created.task_id);
+    const mcpState=app.project(mcp,created.task_id).state;
+    expect(mcpState.inputs.request.items[0].masks.foreground.identity).toBeTruthy();
+    expect(mcpState.brushTraining.fineSplatBudget.effectivePixels).toBe(30*30*32);
+    const manifest=path.join(app.root,'mask-inputs.json');
+    await writeFile(manifest,JSON.stringify(inputs),{flag:'wx'});
+    const token=await readFile(path.join(app.root,'.owner'),'utf8');
+    const projects=path.join(app.root,'cli-projects');
+    await app.stop();
+    const result=await new Promise<{code:number|null;output:string}>((resolve,reject)=>{
+      const child=spawn(e2eExecutable('splatstudio-e2e'),['generate','--input-manifest',manifest,'--quality','fast','--geometry-assistance','false','--gpu','e2e-gpu-0','--projects-root',projects],{cwd:path.resolve('.'),windowsHide:true,env:{...process.env,OOOSPLAT_E2E_ROOT:app.root,OOOSPLAT_E2E_TOKEN:token,TEMP:path.join(app.root,'temp'),TMP:path.join(app.root,'temp')},stdio:['ignore','pipe','pipe']});
+      let output='';child.stdout.on('data',chunk=>output+=chunk);child.stderr.on('data',chunk=>output+=chunk);
+      child.once('error',reject);child.once('exit',code=>resolve({code,output}));
+    });
+    expect(result.code,result.output).toBe(0);
+    // The CLI also persists a hidden task-record registry in this root.
+    const directories=(await readdir(projects,{withFileTypes:true})).filter(entry=>entry.isDirectory()&&!entry.name.startsWith('.'));
+    expect(directories).toHaveLength(1);
+    const dir=directories[0].name;
+    const cli=JSON.parse(await readFile(path.join(projects,dir,'state.json'),'utf8'));
+    expect(cli.inputs.request.items[0].masks.foreground.identity).toBe(mcpState.inputs.request.items[0].masks.foreground.identity);
+    expect(cli.brushTraining.fineSplatBudget.effectivePixels).toBe(mcpState.brushTraining.fineSplatBudget.effectivePixels);
+    expect(cli.brushTraining.resolved.preset).toEqual(mcpState.brushTraining.resolved.preset);
+    await app.start(); const after=await app.snapshot();
+    const trains=after.calls.filter(call=>call.operation==='train');
+    expect(trains).toHaveLength(2);
+    expect(trains.every(call=>call.args.includes('--foreground-masks')&&!call.args.includes('--alpha-mode'))).toBe(true);
+  });
+});

@@ -681,6 +681,14 @@ mod tests {
         assert!(html.matches(" data-ply-chunk>").count() > 1);
         assert!(html.starts_with("<!doctype html><html lang=\"en\">"));
         assert!(html.contains("id=\"viewer-runtime\""));
+        // The standalone viewer in this release exposes only flat viewing and
+        // animation controls, even on browsers with immersive capabilities.
+        for control in ["play", "replay", "reset"] {
+            assert!(html.contains(&format!("id=\"{control}\"")));
+        }
+        for control in ["xr-entries", "enter-vr", "enter-ar", "xr-overlay"] {
+            assert!(!html.contains(&format!("id=\"{control}\"")));
+        }
         assert!(!html.contains("src=\"http"));
         assert!(!html.contains(dir.path().to_str().unwrap()));
         assert_eq!(std::fs::read(&model).unwrap(), bytes);
@@ -749,9 +757,13 @@ mod tests {
         }
         let model = root.join("sample.ply");
         std::fs::write(&model, &bytes).unwrap();
-        for (name, locale) in [
-            ("sample.html", HtmlLocale::English),
-            ("sample-zh.html", HtmlLocale::Chinese),
+        let mut orthographic = view();
+        orthographic.projection = 1;
+        orthographic.ortho_height = 2.5;
+        for (name, locale, camera) in [
+            ("sample.html", HtmlLocale::English, view()),
+            ("sample-zh.html", HtmlLocale::Chinese, view()),
+            ("sample-ortho.html", HtmlLocale::English, orthographic),
         ] {
             let output = root.join(name);
             if output.exists() {
@@ -761,7 +773,7 @@ mod tests {
                 &model,
                 &output,
                 &root.join("runtime.js"),
-                &view(),
+                &camera,
                 locale,
                 &inspect_gaussian_ply(&model).unwrap(),
                 &CancellationToken::new(),

@@ -3,9 +3,17 @@ use std::path::PathBuf;
 pub(crate) const RETRY_PREPARATION_MARKER: &str = "retry_preparation_operation=";
 pub(crate) const GEOMETRY_PREPARATION: &str = "geometry_operation=prepare_training_data";
 pub(crate) const GEOMETRY_PUBLICATION: &str = "geometry_operation=prepare_publication";
+pub(crate) const GEOMETRY_INFERENCE_FAILURE: &str = "geometry_operation=inference_failure";
+pub(crate) const GEOMETRY_COMPUTE_FAILURE: &str = "geometry_operation=compute_failure";
 
 pub(crate) fn geometry_operation(detail: &str) -> bool {
-    matches!(detail, GEOMETRY_PREPARATION | GEOMETRY_PUBLICATION)
+    matches!(
+        detail,
+        GEOMETRY_PREPARATION
+            | GEOMETRY_PUBLICATION
+            | GEOMETRY_INFERENCE_FAILURE
+            | GEOMETRY_COMPUTE_FAILURE
+    )
 }
 
 /// Typed rejection of a new input. Existing execution failures retain their
@@ -36,6 +44,12 @@ pub enum SplatError {
     InputAdmission(InputAdmissionReason),
     #[error("深度与法线辅助暂不可用，请关闭该选项后再生成。")]
     GeometryUnavailable { detail: String },
+    /// Local-only evidence for a rejected successful Mapper candidate.
+    #[error("{source}")]
+    MapperInitializationEvidence {
+        source: Box<SplatError>,
+        evidence: Box<crate::pipeline::mapper_connection::TerminalEvidence>,
+    },
     #[error("{source}\n{detail}")]
     Diagnostic {
         source: Box<SplatError>,
@@ -71,7 +85,13 @@ pub type Result<T> = std::result::Result<T, SplatError>;
 
 impl SplatError {
     pub(crate) fn is_geometry_execution(&self) -> bool {
-        matches!(self, Self::Diagnostic {source, detail} if geometry_operation(detail) || source.is_geometry_execution())
+        match self {
+            Self::Diagnostic { source, detail } => {
+                geometry_operation(detail) || source.is_geometry_execution()
+            }
+            Self::MapperInitializationEvidence { source, .. } => source.is_geometry_execution(),
+            _ => false,
+        }
     }
     pub(crate) fn in_geometry_operation(self, operation: &'static str) -> Self {
         if matches!(self, Self::Cancelled) {
@@ -95,7 +115,9 @@ impl SplatError {
     /// this to add semantic context without losing `raw_os_error()`.
     pub(crate) fn io_error(&self) -> Option<&std::io::Error> {
         match self {
-            Self::Diagnostic { source, .. } => source.io_error(),
+            Self::Diagnostic { source, .. } | Self::MapperInitializationEvidence { source, .. } => {
+                source.io_error()
+            }
             Self::Io(error) => Some(error),
             _ => None,
         }
@@ -135,7 +157,9 @@ impl SplatError {
     }
 
     pub fn is_brush_oom(&self) -> bool {
-        if let Self::Diagnostic { source, .. } = self {
+        if let Self::Diagnostic { source, .. } | Self::MapperInitializationEvidence { source, .. } =
+            self
+        {
             return source.is_brush_oom();
         }
         matches!(self, Self::BrushOutOfMemory(_))

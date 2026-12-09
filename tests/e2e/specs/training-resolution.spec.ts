@@ -123,7 +123,7 @@ for (const quality of ['fast', 'balanced', 'high'] as const) {
       // fixture (base and pinhole training datasets); allow the larger case
       // to finish, while still requiring a real terminal status.
       test.setTimeout(180_000);
-      await app.chooseInputs([0, 1]); await app.quality(quality); await app.generate();
+      await app.chooseInputs([0, 1]); await app.setGeometryAssistance(true); await app.quality(quality); await app.generate();
       await expect(app.page.locator('.preflight-dialog')).toHaveCount(0);
       await expect.poll(async () => (await app.snapshot()).tasks.find(task => task.task_id === app.taskId)?.status, { timeout: 120_000 }).toMatch(/^(completed|failed|cancelled)$/);
       const result = await app.waitTerminal();
@@ -141,7 +141,7 @@ test.describe('large geometry training continuation after OOM', () => {
     ],
   } });
   test('keeps the exact raster and consumed retry across interruption and restart', async ({ app }) => {
-    await app.chooseInputs(); await app.quality('fast'); await app.generate(); await acceptSmallSets(app, 1);
+    await app.chooseInputs(); await app.setGeometryAssistance(true); await app.quality('fast'); await app.generate(); await acceptSmallSets(app, 1);
     await expect.poll(async () => (await app.snapshot()).pending).toContain('reduced-training');
     const before = await app.snapshot();
     const recipe = app.project(before).state.brushTraining;
@@ -168,7 +168,7 @@ test.describe('large geometry preparation checkpoint', () => {
     faults: [{ operation: 'inference:predict', occurrence: 1, outcome: 'success', gate: 'geometry-inference' }],
   } });
   test('persists the final resolution and budget before inference and preserves them on continue', async ({ app }) => {
-    await app.chooseInputs(); await app.quality('balanced'); await app.generate(); await acceptSmallSets(app, 1);
+    await app.chooseInputs(); await app.setGeometryAssistance(true); await app.quality('balanced'); await app.generate(); await acceptSmallSets(app, 1);
     await expect.poll(async () => (await app.snapshot()).pending).toContain('geometry-inference');
     const before = await app.snapshot();
     const recipe = app.project(before).state.brushTraining;

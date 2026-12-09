@@ -30,7 +30,7 @@ export async function selectColmapFolder(field:'model'|'images'):Promise<string|
   const path=await open({multiple:false,directory:true,title:translate(getCurrentLocale(),`inputs.${field}`)});
   return typeof path==='string'?path:null;
 }
-export const classifyMaterialPaths=(paths:string[]):Promise<import('../types/inputs').MaterialInput[]>=>invoke('classify_material_paths',{paths});
+export const classifyMaterialPaths=(paths:string[],forMasks?:boolean):Promise<import('../types/inputs').MaterialInput[]>=>invoke('classify_material_paths',{paths,forMasks});
 export const classifyGenerationPaths=(paths:string[]):Promise<import('../types/inputs').GenerationPathSelection>=>invoke('classify_generation_paths',{paths});
 export const detectMaterialGps=(item:import('../types/inputs').MaterialInput,identity:string):Promise<boolean>=>invoke('detect_material_gps',{item,identity});
 export const inspectMaterialInputs=(inputs:import('../types/inputs').GenerationInputs,quality:Quality,generationPolicy:import('../types/pipeline').GenerationPolicy):Promise<import('../types/inputs').InputsInspection>=>invoke('inspect_material_inputs',{inputs,quality,generationPolicy});
@@ -128,6 +128,9 @@ export async function getGpuSettings(refresh = false): Promise<HardwareSettingsV
 export async function setGpuSettings(hardware: HardwareSettings): Promise<HardwareSettingsView> { return invoke("set_gpu_settings", { hardware }); }
 export async function checkGeometryCapability(selection: GpuSelection, normalsOnly: boolean, refresh = false): Promise<import("../types/pipeline").GeometryCapabilityStatus> {
   return invoke("check_geometry_capability", { selection, normalsOnly, refresh });
+}
+export async function checkGeometryCapabilities(selection: GpuSelection, refresh = false): Promise<import("../types/pipeline").GeometryCapabilityViews> {
+  return invoke("check_geometry_capabilities", { selection, refresh });
 }
 export async function cancelGeometryCapability(): Promise<void> { return invoke("cancel_geometry_capability"); }
 export async function classifyDroppedInput(path: string): Promise<{ inputType: InputType }> { return invoke("classify_dropped_input", { path }); }

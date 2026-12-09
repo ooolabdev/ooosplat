@@ -43,7 +43,11 @@ fn frozen_plan(item: &MaterialInput, saved: &SourceCheckpoint) -> Result<FrozenV
     let mut selected = Vec::with_capacity(names.len());
     let mut mapping = BTreeMap::new();
     let mut seen_names = BTreeSet::new();
-    let extension = if video.has_alpha { "png" } else { "jpg" };
+    let extension = if video.has_alpha || saved.mask_preparation.is_some() {
+        "png"
+    } else {
+        "jpg"
+    };
     for record in &saved.panorama_records {
         let name = &record.prepared_name;
         let suffix = format!("frame_{:010}.{extension}", record.source_index);
@@ -62,7 +66,9 @@ fn frozen_plan(item: &MaterialInput, saved: &SourceCheckpoint) -> Result<FrozenV
                 .as_ref()
                 .and_then(|frames| frames.bridge_source_frames)
                 .is_some_and(|actual_count| record.source_index >= actual_count)
-            || (saved.projection == VideoProjection::Equirectangular && record.pts.is_none())
+            || ((saved.projection == VideoProjection::Equirectangular
+                || saved.mask_preparation.is_some())
+                && record.pts.is_none())
         {
             return Err(invalid_plan());
         }
@@ -200,6 +206,7 @@ async fn validate_owned_destinations(paths: &ProjectPaths) -> Result<()> {
         &paths.frames,
         &paths.colmap_frames,
         &paths.masks,
+        &paths.foreground_masks(),
     ] {
         tokio::fs::create_dir_all(root).await?;
         let info = tokio::fs::symlink_metadata(root).await?;
@@ -256,6 +263,90 @@ impl PipelineRunner {
         );
         self.events
             .stage(PipelineStage::ExtractingFrames, 0., "FFmpeg 开始提取画面");
+        if let Some(receipt) = &saved.mask_preparation {
+            let rebuilt = Box::pin(self.prepare_masked_video_frozen(
+                paths,
+                item,
+                saved.video.as_ref().ok_or_else(invalid_plan)?,
+                &plan.selected,
+                &staging,
+                (dimensions[0], dimensions[1]),
+                &receipt.binding,
+            ))
+            .await?;
+            let cancel = self.process_manager.child_token();
+            let local_names = plan
+                .selected
+                .iter()
+                .map(|frame| format!("frame_{:010}.png", frame.source_frame_index))
+                .collect::<Vec<_>>();
+            let required = super::super::feature_input::complete_material_masks(
+                &staging.join("frames"),
+                &staging.join("colmap_frames"),
+                &staging.join("masks"),
+                &[local_names],
+                &cancel,
+                &mut super::super::feature_input::WhiteTemplates::new(),
+            )?;
+            if rebuilt.views.len() != receipt.views.len() {
+                return Err(invalid_plan());
+            }
+            for frame in &plan.selected {
+                let name = plan
+                    .names
+                    .get(&frame.source_frame_index)
+                    .ok_or_else(invalid_plan)?;
+                let local = format!("frame_{:010}.png", frame.source_frame_index);
+                if rebuilt.views.get(&local) != receipt.views.get(name)
+                    || required.contains(&local)
+                        != saved
+                            .feature_mask_names
+                            .as_ref()
+                            .is_some_and(|names| names.contains(name))
+                {
+                    return Err(SplatError::Process(
+                        crate::pipeline::material_masks::IDENTITY_ERROR.into(),
+                    ));
+                }
+            }
+            for frame in &plan.selected {
+                let name = &plan.names[&frame.source_frame_index];
+                let local = format!("frame_{:010}.png", frame.source_frame_index);
+                for (source, dest) in [
+                    (staging.join("frames").join(&local), paths.frames.join(name)),
+                    (
+                        staging.join("colmap_frames").join(&local),
+                        paths.colmap_frames.join(name),
+                    ),
+                ] {
+                    install_owned_copy(&source, &dest, &cancel).await?;
+                }
+                for (root, dest) in [
+                    (staging.join("masks"), paths.masks.clone()),
+                    (staging.join("foreground_masks"), paths.foreground_masks()),
+                ] {
+                    let from = root.join(format!("{local}.png"));
+                    if from.try_exists()? {
+                        install_owned_copy(&from, &dest.join(format!("{name}.png")), &cancel)
+                            .await?;
+                    }
+                }
+            }
+            receipt.validate(
+                &paths.frames,
+                &paths.colmap_frames,
+                &paths.masks,
+                &paths.foreground_masks(),
+                &cancel,
+            )?;
+            let mut restored = saved.clone();
+            restored.working_dimensions = Some(dimensions);
+            restored.adopted = 0;
+            restored.camera_ids.clear();
+            restored.camera_assignment = None;
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            return Ok(restored);
+        }
         let extracted = crate::engines::ffmpeg::extract_selected_frames(
             &self.engines.ffmpeg,
             item.source.path(),
@@ -336,6 +427,7 @@ mod tests {
 
     fn fixture() -> (MaterialInput, SourceCheckpoint) {
         let item = MaterialInput {
+            masks: None,
             id: "video".into(),
             source: InputSource::Video {
                 path: PathBuf::from("video.mov"),
@@ -370,6 +462,7 @@ mod tests {
             })
             .collect();
         let saved = SourceCheckpoint {
+            mask_preparation: None,
             feature_mask_names: None,
             id: "video".into(),
             identity: "identity".into(),

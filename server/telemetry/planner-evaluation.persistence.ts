@@ -42,10 +42,11 @@ export function toPlannerEvaluationRow(
     planner_enabled: p.plannerEnabled,
     planner_version: p.plannerVersion,
     quality_preset: p.qualityPreset,
-    input_type: p.inputType,
+    input_type: p.inputType ?? null,
     failure_stage: p.failureStage,
     error_code: p.errorCode,
     total_duration_ms: p.totalDurationMs,
+    geometry_assistance: p.geometryAssistance ?? null,
 
     source_width: frame?.sourceWidth ?? null,
     source_height: frame?.sourceHeight ?? null,

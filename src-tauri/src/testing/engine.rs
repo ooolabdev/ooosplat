@@ -17,7 +17,9 @@ fn brush_dataset(args: &[String]) -> Result<&str> {
     let mut positional = None;
     let mut n = 0;
     while n < args.len() {
-        if args[n].starts_with("--") {
+        if args[n] == "--foreground-masks" {
+            n += 1;
+        } else if args[n].starts_with("--") {
             n += 2;
         } else {
             if positional.replace(args[n].as_str()).is_some() {
@@ -165,9 +167,9 @@ fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<
         ("colmap", "sequential_matcher") => "--database_path --FeatureMatching.gpu_index --FeatureMatching.use_gpu --SequentialMatching.loop_detection --SequentialMatching.loop_detection_num_images --SequentialMatching.loop_detection_period --SequentialMatching.overlap --SequentialMatching.vocab_tree_path",
         ("colmap", "vocab_tree_matcher") => "--database_path --FeatureMatching.gpu_index --FeatureMatching.use_gpu --VocabTreeMatching.vocab_tree_path --VocabTreeMatching.num_images",
         ("colmap", "vocab_tree_retriever") => "--database_image_list_path --database_path --num_checks --num_images --num_images_after_verification --num_neighbors --query_image_list_path --vocab_tree_path",
-        ("brush", "train") => "--export-every --export-name --export-path --growth-grad-threshold --growth-select-fraction --growth-start-iter --growth-stop-iter --max-resolution --max-splats --refine-every --sh-degree --total-train-iters --max-scene-batch-cache-size --alpha-mode --lr-mean --lr-mean-end --lr-coeffs-dc --lr-opac --lr-scale --lr-rotation --mean-noise-weight --geometry-supervision --geometry-orientation --geometry-free-space --geometry-depth-distortion --geometry-orientation-weight --geometry-free-space-weight --geometry-depth-distortion-weight",
+        ("brush", "train") => "--export-every --export-name --export-path --growth-grad-threshold --growth-select-fraction --growth-start-iter --growth-stop-iter --max-resolution --max-splats --refine-every --sh-degree --total-train-iters --max-scene-batch-cache-size --alpha-mode --lr-mean --lr-mean-end --lr-coeffs-dc --lr-opac --lr-scale --lr-rotation --mean-noise-weight --geometry-supervision --geometry-orientation --geometry-free-space --geometry-depth-distortion --geometry-orientation-weight --geometry-free-space-weight --geometry-depth-distortion-weight --foreground-masks",
         ("ffprobe", "probe" | "timestamps") => "-v -of -select_streams -show_entries -show_frames -show_format -show_streams",
-        ("ffmpeg", "extract" | "preview") => "-filter_script:v -filter_complex_script -fps_mode -hide_banner -i -nostats -nostdin -progress -q:v -start_number -stats_enc_pre -stats_enc_pre_fmt -y -ss -vf -frames:v -map -c:v -pix_fmt",
+        ("ffmpeg", "extract" | "preview") => "-filter_script:v -filter_complex_script -fps_mode -hide_banner -i -nostats -nostdin -progress -q:v -start_number -stats_enc_pre -stats_enc_pre_fmt -y -ss -vf -frames:v -map -c:v -pix_fmt -copyts",
         _ => return Err(invalid("unmodelled argument grammar")),
     };
     let switches = [
@@ -181,6 +183,8 @@ fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<
         "-nostats",
         "-nostdin",
         "-y",
+        "-copyts",
+        "--foreground-masks",
     ];
     let mut seen = BTreeSet::new();
     let mut positionals = 0;
@@ -301,7 +305,17 @@ pub async fn execute(
         }
     }
     if engine == "brush" && operation == "train" {
-        safe_path(&h.root, Path::new(brush_dataset(&args)?))?;
+        let dataset = safe_path(&h.root, Path::new(brush_dataset(&args)?))?;
+        let actual = crate::pipeline::material_masks::foreground_inventory(
+            &dataset.join("foreground_masks"),
+            &dataset.join("images"),
+            &cancel,
+        )?;
+        if actual.is_empty() == args.iter().any(|arg| arg == "--foreground-masks")
+            || (!actual.is_empty() && args.iter().any(|arg| arg == "--alpha-mode"))
+        {
+            return Err(invalid("independent fixture check: strict foreground flag does not match the actual dataset"));
+        }
     }
     let mut init_files: Vec<String> = if engine == "brush" && operation == "train" {
         std::fs::read_dir(brush_dataset(&args)?)?
@@ -556,6 +570,7 @@ pub async fn execute(
                 stderr = "Finding good initial image pair\nRegistering initial image pair #1 and #2\nGlobal bundle adjustment\nDiscarding reconstruction due to bad initial pair\nFailed to create any sparse model\n".into();
                 String::new()
             },
+            "mapper_rejected_success" if engine == "colmap" && operation == "mapper" => artifacts::mapper_rejected_success(&args, &scope)?,
             "disconnected_matches" if engine == "colmap" && matches!(operation.as_str(), "sequential_matcher" | "exhaustive_matcher") => artifacts::disconnected_matches(&args)?,
             "oom" | "oom_unknown" | "oom_legacy" if engine=="brush" && operation=="train" => {
                 code=1; stderr="GPU out of memory: failed to allocate device memory\n".into();
@@ -650,7 +665,8 @@ fn success(
             return Ok(help());
         }
         match (engine, op) {
-            ("brush", "help") if h.scenario.geometry => Ok("--geometry-supervision\n--geometry-orientation\n--geometry-free-space\n--geometry-depth-distortion\n--geometry-orientation-weight\n--geometry-free-space-weight\n--geometry-depth-distortion-weight\n".into()),
+            ("brush", "help") if h.scenario.geometry => Ok("--geometry-supervision\n--geometry-orientation\n--geometry-free-space\n--geometry-depth-distortion\n--geometry-orientation-weight\n--geometry-free-space-weight\n--geometry-depth-distortion-weight\n--foreground-masks\n".into()),
+            ("brush", "help") => Ok("--foreground-masks\n".into()),
             ("inference", "predict") => artifacts::geometry_maps(h,args),
             ("geometry", "free_space" | "votes") => artifacts::geometry_compute(h,args),
             ("geometry", "pair") => {

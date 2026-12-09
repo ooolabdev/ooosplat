@@ -21,8 +21,9 @@ use crate::{
 };
 
 pub use event::{
-    DurationBucket, FrameCountBucket, TelemetryErrorCode, TelemetryEvent, TelemetryInputType,
-    TelemetryPlannerOutcome, TelemetryQuality, TelemetryRunKind, TelemetryStage,
+    DurationBucket, FrameCountBucket, PlannerGeometryAssistance, TelemetryErrorCode,
+    TelemetryEvent, TelemetryInputType, TelemetryPlannerOutcome, TelemetryQuality,
+    TelemetryRunKind, TelemetryStage,
 };
 pub use service::{TelemetryDeliveryStatus, TelemetryPreferences, TelemetryService};
 
@@ -37,7 +38,7 @@ mod failure_stage_tests {
     use super::*;
 
     #[tokio::test]
-    async fn mixed_inputs_keep_basic_events_without_a_fabricated_type_or_planner_summary() {
+    async fn mixed_inputs_report_started_and_terminal_events_without_a_fabricated_frame_plan() {
         use crate::pipeline::inputs::{GenerationInputs, InputSource};
         let root = tempfile::tempdir().unwrap();
         let (service, captured) = TelemetryService::recording(root.path().join("telemetry.json"));
@@ -47,6 +48,7 @@ mod failure_stage_tests {
                 .into_iter()
                 .enumerate()
                 .map(|(index, source)| crate::pipeline::inputs::MaterialInput {
+                    masks: None,
                     id: format!("input-{index}"),
                     source,
                     identity: None,
@@ -74,12 +76,16 @@ mod failure_stage_tests {
             Some(TelemetryInputType::Images)
         );
         let mixed = inputs(vec![video(), images()]);
-        assert_eq!(material_input_type(&mixed), None);
-        let failed = PipelineTelemetrySession::new_for_input(
+        assert_eq!(material_input_type(&mixed), Some(TelemetryInputType::Mixed));
+        let failed = PipelineTelemetrySession::new_with_planner_evaluation(
             service.clone(),
             Quality::Balanced,
             material_input_type(&mixed),
+            TelemetryRunKind::New,
+            true,
+            Default::default(),
         );
+        failed.generation_started();
         failed.generation_started();
         failed.observe(&PipelineEvent::mapped(
             PipelineStage::Matching,
@@ -88,7 +94,15 @@ mod failure_stage_tests {
         ));
         failed.generation_failed(&SplatError::Process("fixture".into()));
         failed.generation_failed(&SplatError::Process("duplicate".into()));
-        let completed = PipelineTelemetrySession::new_for_input(service, Quality::Balanced, None);
+        let completed = PipelineTelemetrySession::new_with_planner_evaluation(
+            service,
+            Quality::Balanced,
+            None,
+            TelemetryRunKind::Resume,
+            true,
+            Default::default(),
+        );
+        completed.generation_started();
         completed.generation_completed(100, 60, None);
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
@@ -103,6 +117,14 @@ mod failure_stage_tests {
                         && events
                             .iter()
                             .any(|value| value["event"] == "pipeline_stage_completed")
+                        && events
+                            .iter()
+                            .filter(|value| value["event"] == "planner_evaluation")
+                            .count()
+                            == 2
+                        && events
+                            .iter()
+                            .any(|value| value["event"] == "generation_started")
                 };
                 if done {
                     break;
@@ -120,13 +142,27 @@ mod failure_stage_tests {
                 .count(),
             1
         );
-        assert!(!events.iter().any(|value| matches!(
-            value["event"].as_str(),
-            Some("generation_started" | "planner_evaluation")
-        )));
-        assert!(events
+        let starts: Vec<_> = events
             .iter()
-            .all(|value| value["properties"].get("inputType").is_none()));
+            .filter(|value| value["event"] == "generation_started")
+            .collect();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0]["properties"]["inputType"], "mixed");
+        let outcomes: Vec<_> = events
+            .iter()
+            .filter(|value| value["event"] == "planner_evaluation")
+            .map(|value| &value["properties"])
+            .collect();
+        assert_eq!(outcomes.len(), 2);
+        let failed = outcomes.iter().find(|p| p["outcome"] == "failed").unwrap();
+        assert_eq!(failed["inputType"], "mixed");
+        let resumed = outcomes
+            .iter()
+            .find(|p| p["outcome"] == "completed")
+            .unwrap();
+        assert!(resumed.get("inputType").is_none());
+        assert_eq!(resumed["runKind"], "resume");
+        assert!(outcomes.iter().all(|p| p["framePlan"].is_null()));
     }
 
     #[tokio::test]
@@ -163,6 +199,7 @@ struct PlannerTelemetryRun {
     run_kind: TelemetryRunKind,
     planner_enabled: bool,
     tracker: PlannerEffectivenessTracker,
+    geometry_assistance: Mutex<Option<PlannerGeometryAssistance>>,
     emitted: AtomicBool,
 }
 
@@ -174,6 +211,7 @@ pub struct PipelineTelemetrySession {
     input_type: Option<TelemetryInputType>,
     started: Instant,
     timing: Mutex<StageTiming>,
+    entered_execution: AtomicBool,
     finished: AtomicBool,
     planner_run: Option<PlannerTelemetryRun>,
 }
@@ -187,8 +225,7 @@ impl PipelineTelemetrySession {
         Self::new_for_input(service, quality, Some(input_type))
     }
 
-    /// Basic events do not need an accurately representable Planner source.
-    /// Truly mixed inputs omit only the started event; no new wire enum is sent.
+    /// Basic events do not require scalar frame-plan metrics.
     pub(crate) fn new_for_input(
         service: TelemetryService,
         quality: Quality,
@@ -203,6 +240,7 @@ impl PipelineTelemetrySession {
                 active: None,
                 last_stage: None,
             }),
+            entered_execution: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             planner_run: None,
         }
@@ -211,7 +249,7 @@ impl PipelineTelemetrySession {
     pub fn new_with_planner_evaluation(
         service: TelemetryService,
         quality: Quality,
-        input_type: TelemetryInputType,
+        input_type: impl Into<Option<TelemetryInputType>>,
         run_kind: TelemetryRunKind,
         planner_enabled: bool,
         tracker: PlannerEffectivenessTracker,
@@ -219,24 +257,29 @@ impl PipelineTelemetrySession {
         Self {
             service,
             quality: quality.into(),
-            input_type: Some(input_type),
+            input_type: input_type.into(),
             started: Instant::now(),
             timing: Mutex::new(StageTiming {
                 active: None,
                 last_stage: None,
             }),
+            entered_execution: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             planner_run: Some(PlannerTelemetryRun {
                 run_id: uuid::Uuid::new_v4(),
                 run_kind,
                 planner_enabled,
                 tracker,
+                geometry_assistance: Mutex::new(None),
                 emitted: AtomicBool::new(false),
             }),
         }
     }
 
     pub fn generation_started(&self) {
+        if self.entered_execution.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let Some(input_type) = self.input_type else {
             return;
         };
@@ -244,6 +287,26 @@ impl PipelineTelemetrySession {
             quality_preset: self.quality,
             input_type,
         });
+    }
+
+    /// Capture only the terminal, run-matched observation. A run with no
+    /// observations yet can still truthfully report that training was not reached.
+    pub(crate) fn observe_run_geometry(
+        &self,
+        observations: Option<&crate::pipeline::run_observation::RunObservations>,
+    ) {
+        if let Some(run) = &self.planner_run {
+            let summary = observations
+                .map(PlannerGeometryAssistance::from)
+                .unwrap_or_else(|| {
+                    PlannerGeometryAssistance::from(
+                        &crate::pipeline::run_observation::RunObservations::default(),
+                    )
+                });
+            *run.geometry_assistance
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(summary);
+        }
     }
 
     pub fn observe(&self, event: &PipelineEvent) {
@@ -318,12 +381,13 @@ impl PipelineTelemetrySession {
         }
         // An unsupported new selection never started a generation attempt.
         // Do not turn its UI/MCP admission rejection into a failed-task event.
-        if matches!(
-            error,
-            SplatError::Cancelled
-                | SplatError::InputAdmission(_)
-                | SplatError::GeometryUnavailable { .. }
-        ) {
+        if matches!(error, SplatError::Cancelled)
+            || (!self.entered_execution.load(Ordering::Acquire)
+                && matches!(
+                    error,
+                    SplatError::InputAdmission(_) | SplatError::GeometryUnavailable { .. }
+                ))
+        {
             return;
         }
         let stage = self.current_stage();
@@ -388,9 +452,6 @@ impl PipelineTelemetrySession {
         let Some(run) = &self.planner_run else {
             return;
         };
-        let Some(input_type) = self.input_type else {
-            return;
-        };
         if run
             .emitted
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -406,11 +467,16 @@ impl PipelineTelemetrySession {
             planner_enabled: run.planner_enabled,
             planner_version: run.planner_enabled.then_some(PLANNER_VERSION_V1),
             quality_preset: self.quality,
-            input_type,
+            input_type: self.input_type,
             total_duration_ms: self.elapsed_ms(),
             failure_stage,
             error_code,
             snapshot: Box::new(run.tracker.snapshot()),
+            geometry_assistance: run
+                .geometry_assistance
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
         });
     }
 }
@@ -436,7 +502,7 @@ pub(crate) fn material_input_type(
     {
         Some(TelemetryInputType::Images)
     } else {
-        None
+        Some(TelemetryInputType::Mixed)
     }
 }
 
@@ -454,21 +520,40 @@ fn pipeline_stage_from_telemetry(stage: TelemetryStage) -> Option<PipelineStage>
     }
 }
 
-fn geometry_error_code(error: &SplatError) -> TelemetryErrorCode {
+fn geometry_operation_code(detail: &str) -> Option<TelemetryErrorCode> {
+    match detail {
+        crate::error::GEOMETRY_INFERENCE_FAILURE => Some(TelemetryErrorCode::MogeInferenceFailed),
+        crate::error::GEOMETRY_COMPUTE_FAILURE => Some(TelemetryErrorCode::GeometryComputeFailed),
+        _ => None,
+    }
+}
+
+fn geometry_error_code(
+    error: &SplatError,
+    operation: Option<TelemetryErrorCode>,
+) -> TelemetryErrorCode {
     match error {
-        SplatError::Diagnostic { source, .. } => geometry_error_code(source),
+        SplatError::Diagnostic { source, detail } => {
+            geometry_error_code(source, geometry_operation_code(detail).or(operation))
+        }
+        SplatError::MapperInitializationEvidence { source, .. } => {
+            geometry_error_code(source, operation)
+        }
         // The inference protocol uses InvalidData without an OS code for
         // semantic/receipt validation. It is not a disk or permissions error.
         SplatError::Io(e)
             if e.raw_os_error().is_none() && e.kind() == std::io::ErrorKind::InvalidData =>
         {
-            TelemetryErrorCode::Unknown
+            operation.unwrap_or(TelemetryErrorCode::Unknown)
         }
         SplatError::Io(_)
         | SplatError::EngineMissing(_)
         | SplatError::GeometryUnavailable { .. }
         | SplatError::UnsupportedEngine(_)
-        | SplatError::EngineStart { .. } => safe_error_code(error, None),
+        | SplatError::EngineStart { .. }
+        | SplatError::InputAdmission(_)
+        | SplatError::InvalidVideo(_)
+        | SplatError::InvalidPath(_) => safe_error_code(error, None),
         // A worker message can contain the word OOM. It is never Brush evidence.
         SplatError::Process(message)
             if {
@@ -478,7 +563,9 @@ fn geometry_error_code(error: &SplatError) -> TelemetryErrorCode {
         {
             TelemetryErrorCode::DiskSpaceLow
         }
-        _ => TelemetryErrorCode::Unknown,
+        // Only explicitly identified auxiliary operations get a new code.
+        // Broad preparation/publication contexts remain unknown.
+        _ => operation.unwrap_or(TelemetryErrorCode::Unknown),
     }
 }
 
@@ -487,9 +574,10 @@ fn safe_error_code(error: &SplatError, stage: Option<TelemetryStage>) -> Telemet
         // Geometry shares the training timeline, not the Brush process. A CPU
         // or WebGPU worker failure must never inflate the Brush/OOM bucket.
         SplatError::Diagnostic { source, detail } if crate::error::geometry_operation(detail) => {
-            geometry_error_code(source)
+            geometry_error_code(source, geometry_operation_code(detail))
         }
-        SplatError::Diagnostic { source, .. } => safe_error_code(source, stage),
+        SplatError::Diagnostic { source, .. }
+        | SplatError::MapperInitializationEvidence { source, .. } => safe_error_code(source, stage),
         SplatError::EngineMissing(_)
         | SplatError::EngineStart { .. }
         | SplatError::GeometryUnavailable { .. }
@@ -764,6 +852,150 @@ mod tests {
         ] {
             assert!(!bytes.contains(forbidden), "{forbidden}");
         }
+    }
+
+    #[tokio::test]
+    async fn geometry_terminal_failures_and_successful_fallback_use_only_approved_codes() {
+        use crate::error::{
+            GEOMETRY_COMPUTE_FAILURE, GEOMETRY_INFERENCE_FAILURE, GEOMETRY_PREPARATION,
+        };
+        use crate::pipeline::{
+            geometry_supervision::MogeFailureKind,
+            run_observation::{Fact, GeometryMode, RunObservations},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let (service, wire) = TelemetryService::recording(root.path().join("preferences.json"));
+        service.enable_for_test().await;
+        let session = || {
+            PipelineTelemetrySession::new_with_planner_evaluation(
+                service.clone(),
+                Quality::Fast,
+                TelemetryInputType::Images,
+                TelemetryRunKind::New,
+                true,
+                Default::default(),
+            )
+        };
+
+        // An entry rejection is not an accepted run.
+        session().generation_failed(&SplatError::GeometryUnavailable {
+            detail: "private resource detail".into(),
+        });
+        let cases = [
+            (
+                SplatError::Process("private inference OOM detail".into())
+                    .in_geometry_operation(GEOMETRY_INFERENCE_FAILURE),
+                TelemetryErrorCode::MogeInferenceFailed,
+                "moge_inference_failed",
+            ),
+            (
+                SplatError::Process("private vote failure detail".into())
+                    .in_geometry_operation(GEOMETRY_COMPUTE_FAILURE),
+                TelemetryErrorCode::GeometryComputeFailed,
+                "geometry_compute_failed",
+            ),
+            (
+                SplatError::Io(std::io::Error::from_raw_os_error(112))
+                    .in_geometry_operation(GEOMETRY_INFERENCE_FAILURE),
+                TelemetryErrorCode::DiskSpaceLow,
+                "disk_space_low",
+            ),
+            (
+                SplatError::Io(std::io::Error::from_raw_os_error(5))
+                    .in_geometry_operation(GEOMETRY_COMPUTE_FAILURE),
+                TelemetryErrorCode::IoFailed,
+                "io_failed",
+            ),
+            (
+                SplatError::GeometryUnavailable {
+                    detail: "private resource detail".into(),
+                },
+                TelemetryErrorCode::EngineUnavailable,
+                "engine_unavailable",
+            ),
+        ];
+        let expected_wire: Vec<_> = cases.iter().map(|(_, _, code)| *code).collect();
+        for (error, expected, _) in cases {
+            // Also exercise unwrapped GeometryUnavailable after admission.
+            let error = if matches!(error, SplatError::GeometryUnavailable { .. }) {
+                error
+            } else {
+                error.in_geometry_operation(GEOMETRY_PREPARATION)
+            };
+            assert_eq!(
+                safe_error_code(&error, Some(TelemetryStage::TrainingSplats)),
+                expected
+            );
+            let s = session();
+            s.generation_started();
+            s.observe_run_geometry(None);
+            s.generation_failed(&error);
+            s.generation_failed(&error);
+        }
+        let cancelled = session();
+        cancelled.generation_started();
+        cancelled.generation_failed(&SplatError::Cancelled);
+
+        let mut observations = RunObservations::default();
+        observations.apply(Fact::Requested(true));
+        observations.apply(Fact::GeometryRgbFallback(
+            MogeFailureKind::GeometryComputeFailed,
+        ));
+        observations.apply(Fact::BrushStarted {
+            oom_retry: false,
+            cap: None,
+            geometry_mode: Some(GeometryMode::Off),
+        });
+        let success = session();
+        success.generation_started();
+        success.observe_run_geometry(Some(&observations));
+        success.generation_completed(100, 20, None);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let ready = {
+                    let events = wire.lock().unwrap();
+                    events
+                        .iter()
+                        .filter(|e| e["event"] == "planner_evaluation")
+                        .count()
+                        == expected_wire.len() + 1
+                        && events
+                            .iter()
+                            .filter(|e| e["event"] == "generation_failed")
+                            .count()
+                            == expected_wire.len()
+                        && events.iter().any(|e| e["event"] == "generation_completed")
+                };
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let events = wire.lock().unwrap();
+        let expected: std::collections::BTreeSet<_> = expected_wire.into_iter().collect();
+        for kind in ["planner_evaluation", "generation_failed"] {
+            let actual: std::collections::BTreeSet<_> = events
+                .iter()
+                .filter(|e| e["event"] == kind)
+                .filter_map(|e| e["properties"]["errorCode"].as_str())
+                .collect();
+            assert_eq!(actual, expected);
+        }
+        let completed = events
+            .iter()
+            .find(|e| {
+                e["event"] == "planner_evaluation" && e["properties"]["outcome"] == "completed"
+            })
+            .unwrap();
+        assert!(completed["properties"]["errorCode"].is_null());
+        let geometry = &completed["properties"]["geometryAssistance"];
+        assert_eq!(geometry["requested"], true);
+        assert_eq!(geometry["mode"], "off");
+        assert_eq!(geometry["rgbFallbackReason"], "geometry_compute_failed");
+        assert!(!serde_json::to_string(&*events).unwrap().contains("private"));
     }
 
     #[test]

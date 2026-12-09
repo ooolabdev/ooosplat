@@ -215,12 +215,34 @@ pub fn require_verified_cli(executable: &Path) -> Result<()> {
 
 pub(crate) async fn run_colmap(
     executable: &Path,
-    mut args: Vec<OsString>,
+    args: Vec<OsString>,
     working_directory: &Path,
     log_path: PathBuf,
     manager: &ProcessManager,
     observer: Option<ProcessObserver>,
 ) -> Result<()> {
+    Box::pin(run_colmap_invocation(
+        executable,
+        args,
+        working_directory,
+        log_path,
+        manager,
+        observer,
+    ))
+    .await
+    .map(|_| ())
+}
+
+use crate::pipeline::mapper_connection::{self, InvocationEvidence, TerminalEvidence};
+
+async fn run_colmap_invocation(
+    executable: &Path,
+    mut args: Vec<OsString>,
+    working_directory: &Path,
+    log_path: PathBuf,
+    manager: &ProcessManager,
+    observer: Option<ProcessObserver>,
+) -> Result<Option<Box<InvocationEvidence>>> {
     let camera_config = working_directory.join("panorama-camera.json");
     if args.first().is_some_and(|a| a == "feature_extractor") && camera_config.is_file() {
         let config: crate::video::panorama::PanoramaCheckpoint =
@@ -273,10 +295,19 @@ pub(crate) async fn run_colmap(
             observer: Some(combined_observer),
         })
         .await?;
+    let evidence = evidence.lock().unwrap_or_else(|p| p.into_inner()).clone();
     if output.success {
-        Ok(())
+        // Do not touch the database on a normal successful Mapper. Its
+        // bounded invocation evidence is resolved only if admission rejects it.
+        Ok(connection_request
+            .filter(|_| evidence.mapper_success_evidence_allowed())
+            .map(|request| {
+                Box::new(InvocationEvidence {
+                    request,
+                    rejected: evidence.mapper_rejected_pairs().to_vec(),
+                })
+            }))
     } else {
-        let evidence = evidence.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let mut failure = crate::failure::EngineProcessFailure::from_output_with_evidence(
             crate::pipeline::PipelineEngine::Colmap,
             &operation,
@@ -324,10 +355,10 @@ async fn run_mapper_with_ceres_fallback(
         selection,
     ))
     .await;
-    let initial_geometry_failure = match attempt.result {
-        Ok(()) => None,
+    let (initial_geometry_failure, initial_invocation) = match attempt.result {
+        Ok(invocation) => (None, invocation),
         Err(SplatError::EngineProcess(failure)) if failure.is_mapper_geometry_failure() => {
-            Some(*failure)
+            (Some(*failure), None)
         }
         Err(error) => return Err(error),
     };
@@ -353,6 +384,7 @@ async fn run_mapper_with_ceres_fallback(
         observer,
         actual_selection,
         initial_geometry_failure,
+        initial_invocation,
     ))
     .await
 }
@@ -362,7 +394,7 @@ async fn run_mapper_with_ceres_fallback(
 /// cannot accidentally re-enable a Caspar backend already disabled in session.
 struct MapperAttemptOutcome {
     used_caspar: bool,
-    result: Result<()>,
+    result: Result<Option<Box<InvocationEvidence>>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -383,14 +415,14 @@ async fn run_mapper_with_ceres_fallback_once(
             result: Err(error),
         };
     }
-    let result = run_colmap(
+    let result = Box::pin(run_colmap_invocation(
         executable,
         caspar_args,
         working_directory,
         log_path.clone(),
         manager,
         observer.clone(),
-    )
+    ))
     .await;
     let Some(index) = selection.gpu_index else {
         return MapperAttemptOutcome {
@@ -399,10 +431,10 @@ async fn run_mapper_with_ceres_fallback_once(
         };
     };
     let caspar_error = match result {
-        Ok(()) => {
+        Ok(invocation) => {
             return MapperAttemptOutcome {
                 used_caspar: true,
-                result: Ok(()),
+                result: Ok(invocation),
             }
         }
         Err(error) if should_retry_mapper_with_ceres(selection, &error) => error,
@@ -451,23 +483,23 @@ async fn run_mapper_with_ceres_fallback_once(
         };
     }
     super::colmap_ba::append_explicit_ceres_options(&mut ceres_args);
-    let result = match run_colmap(
+    let result = match Box::pin(run_colmap_invocation(
         executable,
         ceres_args,
         working_directory,
         log_path.clone(),
         manager,
         observer,
-    )
+    ))
     .await
     {
-        Ok(()) => {
+        Ok(invocation) => {
             append_explanation(
                 &log_path,
                 "[OOOSplat] Ceres fallback completed successfully; Caspar is disabled for this engine/GPU for the remainder of the application process.\n",
             )
             .await;
-            Ok(())
+            Ok(invocation)
         }
         // Cancellation/start/IO failures retain their own type; an earlier
         // Caspar failure must not override the final attempt's outcome.
@@ -498,6 +530,7 @@ async fn recover_mapper_initialization(
     observer: Option<ProcessObserver>,
     mut selection: super::colmap_ba::BaSelection,
     initial_geometry_failure: Option<crate::failure::EngineProcessFailure>,
+    initial_invocation: Option<Box<InvocationEvidence>>,
 ) -> Result<()> {
     if !actual_args.first().is_some_and(|arg| arg == "mapper")
         || actual_args.iter().any(|arg| {
@@ -606,6 +639,12 @@ async fn recover_mapper_initialization(
         )
         .await;
     }
+    let mut connections = Box::new(TerminalEvidence::default());
+    if let Some(failure) = &initial_geometry_failure {
+        connections.push_failure(failure);
+    } else {
+        connections.push(Box::pin(mapper_connection::capture_invocation(initial_invocation)).await);
+    }
     let mut rejected_attempts = initial_geometry_failure.into_iter().collect::<Vec<_>>();
     let mut last_attempt_was_geometry_failure = recovering_empty_geometry_failure;
     for (index, seed) in seeds.seeds.into_iter().enumerate() {
@@ -650,8 +689,9 @@ async fn recover_mapper_initialization(
                 "Ceres retained after Caspar compatibility fallback",
             );
         }
-        if let Err(error) = execution.result {
-            if is_recoverable_mapper_geometry_failure(&error) {
+        let invocation = match execution.result {
+            Ok(invocation) => invocation,
+            Err(error) if is_recoverable_mapper_geometry_failure(&error) => {
                 last_attempt_was_geometry_failure = true;
                 append_explanation(
                     &log_path,
@@ -668,15 +708,18 @@ async fn recover_mapper_initialization(
                 )
                 .await;
                 if let SplatError::EngineProcess(failure) = error {
+                    connections.push_failure(&failure);
                     rejected_attempts.push(*failure);
                 }
                 continue;
             }
-            return Err(mapper_outcome::with_previous_geometry_attempts(
-                error,
-                rejected_attempts,
-            ));
-        }
+            Err(error) => {
+                return Err(mapper_outcome::with_previous_geometry_attempts(
+                    error,
+                    rejected_attempts,
+                ))
+            }
+        };
         last_attempt_was_geometry_failure = false;
         let checked_attempt = attempt.clone();
         let check_cancel = cancel.clone();
@@ -691,6 +734,7 @@ async fn recover_mapper_initialization(
         })?;
         if let Some(candidate) = candidate {
             if !candidate.valid_intrinsics {
+                connections.push(Box::pin(mapper_connection::capture_invocation(invocation)).await);
                 append_explanation(&log_path, &format!(
                     "[OOOSplat] Initialization check {}: initialization_rejection=invalid_intrinsics\n{}\n",
                     index + 1, candidate.invalid_camera_parameters.join("\n"),
@@ -725,6 +769,9 @@ async fn recover_mapper_initialization(
                 )
                 .await;
             }
+        } else {
+            // A normal exit without a model is not proof of a rejected pair.
+            connections.push(None);
         }
         if best.as_ref().is_some_and(|best| {
             best.valid_intrinsics && best.registered_images >= seeds.input_images
@@ -748,34 +795,38 @@ async fn recover_mapper_initialization(
             .then(|| rejected_attempts.pop())
             .flatten()
         {
-            return Err(mapper_outcome::with_previous_geometry_attempts(
-                SplatError::EngineProcess(Box::new(last)),
-                rejected_attempts,
-            ));
+            return Err(
+                connections.attach(mapper_outcome::with_previous_geometry_attempts(
+                    SplatError::EngineProcess(Box::new(last)),
+                    rejected_attempts,
+                )),
+            );
         }
-        return Err(mapper_outcome::with_previous_geometry_attempts(
+        return Err(connections.attach(mapper_outcome::with_previous_geometry_attempts(
             SplatError::Process(
                 "COLMAP initialization did not produce a valid sparse model during bounded alternative initializations".into(),
             ),
             rejected_attempts,
-        ));
+        )));
     };
     if !best.valid_intrinsics {
         if let Some(last) = last_attempt_was_geometry_failure
             .then(|| rejected_attempts.pop())
             .flatten()
         {
-            return Err(mapper_outcome::with_previous_geometry_attempts(
-                SplatError::EngineProcess(Box::new(last)),
-                rejected_attempts,
-            ));
+            return Err(
+                connections.attach(mapper_outcome::with_previous_geometry_attempts(
+                    SplatError::EngineProcess(Box::new(last)),
+                    rejected_attempts,
+                )),
+            );
         }
-        return Err(mapper_outcome::with_previous_geometry_attempts(
+        return Err(connections.attach(mapper_outcome::with_previous_geometry_attempts(
             SplatError::Process(
                 "COLMAP initialization produced invalid camera parameters; bounded alternative initializations did not produce a better valid reconstruction".into(),
             ),
             rejected_attempts,
-        ));
+        )));
     }
     initialization_selection::save(&output, &best, &cancel)
         .await

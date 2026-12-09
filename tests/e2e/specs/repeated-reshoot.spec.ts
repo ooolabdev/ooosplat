@@ -93,7 +93,7 @@ test.describe('transparent ancestor with repeated reshoot recovery',()=>{
     await assertFrozenMasks(app,snapshot,c.taskId,b.taskId,30);await checkParent(app,b,c,true,snapshot);
     expect(await criticalHashes(aRoot)).toEqual(aHashes);expect(await criticalHashes(bRoot)).toEqual(bHashes);
     const client=await connectNativeMcp(app);
-    const preview=await client.call('inspect_reshoot_input',{source_project_id:app.project(snapshot,a.taskId).metadata.id,input_path:snapshot.inputs[3],quality:'fast'});
+    const preview=await client.call('inspect_reshoot_input',{source_project_id:app.project(snapshot,a.taskId).metadata.id,input_path:snapshot.inputs[3],quality:'fast',generation_policy:{geometryAssistanceEnabled:true}});
     expect(preview.geometry_assistance).toMatchObject({requested:true,planned_mode:'normals_only',alpha_restricted:true,resource_state:'not_configured',requires_confirmation_to_disable:true});
     const status=await client.call('get_task_status',{task_id:c.taskId});
     expect(status.runs.at(-1).run_observations).toMatchObject({geometry_requested:false,geometry_mode:'off'});

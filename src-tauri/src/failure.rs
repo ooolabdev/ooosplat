@@ -127,6 +127,10 @@ impl EngineFailureEvidence {
         &self.mapper_rejected_pairs
     }
 
+    pub(crate) fn mapper_success_evidence_allowed(&self) -> bool {
+        !self.mapper_operational_error && self.storage.is_empty() && self.oom.is_empty()
+    }
+
     fn observe_mapper_pair(&mut self, line: &str) {
         if let Some(rest) = line
             .split_once("Registering initial image pair #")
@@ -251,6 +255,8 @@ pub struct EngineProcessFailure {
     pub mapper_geometry_failure: bool,
     /// Local-only connection evidence. Never included in error detail or reports.
     pub(crate) mapper_connection: Option<Box<crate::pipeline::mapper_connection::MapperAttempt>>,
+    pub(crate) mapper_connection_history:
+        Option<Box<crate::pipeline::mapper_connection::TerminalEvidence>>,
     pub brush_failure_reason: Option<BrushFailureReason>,
 }
 
@@ -425,6 +431,7 @@ impl EngineProcessFailure {
                 && evidence.mapper_terminal
                 && !evidence.mapper_operational_error,
             mapper_connection: None,
+            mapper_connection_history: None,
             brush_failure_reason,
         }
     }
@@ -463,6 +470,19 @@ impl std::fmt::Display for EngineProcessFailure {
 }
 
 pub fn classify(stage: Option<PipelineStage>, error: &SplatError) -> FailureClassification {
+    if let SplatError::MapperInitializationEvidence { source, .. } = error {
+        // This wrapper is only produced by the existing terminal geometric
+        // initialization rejection, not by general process/log heuristics.
+        // A normal process exit with an inadmissible camera model is still a
+        // reconstruction failure, and the local hint must be retrievable.
+        let mut classification = classify(stage, source);
+        if classification.kind.is_none() {
+            classification.engine = Some(PipelineEngine::Colmap);
+            classification.kind = Some("mapper_source");
+            classification.heuristic = false;
+        }
+        return classification;
+    }
     if let SplatError::Diagnostic { source, detail } = error {
         return classify(
             if crate::error::geometry_operation(detail) {
@@ -836,6 +856,25 @@ mod tests {
         let mut fresh = super::EngineFailureEvidence::default();
         fresh.observe("Discarding reconstruction due to bad initial pair");
         assert!(fresh.mapper_rejected_pairs().is_empty());
+    }
+
+    #[test]
+    fn mapper_success_evidence_is_local_and_rejects_operational_markers() {
+        let mut evidence = super::EngineFailureEvidence::default();
+        evidence.observe("Registering initial image pair #24 and #23");
+        evidence.observe("Global bundle adjustment");
+        evidence.observe("Discarding reconstruction due to bad initial pair");
+        assert_eq!(evidence.mapper_rejected_pairs(), &[(24, 23)]);
+        assert!(evidence.mapper_success_evidence_allowed());
+        for error in [
+            "Failed to open database: Permission denied",
+            "CUDA_ERROR_OUT_OF_MEMORY",
+            "CHECK failed: invalid memory access",
+        ] {
+            let mut operational = evidence.clone();
+            operational.observe(error);
+            assert!(!operational.mapper_success_evidence_allowed(), "{error}");
+        }
     }
     use super::*;
 

@@ -23,6 +23,14 @@ interface Props {
   showTypeIcon?: boolean;
 }
 
+export function MediaRetryButton({ disabled, onRetry }: { disabled?: boolean; onRetry: () => void }) {
+  const { t } = useI18n();
+  const label = t('source.retry');
+  return <button className="media-retry" type="button" disabled={disabled} aria-label={label} title={label} onClick={onRetry}>
+    <RotateCcw size={15} aria-hidden="true" />
+  </button>;
+}
+
 /** The connected lower half of the media picker; no independent card or preview. */
 export function MediaSourceStatus({ inputType, checking, error, detection, projection, historical, gpsDetected, gpsFallback, alphaDetected, metadataSummary, disabled, onProjectionChange, onRetry, showTypeIcon = true }: Props) {
   const { locale, t } = useI18n();
@@ -30,7 +38,7 @@ export function MediaSourceStatus({ inputType, checking, error, detection, proje
   const dimensionError = error?.includes('图片序列分辨率不一致：')
     ? error.slice(error.indexOf('图片序列分辨率不一致：')) : null;
   if (checking) return <div className="media-source-status checking" role="status" aria-live="polite"><LoaderCircle size={17} className="spin" /><span>{t(inputType === 'video' ? 'source.detectingVideo' : 'source.detectingImages')}</span></div>;
-  if (error) return <div className="media-source-status source-analysis-error" role="alert"><CircleAlert size={17} /><div><strong>{t('source.analysisFailed')}</strong>{dimensionError ? <span className="source-dimension-error">{localizePipelineMessage(locale, dimensionError)}</span> : <CompactError message={error} />}</div>{onRetry && <button className="media-retry" type="button" disabled={disabled} onClick={onRetry}><RotateCcw size={13} />{t('source.retry')}</button>}</div>;
+  if (error) return <div className="media-source-status source-analysis-error" role="alert"><CircleAlert size={17} /><div><strong>{t('source.analysisFailed')}</strong>{dimensionError ? <span className="source-dimension-error">{localizePipelineMessage(locale, dimensionError)}</span> : <CompactError message={error} />}</div>{onRetry && !historical && <MediaRetryButton disabled={disabled} onRetry={onRetry} />}</div>;
   const images = inputType === 'images';
   const panorama = projection === 'equirectangular';
   const choice = !historical && detection?.requiresChoice;
@@ -50,16 +58,18 @@ export function MediaSourceStatus({ inputType, checking, error, detection, proje
     <div className="media-source-heading source-status-hint">
       {displayTypeIcon && <TypeIcon className="media-source-type-icon" size={17} strokeWidth={1.7} aria-hidden="true" />}
       <div className="media-source-copy source-status-hint-copy">
-        <strong title={!showHint ? t(hint) : undefined}>{t(title)}</strong>
+        <div className="media-source-type-line">
+          <strong title={!showHint ? t(hint) : undefined}>{t(title)}</strong>
+          {(showGps || alphaDetected === true) && <div className="source-attribute-tags">
+            {showGps && <span className="gps-source-hint source-attribute-tag" role="status" title={gpsDescription} aria-label={gpsDescription} tabIndex={0}>
+              <MapPin className="media-source-gps-icon" size={13} strokeWidth={1.7} aria-hidden="true" /><span>{t('source.gpsTag')}</span>
+            </span>}
+            <AlphaSourceStatus detected={alphaDetected} readOnly={historical} />
+          </div>}
+        </div>
         {showHint && <p id={`${id}-hint`}>{t(hint)}</p>}
         {metadata && <p className="media-source-metadata" id={!showHint ? `${id}-hint` : undefined}>{metadata}</p>}
       </div>
-      {(showGps || alphaDetected === true) && <div className="source-attribute-tags">
-        {showGps && <span className="gps-source-hint source-attribute-tag" role="status" title={gpsDescription} aria-label={gpsDescription} tabIndex={0}>
-          <MapPin className="media-source-gps-icon" size={13} strokeWidth={1.7} aria-hidden="true" /><span>{t('source.gpsTag')}</span>
-        </span>}
-        <AlphaSourceStatus detected={alphaDetected} readOnly={historical} />
-      </div>}
     </div>
     {choice && <select id={id} className="video-type-select" aria-label={t(images ? 'source.chooseImageType' : 'source.chooseType')} aria-describedby={showHint || metadata ? `${id}-hint` : undefined} required aria-invalid={unresolved || undefined} disabled={disabled} value={projection === 'auto' ? '' : projection ?? ''} onChange={event => onProjectionChange?.((event.target.value || 'auto') as VideoProjection)}>
       <option value="">{t('source.choosePlaceholder')}</option>

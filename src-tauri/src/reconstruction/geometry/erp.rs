@@ -69,6 +69,7 @@ pub(crate) fn budget_face_parents(
     manifest_path: &Path,
     alias_model: Option<&Path>,
     prefix: &str,
+    excluded: Option<&std::collections::BTreeSet<String>>,
     cancel: &CancellationToken,
 ) -> Result<HashMap<String, u32>> {
     cancelled(cancel)?;
@@ -93,7 +94,9 @@ pub(crate) fn budget_face_parents(
             .map(|i| (i.pose.id, i.pose.name.clone()))
             .collect()
     };
-    validate_face_parents(authority, derived, manifest, &aliases, prefix, cancel)
+    validate_face_parents_with_exclusions(
+        authority, derived, manifest, &aliases, prefix, excluded, cancel,
+    )
 }
 
 #[derive(Deserialize)]
@@ -164,6 +167,20 @@ fn validate_face_parents(
     prefix: &str,
     cancel: &CancellationToken,
 ) -> Result<HashMap<String, u32>> {
+    validate_face_parents_with_exclusions(
+        authority, derived, manifest, aliases, prefix, None, cancel,
+    )
+}
+
+fn validate_face_parents_with_exclusions(
+    authority: &Model,
+    derived: &Model,
+    manifest: Manifest,
+    aliases: &HashMap<u32, String>,
+    prefix: &str,
+    excluded: Option<&std::collections::BTreeSet<String>>,
+    cancel: &CancellationToken,
+) -> Result<HashMap<String, u32>> {
     let inconsistent = || invalid("Inconsistent ERP calibration face mapping");
     let cameras = authority
         .cameras
@@ -185,7 +202,8 @@ fn validate_face_parents(
     if parents.is_empty()
         || parents.len() != aliases.len()
         || manifest.faces.len() != parents.len().saturating_mul(6)
-        || views.len() != authority.images.len() - parents.len() + manifest.faces.len()
+        || views.len() + excluded.map_or(0, |names| names.len())
+            != authority.images.len() - parents.len() + manifest.faces.len()
     {
         return Err(inconsistent());
     }
@@ -199,11 +217,20 @@ fn validate_face_parents(
             return Err(inconsistent());
         }
         let name = format!("{prefix}{}", face.image_name);
-        let pose = views.get(name.as_str()).ok_or_else(inconsistent)?;
         let (_, rotation) = FACES
             .iter()
             .find(|(f, _)| *f == face.face)
             .ok_or_else(inconsistent)?;
+        if !directions.insert((id, face.face)) || names.insert(name.clone(), id).is_some() {
+            return Err(inconsistent());
+        }
+        if excluded.is_some_and(|set| set.contains(&name)) {
+            if views.contains_key(name.as_str()) {
+                return Err(inconsistent());
+            }
+            continue;
+        }
+        let pose = views.get(name.as_str()).ok_or_else(inconsistent)?;
         let pr = transpose(quaternion_matrix(parent.qvec)?);
         let expected = transpose(pr.map(|col| mat_vec(*rotation, col)));
         let got = quaternion_matrix(pose.qvec)?;
@@ -217,8 +244,6 @@ fn validate_face_parents(
                 .iter()
                 .zip(pose.tvec)
                 .all(|(a, b)| (a - b).abs() <= 1e-9 * (1.0 + a.abs()))
-            || !directions.insert((id, face.face))
-            || names.insert(name, id).is_some()
         {
             return Err(inconsistent());
         }
@@ -226,7 +251,8 @@ fn validate_face_parents(
     for image in &authority.images {
         if !parents.contains_key(&image.pose.id)
             && (names.contains_key(&image.pose.name)
-                || !views.contains_key(image.pose.name.as_str()))
+                || (views.contains_key(image.pose.name.as_str())
+                    == excluded.is_some_and(|set| set.contains(&image.pose.name))))
         {
             return Err(inconsistent());
         }

@@ -700,6 +700,13 @@ impl TaskService {
     }
     async fn persist(&self) -> Result<()> {
         let snapshot = serde_json::to_value(&*self.records())?;
+        self.persist_registry_snapshot(snapshot).await
+    }
+
+    // Match the JSON Value exposed by the task service in both normal writes
+    // and startup reconciliation. Serializing the typed registry directly
+    // uses a different decimal representation for f32 recipe fields.
+    async fn persist_registry_snapshot(&self, snapshot: Value) -> Result<()> {
         tokio::fs::create_dir_all(&self.root).await?;
         atomic_write_json(&self.root.join("tasks.json"), &snapshot).await?;
         Ok(())
@@ -819,15 +826,21 @@ impl TaskService {
             return Ok(());
         }
         let path = self.root.join("tasks.json");
-        let mut registry = match read_durable_json_bytes(&path).await {
-            Ok(bytes) => serde_json::from_slice::<Registry>(&bytes)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Registry::default(),
+        let (mut registry, mut changed) = match read_durable_json_bytes(&path).await {
+            Ok(bytes) => (
+                tokio::task::spawn_blocking(move || serde_json::from_slice::<Registry>(&bytes))
+                    .await
+                    .map_err(|error| ServiceError::new("INVALID_DATA", error.to_string()))??,
+                false,
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Registry::default(), true),
             Err(e) => return Err(e.into()),
         };
         let mut reconciled_publications = Vec::new();
         for task in registry.tasks.values_mut() {
             match Self::reconcile_task_publication(task).await? {
                 TaskPublicationReconcile::Reconciled(project_root, transaction_id) => {
+                    changed = true;
                     reconciled_publications.push((project_root, transaction_id));
                     continue;
                 }
@@ -837,6 +850,7 @@ impl TaskService {
                     // Transaction, permission and state I/O errors still return
                     // through the ordinary error chain instead of being hidden.
                     tracing::warn!(task=%task.task_id, reason=%issue, "Committed publication artifact is unavailable");
+                    changed = true;
                     task.status = TaskStatus::Interrupted;
                     task.result = None;
                     task.revision += 1;
@@ -846,6 +860,7 @@ impl TaskService {
                 }
             }
             if task.status.active() {
+                changed = true;
                 task.status = TaskStatus::Interrupted;
                 task.revision += 1;
                 task.updated_at = Utc::now();
@@ -874,9 +889,15 @@ impl TaskService {
                 }
             }
         }
+        // Do not rewrite/fsync a large, already-durable registry on every
+        // application launch. Recovery still persists before exposing the new
+        // records or marking publication reconciliation complete.
+        if changed {
+            self.persist_registry_snapshot(serde_json::to_value(&registry)?)
+                .await?;
+        }
         registry.loaded = true;
         *self.records() = registry;
-        self.persist().await?;
         for (project_root, transaction_id) in reconciled_publications {
             let transaction_path = project_root
                 .join("work")
@@ -918,6 +939,8 @@ impl TaskService {
     ) -> Option<crate::pipeline::mapper_connection::MapperConnectionHint> {
         let task = self.get(task_id).await.ok()?;
         if task.project_deleted
+            || task.status != TaskStatus::Failed
+            || task.run_id != Some(run_id)
             || !task.runs.iter().any(|run| {
                 run.run_id == run_id
                     && run.ended_at.is_some()
@@ -947,6 +970,45 @@ impl TaskService {
                 .then_with(|| b.task_id.cmp(&a.task_id))
         });
         Ok(tasks)
+    }
+
+    /// Desktop list polling needs only UI fields, not every saved recipe or
+    /// every historical log event. The full record remains available via get.
+    pub(crate) async fn desktop_views(&self) -> Result<Vec<TaskView>> {
+        self.initialize().await?;
+        self.refresh_activity_logs();
+        let mut tasks: Vec<_> = self
+            .records()
+            .tasks
+            .values()
+            .map(TaskView::snapshot)
+            .collect();
+        tasks.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.task_id.cmp(&a.task_id))
+        });
+        Ok(tasks)
+    }
+
+    /// Match the newest task for each project without cloning the registry's
+    /// full histories just to overlay a status on its catalog row.
+    pub(crate) async fn project_statuses(&self) -> Result<BTreeMap<Uuid, TaskStatus>> {
+        self.initialize().await?;
+        let records = self.records();
+        let mut tasks: Vec<_> = records
+            .tasks
+            .values()
+            .filter(|task| task.project_id.is_some())
+            .collect();
+        tasks.sort_by_key(|task| std::cmp::Reverse((task.created_at, task.task_id)));
+        let mut statuses = BTreeMap::new();
+        for task in tasks {
+            if let Some(project) = task.project_id {
+                statuses.entry(project).or_insert(task.status);
+            }
+        }
+        Ok(statuses)
     }
 
     /// Read the real registry without entering the lifecycle gate. Test-only
@@ -1003,7 +1065,15 @@ impl TaskService {
         self.set_gpu_selection(id, selection).await
     }
     pub async fn running(&self) -> Result<Option<TaskRecord>> {
-        Ok(self.all().await?.into_iter().find(|t| t.status.active()))
+        self.initialize().await?;
+        self.refresh_activity_logs();
+        Ok(self
+            .records()
+            .tasks
+            .values()
+            .filter(|task| task.status.active())
+            .max_by_key(|task| (task.created_at, task.task_id))
+            .cloned())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1078,9 +1148,7 @@ impl TaskService {
         if let Some(GenerationInputs::Materials { items }) = inputs {
             for item in items {
                 let analysis = inspect_material(engines, item, quality, policy).await?;
-                if analysis.video.is_some_and(|v| v.has_alpha)
-                    || analysis.image_sequence.is_some_and(|v| v.has_alpha)
-                {
+                if analysis.geometry_restriction_hint() == Some(true) {
                     return Ok(true);
                 }
             }
@@ -1122,13 +1190,13 @@ impl TaskService {
         parameters: Option<Value>,
         engines: EnginePaths,
     ) -> Result<TaskRecord> {
-        let geometry_explicit = parameters
+        let geometry_choice = parameters
             .as_ref()
-            .and_then(|p| p.pointer("/generationPolicy/geometryAssistanceEnabled"))
-            .is_some_and(Value::is_boolean);
+            .and_then(|p| p.pointer("/generationPolicy/geometryAssistanceEnabled"));
+        let geometry_explicit = geometry_choice.is_some();
         // Deprecated single-path IPC callers without a choice still use the
         // historical runner. All current material requests freeze the mode.
-        let new_geometry_default = geometry_explicit
+        let new_geometry_default = geometry_choice.is_some_and(Value::is_boolean)
             || parameters
                 .as_ref()
                 .is_some_and(|p| p.get("inputs").is_some());
@@ -1249,6 +1317,7 @@ impl TaskService {
             // not video metadata or generation engines.
             let inputs = crate::pipeline::inputs::GenerationInputs::Materials {
                 items: vec![crate::pipeline::inputs::MaterialInput {
+                    masks: None,
                     id: "input".into(),
                     source: crate::pipeline::inputs::InputSource::from_supported_path(
                         input.clone(),
@@ -2161,15 +2230,23 @@ impl TaskService {
         let service = self.clone();
         let lifecycle = self.clone();
         let ready_service = self.clone();
-        let effectiveness = PlannerEffectivenessTracker::default();
-        let telemetry_inputs = task
-            .request_parameters
+        // Observe the authoritative saved request on continuation. Statistics
+        // must not reopen originals or re-run material inspection.
+        let telemetry_inputs = continuation_state
             .as_ref()
-            .and_then(|parameters| parameters.get("inputs"))
-            .and_then(|value| {
-                serde_json::from_value::<crate::pipeline::inputs::GenerationInputs>(value.clone())
-                    .ok()
+            .and_then(|saved| saved.inputs.as_ref())
+            .map(|checkpoint| checkpoint.request.clone())
+            .or_else(|| {
+                task.request_parameters
+                    .as_ref()
+                    .and_then(|parameters| parameters.get("inputs"))
+                    .and_then(|value| serde_json::from_value(value.clone()).ok())
             });
+        let effectiveness = if telemetry_inputs.is_some() {
+            PlannerEffectivenessTracker::for_collection()
+        } else {
+            PlannerEffectivenessTracker::default()
+        };
         let started_input_type = if let Some(inputs) = telemetry_inputs.as_ref() {
             crate::telemetry::material_input_type(inputs)
         } else if task.input_type == crate::project::ProjectInputType::Images {
@@ -2181,65 +2258,12 @@ impl TaskService {
             matches!(inputs, crate::pipeline::inputs::GenerationInputs::Materials { items }
                 if items.len() == 1 && matches!(items[0].source, crate::pipeline::inputs::InputSource::Video { .. }))
         });
-        let summary_supported = if let Some(value) = task
-            .request_parameters
-            .as_ref()
-            .and_then(|p| p.get("inputs"))
-        {
-            match serde_json::from_value::<crate::pipeline::inputs::GenerationInputs>(value.clone())
-            {
-                Ok(crate::pipeline::inputs::GenerationInputs::Materials { items })
-                    if items.len() == 1 =>
-                {
-                    matches!(
-                        items[0].source,
-                        crate::pipeline::inputs::InputSource::Video { .. }
-                    ) || if continuing && task.project_path.is_some() {
-                        // Statistics must not reopen originals before the work
-                        // order has decided whether any external read is needed.
-                        continuation_state
-                            .as_ref()
-                            .and_then(|saved| saved.inputs.as_ref())
-                            .is_some_and(|c| {
-                                c.single_requested_source()
-                                    .is_some_and(|source| source.dimensions.len() == 1)
-                                    || c.telemetry.as_ref().is_some_and(|saved| {
-                                        saved.source_id.as_deref() == Some(items[0].id.as_str())
-                                            && items[0].identity.is_some()
-                                            && saved.source_identity.as_deref()
-                                                == items[0].identity.as_deref()
-                                            && saved.frame_plan.is_some()
-                                    })
-                            })
-                    } else {
-                        crate::pipeline::inputs::inspect_material(
-                            &engines,
-                            &items[0],
-                            task.quality,
-                            task.generation_policy.unwrap_or_default(),
-                        )
-                        .await
-                        .is_ok_and(|a| a.dimensions.len() == 1)
-                    }
-                }
-                _ => false,
-            }
-        } else {
-            true
-        };
         let session = telemetry.map(|telemetry| {
-            let Some(input_type) = started_input_type.filter(|_| summary_supported) else {
-                return Arc::new(PipelineTelemetrySession::new_for_input(
-                    telemetry,
-                    task.quality,
-                    started_input_type,
-                ));
-            };
             Arc::new(PipelineTelemetrySession::new_with_planner_evaluation(
                 telemetry,
                 task.quality,
-                input_type,
-                if task.project_id.is_some() {
+                started_input_type,
+                if continuing {
                     TelemetryRunKind::Resume
                 } else {
                     TelemetryRunKind::New
@@ -2465,6 +2489,18 @@ impl TaskService {
                 )))
             });
             if let Some(s) = session {
+                {
+                    let registry = service.records();
+                    if let Some(run) = registry
+                        .tasks
+                        .get(&id)
+                        .filter(|task| task.run_id == Some(run_id))
+                        .and_then(|task| task.runs.last())
+                        .filter(|run| run.run_id == run_id)
+                    {
+                        s.observe_run_geometry(run.run_observations.as_deref());
+                    }
+                }
                 match &result {
                     Ok(r) => s.generation_completed(
                         r.duration_ms,

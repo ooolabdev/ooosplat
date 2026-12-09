@@ -952,6 +952,7 @@ mod tests {
             brush_failure_reason: None,
             mapper_geometry_failure: false,
             mapper_connection: None,
+            mapper_connection_history: None,
             confirmed_failure_splats: None,
             engine: PipelineEngine::Colmap,
             operation: "mapper".into(),

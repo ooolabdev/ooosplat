@@ -25,7 +25,7 @@ struct PolicyArgs {
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     auto_retry: bool,
     /// Experimental depth and normal assistance. Disable for RGB-only training.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    #[arg(long, default_value_t = ooo_splat::pipeline::generation_policy::DEFAULT_GEOMETRY_ASSISTANCE_ENABLED, action = clap::ArgAction::Set)]
     geometry_assistance: bool,
     /// Fraction of source frames for the first extraction (0.001..=1).
     #[arg(long)]
@@ -262,6 +262,7 @@ async fn execute(cli: Cli) -> Result<()> {
             } else if let Some(model) = colmap_model {
                 GenerationInputs::Colmap {
                     input: ColmapInput {
+                        masks: None,
                         model,
                         images: images.unwrap(),
                         database,
@@ -270,7 +271,7 @@ async fn execute(cli: Cli) -> Result<()> {
                 }
             } else {
                 GenerationInputs::Materials {
-                    items: ooo_splat::commands::classify_material_paths(input).await?,
+                    items: ooo_splat::commands::classify_material_paths(input, None).await?,
                 }
             };
             ooo_splat::pipeline::input_admission::ensure_new_inputs_supported(&inputs)?;
@@ -368,9 +369,9 @@ async fn execute(cli: Cli) -> Result<()> {
                     }
                 }
                 let colmap = match &inputs {
-                    GenerationInputs::Colmap { input } => {
-                        Some(ooo_splat::reconstruction::direct_input::inspect(input)?)
-                    }
+                    GenerationInputs::Colmap { input } => Some(
+                        ooo_splat::reconstruction::direct_input::inspect_with_masks(input)?,
+                    ),
                     _ => None,
                 };
                 println!(
@@ -496,6 +497,32 @@ fn ensure_engine(path: &std::path::Path) -> Result<()> {
 mod input_admission_tests {
     use super::*;
 
+    #[test]
+    fn new_generation_and_reshoot_cli_geometry_defaults_to_off() {
+        for reshoot in [false, true] {
+            for choice in [None, Some(false), Some(true)] {
+                let mut args = vec!["splatstudio", "generate", "photos", "--inspect"];
+                if reshoot {
+                    args.extend(["--source-project", "00000000-0000-4000-8000-000000000001"]);
+                }
+                if let Some(choice) = choice {
+                    args.extend([
+                        "--geometry-assistance",
+                        if choice { "true" } else { "false" },
+                    ]);
+                }
+                let Commands::Generate { policy, .. } = Cli::try_parse_from(args).unwrap().command
+                else {
+                    panic!("expected generate arguments")
+                };
+                let policy = policy.policy().unwrap().for_new_task();
+                let enabled = choice.unwrap_or(false);
+                assert_eq!(policy.geometry_assistance_enabled, Some(enabled));
+                assert_eq!(policy.geometry_view_policy.is_some(), enabled);
+            }
+        }
+    }
+
     #[tokio::test]
     #[ignore = "Requires the original 90-photo Fast validation project, pinned native engines and GPU; continues only its isolated task"]
     async fn real_original_ordinary_alpha_fast_validation_continue() {
@@ -595,6 +622,7 @@ mod input_admission_tests {
         let manifest = root.path().join("input.json");
         let inputs = ooo_splat::pipeline::inputs::GenerationInputs::Colmap {
             input: ooo_splat::pipeline::inputs::ColmapInput {
+                masks: None,
                 model: model.clone(),
                 images: images.clone(),
                 database: None,

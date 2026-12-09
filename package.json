@@ -1,7 +1,7 @@
 {
   "name": "ooo-splat",
   "private": true,
-  "version": "0.9.0",
+  "version": "0.9.1",
   "license": "Apache-2.0",
   "author": "ooolabdev",
   "repository": {
@@ -28,7 +28,7 @@
     "test:inference-bundle": "python scripts/inference-bundle.py check-lock && python -m unittest discover -s scripts -p test_inference_bundle.py",
     "verify:colmap-lock": "node scripts/verify-colmap-lock.mjs",
     "verify:docs": "node scripts/verify-docs.mjs",
-    "test:engine-scripts": "node --test scripts/colmap-runtime.test.mjs scripts/colmap-development.test.mjs scripts/cuda-toolkit.test.mjs scripts/collect-linux-runtime.test.mjs scripts/colmap-macos-notices.test.mjs scripts/brush-runtime.test.mjs scripts/ffmpeg-release-policy.test.mjs scripts/engine-archive.test.mjs",
+    "test:engine-scripts": "node --test scripts/colmap-runtime.test.mjs scripts/colmap-development.test.mjs scripts/cuda-toolkit.test.mjs scripts/collect-linux-runtime.test.mjs scripts/colmap-macos-notices.test.mjs scripts/brush-runtime.test.mjs scripts/ffmpeg-release-policy.test.mjs scripts/engine-archive.test.mjs scripts/tauri-command.test.mjs",
     "build:engines:windows": "powershell -ExecutionPolicy Bypass -File scripts/build-colmap-windows.ps1",
     "build:engines:linux": "bash scripts/build-colmap-linux.sh",
     "build:colmap:macos": "bash scripts/build-colmap-macos.sh",
@@ -55,7 +55,7 @@
     "test:e2e": "node scripts/playwright-e2e.mjs run",
     "test:e2e:debug": "node scripts/playwright-e2e.mjs debug",
     "test:e2e:report": "node scripts/playwright-e2e.mjs report",
-    "tauri": "tauri"
+    "tauri": "node scripts/tauri-command.mjs"
   },
   "dependencies": {
     "@playcanvas/react": "0.11.5",

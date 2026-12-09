@@ -302,9 +302,17 @@ pub struct CollectionTelemetry {
 pub struct PlannerEffectivenessTracker {
     inner: Arc<Mutex<PlannerEffectivenessSnapshot>>,
     pending_brush: Arc<Mutex<Option<(ResolvedBrushTrainingPreset, bool)>>>,
+    require_bound_collection_frame: bool,
 }
 
 impl PlannerEffectivenessTracker {
+    pub(crate) fn for_collection() -> Self {
+        Self {
+            require_bound_collection_frame: true,
+            ..Default::default()
+        }
+    }
+
     /// Keep the plan even if GPU initialization fails; don't report an unstarted
     /// fallback as the final executed configuration.
     pub fn prepare_brush(
@@ -356,6 +364,15 @@ impl PlannerEffectivenessTracker {
     }
 
     pub fn record_frame_plan(&self, metrics: PlannerFramePlanMetrics) {
+        // A generic frame-preparation callback may describe only one member
+        // of a collection. Do not let it masquerade as the whole task.
+        if self.require_bound_collection_frame {
+            return;
+        }
+        self.record_collection_frame_plan(metrics);
+    }
+
+    pub(crate) fn record_collection_frame_plan(&self, metrics: PlannerFramePlanMetrics) {
         self.update(|snapshot| snapshot.frame_plan = Some(metrics));
     }
 

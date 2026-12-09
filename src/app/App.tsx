@@ -8,12 +8,14 @@ import { GeometryAssistanceSwitch } from "../components/GeometryAssistanceSwitch
 import { FrameSamplingControl } from '../components/FrameSamplingControl';
 import { FrameFpsControl } from '../components/FrameFpsControl';
 import { MaterialInputs } from '../components/MaterialInputs';
-import { sourcePath, type GenerationInputs, type ColmapInput } from '../types/inputs';
-import { selectMaterialPaths,selectColmapDatabase,selectColmapFolder,classifyGenerationPaths,inspectMaterialInputs,estimateMaterialInputs,startInputsPipeline,detectMaterialGps } from '../lib/backend';
+import { sourcePath, type GenerationInputs, type MaterialAnalysis, type MaterialMasks, type MaskRole } from '../types/inputs';
+import { selectMaterialPaths,selectColmapDatabase,selectColmapFolder,classifyMaterialPaths,classifyGenerationPaths,inspectMaterialInputs,estimateMaterialInputs,startInputsPipeline,detectMaterialGps } from '../lib/backend';
+import { assignMaterialMask, maskSelectionIssue } from '../lib/materialMasks';
+import { analysesForDraft, inputsForDraft, maskSelectionForDraft, retainedMaterialGroups, sameMaterialGroup } from './materialMaskDraft';
 import { EngineStatusPopover } from '../components/EngineStatusPopover';
 import { isProgressEvent, stagePercent } from '../lib/progressState';
 import { TaskProgress } from "../components/TaskProgress";
-import { MapperConnectionHint } from "../components/MapperConnectionHint";
+import { MapperConnectionHintContent, prepareMapperConnectionHint, type PreparedMapperConnectionHint } from "../components/MapperConnectionHint";
 import { HistoricalTaskProgress } from '../components/HistoricalTaskProgress';
 import { taskIsActive } from "../types/tasks";
 import { SharedTaskDetail } from "../components/SharedTaskDetail";
@@ -44,29 +46,29 @@ import { inputAdmissionMessageKey, inputAdmissionReason, type InputAdmissionReas
 import { isTaskAdmissionConflict } from '../lib/taskAdmission';
 import { ImportedProjectDetails } from "../components/ImportedProjectDetails";
 import {
-  cancelPipeline, checkColmapAcceleration, checkEngines, classifyDroppedInput, confirmAndDeleteProject,
+  cancelPipeline, checkColmapAcceleration, classifyDroppedInput, confirmAndDeleteProject,
   estimateProjectRuntime, getAppRuntimeStatus, getProjectOverview, getProjectTaskDetail, probeAndPlan, revealProject, revealProjectLogs,
   selectImageSequence, selectProjectsRoot, selectVideo,
   setProjectsRoot, startPipeline, prepareGaussianPreview, releaseGaussianPreview,
   initializeTelemetry, inspectReshootSource, onInputDragDrop, probeReshootInput, setTelemetryConsent, resumePipeline, startReshootPipeline,
-  selectGaussianImportSource, revealImportedSource, relinkImportedProject, continueTaskPipeline,
+  selectGaussianImportSource, revealImportedSource, relinkImportedProject,
 } from "../lib/backend";
 import { startElapsedTicker } from "../lib/elapsedTimer";
 import { useTaskElapsed } from "./useTaskElapsed";
 import { liveTrainingRemainingSeconds } from "../lib/runtimeEstimate";
-import { pipelineCommandError, pipelineErrorMessage, pipelineWasCancelled, type PipelineFailureKind } from "../lib/pipelineError";
+import { pipelineCommandError, pipelineErrorMessage, pipelineWasCancelled, projectPathBudgetErrorLine, type PipelineFailureKind } from "../lib/pipelineError";
 import { displayPath } from "../lib/displayPath";
 import { localizePipelineMessage, translate, useI18n, type TranslationKey } from "../i18n";
 import { useAppStore } from "../stores/appStore";
 import { useGaussianTransformStore } from "../stores/gaussianTransformStore";
 import type { EngineStatus, GpuSelection, InputType, PipelineEvent, PipelineResult, ProjectStatus, ProjectSummary, ProjectTaskDetail, Quality } from "../types/pipeline";
 import type { TelemetryPreferences as TelemetryPreferencesState } from "../types/telemetry";
-import { createGenerationDraft, createReshootDraft, draftDisplayName, draftGenerationPolicy, loadTaskWorkspace, nextGenerationOrdinal, saveTaskWorkspace, type TaskDraft, type TaskSelection } from "./taskWorkspace";
+import { createGenerationDraft, createReshootDraft, draftDisplayName, draftGenerationPolicy, loadStartupTaskWorkspace, nextGenerationOrdinal, saveTaskWorkspace, type TaskDraft, type TaskSelection } from "./taskWorkspace";
 import { displayStatusForDraft, draftIsRunnable, draftProjectionReady, firstQueueInputIssue, queuedDraftIds, reorderDrafts, type DraftDisplayStatus } from "./taskQueue";
 import { loadUiPreferences, saveUiPreferences } from "./uiPreferences";
 import { DEFAULT_APPEARANCE, useAppearance, type Appearance } from "./appearance";
 import { GenerationPreflightDialog, type PreflightSession } from '../components/GenerationPreflightDialog';
-import { GenerationGpuSelector, GenerationHardwarePanel, GenerationHardwareSection, capabilityReady, defaultDevice, deviceSelection, selectedDevice } from '../components/GenerationHardwarePanel';
+import { GenerationGpuSelector, GenerationHardwarePanel, capabilityReady, defaultDevice, deviceSelection, selectedDevice } from '../components/GenerationHardwarePanel';
 import { useGenerationHardware } from './useGenerationHardware';
 import { answerIsValid, collectPreflightQuestions,confirmedInputs, imageMatchingStrategy, insufficientImageGeneration, preflightSnapshot, projectionIdentity, resolvedProjection, type PreflightAnswers, type PreflightQuestion } from './generationPreflight';
 
@@ -133,6 +135,8 @@ type FailureDialogState = {
   failureId: string | null;
   engine: string;
 };
+type PreparedFailureDialogState = FailureDialogState & { mapperHint: PreparedMapperConnectionHint | null };
+type FailurePresentation = { phase: "loading" } | { phase: "ready"; failure: PreparedFailureDialogState };
 
 const withTimeout = <T,>(operation: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> => new Promise<T>((resolve, reject) => {
   const timer = window.setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs);
@@ -151,25 +155,26 @@ const inferFailureDialog = (error: unknown, fallbackProjectId?: string): Failure
   return { kind, classificationVersion: structured?.classificationVersion, projectId: structured?.projectId ?? fallbackProjectId ?? null, taskId: structured?.taskId ?? null, runId: structured?.runId ?? null, rawMessage, failureId: structured?.failureId ?? null, engine: structured?.engine ?? "OOOSplat" };
 };
 
-function FailureGuidanceDialog({ failure, action, canContinue, onClose, onRetry, onOpenLogs }: {
-  failure: FailureDialogState;
-  action: "retry" | "logs" | null;
-  canContinue: boolean;
+function FailureGuidanceDialog({ failure, action, onClose, onOpenLogs }: {
+  failure: PreparedFailureDialogState;
+  action: "logs" | null;
   onClose: () => void;
-  onRetry: () => void;
   onOpenLogs: () => void;
 }) {
   const { locale, t } = useI18n();
+  const dialogRef = useRef<HTMLDivElement>(null);
   const [reportOpen, setReportOpen] = useState(false);
   const [reportSent, setReportSent] = useState(false);
   useEffect(() => { setReportOpen(false); setReportSent(false); }, [failure]);
+  useEffect(() => { if (!reportOpen) dialogRef.current?.focus(); }, [failure, reportOpen]);
   const mapper = failure.kind === "mapper_source" || failure.kind === "mapper_storage" || failure.kind === "colmap_crash";
   const deviceLost = failure.kind === "brush_device_lost";
   const generic = failure.kind === "generic";
   const copy = failureCopy(failure.kind, failure.classificationVersion);
   const protectionMessage = failure.rawMessage.replace(/^外部进程执行失败：/, "");
   const memoryProtection = /^初始点数（\d+）超过本次生成的显存保护上限（\d+）。建议降低档位或减少素材量后重新生成。$/.test(protectionMessage);
-  const title = t(copy.title), description = memoryProtection ? localizePipelineMessage(locale, protectionMessage) : t(copy.description), tips = memoryProtection ? [] : copy.tips;
+  const pathBudget = projectPathBudgetErrorLine(failure.rawMessage) !== undefined;
+  const title = t(copy.title), description = pathBudget ? t('project.pathTooLong') : memoryProtection ? localizePipelineMessage(locale, protectionMessage) : t(copy.description), tips = pathBudget || memoryProtection ? [] : copy.tips;
 
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => {
@@ -181,7 +186,17 @@ function FailureGuidanceDialog({ failure, action, canContinue, onClose, onRetry,
 
   if (reportOpen && failure.failureId) return <ErrorReportDialog key={failure.failureId} failureId={failure.failureId} onBack={() => setReportOpen(false)} onSent={() => setReportSent(true)} />;
 
-  return <div className="failure-guidance-backdrop" role="dialog" aria-modal="true" aria-labelledby="failure-guidance-title">
+  return <div ref={dialogRef} tabIndex={-1} className="failure-guidance-backdrop" role="dialog" aria-modal="true" aria-labelledby="failure-guidance-title" onKeyDown={event => {
+    if (event.key !== "Tab") return;
+    const targets = event.currentTarget.querySelectorAll<HTMLElement>("button:not(:disabled), summary");
+    const first = targets[0], last = targets[targets.length - 1];
+    if (!first) { event.preventDefault(); return; }
+    if (event.shiftKey && (document.activeElement === first || document.activeElement === event.currentTarget)) {
+      event.preventDefault(); last.focus();
+    } else if (!event.shiftKey && (document.activeElement === last || document.activeElement === event.currentTarget)) {
+      event.preventDefault(); first.focus();
+    }
+  }}>
     <section className="failure-guidance-dialog">
       <div className="failure-guidance-heading">
         <span><CircleAlert size={22} /></span>
@@ -189,15 +204,29 @@ function FailureGuidanceDialog({ failure, action, canContinue, onClose, onRetry,
         <button type="button" aria-label={t("common.close")} disabled={action !== null} onClick={onClose}><X size={17} /></button>
       </div>
       <p>{description}</p>
-      {failure.kind === "mapper_source" && failure.taskId && failure.runId && <MapperConnectionHint key={`${failure.taskId}:${failure.runId}`} taskId={failure.taskId} runId={failure.runId} />}
+      {failure.mapperHint && <MapperConnectionHintContent prepared={failure.mapperHint} />}
       {tips.length > 0 && <><strong>{t("failure.solutions")}</strong><ul>{tips.map((key) => <li key={key}>{t(key)}</li>)}</ul></>}
       {failure.rawMessage && <details><summary>{t("failure.details")}</summary><pre>{deviceLost || memoryProtection ? localizePipelineMessage(locale, failure.rawMessage) : failure.rawMessage}</pre></details>}
       <div className="failure-guidance-actions">
         <button type="button" className="secondary" disabled={action !== null || !failure.projectId} onClick={onOpenLogs}>{action === "logs" ? <LoaderCircle className="spin" size={14} /> : <FolderOpen size={14} />}{t("failure.openLogs")}</button>
         <button type="button" className="secondary" disabled={action !== null || !failure.failureId || reportSent} title={!failure.failureId ? t("report.notAvailable") : undefined} onClick={() => setReportOpen(true)}><Send size={14} />{t(reportSent ? "report.sentShort" : "report.open")}</button>
-        <button type="button" className="primary" disabled={action !== null || !canContinue || (!failure.projectId && !(failure.taskId && failure.runId))} onClick={onRetry}>{action === "retry" ? <LoaderCircle className="spin" size={14} /> : <Play size={14} fill="currentColor" />}{t("project.continue")}</button>
+        <button type="button" className="primary" disabled={action !== null} onClick={onClose}>{t("common.close")}</button>
       </div>
     </section>
+  </div>;
+}
+
+function FailureGuidanceLoading() {
+  const { t } = useI18n();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useEffect(() => { dialogRef.current?.focus(); }, []);
+  return <div ref={dialogRef} tabIndex={-1} className="failure-guidance-backdrop failure-guidance-loading-backdrop" role="dialog" aria-modal="true" aria-label={t("runtime.loading")} onKeyDown={event => {
+    // No focusable actions until the actual dialog is ready.
+    if (event.key === "Tab") event.preventDefault();
+  }}>
+    <div className="failure-guidance-loading" role="status" aria-label={t("runtime.loading")}>
+      <LoaderCircle className="spin" size={22} aria-hidden="true" />
+    </div>
   </div>;
 }
 
@@ -327,8 +356,29 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   const [previewSessionId, setPreviewSessionId] = useState(0);
   const [deletingProjectId, setDeletingProjectId] = useState<string | null>(null);
   const [revealingProjectId, setRevealingProjectId] = useState<string | null>(null);
-  const [failureDialog, setFailureDialog] = useState<FailureDialogState | null>(null);
-  const [failureDialogAction, setFailureDialogAction] = useState<"retry" | "logs" | null>(null);
+  const [failurePresentation, setFailurePresentation] = useState<FailurePresentation | null>(null);
+  const failureDialog = failurePresentation?.phase === "ready" ? failurePresentation.failure : null;
+  const failurePreparationRevision = useRef(0);
+  const invalidateFailurePreparation = useCallback(() => {
+    failurePreparationRevision.current += 1;
+    setFailurePresentation(current => current?.phase === "loading" ? null : current);
+  }, []);
+  const setFailureDialog = useCallback((failure: FailureDialogState | null) => {
+    const revision = ++failurePreparationRevision.current;
+    if (!failure) { setFailurePresentation(null); return; }
+    if (failure.kind !== 'mapper_source' || !failure.taskId || !failure.runId) {
+      setFailurePresentation({ phase: "ready", failure: { ...failure, mapperHint: null } });
+      return;
+    }
+    // Show a loading indicator until the evidence is ready, without mounting
+    // an incomplete error dialog or delaying the task's catch/finally path.
+    setFailurePresentation({ phase: "loading" });
+    void prepareMapperConnectionHint(failure.taskId, failure.runId).then(mapperHint => {
+      if (revision === failurePreparationRevision.current) setFailurePresentation({ phase: "ready", failure: { ...failure, mapperHint } });
+    });
+  }, []);
+  useEffect(() => () => { failurePreparationRevision.current += 1; }, []);
+  const [failureDialogAction, setFailureDialogAction] = useState<"logs" | null>(null);
   const [showZoomControls, setShowZoomControls] = useState(false);
   const [telemetryPreferences, setTelemetryPreferences] = useState<TelemetryPreferencesState | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -343,11 +393,13 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   const telemetryRequestRevision = useRef(0);
   const telemetryRequestPending = useRef(false);
   const [inputMenuOpen, setInputMenuOpen] = useState(false);
-  const [taskWorkspace, setTaskWorkspace] = useState(loadTaskWorkspace);
+  const [taskWorkspace, setTaskWorkspace] = useState(loadStartupTaskWorkspace);
   const taskWorkspaceRef = useRef(taskWorkspace);
   taskWorkspaceRef.current = taskWorkspace;
-  const restoredTaskSelection = useRef(taskWorkspace.selected.kind === "task" ? taskWorkspace.selected.id : null);
+  const startupSelectionPending = useRef(true);
   const [overviewReady, setOverviewReady] = useState(false);
+  const [runtimeReady, setRuntimeReady] = useState(false);
+  const [engineCheckComplete, setEngineCheckComplete] = useState(false);
   const [runGateBusy, setRunGateBusy] = useState(false);
   const [autoRunNext, setAutoRunNext] = useState(false);
   const [preflight, setPreflight] = useState<PreflightSession | null>(null);
@@ -363,6 +415,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   const [inputDropActive, setInputDropActive] = useState(false);
   const [advancedSamplingOpen, setAdvancedSamplingOpen] = useState(false);
   const inputSelectionRevisions = useRef(new Map<string, number>());
+  const pendingMaskPicker = useRef<{ draftId: string; revision: number } | null>(null);
   const [draftDrag, setDraftDrag] = useState<{ id: string; insertionIndex: number } | null>(null);
   const draftDragRef = useRef(draftDrag);
   draftDragRef.current = draftDrag;
@@ -387,7 +440,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   const gaussianImportSelectionRef = useRef(gaussianImportSelectionId);
   gaussianImportSelectionRef.current = gaussianImportSelectionId;
   const inputModalOpen = useRef(false);
-  inputModalOpen.current = Boolean(unsupportedInput || gaussianImportSelectionId || preflight || settingsOpen || failureDialog || showCancellationOverlay || (telemetryPreferences && !telemetryPreferences.consentDecided));
+  inputModalOpen.current = Boolean(unsupportedInput || gaussianImportSelectionId || preflight || settingsOpen || failurePresentation || showCancellationOverlay || (telemetryPreferences && !telemetryPreferences.consentDecided));
   const drafts = taskWorkspace.drafts;
   const selectedTask = taskWorkspace.selected;
   const selectedSharedTask = selectedTask.kind === "task" ? sharedTasks[selectedTask.id] : selectedTask.kind === "project" ? Object.values(sharedTasks).find(task => task.project_id === selectedTask.id && !task.project_deleted) : null;
@@ -410,6 +463,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     : null;
   const detailContextKey = selectedSharedTask ? `task:${selectedSharedTask.task_id}` : selectedDraft ? `draft:${selectedDraft.id}` : selectedProject ? `project:${selectedProject.id}` : "global";
   const missingEngines = store.engines.filter((engine) => !engineReady(engine));
+  const generationReady = engineCheckComplete && initialSnapshotReady && overviewReady && missingEngines.length === 0;
   const sharedProjectIds = new Set(Object.values(sharedTasks).filter(task => !task.project_deleted).map(task => task.project_id));
   const completed = store.projects.filter(project => project.status === "completed" && !sharedProjectIds.has(project.id));
   const completedRows = [
@@ -419,14 +473,21 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   const unfinished = useMemo(() => store.projects.filter((project) => project.status !== "completed" && !sharedProjectIds.has(project.id) && !drafts.some((draft) => draft.running && (draft.linkedProjectId === project.id || draft.id === project.workspaceTaskId))), [drafts, store.projects, sharedTasks]);
   const projectSyncKey = Object.values(sharedTasks).filter(task => task.project_id && !task.project_deleted)
     .map(task => `${task.project_id}:${task.run_id}:${task.status}`).sort().join("|");
+  const lastProjectSyncKey = useRef<string | null>(null);
   useEffect(() => {
+    // The initial overview already discovers the catalog and reconciles task
+    // status. Do not rescan it just because the initial task list arrived.
+    if (!initialSnapshotReady) return;
+    if (lastProjectSyncKey.current === null) { lastProjectSyncKey.current = projectSyncKey; return; }
+    if (!overviewReady || lastProjectSyncKey.current === projectSyncKey) return;
+    lastProjectSyncKey.current = projectSyncKey;
     if (!projectSyncKey) return;
     let disposed = false;
     void getProjectOverview().then(overview => {
       if (!disposed) useAppStore.getState().setProjects(overview.projects);
     }).catch(() => { /* Shared snapshots still supply status and results; manual refresh retries metadata. */ });
     return () => { disposed = true; };
-  }, [projectSyncKey]);
+  }, [projectSyncKey, initialSnapshotReady, overviewReady]);
   const progressEvent = useMemo(() => {
     if (!store.latestEvent || !["failed", "cancelled"].includes(store.latestEvent.stage)) return store.latestEvent;
     return [...store.events].reverse().find((event) => isProgressEvent(event) && !["failed", "cancelled"].includes(event.stage)) ?? null;
@@ -436,40 +497,62 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     store.phase === 'running', store.events, locale);
   const messageOf = useCallback((error: unknown) => rawMessageOf(error) ?? t("error.generic"), [t]);
   const queuedDrafts = useMemo(
-    () => queuedDraftIds(drafts, activeDraftId, autoRunNext, Boolean(store.projectsRoot) && missingEngines.length === 0),
-    [activeDraftId, autoRunNext, drafts, missingEngines.length, store.projectsRoot],
+    () => queuedDraftIds(drafts, activeDraftId, autoRunNext, Boolean(store.projectsRoot) && generationReady),
+    [activeDraftId, autoRunNext, drafts, generationReady, store.projectsRoot],
   );
   const runBusy = isRunning || runGateBusy;
+  const [continuationSelections, setContinuationSelections] = useState<Record<string, GpuSelection>>({});
+  const resumeContext = selectedSharedTask && !taskIsActive(selectedSharedTask) && selectedSharedTask.status !== "completed"
+    ? { key: `task:${selectedSharedTask.task_id}`, saved: selectedSharedTask.gpu_selection, resolved: selectedSharedTask.resolved_hardware, frozen: Boolean(selectedSharedTask.resolved_hardware) }
+    : !selectedSharedTask && selectedProject && selectedProject.status !== "completed" && selectedProject.status !== "running"
+      && projectDetail?.project.id === selectedProject.id
+      ? { key: `project:${selectedProject.id}`, saved: projectDetail.gpuSelection, resolved: projectDetail.resolvedHardware, frozen: Boolean(projectDetail.resolvedHardware) }
+      : null;
   const hardware = useGenerationHardware(selectedDraft,
-    initialSnapshotReady && overviewReady && viewMode === "tasks" && !runBusy && !settingsOpen
+    // Optional qualification uses the same backend execution lock as generation.
+    // Once the live runtime is known, it need not wait for historical files.
+    (runtimeReady || initialSnapshotReady) && viewMode === "tasks" && !runBusy && !settingsOpen
       && !openingPreviewProjectId && !closingPreviewProjectId && !selectedDraft?.running && !sharedTasks[selectedDraft?.id ?? ""],
-    settingsOpen);
+    settingsOpen, resumeContext
+      ? [resumeContext.resolved?.selection ?? resumeContext.saved, resumeContext.frozen ? undefined : continuationSelections[resumeContext.key]]
+      : []);
   const geometryStatusId = useId();
   const selectedGenerationDevice = selectedDevice(hardware.hardware, hardware.selection);
   const assistanceReady = capabilityReady(hardware.capability);
-  const [continuationSelections, setContinuationSelections] = useState<Record<string, GpuSelection>>({});
   useEffect(() => {
+    if (startupSelectionPending.current) {
+      if (!initialSnapshotReady || !overviewReady) return;
+      startupSelectionPending.current = false;
+      setTaskWorkspace(workspace => {
+        // Match the visible new-task list: submitted new/active tasks first,
+        // then the editable drafts in their saved order.
+        const firstTask = Object.values(sharedTasks).filter(task => !task.project_deleted && (task.status === "created" || taskIsActive(task)))
+          .sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
+        const firstDraft = workspace.drafts.find(draft => !sharedTasks[draft.id]);
+        const selected: TaskSelection | null = firstTask ? { kind: "task", id: firstTask.task_id }
+          : firstDraft ? { kind: "draft", id: firstDraft.id } : null;
+        if (selected) return workspace.selected.kind === selected.kind && workspace.selected.id === selected.id
+          ? workspace : { ...workspace, selected };
+        const ordinal = nextGenerationOrdinal(workspace.drafts);
+        const draft = createGenerationDraft(ordinal, useAppStore.getState().plannerEnabled);
+        return { ...workspace, drafts: [...workspace.drafts, draft], selected: { kind: "draft", id: draft.id }, nextOrdinal: Math.max(workspace.nextOrdinal, ordinal + 1) };
+      });
+      return;
+    }
     setTaskWorkspace(workspace => workspace.selected.kind === "draft" && sharedTasks[workspace.selected.id]
       ? { ...workspace, selected: { kind: "task", id: workspace.selected.id } }
       : workspace);
-  }, [sharedTasks]);
-  useEffect(() => {
-    // Task IDs and catalog project IDs differ. Restore the authoritative
-    // saved task selection before allowing background capability checks.
-    if (!initialSnapshotReady || !overviewReady) return;
-    const id = restoredTaskSelection.current;
-    restoredTaskSelection.current = null;
-    if (!id || (sharedTasks[id] && !sharedTasks[id].project_deleted)) return;
-    setTaskWorkspace(workspace => {
-      if (workspace.selected.kind !== "task" || workspace.selected.id !== id) return workspace;
-      const project = store.projects.find(item => item.workspaceTaskId === id);
-      return { ...workspace, selected: project ? { kind: "project", id: project.id }
-        : { kind: "draft", id: workspace.drafts[0].id } };
-    });
-  }, [initialSnapshotReady, overviewReady, sharedTasks, store.projects]);
+  }, [initialSnapshotReady, overviewReady, sharedTasks]);
 
   const mutateTaskWorkspace = useCallback((updater: (workspace: typeof taskWorkspace) => typeof taskWorkspace) => {
-    const next = updater(taskWorkspaceRef.current);
+    const previous = taskWorkspaceRef.current;
+    let next = updater(previous);
+    if (next.selected.kind !== previous.selected.kind || next.selected.id !== previous.selected.id) startupSelectionPending.current = false;
+    const pending = pendingMaskPicker.current;
+    if (pending && (next.selected.kind !== previous.selected.kind || next.selected.id !== previous.selected.id)) {
+      pendingMaskPicker.current = null;
+      next = { ...next, drafts: next.drafts.map(draft => draft.id === pending.draftId ? { ...draft, maskSelectionPending: false } : draft) };
+    }
     taskWorkspaceRef.current = next;
     setTaskWorkspace(next);
   }, []);
@@ -487,6 +570,16 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       }),
     }));
   }, [mutateTaskWorkspace]);
+
+  const cancelPendingMaskPicker = useCallback(() => {
+    const pending = pendingMaskPicker.current;
+    if (!pending) return;
+    pendingMaskPicker.current = null;
+    updateDraft(pending.draftId, { maskSelectionPending: false });
+  }, [updateDraft]);
+
+  // Returning to a draft must not revive a native picker from its old inspector.
+  useEffect(() => { cancelPendingMaskPicker(); }, [selectedTask.kind, selectedTask.id, viewMode, cancelPendingMaskPicker]);
 
   useEffect(() => {
     if (selectedDraft && !selectedDraft.running && !selectedDraft.gpuSelection && selectedGenerationDevice) {
@@ -572,11 +665,13 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
 
   const claimRunGate = useCallback(() => {
     if (pipelineCommandPending.current || useAppStore.getState().phase === "running") return false;
+    // A new operation supersedes a failure that has not yet been presented.
+    invalidateFailurePreparation();
     pipelineCommandPending.current = true;
     pipelineCommandRevision.current += 1;
     setRunGateBusy(true);
     return true;
-  }, []);
+  }, [invalidateFailurePreparation]);
 
   const releaseRunGate = useCallback(() => {
     pipelineCommandPending.current = false;
@@ -636,7 +731,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     // Apply answers atomically only to the exact task/input snapshots shown.
     for (const question of questions) {
       const current = taskWorkspaceRef.current.drafts.find(draft => draft.id === question.draft.id);
-      if (!current || current.inputChecking || preflightSnapshot(current) !== question.snapshot) {
+      if (!current || current.inputChecking || current.maskSelectionPending || preflightSnapshot(current) !== question.snapshot) {
         if (current) updateDraft(current.id, { error: t('preflight.changed') });
         return null;
       }
@@ -666,12 +761,6 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     return { ready: false };
   }
 
-  const resumeContext = selectedSharedTask && !taskIsActive(selectedSharedTask) && selectedSharedTask.status !== "completed"
-    ? { key: `task:${selectedSharedTask.task_id}`, saved: selectedSharedTask.gpu_selection, frozen: Boolean(selectedSharedTask.resolved_hardware) }
-    : !selectedSharedTask && selectedProject && selectedProject.status !== "completed" && selectedProject.status !== "running"
-      && projectDetail?.project.id === selectedProject.id
-      ? { key: `project:${selectedProject.id}`, saved: projectDetail.gpuSelection, frozen: Boolean(projectDetail.resolvedHardware) }
-      : null;
   const resumeChoice = resumeContext ? continuationGpu(resumeContext.key, resumeContext.saved, resumeContext.frozen) : { ready: true };
   const needsResumeChoice = Boolean(resumeContext && !resumeContext.frozen && !selectedDevice(hardware.hardware, resumeContext.saved));
   useEffect(() => {
@@ -680,14 +769,26 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     if (device) setContinuationSelections(current => ({ ...current, [resumeContext.key]: deviceSelection(device) }));
   }, [resumeContext?.key, resumeContext?.saved, needsResumeChoice, hardware.hardware, continuationSelections]);
   const resumeHardwareSelector = needsResumeChoice && resumeContext
-    ? <GenerationHardwareSection><GenerationGpuSelector hardware={hardware.hardware}
+    ? <GenerationGpuSelector hardware={hardware.hardware}
       selection={continuationSelections[resumeContext.key] ?? resumeContext.saved}
-      disabled={runBusy} onRefresh={hardware.refresh} onSelect={selection => setContinuationSelections(current => ({ ...current, [resumeContext.key]: selection }))} /></GenerationHardwareSection>
+      disabled={runBusy} onRefresh={hardware.refresh} onSelect={selection => setContinuationSelections(current => ({ ...current, [resumeContext.key]: selection }))} />
     : null;
+  const resumeSelectedDevice = needsResumeChoice && resumeContext
+    ? selectedDevice(hardware.hardware, continuationSelections[resumeContext.key] ?? resumeContext.saved) : undefined;
+  const resumeSelectionAcceleration = resumeSelectedDevice
+    ? hardware.hardware?.accelerations?.[resumeSelectedDevice.localDeviceId] ?? null : null;
+  // A historical read-only device must match its saved identity. For a
+  // continuation with an editable selector, show the prospective device.
+  const resumeGeometrySelection = resumeContext
+    ? resumeContext.resolved?.selection ?? resumeChoice.selection ?? resumeContext.saved ?? continuationSelections[resumeContext.key]
+    : selectedSharedTask
+      ? selectedSharedTask.resolved_hardware?.selection ?? selectedSharedTask.gpu_selection
+      : projectDetail?.resolvedHardware?.selection ?? projectDetail?.gpuSelection;
+  const resumeGeometryCapability = hardware.capabilityFor(resumeGeometrySelection);
   const generationHardwarePanel = <GenerationHardwarePanel hardware={hardware.hardware} selection={hardware.selection}
     status={selectedGenerationDevice ? hardware.hardware?.accelerations?.[selectedGenerationDevice.localDeviceId]
       ?? (selectedGenerationDevice.recommended ? systemAcceleration : null) : null}
-    capability={hardware.capability} statusId={geometryStatusId} normalsOnly={hardware.onlyNormals}
+    capability={hardware.capability} checking={hardware.selectedCapability?.checking} statusId={geometryStatusId} normalsOnly={hardware.onlyNormals}
     disabled={runGateBusy || Boolean(selectedDraft?.running)} onSelect={chooseDraftDevice} onRefresh={hardware.refresh} />;
 
   function showQueueInputIssue(issue: NonNullable<ReturnType<typeof firstQueueInputIssue>>, starting = false) {
@@ -1025,9 +1126,8 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       if (appState.phase !== "running") appState.setPhase("running");
       setTaskWorkspace((workspace) => {
         const persistedId = runtime.pipelineWorkspaceTaskId;
-        const fallbackId = workspace.selected.kind === "draft"
-          ? workspace.selected.id
-          : workspace.drafts.find((draft) => draft.running)?.id;
+        const fallbackId = workspace.drafts.find((draft) => draft.running)?.id
+          ?? (workspace.selected.kind === "draft" ? workspace.selected.id : undefined);
         const runningId = persistedId ?? fallbackId ?? null;
         if (!runningId) return workspace;
         setActiveDraftId(runningId);
@@ -1062,6 +1162,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       if (useGaussianTransformStore.getState().descriptor?.projectId === active.projectId) closeGaussian();
       setClosingPreviewProjectId((current) => current === active.projectId ? null : current);
     }
+    setRuntimeReady(true);
     return runtime;
   }, [clearCancellationFeedback, closeGaussian, viewMode]);
 
@@ -1084,11 +1185,23 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
         store.setProjects(overview.projects);
         setTaskWorkspace((workspace) => {
           const linked = new Set(overview.projects.map((project) => project.workspaceTaskId).filter(Boolean));
-          const drafts = workspace.drafts
+          let drafts = workspace.drafts
             .filter((draft) => !linked.has(draft.id))
             .map((draft) => draft.plannerDefaultPending
               ? { ...draft, plannerEnabled: plannerDefault, plannerDefaultPending: false }
               : draft);
+          let nextOrdinal = workspace.nextOrdinal;
+          if (!drafts.length) {
+            const ordinal = nextGenerationOrdinal(drafts);
+            drafts = [createGenerationDraft(ordinal, plannerDefault)];
+            nextOrdinal = Math.max(nextOrdinal, ordinal + 1);
+          }
+          if (startupSelectionPending.current) {
+            // No historical details (or logs) are needed just to open the app.
+            // The one-shot selector will finish once the task snapshot arrives.
+            const first = drafts.find(draft => !draft.running && !draft.linkedProjectId) ?? drafts[0];
+            return { ...workspace, drafts, selected: { kind: "draft", id: first.id }, nextOrdinal };
+          }
           const promotedProject = workspace.selected.kind === "draft"
             ? overview.projects.find((project) => project.workspaceTaskId === workspace.selected.id)
             : null;
@@ -1100,21 +1213,22 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
             : selectedExists
               ? workspace.selected
               : { kind: "draft" as const, id: drafts[0].id };
-          return { ...workspace, drafts, selected };
+          return { ...workspace, drafts, selected, nextOrdinal };
         });
       })
       .catch((error) => store.setError(messageOf(error)))
       .finally(() => setOverviewReady(true));
     const revision = ++accelerationRequestRevision.current;
-    void checkEngines()
+    void hardware.initialize()
       .then((engines) => {
         store.setEngines(engines);
+        setEngineCheckComplete(true);
         if (revision === accelerationRequestRevision.current) {
           store.setColmapAcceleration(engines.find((engine) => engine.kind === "colmap")?.acceleration ?? null);
         }
       })
       .catch(() => undefined);
-  }, [store.setEngines, store.setProjects, store.setProjectsRoot, store.setPlannerEnabled, store.setColmapAcceleration, store.setError]);
+  }, [store.setEngines, store.setProjects, store.setProjectsRoot, store.setPlannerEnabled, store.setColmapAcceleration, store.setError, hardware.initialize]);
 
   useAccelerationRetry(systemDetectionTemporary, runBusy, refreshSystemAcceleration);
 
@@ -1310,47 +1424,168 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     return promise;
   };
 
-  const analyzeCollection = (draftId:string):Promise<boolean> => {
-    const revision=(inputAnalysisRevisions.current.get(draftId)??0)+1;inputAnalysisRevisions.current.set(draftId,revision);
-    const draft=taskWorkspaceRef.current.drafts.find(d=>d.id===draftId);if(!draft?.inputs)return Promise.resolve(false);
-    const snapshot=JSON.stringify([draft.inputs,draft.quality,draft.frameSamplingFps,draft.frameSamplingRatio,draft.generationPolicyVersion]);
-    updateDraft(draftId,{inputChecking:true,inputPlanning:draft.inputPlanning||!!draft.plan||Object.values(draft.inputAnalyses??{}).some(analysis=>analysis.plan!=null),estimate:null,inputError:null,error:null,needsValidation:false});
-    const promise=(async()=>{try{
-      const result=await inspectMaterialInputs(draft.inputs!.mode==='colmap'?{mode:'colmap',input:{...draft.inputs!.input,identity:null}}:draft.inputs!,draft.quality,draftGenerationPolicy(draft));
-      const current=taskWorkspaceRef.current.drafts.find(d=>d.id===draftId);
-      if(inputAnalysisRevisions.current.get(draftId)!==revision||!current?.inputs)return false;
-      if(JSON.stringify([current.inputs,current.quality,current.frameSamplingFps,current.frameSamplingRatio,current.generationPolicyVersion])!==snapshot)return analyzeCollection(draftId);
-      const analyses=Object.fromEntries(result.materials.map(a=>[a.id,a]));
-      if(draft.frameSamplingRatio!=null&&draft.frameSamplingFps==null&&result.materials.length===1&&result.materials[0].video&&draft.frameSamplingRatio*result.materials[0].video.fps>=.1){
-        updateDraft(draftId,{frameSamplingFps:Math.max(.1,draft.frameSamplingRatio*result.materials[0].video.fps),frameSamplingRatio:null});
-        return analyzeCollection(draftId);
+  const analyzeCollection = (draftId: string): Promise<boolean> => {
+    const revision = (inputAnalysisRevisions.current.get(draftId) ?? 0) + 1;
+    inputAnalysisRevisions.current.set(draftId, revision);
+    const draft = taskWorkspaceRef.current.drafts.find(d => d.id === draftId);
+    if (!draft?.inputs) return Promise.resolve(false);
+    const request = draft.inputs;
+    const snapshotOf = (value: TaskDraft) => JSON.stringify([value.inputs, value.quality, value.frameSamplingFps,
+      value.frameSamplingRatio, value.generationPolicyVersion]);
+    const snapshot = snapshotOf(draft);
+    const latestDraft = () => inputAnalysisRevisions.current.get(draftId) === revision
+      ? taskWorkspaceRef.current.drafts.find(d => d.id === draftId) : undefined;
+    updateDraft(draftId, {
+      inputChecking: true, inputPlanning: draft.inputPlanning || !!draft.plan || Object.values(draft.inputAnalyses ?? {}).some(analysis => analysis.plan != null),
+      estimate: null, inputErrors: {}, inputError: null, error: null, needsValidation: false,
+    });
+    const promise = (async () => {
+      try {
+        const result = await inspectMaterialInputs(request.mode === 'colmap'
+          ? { mode: 'colmap', input: { ...request.input, identity: null } } : request,
+          draft.quality, draftGenerationPolicy(draft));
+        const current = latestDraft();
+        if (!current?.inputs) return false;
+        if (snapshotOf(current) !== snapshot) return analyzeCollection(draftId);
+        if (draft.frameSamplingRatio != null && draft.frameSamplingFps == null && result.materials.length === 1
+          && result.materials[0].video && draft.frameSamplingRatio * result.materials[0].video.fps >= .1) {
+          updateDraft(draftId, { frameSamplingFps: Math.max(.1, draft.frameSamplingRatio * result.materials[0].video.fps), frameSamplingRatio: null });
+          return analyzeCollection(draftId);
+        }
+
+        const errors = { ...result.errors };
+        const returned = new Map(result.materials.map(analysis => [analysis.id, analysis]));
+        const analyses: Record<string, MaterialAnalysis> = {};
+        let colmapInspection = result.colmap;
+        let inputs: GenerationInputs;
+        if (current.inputs.mode === 'colmap') {
+          const input = current.inputs.input;
+          const issue = maskSelectionIssue(input.masks, result.colmap?.masks);
+          if (issue) errors.colmap ??= translate('zh-CN', issue);
+          if (errors.colmap) {
+            // Keep the displayed binding and last known source metadata, but
+            // do not let a failed inspection authorize this draft to start.
+            inputs = current.inputs;
+            colmapInspection = current.colmapInspection ?? null;
+          } else {
+            inputs = { mode: 'colmap', input: { ...input, identity: result.colmap?.identity,
+              ...(input.masks ? { masks: result.colmap?.masks } : {}) } };
+          }
+        } else {
+          inputs = { mode: 'materials', items: current.inputs.items.map(item => {
+            const analysis = returned.get(item.id);
+            const issue = maskSelectionIssue(item.masks, analysis?.masks);
+            if (issue) errors[item.id] ??= translate('zh-CN', issue);
+            if (!analysis || errors[item.id]) {
+              if (item.masks) {
+                // Mask validation is separate from media identity. Keep the
+                // user's projection/order and the last source Alpha fact so
+                // the invalid binding can be cleared, replaced or retried.
+                const previous = current.inputAnalyses?.[item.id];
+                if (previous && (!item.identity || item.identity === previous.identity
+                  || item.identity === `legacy:${previous.legacyIdentity ?? ''}`)) {
+                  analyses[item.id] = { ...previous, plan: null };
+                }
+                return item;
+              }
+              return { ...item, identity: null, projection: 'auto' as const };
+            }
+            analyses[item.id] = analysis;
+            const changed = item.identity !== analysis.identity && item.identity !== `legacy:${analysis.legacyIdentity ?? ''}`;
+            return {
+              ...item, identity: analysis.identity,
+              ...(item.masks ? { masks: analysis.masks } : {}),
+              projection: !changed && item.projection !== 'auto' && (item.projection !== 'equirectangular' || analysis.projectionDetection.supportedErp)
+                ? item.projection : analysis.projectionDetection.confirmedErp ? 'equirectangular'
+                  : analysis.projectionDetection.requiresChoice ? 'auto' : 'perspective',
+              ...(changed ? { confirmedSmallImages: false, confirmedImageOrder: false } : {}),
+            };
+          }) };
+        }
+        const validAnalyses = Object.values(analyses).filter(analysis => !errors[analysis.id]);
+        const count = colmapInspection?.imageCount ?? validAnalyses.reduce((n, a) => n + (a.plan?.estimatedFrames ?? a.imageSequence?.imageCount ?? 0), 0);
+        const video = Object.values(analyses).find(a => a.video)?.video ?? null;
+        const source = current.kind === 'reshoot' && current.sourceProjectId ? await inspectReshootSource(current.sourceProjectId) : null;
+        const latest = latestDraft();
+        if (!latest?.inputs) return false;
+        if (snapshotOf(latest) !== snapshot) return analyzeCollection(draftId);
+        const hasErrors = Object.keys(errors).length > 0;
+        const inputType = inputs.mode === 'materials' && inputs.items.some(item => item.source.kind === 'video') ? 'video' : 'images';
+        updateDraft(draftId, {
+          inputs, inputAnalyses: analyses, colmapInspection,
+          inputChecking: false, inputPlanning: false, inputPlanningMaterialId: null, needsValidation: false,
+          video, inputType,
+          imageSequence: inputType === 'video' ? null : {
+            imageCount: count, width: Math.max(0, ...validAnalyses.map(a => a.imageSequence?.width ?? 0)),
+            height: Math.max(0, ...validAnalyses.map(a => a.imageSequence?.height ?? 0)),
+            hasAlpha: validAnalyses.some(a => a.imageSequence?.hasAlpha), requiresLargeSequenceConfirmation: false,
+          },
+          inputErrors: errors,
+          plan: hasErrors ? null : { estimatedFrames: count, samplingFps: current.frameSamplingFps ?? ({ fast: 6, balanced: 8, high: 12 }[current.quality]), retentionRatio: 0 },
+          error: null, inputError: Object.values(errors)[0] ?? null,
+          ...(source ? { reshootSource: source, reshootPlan: hasErrors ? null : {
+            compatible: source.eligible, sourceIdentity: JSON.stringify(validAnalyses.map(a => a.identity)), inputType,
+            imageCount: count, duration: null, preparedWidth: 0, preparedHeight: 0, estimatedFrames: count,
+            hasAlpha: false, maskCount: 0, incompatibilityReason: source.reason,
+            estimate: { estimatedMs: 0, lowerBoundMs: 0, upperBoundMs: 0, confidence: 'low', sampleCount: 0, basis: '' },
+          } } : {}),
+        });
+        if (!hasErrors) void estimateMaterialInputs(inputs, draft.quality, draftGenerationPolicy(draft)).then(estimate => {
+          const latest = latestDraft();
+          if (latest && latest.quality === draft.quality && latest.frameSamplingFps === draft.frameSamplingFps
+            && latest.generationPolicyVersion === draft.generationPolicyVersion) updateDraft(draftId, { estimate });
+        }).catch(() => {});
+        if (inputs.mode === 'materials') for (const item of inputs.items) {
+          const analysis = analyses[item.id];
+          if (analysis?.imageSequence && !errors[item.id]) void detectMaterialGps(item, analysis.identity).then(detected => {
+            const latest = latestDraft();
+            if (latest?.inputAnalyses?.[item.id]?.identity === analysis.identity) updateDraft(draftId, {
+              inputAnalyses: { ...latest.inputAnalyses, [item.id]: { ...latest.inputAnalyses[item.id], gpsDetected: detected } },
+            });
+          }).catch(() => {});
+        }
+        return !hasErrors;
+      } catch (error) {
+        const latest = latestDraft();
+        if (!latest?.inputs) return false;
+        if (snapshotOf(latest) !== snapshot) return analyzeCollection(draftId);
+        const reason = inputAdmissionReason(error);
+        if (reason) rejectDraftInput(draftId, reason);
+        else updateDraft(draftId, {
+          inputChecking: false, inputPlanning: false, inputPlanningMaterialId: null, plan: null,
+          reshootPlan: null, inputError: messageOf(error), error: messageOf(error),
+        });
+        return false;
       }
-      const inputs:GenerationInputs=current.inputs.mode==='colmap'?{mode:'colmap',input:{...current.inputs.input,identity:result.colmap?.identity}}:{mode:'materials',items:current.inputs.items.map(item=>{const a=analyses[item.id];if(!a)return {...item,identity:null,projection:'auto' as const};const changed=item.identity!==a.identity&&item.identity!==`legacy:${a.legacyIdentity??''}`;return {...item,identity:a.identity,projection:!changed&&item.projection!=='auto'&&(item.projection!=='equirectangular'||a.projectionDetection.supportedErp)?item.projection:a.projectionDetection.confirmedErp?'equirectangular':a.projectionDetection.requiresChoice?'auto':'perspective',...(changed?{confirmedSmallImages:false,confirmedImageOrder:false}:{} )};})};
-      const count=result.colmap?.imageCount??result.materials.reduce((n,a)=>n+(a.plan?.estimatedFrames??a.imageSequence?.imageCount??0),0);
-      const video=result.materials.find(a=>a.video)?.video??null;
-      const source=current.kind==='reshoot'&&current.sourceProjectId?await inspectReshootSource(current.sourceProjectId):null;
-      if(inputAnalysisRevisions.current.get(draftId)!==revision)return false;
-      const latest=taskWorkspaceRef.current.drafts.find(d=>d.id===draftId);if(!latest||JSON.stringify([latest.inputs,latest.quality,latest.frameSamplingFps,latest.frameSamplingRatio,latest.generationPolicyVersion])!==snapshot)return analyzeCollection(draftId);
-      updateDraft(draftId,{inputs,inputAnalyses:analyses,colmapInspection:result.colmap,inputChecking:false,inputPlanning:false,inputPlanningMaterialId:null,needsValidation:false,video,inputType:video?'video':'images',imageSequence:video?null:{imageCount:count,width:Math.max(0,...result.materials.map(a=>a.imageSequence?.width??0)),height:Math.max(0,...result.materials.map(a=>a.imageSequence?.height??0)),hasAlpha:result.materials.some(a=>a.imageSequence?.hasAlpha),requiresLargeSequenceConfirmation:false},inputErrors:result.errors,plan:Object.keys(result.errors??{}).length?null:{estimatedFrames:count,samplingFps:current.frameSamplingFps??({fast:6,balanced:8,high:12}[current.quality]),retentionRatio:0},error:null,inputError:Object.values(result.errors??{})[0]??null,...(source?{reshootSource:source,reshootPlan:{compatible:source.eligible,sourceIdentity:JSON.stringify(result.materials.map(a=>a.identity)),inputType:video?'video':'images',imageCount:count,duration:null,preparedWidth:0,preparedHeight:0,estimatedFrames:count,hasAlpha:false,maskCount:0,incompatibilityReason:source.reason,estimate:{estimatedMs:0,lowerBoundMs:0,upperBoundMs:0,confidence:'low',sampleCount:0,basis:''}}}:{} )});
-      void estimateMaterialInputs(inputs,draft.quality,draftGenerationPolicy(draft)).then(estimate=>{const latest=taskWorkspaceRef.current.drafts.find(d=>d.id===draftId);if(latest&&inputAnalysisRevisions.current.get(draftId)===revision&&latest.quality===draft.quality&&latest.frameSamplingFps===draft.frameSamplingFps&&latest.generationPolicyVersion===draft.generationPolicyVersion)updateDraft(draftId,{estimate});}).catch(()=>{});
-      if(inputs.mode==='materials')for(const item of inputs.items){const a=analyses[item.id];if(a?.imageSequence)void detectMaterialGps(item,a.identity).then(detected=>{const latest=taskWorkspaceRef.current.drafts.find(d=>d.id===draftId);if(latest?.inputAnalyses?.[item.id]?.identity===a.identity)updateDraft(draftId,{inputAnalyses:{...latest.inputAnalyses,[item.id]:{...latest.inputAnalyses[item.id],gpsDetected:detected}}});}).catch(()=>{});}
-      return !Object.keys(result.errors??{}).length;
-    }catch(error){if(inputAnalysisRevisions.current.get(draftId)===revision){const reason=inputAdmissionReason(error);if(reason)rejectDraftInput(draftId,reason);else updateDraft(draftId,{inputChecking:false,inputPlanning:false,inputPlanningMaterialId:null,plan:null,inputError:messageOf(error),error:messageOf(error)});}return false;}})();
-    inputAnalysisPromises.current.set(draftId,promise);void promise.finally(()=>{if(inputAnalysisPromises.current.get(draftId)===promise)inputAnalysisPromises.current.delete(draftId);});return promise;
+    })();
+    inputAnalysisPromises.current.set(draftId, promise);
+    void promise.finally(() => { if (inputAnalysisPromises.current.get(draftId) === promise) inputAnalysisPromises.current.delete(draftId); });
+    return promise;
   };
-  const setCollection=(draftId:string,inputs:GenerationInputs)=>{
-    if (inputs.mode === 'colmap' && taskWorkspaceRef.current.drafts.find(draft => draft.id === draftId)?.kind === 'reshoot') {
+  const setCollection = (draftId: string, inputs: GenerationInputs) => {
+    const draft = taskWorkspaceRef.current.drafts.find(item => item.id === draftId);
+    if (!draft || draft.running) return;
+    if (inputs.mode === 'colmap' && draft.kind === 'reshoot') {
       updateDraft(draftId, { error: t('reshoot.colmapUnsupported') });
       return;
     }
-    inputSelectionRevisions.current.set(draftId,(inputSelectionRevisions.current.get(draftId)??0)+1);
-    inputAnalysisRevisions.current.set(draftId,(inputAnalysisRevisions.current.get(draftId)??0)+1);
-    const path=inputs.mode==='colmap'?inputs.input.model:inputs.items[0]?sourcePath(inputs.items[0].source):null;
-    const policyVersion=taskWorkspaceRef.current.drafts.find(draft=>draft.id===draftId)?.generationPolicyVersion??6;
-    queueRevisionRef.current+=1;
-    updateDraft(draftId,{inputs,generationPolicyVersion:policyVersion,colmapDiscovery:null,inputPath:path||null,plan:null,inputPlanningMaterialId:null,error:null,inputError:null,inputRejection:null,needsValidation:true,...(inputs.mode!=='materials'||inputs.items.length!==1||inputs.items[0].source.kind!=='video'?{frameSamplingRatio:null}:{} )});
-    if(path&&(inputs.mode!=='colmap'||inputs.input.images))void analyzeCollection(draftId);
-    else updateDraft(draftId,{inputChecking:false,inputPlanning:false,needsValidation:false,inputAnalyses:{},colmapInspection:null});
+    if (pendingMaskPicker.current?.draftId === draftId) cancelPendingMaskPicker();
+    inputSelectionRevisions.current.set(draftId, (inputSelectionRevisions.current.get(draftId) ?? 0) + 1);
+    inputAnalysisRevisions.current.set(draftId, (inputAnalysisRevisions.current.get(draftId) ?? 0) + 1);
+    const path = inputs.mode === 'colmap' ? inputs.input.model : inputs.items[0] ? sourcePath(inputs.items[0].source) : null;
+    const retained = retainedMaterialGroups(inputsForDraft(draft), inputs);
+    const inputAnalyses = Object.fromEntries(Object.entries(analysesForDraft(draft))
+      .filter(([id]) => retained.has(id)));
+    queueRevisionRef.current += 1;
+    updateDraft(draftId, {
+      inputs, inputAnalyses,
+      colmapInspection: retained.has('colmap') ? draft.colmapInspection : null,
+      colmapDiscovery: null, inputPath: path || null, plan: null, reshootPlan: null,
+      inputPlanningMaterialId: null, error: null, inputError: null, inputErrors: {}, inputRejection: null, needsValidation: true,
+      ...(inputs.mode !== 'materials' || inputs.items.length !== 1 || inputs.items[0].source.kind !== 'video' ? { frameSamplingRatio: null } : {}),
+    });
+    if (path && (inputs.mode !== 'colmap' || inputs.input.images)) void analyzeCollection(draftId);
+    else updateDraft(draftId, { inputChecking: false, inputPlanning: false, needsValidation: false, inputAnalyses: {}, colmapInspection: null });
   };
   const addMaterialPaths=async(draftId:string,paths:string[],selectionRevision?:number)=>{
     if(!paths.length)return;
@@ -1358,11 +1593,13 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     if(draft.inputs?.mode==='colmap'||draft.colmapDiscovery){updateDraft(draftId,{error:t('inputs.exclusive')});return;}
     const revision=selectionRevision??(inputSelectionRevisions.current.get(draftId)??0)+1;
     if(selectionRevision!=null&&inputSelectionRevisions.current.get(draftId)!==selectionRevision)return;
+    if(pendingMaskPicker.current?.draftId===draftId)cancelPendingMaskPicker();
     inputSelectionRevisions.current.set(draftId,revision);
     try{const selection=await classifyGenerationPaths(paths);if(inputSelectionRevisions.current.get(draftId)!==revision)return;const current=taskWorkspaceRef.current.drafts.find(d=>d.id===draftId);if(!current||current.running)return;
       if (current.kind === 'reshoot' && selection.kind !== 'materials') { showUnsupportedInput('colmap_disabled'); return; }
       if(current.inputs?.mode==='colmap'||current.colmapDiscovery){updateDraft(draftId,{error:t('inputs.exclusive')});return;}
-      const previous=current.inputs?.mode==='materials'?current.inputs.items:(current.inputPath?[{id:current.id,source:current.inputType==='video'?{kind:'video' as const,path:current.inputPath}:{kind:'imageFolder' as const,path:current.inputPath},projection:resolvedProjection(current),imageMatchingStrategy:'exhaustive' as const}]:[]);
+      const existing=inputsForDraft(current);
+      const previous=existing?.mode==='materials'?existing.items:[];
       if(selection.kind==='materials')setCollection(draftId,{mode:'materials',items:[...previous,...selection.items]});
       else if(previous.length)updateDraft(draftId,{error:t('inputs.exclusive')});
       else if(selection.kind==='colmap')setCollection(draftId,{mode:'colmap',input:selection.input});
@@ -1376,12 +1613,13 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   };
   const chooseMaterials=async(directory:boolean)=>{
     const id=selectedDraft?.id;if(!id)return;
+    if(pendingMaskPicker.current?.draftId===id)cancelPendingMaskPicker();
     const revision=(inputSelectionRevisions.current.get(id)??0)+1;inputSelectionRevisions.current.set(id,revision);
     try{const paths=await selectMaterialPaths(directory);if(inputSelectionRevisions.current.get(id)!==revision)return;await addMaterialPaths(id,paths,revision);}
     catch(error){if(inputSelectionRevisions.current.get(id)!==revision)return;const selected=taskWorkspaceRef.current.selected;if(selected.kind!=='draft'||selected.id!==id||!taskWorkspaceRef.current.drafts.some(draft=>draft.id===id))return;const reason=inputAdmissionReason(error);if(reason)showUnsupportedInput(reason);else updateDraft(id,{error:messageOf(error)});}
   };
-  const chooseColmapField=async(field:keyof ColmapInput)=>{
-    const draft=selectedDraft;if(!draft||field==='identity')return;
+  const chooseColmapField=async(field:'model'|'images'|'database')=>{
+    const draft=selectedDraft;if(!draft)return;
     if(draft.colmapDiscovery&&field==='images'){
       const model=draft.colmapDiscovery.selectedModel;if(!model)return;
       const images=await selectColmapFolder('images');if(images)setCollection(draft.id,{mode:'colmap',input:{model,images,database:draft.colmapDiscovery.database??null}});
@@ -1396,39 +1634,94 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       setCollection(draft.id,{mode:'colmap',input:{...current.inputs.input,[field]:path,identity:null}});
   };
   const chooseColmapModel=(draftId:string,model:string)=>{const draft=taskWorkspaceRef.current.drafts.find(item=>item.id===draftId);const discovery=draft?.colmapDiscovery;if(!draft||!discovery)return;const candidate=discovery.models.find(item=>item.model===model);if(!candidate)return;if(candidate.imageCandidates.length===1){setCollection(draftId,{mode:'colmap',input:{model,images:candidate.imageCandidates[0],database:discovery.database??null}});return;}queueRevisionRef.current+=1;updateDraft(draftId,{colmapDiscovery:{...discovery,selectedModel:model},inputPath:model,error:null});};
+
+  const editableMaskTarget = (draftId: string, materialId: string) => {
+    const workspace = taskWorkspaceRef.current;
+    if (workspace.selected.kind !== 'draft' || workspace.selected.id !== draftId) return null;
+    const draft = workspace.drafts.find(item => item.id === draftId);
+    if (!draft || draft.running || submittedIdsRef.current.has(draftId) || draft.inputRejection === 'colmap_disabled') return null;
+    const target = maskSelectionForDraft(draft, materialId);
+    return target ? { draft, ...target } : null;
+  };
+
+  const changeDraftMasks = (draftId: string, materialId: string, masks: MaterialMasks) => {
+    const target = editableMaskTarget(draftId, materialId);
+    if (!target) return;
+    const { inputs } = target;
+    setCollection(draftId, inputs.mode === 'colmap'
+      ? { mode: 'colmap', input: { ...inputs.input, masks } }
+      : { mode: 'materials', items: inputs.items.map(item => item.id === materialId ? { ...item, masks } : item) });
+  };
+
+  const chooseDraftMask = async (draftId: string, materialId: string, role: MaskRole, directory: boolean) => {
+    const target = editableMaskTarget(draftId, materialId);
+    if (!target) return;
+    cancelPendingMaskPicker();
+    const revision = (inputSelectionRevisions.current.get(draftId) ?? 0) + 1;
+    inputSelectionRevisions.current.set(draftId, revision);
+    const request = { draftId, revision };
+    pendingMaskPicker.current = request;
+    updateDraft(draftId, { maskSelectionPending: true });
+    const currentTarget = () => {
+      if (pendingMaskPicker.current !== request || inputSelectionRevisions.current.get(draftId) !== revision) return null;
+      const current = editableMaskTarget(draftId, materialId);
+      return current && sameMaterialGroup(target.inputs, current.inputs, materialId) ? current : null;
+    };
+    const rejectSelection = (message: string) => {
+      const current = currentTarget();
+      if (!current) return;
+      // Do not silently run without the mask after a non-cancelled invalid selection.
+      queueRevisionRef.current += 1;
+      inputAnalysisRevisions.current.set(draftId, (inputAnalysisRevisions.current.get(draftId) ?? 0) + 1);
+      updateDraft(draftId, {
+        inputChecking: false, inputPlanning: false, inputPlanningMaterialId: null, needsValidation: false,
+        plan: null, reshootPlan: null, estimate: null, inputError: message, error: null,
+        inputErrors: { ...current.draft.inputErrors, [materialId]: message },
+      });
+    };
+    try {
+      const paths = await selectMaterialPaths(directory);
+      if (!currentTarget() || !paths.length) return;
+      const classified = await classifyMaterialPaths(paths,true);
+      const current = currentTarget();
+      if (!current) return;
+      if (classified.length !== 1) {
+        rejectSelection(translate('zh-CN', classified.length ? 'inputs.maskPairing' : 'inputs.maskRequired'));
+        return;
+      }
+      // Reselecting an external path explicitly requests a new identity check.
+      // Moving a currently bound mask between roles retains its frozen stamp.
+      changeDraftMasks(draftId, materialId, assignMaterialMask(current.masks, role, {
+        kind: 'external', source: classified[0].source,
+      }));
+    } catch (error) {
+      rejectSelection(inputAdmissionReason(error) ? translate('zh-CN', 'inputs.maskPairing') : messageOf(error));
+    } finally {
+      if (pendingMaskPicker.current === request) cancelPendingMaskPicker();
+    }
+  };
+
   const materialPicker = (draft: TaskDraft) => {
-    const fallbackInputs: GenerationInputs | null = draft.inputs ?? (!draft.colmapDiscovery && draft.inputPath ? {
-      mode: 'materials',
-      items: [{
-        id: draft.id,
-        source: draft.inputType === 'video' ? { kind: 'video', path: draft.inputPath } : { kind: 'imageFolder', path: draft.inputPath },
-        projection: resolvedProjection(draft),
-        imageMatchingStrategy: 'exhaustive',
-      }],
-    } : null);
-    const fallbackAnalyses = draft.inputAnalyses ?? (draft.inputPath && draft.projectionDetection ? {
-      [draft.id]: {
-        id: draft.id,
-        identity: draft.projectionDetection.sourceIdentity ?? '',
-        video: draft.video,
-        imageSequence: draft.imageSequence,
-        plan: draft.plan,
-        projectionDetection: draft.projectionDetection,
-      },
-    } : {});
     return <div ref={inputDropZoneRef} className={`material-drop-zone${inputDropActive ? ' material-drop-active' : ''}`}>
-      <MaterialInputs inputs={fallbackInputs} discovery={draft.colmapDiscovery} analyses={fallbackAnalyses}
+      <MaterialInputs key={draft.id} inputs={inputsForDraft(draft)} discovery={draft.colmapDiscovery} analyses={analysesForDraft(draft)}
         colmapBlocked={draft.inputRejection === 'colmap_disabled'}
         errors={draft.inputErrors} checking={draft.inputChecking || draft.needsValidation} disabled={draft.running} dragActive={inputDropActive}
+        maskControls={{
+          colmapHasAlpha: draft.colmapInspection?.sourceHasAlpha,
+          onChange: (id, masks) => changeDraftMasks(draft.id, id, masks),
+          onAdd: (id, role, directory) => void chooseDraftMask(draft.id, id, role, directory),
+          onInspectorChange: cancelPendingMaskPicker,
+        }}
         error={draft.inputError} onFiles={() => void chooseMaterials(false)} onFolders={() => void chooseMaterials(true)}
         onColmapField={field => void chooseColmapField(field)} onColmapModel={model => chooseColmapModel(draft.id, model)}
         onColmapImages={(model, images) => setCollection(draft.id, { mode: 'colmap', input: { model, images, database: draft.colmapDiscovery?.database ?? null } })}
         onRemove={id => {
+          if (pendingMaskPicker.current?.draftId === draft.id) cancelPendingMaskPicker();
           inputSelectionRevisions.current.set(draft.id,(inputSelectionRevisions.current.get(draft.id)??0)+1);
           if (id === 'colmap-discovery') {
             queueRevisionRef.current += 1;
             inputAnalysisRevisions.current.set(draft.id, (inputAnalysisRevisions.current.get(draft.id) ?? 0) + 1);
-            updateDraft(draft.id, { inputs: null, colmapDiscovery: null, inputPath: null, plan: null, error: null, inputError: null, inputRejection: null, needsValidation: false });
+            updateDraft(draft.id, { inputs: null, colmapDiscovery: null, inputPath: null, plan: null, error: null, inputError: null, inputErrors: {}, inputRejection: null, needsValidation: false });
           } else if (draft.inputs?.mode === 'materials') {
             setCollection(draft.id, { mode: 'materials', items: draft.inputs.items.filter(item => item.id !== id) });
           } else setCollection(draft.id, { mode: 'materials', items: [] });
@@ -1439,7 +1732,8 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
             queueRevisionRef.current += 1;
             queueIssueDraftIdRef.current = null;
             setQueueInputNotice(null);
-            updateDraft(draft.id, { inputs: { mode: 'materials', items: draft.inputs.items.map(item => item.id === id ? { ...item, projection: value } : item) } });
+            updateDraft(draft.id, current => current.inputs?.mode === 'materials'
+              ? { inputs: { mode: 'materials', items: current.inputs.items.map(item => item.id === id ? { ...item, projection: value } : item) } } : {});
           }
         }}
         onImageMatchingStrategy={(id, value) => {
@@ -1447,9 +1741,15 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
             queueRevisionRef.current += 1;
             queueIssueDraftIdRef.current = null;
             setQueueInputNotice(null);
-            updateDraft(draft.id, { inputs: { mode: 'materials', items: draft.inputs.items.map(item => item.id === id ? { ...item, imageMatchingStrategy: value, confirmedImageOrder: true } : item) } });
+            updateDraft(draft.id, current => current.inputs?.mode === 'materials'
+              ? { inputs: { mode: 'materials', items: current.inputs.items.map(item => item.id === id ? { ...item, imageMatchingStrategy: value, confirmedImageOrder: true } : item) } } : {});
           }
-        }} onRetry={() => void analyzeCollection(draft.id)} />
+        }} onRetry={() => {
+          const current = taskWorkspaceRef.current.drafts.find(item => item.id === draft.id);
+          if (!current?.inputPath || current.running) return;
+          if (current.kind === 'reshoot' && current.sourceProjectId) void analyzeReshoot(current.id, current.sourceProjectId, current.inputPath, current.inputType);
+          else void analyze(current.id, current.inputPath, current.quality, current.plannerEnabled);
+        }} />
     </div>;
   };
   const fpsPicker=(draft:TaskDraft)=>{
@@ -1733,7 +2033,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
 
   const generate = async (draftId = selectedDraft?.id) => {
     const draft = taskWorkspaceRef.current.drafts.find((item) => item.id === draftId);
-    if (!draft || (draft.kind !== "generation"&&!draft.inputs) || !draft.inputPath || !draft.plan || !store.projectsRoot) return;
+    if (!generationReady || !draft || (draft.kind !== "generation"&&!draft.inputs) || !draft.inputPath || !draft.plan || !store.projectsRoot) return;
     if (draft.inputChecking || draft.needsValidation || !draftProjectionReady(draft) || (draft.kind==='reshoot'&&!draft.reshootSource?.eligible)) return;
     if (preflightRef.current || queueCheckingRef.current) return;
     if (insufficientImageGeneration(draft)) {
@@ -1746,7 +2046,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       const snapshot = preflightSnapshot(draft);
       preflightAnswers = await confirmPreflight(collectPreflightQuestions([draft]), t('generate.start'));
       const current = taskWorkspaceRef.current.drafts.find(item => item.id === draftId);
-      if (!current || snapshot !== preflightSnapshot(current) || current.inputChecking || !current.inputPath || !current.plan) preflightAnswers = null;
+      if (!current || snapshot !== preflightSnapshot(current) || current.inputChecking || !current.inputPath || !current.plan || !draftProjectionReady(current)) preflightAnswers = null;
     } catch (error) {
       updateDraft(draft.id, { error: messageOf(error) });
       preflightAnswers = null;
@@ -1940,6 +2240,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
 
   const removeProject = async (project: ProjectSummary) => {
     if (deletingProjectId) return;
+    invalidateFailurePreparation();
     setProjectActionError(null);
     setDeletingProjectId(project.id);
     try {
@@ -2015,6 +2316,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
 
   const previewProject = async (project: ProjectSummary) => {
     if (project.status !== "completed" || openingPreviewProjectId || closingPreviewProjectId === project.id) return;
+    invalidateFailurePreparation();
     const previous = useGaussianTransformStore.getState().descriptor?.projectId;
     setOpeningPreviewProjectId(project.id);
     setProjectActionError(null);
@@ -2059,7 +2361,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   const runReshoot = async (draftId = selectedDraft?.id) => {
     const draft = taskWorkspaceRef.current.drafts.find((item) => item.id === draftId);
     if(draft?.inputs){await generate(draftId);return;}
-    if (!draft || draft.kind !== "reshoot" || !draft.sourceProjectId || !draft.inputPath || !draft.reshootPlan?.compatible || !store.projectsRoot || !draftProjectionReady(draft)) return;
+    if (!generationReady || !draft || draft.kind !== "reshoot" || !draft.sourceProjectId || !draft.inputPath || !draft.reshootPlan?.compatible || !store.projectsRoot || !draftProjectionReady(draft)) return;
     if (!claimRunGate()) return;
     let preflightPassed = false;
     let reshootAnswers: PreflightAnswers | null = null;
@@ -2087,7 +2389,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       const latestPlan = await probeReshootInput(draft.sourceProjectId, draft.inputPath, draft.inputType, confirmedDraft.quality, true, draftGenerationPolicy(confirmedDraft), confirmedDraft.video && confirmedDraft.projectionDetection ? {video:confirmedDraft.video,projectionDetection:confirmedDraft.projectionDetection} : undefined);
       if (latestSource.sourceIdentity !== source.sourceIdentity || latestPlan.sourceIdentity !== finalPlan.sourceIdentity) throw new Error(t('preflight.changed'));
       const current = taskWorkspaceRef.current.drafts.find(item => item.id === draft.id);
-      if (!current || current.inputChecking || preflightSnapshot(current) !== preflightSnapshot(confirmedDraft) || useAppStore.getState().projectsRoot !== store.projectsRoot) throw new Error(t('preflight.changed'));
+      if (!current || current.inputChecking || current.maskSelectionPending || preflightSnapshot(current) !== preflightSnapshot(confirmedDraft) || useAppStore.getState().projectsRoot !== store.projectsRoot) throw new Error(t('preflight.changed'));
       gpuSelection = hardware.selectionFor(current) ?? null;
       if (!gpuSelection) { if (autoRunNextRef.current) setAutoQueueEnabled(false); return; }
       confirmedDraft = current;
@@ -2219,7 +2521,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
 
   useEffect(() => {
     const draft = selectedDraft;
-    if (!draft?.needsValidation || draft.running) return;
+    if (!initialSnapshotReady || !overviewReady || !draft?.needsValidation || draft.running || sharedTasks[draft.id]) return;
     if (draft.kind === "generation") {
       if (draft.inputPath) void analyze(draft.id, draft.inputPath, draft.quality, draft.plannerEnabled);
       return;
@@ -2238,73 +2540,14 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
         })
         .catch((error) => { if (inputAnalysisRevisions.current.get(draft.id) === revision) updateDraft(draft.id, { error: messageOf(error), inputChecking: false }); });
     }
-  // Validation is intentionally lazy and keyed only by selection.
+  // Validate just the selected draft, once startup has identified submitted
+  // tasks. Never re-open old historical sources simply because the app starts.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedTask.kind, selectedTask.id]);
+  }, [selectedTask.kind, selectedTask.id, initialSnapshotReady, overviewReady]);
 
   const closeFailureDialog = useCallback(() => {
     if (failureDialogAction === null) setFailureDialog(null);
-  }, [failureDialogAction]);
-
-  const retryFailedProject = async () => {
-    const failure = failureDialog;
-    if (!failure || failureDialogAction) return;
-    // Capture the failed run shown by this dialog, not a later task snapshot.
-    if (failure.taskId && failure.runId) {
-      if (!claimRunGate()) return;
-      setFailureDialogAction('retry');
-      setAutoQueueEnabled(false);
-      queueIssueDraftIdRef.current = null;
-      setQueueInputNotice(null);
-      setFailureDialog(null);
-      mutateTaskWorkspace(workspace => ({ ...workspace, selected: { kind: 'task', id: failure.taskId! } }));
-      clearCancellationFeedback();
-      const saved = sharedTasks[failure.taskId];
-      const choice = continuationGpu(`task:${failure.taskId}`, saved?.gpu_selection, Boolean(saved?.resolved_hardware));
-      if (!choice.ready) {
-        releaseRunGate();
-        setFailureDialogAction(null);
-        return;
-      }
-      store.beginRun();
-      try {
-        const result = await continueTaskPipeline(failure.taskId, failure.runId, choice.selection);
-        store.setResult(result);
-        store.setPhase('completed');
-        await Promise.allSettled([refreshProjects(), refreshTasks()]);
-      } catch (error) {
-        if (isTaskAdmissionConflict(error)) {
-          // The server rejected this old request; do not fail the newer run.
-          await refreshAfterTaskConflict();
-        } else {
-          store.setPhase(pipelineWasCancelled(error) ? 'cancelled' : 'failed');
-          setFailureDialog(inferFailureDialog(error, failure.projectId ?? undefined));
-        }
-        store.setError(messageOf(error));
-      } finally {
-        releaseRunGate();
-        setFailureDialogAction(null);
-      }
-      return;
-    }
-    const projectId = failure.projectId;
-    if (!projectId || failureDialogAction) return;
-    setFailureDialogAction("retry");
-    try {
-      if (Object.values(sharedTasks).some(task => task.project_id === projectId && !task.project_deleted)) {
-        throw new Error(t('preflight.changed'));
-      }
-      const overview = await refreshProjects();
-      const project = overview.projects.find((item) => item.id === projectId);
-      if (!project) throw new Error(t("failure.logsUnavailable"));
-      setFailureDialog(null);
-      await resume(project);
-    } catch (error) {
-      store.setError(messageOf(error));
-    } finally {
-      setFailureDialogAction(null);
-    }
-  };
+  }, [failureDialogAction, setFailureDialog]);
 
   const openFailureLogs = async () => {
     const projectId = failureDialog?.projectId;
@@ -2359,7 +2602,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   const projectConfigurationDetails = selectedProject && projectDetail
     ? projectDetail.imported
       ? <ImportedProjectDetails detail={projectDetail} onRevealSource={() => void revealImportedSource(selectedProject.id).catch(error => setProjectActionError({ projectId: selectedProject.id, message: messageOf(error), occurredAt: Date.now() }))} onRelink={() => void relinkImportedSource(selectedProject.id)} />
-      : <TaskConfiguration inputs={projectDetail.inputs} generationPolicy={projectDetail.generationPolicy} geometryAssistanceEffective={projectDetail.geometryAssistanceEffective} automaticallyRetried={projectDetail.automaticallyRetried} active={selectedProject.status === "running"} reshootRecipe={projectDetail.reshootRecipe} sourcePath={projectDetail.sourcePath ?? selectedProject.sourceName} projectsRoot={projectDetail.projectsRoot ?? parentPath(selectedProject.projectPath)} inputType={projectDetail.inputType!} quality={selectedProject.quality!} plannerEnabled={projectDetail.plannerEnabled!} completed={selectedProject.status === "completed"} inheritedFrom={selectedProject.status === "completed" ? null : projectDetail.sourceProjectId ? "reshoot" : "resume"} acceleration={[...(projectDetail.activityEvents ?? [])].reverse().find(event=>event.acceleration)?.acceleration ?? (selectedProject.status === "completed" ? null : systemAcceleration)} videoProjection={projectDetail.videoProjection} inputProjection={projectDetail.inputProjection} video={projectDetail.video} imageSequence={projectDetail.imageSequence} estimatedFrames={projectDetail.estimatedFrames} estimate={projectEstimate?.projectId === selectedProject.id ? projectEstimate.value : null} />
+      : <TaskConfiguration inputs={projectDetail.inputs} generationPolicy={projectDetail.generationPolicy} geometryAssistanceEffective={projectDetail.geometryAssistanceEffective} automaticallyRetried={projectDetail.automaticallyRetried} active={selectedProject.status === "running"} reshootRecipe={projectDetail.reshootRecipe} sourcePath={projectDetail.sourcePath ?? selectedProject.sourceName} projectsRoot={projectDetail.projectsRoot ?? parentPath(selectedProject.projectPath)} inputType={projectDetail.inputType!} quality={selectedProject.quality!} plannerEnabled={projectDetail.plannerEnabled!} completed={selectedProject.status === "completed"} inheritedFrom={selectedProject.status === "completed" ? null : projectDetail.sourceProjectId ? "reshoot" : "resume"} acceleration={[...(projectDetail.activityEvents ?? [])].reverse().find(event=>event.acceleration)?.acceleration ?? null} resolvedHardware={projectDetail.resolvedHardware} hardwareSelector={resumeHardwareSelector} geometryCapability={resumeGeometryCapability} onGeometryRefresh={runBusy ? undefined : hardware.refresh} selectionAcceleration={resumeSelectionAcceleration} videoProjection={projectDetail.videoProjection} inputProjection={projectDetail.inputProjection} video={projectDetail.video} imageSequence={projectDetail.imageSequence} estimatedFrames={projectDetail.estimatedFrames} estimate={projectEstimate?.projectId === selectedProject.id ? projectEstimate.value : null} />
     : null;
   const historicalTaskProgress = selectedProject && projectDetail
     ? projectDetail.imported || projectDetail.stage == null || projectDetail.progress == null
@@ -2407,7 +2650,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   return <main className={isResizing ? "app-shell resizing" : "app-shell"}>
     <div className="interface-frame" style={{ "--ui-scale": uiScale / 100, "--ui-size": `${10000 / uiScale}%` } as CSSProperties}>
     <header className={`topbar${windowChromeClass(chrome)}`} data-tauri-drag-region="">
-      <div className="brand-lockup" data-tauri-drag-region="deep"><span className="brand-name">OOO<span>Splat</span></span><span className="version-tag">LOCAL / {packageMetadata.version}</span></div>
+      <div className="brand-lockup" data-tauri-drag-region="deep"><span className="brand-name">OOO<span>Splat</span></span><span className="version-tag">{packageMetadata.version}</span></div>
       <div className="titlebar-drag-space" data-tauri-drag-region="" aria-hidden="true" />
       <div className="topbar-actions" data-tauri-drag-region="false">
         <button className="settings-action language-action" type="button" title={t("language.switchTo")} aria-label={t("language.switchTo")} onClick={toggleLocale}><Languages size={15} />{t("language.target")}</button>
@@ -2418,11 +2661,14 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       <WindowControls chrome={chrome} />
     </header>
 
-    <section className="workspace" ref={workspaceRef} style={{ "--left-pane-width": `${leftPanePercent}%` } as CSSProperties}>
+    <section className="workspace" ref={workspaceRef} data-history-ready={initialSnapshotReady && overviewReady} style={{ "--left-pane-width": `${leftPanePercent}%` } as CSSProperties}
+      onPointerDownCapture={() => { startupSelectionPending.current = false; }}
+      onClickCapture={() => { startupSelectionPending.current = false; }}
+      onKeyDownCapture={() => { startupSelectionPending.current = false; }}>
       <section className="control-pane" ref={controlPaneRef} aria-label={t("task.console")}>
         <div className="pane-header"><h1>{selectedSharedTask ? basename(selectedSharedTask.input_path) : selectedProject?.name ?? (selectedDraft?.kind === "reshoot" ? draftDisplayName(selectedDraft, t("workspace.newTask"), t("project.reshoot"),t("inputs.mixed")) : t("task.create"))}</h1><span className={(selectedSharedTask ? taskIsActive(selectedSharedTask) : selectedShowsLiveRun) ? "run-state active" : "run-state"}>{selectedSharedTask ? taskStatusLabel(locale,selectedSharedTask.status) : selectedProject ? t(statusKey[selectedProject.status]) : selectedShowsLiveRun ? t("task.running") : t("task.idle")}</span></div>
 
-        {selectedSharedTask && <SharedTaskDetail key={`${selectedSharedTask.task_id}:${selectedSharedTask.run_id}`} task={selectedSharedTask} externalError={projectActionError?.projectId === selectedSharedTask.project_id ? projectActionError.message : null} project={store.projects.find(item => item.id === selectedSharedTask.project_id)} acceleration={systemAcceleration} showRuntimePanel={uiPreferences.showRuntimePanel} canStart={!isRunning && !runGateBusy && missingEngines.length === 0 && resumeChoice.ready} canContinue={!isRunning && !runGateBusy && resumeChoice.ready} gpuSelection={resumeChoice.selection} hardwareSelector={resumeHardwareSelector} onBeforeContinue={() => { setAutoQueueEnabled(false); queueIssueDraftIdRef.current = null; setQueueInputNotice(null); }} onResume={resume} />}
+        {selectedSharedTask && <SharedTaskDetail key={`${selectedSharedTask.task_id}:${selectedSharedTask.run_id}`} task={selectedSharedTask} externalError={projectActionError?.projectId === selectedSharedTask.project_id ? projectActionError.message : null} project={store.projects.find(item => item.id === selectedSharedTask.project_id)} acceleration={resumeSelectionAcceleration} showRuntimePanel={uiPreferences.showRuntimePanel} canStart={!isRunning && !runGateBusy && generationReady && resumeChoice.ready} canContinue={!isRunning && !runGateBusy && resumeChoice.ready} gpuSelection={resumeChoice.selection} hardwareSelector={resumeHardwareSelector} geometryCapability={resumeGeometryCapability} onGeometryRefresh={runBusy ? undefined : hardware.refresh} onBeforeStart={invalidateFailurePreparation} onBeforeContinue={() => { invalidateFailurePreparation(); setAutoQueueEnabled(false); queueIssueDraftIdRef.current = null; setQueueInputNotice(null); }} onResume={resume} />}
 
         {selectedDraft?.kind === "generation" && <><div className="form-section">
           <div className="field-label-row input-label-row"><label className="field-label">{t("input.label")}</label><CaptureAdviceHelp /></div>
@@ -2456,7 +2702,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
 
         {generationHardwarePanel}
 
-        <button className="primary-action" type="button" disabled={runBusy || queueChecking || !!preflight || !selectedGenerationDevice || selectedDraft.inputChecking || selectedDraft.needsValidation || !draftProjectionReady(selectedDraft) || !selectedDraft.inputPath || !selectedDraft.plan || !store.projectsRoot || missingEngines.length > 0} onClick={() => void generate()}><Play size={16} fill="currentColor" />{t("generate.start")}</button>
+        <button className="primary-action" type="button" disabled={!generationReady || runBusy || queueChecking || !!preflight || !selectedGenerationDevice || selectedDraft.inputChecking || selectedDraft.needsValidation || !draftProjectionReady(selectedDraft) || !selectedDraft.inputPath || !selectedDraft.plan || !store.projectsRoot} onClick={() => void generate()}><Play size={16} fill="currentColor" />{t("generate.start")}</button>
         {detailErrorBanner}
         </>}
 
@@ -2496,7 +2742,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
           {generationHardwarePanel}
 
           {!selectedDraft.inputs && selectedDraft.reshootPlan && !selectedDraft.reshootPlan.compatible && <div className="reshoot-plan incompatible"><strong>{selectedDraft.inputPath ? basename(selectedDraft.inputPath) : ""}</strong><span>{selectedDraft.reshootPlan.preparedWidth} × {selectedDraft.reshootPlan.preparedHeight}</span><span>{selectedDraft.reshootPlan.incompatibilityReason}</span></div>}
-          <button className="primary-action" type="button" disabled={runBusy || reshootBusy || !!preflight || !selectedGenerationDevice || selectedDraft.inputChecking || !draftProjectionReady(selectedDraft) || !selectedDraft.reshootPlan?.compatible || !store.projectsRoot || missingEngines.length > 0} onClick={() => void runReshoot()}><Play size={16} fill="currentColor" />{t("generate.start")}</button>
+          <button className="primary-action" type="button" disabled={!generationReady || runBusy || reshootBusy || !!preflight || !selectedGenerationDevice || selectedDraft.inputChecking || !draftProjectionReady(selectedDraft) || !selectedDraft.reshootPlan?.compatible || !store.projectsRoot} onClick={() => void runReshoot()}><Play size={16} fill="currentColor" />{t("generate.start")}</button>
           {detailErrorBanner}
         </section>}
 
@@ -2509,10 +2755,9 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
             {detailErrorBanner}
             {historicalTaskProgress}
           </> : projectDetail ? <div className="unfinished-task-detail">
+            {detailErrorBanner}
             {projectConfigurationDetails}
             <InputAdoptionWarning inputs={projectDetail?.inputs} />
-            {detailErrorBanner}
-            {resumeHardwareSelector}
             <button className="primary-action" type="button" disabled={runBusy || !resumeChoice.ready || selectedProject.status === "running"} onClick={() => void resume(selectedProject)}><Play size={16} fill="currentColor" />{t("project.continue")}</button>
             {historicalTaskProgress}
           </div> : detailErrorBanner}
@@ -2597,12 +2842,14 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
         </div>
       </div>
     </div>}
-    {failureDialog && <FailureGuidanceDialog failure={failureDialog} action={failureDialogAction} canContinue={!runBusy} onClose={closeFailureDialog} onRetry={() => void retryFailedProject()} onOpenLogs={() => void openFailureLogs()} />}
+    {failurePresentation && !settingsOpen && !gaussianImportSelectionId && !showCancellationOverlay && !(telemetryPreferences && !telemetryPreferences.consentDecided) && (failureDialog
+      ? <FailureGuidanceDialog failure={failureDialog} action={failureDialogAction} onClose={closeFailureDialog} onOpenLogs={() => void openFailureLogs()} />
+      : <FailureGuidanceLoading />)}
     {telemetryPreferences && !telemetryPreferences.consentDecided && <TelemetryPreferences mode="consent" preferences={telemetryPreferences} busy={telemetryBusy} onChange={(enabled) => void changeTelemetryConsent(enabled)} />}
     {settingsOpen && <SettingsDialog appearance={appearance} preferences={telemetryPreferences} telemetryBusy={telemetryBusy} showRuntimePanel={uiPreferences.showRuntimePanel} onTelemetryChange={(enabled) => void changeTelemetryConsent(enabled)} onRuntimePanelChange={changeRuntimePanelPreference} onClose={closeSettings} updatePanel={<UpdateSettingsRow result={updates.result} busy={updates.busy} failed={updates.failed} cooldownSeconds={updates.cooldownSeconds} onCheck={() => void checkUpdatesManually()} />} onHardwareSaved={hardware.adoptHardware} />}
-    {unsupportedInput && !settingsOpen && !failureDialog && !showCancellationOverlay && !gaussianImportSelectionId && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <UnsupportedInputDialog reason={unsupportedInput} onClose={() => setUnsupportedInput(null)} />}
-    {preflight && !unsupportedInput && !settingsOpen && !failureDialog && !showCancellationOverlay && !gaussianImportSelectionId && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <GenerationPreflightDialog key={preflight.questions.map(item => item.snapshot).join('|')} session={preflight} onFinish={finishPreflight} />}
-    {updates.dialogRequested && updates.release && !unsupportedInput && !gaussianImportSelectionId && !preflight && !queueChecking && !settingsOpen && !failureDialog && !showCancellationOverlay && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <UpdateNoticeDialog currentVersion={updates.result!.currentVersion} release={updates.release} onClose={updates.dismiss} />}
+    {unsupportedInput && !settingsOpen && !failurePresentation && !showCancellationOverlay && !gaussianImportSelectionId && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <UnsupportedInputDialog reason={unsupportedInput} onClose={() => setUnsupportedInput(null)} />}
+    {preflight && !unsupportedInput && !settingsOpen && !failurePresentation && !showCancellationOverlay && !gaussianImportSelectionId && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <GenerationPreflightDialog key={preflight.questions.map(item => item.snapshot).join('|')} session={preflight} onFinish={finishPreflight} />}
+    {updates.dialogRequested && updates.release && !unsupportedInput && !gaussianImportSelectionId && !preflight && !queueChecking && !settingsOpen && !failurePresentation && !showCancellationOverlay && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <UpdateNoticeDialog currentVersion={updates.result!.currentVersion} release={updates.release} onClose={updates.dismiss} />}
     {gaussianImportSelectionId && <GaussianImportDialog selectionId={gaussianImportSelectionId} onClose={() => { gaussianSelectionRevision.current += 1; setGaussianImportSelectionId(null); }} onImported={finishGaussianImport} onUnsupportedInput={reason => { if (gaussianImportSelectionRef.current !== gaussianImportSelectionId) return; gaussianSelectionRevision.current += 1; setGaussianImportSelectionId(null); showUnsupportedInput(reason); }} />}
   </main>;
 }

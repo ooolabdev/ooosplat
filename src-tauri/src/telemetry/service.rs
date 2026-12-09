@@ -880,11 +880,12 @@ mod tests {
                     planner_enabled: true,
                     planner_version: Some("quality_v2_planner_v1"),
                     quality_preset: TelemetryQuality::High,
-                    input_type: TelemetryInputType::Video,
+                    input_type: Some(TelemetryInputType::Video),
                     total_duration_ms: 1_000,
                     failure_stage: None,
                     error_code: None,
                     snapshot: Box::new(PlannerEffectivenessSnapshot::default()),
+                    geometry_assistance: None,
                 })
                 .await
         );

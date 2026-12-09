@@ -54,6 +54,24 @@ pub struct View {
     pub reason: Option<Issue>,
 }
 
+/// One startup qualification supplies both material modes. The actual route
+/// stays in the same device/resource-bound cache used by generation admission.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Views {
+    pub full: View,
+    pub normals_only: View,
+}
+
+impl Views {
+    pub(crate) fn failed(issue: Issue) -> Self {
+        Self {
+            full: View::from_result(&Err(issue)),
+            normals_only: View::from_result(&Err(issue)),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct InferenceRoute {
     device: Device,
@@ -172,6 +190,26 @@ struct Entry {
     report: Report,
 }
 
+struct CheckedReport {
+    selected: GpuDeviceOption,
+    sha256: String,
+    report: Report,
+}
+
+impl CheckedReport {
+    fn route(&self, normals_only: bool) -> std::result::Result<Route, Issue> {
+        self.report
+            .result(&self.selected, &self.sha256, normals_only)
+    }
+
+    fn views(&self) -> Views {
+        Views {
+            full: View::from_result(&self.route(false)),
+            normals_only: View::from_result(&self.route(true)),
+        }
+    }
+}
+
 static CACHE: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
 static SERIAL: OnceLock<Arc<tokio::sync::Mutex<()>>> = OnceLock::new();
 static EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -270,6 +308,47 @@ pub(crate) async fn check_selection(
     execution_lock_path: Option<&Path>,
     preview: bool,
 ) -> std::result::Result<Route, Issue> {
+    check_selection_report(
+        engines,
+        selection,
+        normals_only,
+        refresh,
+        execution_lock_path,
+        preview,
+    )
+    .await?
+    .route(normals_only)
+}
+
+pub(crate) async fn check_selection_views(
+    engines: &EnginePaths,
+    selection: &GpuSelection,
+    refresh: bool,
+    execution_lock_path: &Path,
+) -> Views {
+    match check_selection_report(
+        engines,
+        selection,
+        false,
+        refresh,
+        Some(execution_lock_path),
+        true,
+    )
+    .await
+    {
+        Ok(receipt) => receipt.views(),
+        Err(issue) => Views::failed(issue),
+    }
+}
+
+async fn check_selection_report(
+    engines: &EnginePaths,
+    selection: &GpuSelection,
+    normals_only: bool,
+    refresh: bool,
+    execution_lock_path: Option<&Path>,
+    preview: bool,
+) -> std::result::Result<CheckedReport, Issue> {
     let deadline = tokio::time::Instant::now() + DEADLINE;
     let inventory = tokio::time::timeout_at(deadline, gpu_selection::inventory(engines, false))
         .await
@@ -281,7 +360,7 @@ pub(crate) async fn check_selection(
         .find(|d| d.selection() == *selection)
         .ok_or(Issue::Device)?;
     let root = crate::project::catalog::app_data_root().map_err(|_| Issue::Start)?;
-    Box::pin(check(
+    Box::pin(check_report(
         engines,
         selected,
         normals_only,
@@ -295,7 +374,7 @@ pub(crate) async fn check_selection(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn check(
+async fn check_report(
     engines: &EnginePaths,
     selected: &GpuDeviceOption,
     normals_only: bool,
@@ -304,7 +383,7 @@ async fn check(
     preview: bool,
     temp_root: &Path,
     deadline: tokio::time::Instant,
-) -> std::result::Result<Route, Issue> {
+) -> std::result::Result<CheckedReport, Issue> {
     let started = Instant::now();
     if preview && PREVIEW_BLOCKS.load(Ordering::Acquire) != 0 {
         return Err(Issue::Start);
@@ -340,7 +419,11 @@ async fn check(
         }
         if let Some(entry) = entries.iter().find(|e| e.selected == *selected) {
             if entry.report.complete(normals_only) {
-                return entry.report.result(selected, &entry.sha256, normals_only);
+                return Ok(CheckedReport {
+                    selected: selected.clone(),
+                    sha256: entry.sha256.clone(),
+                    report: entry.report.clone(),
+                });
             }
             entry.report.clone()
         } else {
@@ -440,10 +523,14 @@ async fn check(
     entries.push(Entry {
         selected: selected.clone(),
         identity,
+        sha256: sha.clone(),
+        report: report.clone(),
+    });
+    Ok(CheckedReport {
+        selected: selected.clone(),
         sha256: sha,
         report,
-    });
-    result
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -980,6 +1067,27 @@ mod tests {
             report.result(&selected, "fixture", false),
             Err(Issue::Timeout)
         );
+        let views = CheckedReport {
+            selected: selected.clone(),
+            sha256: "fixture".into(),
+            report: report.clone(),
+        }
+        .views();
+        // A failed full qualification must not hide the independently
+        // verified normal-only route or require another GPU/CPU inference.
+        assert_eq!(views.full.state, Status::Timeout);
+        assert_eq!(views.full.reason, Some(Issue::Timeout));
+        assert_eq!(views.normals_only.state, Status::Cpu);
+        assert_eq!(views.normals_only.reason, None);
+        report.compute = Some(Ok(ComputeBackend::Webgpu));
+        let views = CheckedReport {
+            selected: selected.clone(),
+            sha256: "fixture".into(),
+            report: report.clone(),
+        }
+        .views();
+        assert_eq!(views.full.state, Status::Mixed);
+        assert_eq!(views.normals_only.state, Status::Cpu);
         let result = report.result(&selected, "fixture", true);
         assert!(matches!(View::from_result(&result).state, Status::Cpu));
         let route = result.unwrap();
@@ -1036,7 +1144,7 @@ mod tests {
         let selected = inventory.devices.iter().find(|d| d.recommended).unwrap();
         let root = workspace.join(".cache/p091-native-capability");
         let started = Instant::now();
-        let gpu = check(
+        let gpu = check_report(
             &engines,
             selected,
             false,
@@ -1046,7 +1154,8 @@ mod tests {
             &root,
             tokio::time::Instant::now() + DEADLINE,
         )
-        .await;
+        .await
+        .and_then(|receipt| receipt.route(false));
         println!(
             "native qualified capability: {:?}, cold_ms={}",
             View::from_result(&gpu),
@@ -1060,7 +1169,7 @@ mod tests {
         );
         assert_eq!(gpu.compute, Some(ComputeBackend::Webgpu));
         let started = Instant::now();
-        let cached = check(
+        let cached = check_report(
             &engines,
             selected,
             false,
@@ -1071,6 +1180,7 @@ mod tests {
             tokio::time::Instant::now() + DEADLINE,
         )
         .await
+        .and_then(|receipt| receipt.route(false))
         .unwrap();
         assert_eq!(gpu.device, cached.device);
         assert_eq!(gpu.compute, cached.compute);
@@ -1082,7 +1192,7 @@ mod tests {
         cpu_selected.selection_confidence = SelectionConfidence::Ordered;
         cpu_selected.geometry_adapter = None;
         let started = Instant::now();
-        let cpu = check(
+        let cpu = check_report(
             &engines,
             &cpu_selected,
             false,
@@ -1092,7 +1202,8 @@ mod tests {
             &root,
             tokio::time::Instant::now() + DEADLINE,
         )
-        .await;
+        .await
+        .and_then(|receipt| receipt.route(false));
         println!(
             "native cpu capability: {:?}, cold_ms={}",
             View::from_result(&cpu),

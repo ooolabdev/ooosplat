@@ -1,8 +1,10 @@
-import { Check, ChevronDown, CircleAlert, Cpu, LoaderCircle, Zap } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import { Check, ChevronDown, CircleAlert, Cpu, Gpu, LoaderCircle, Minus, Zap } from "lucide-react";
+import { useCallback, useEffect, useId, useState, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { localizePipelineMessage, useI18n, type TranslationKey } from "../i18n";
-import type { ColmapAccelerationStatus, GeometryCapabilityStatus, GpuDeviceOption, GpuSelection, HardwareSettingsView } from "../types/pipeline";
+import type { ColmapAccelerationStatus, DeviceGeometryCapability, GeometryCapabilityStatus, GeometryRunObservation, GpuDeviceOption, GpuSelection, HardwareSettingsView, ResolvedHardwareSummary } from "../types/pipeline";
+import { useViewportDropdown } from "./useViewportDropdown";
+export { viewportDropdownPlacement as gpuDropdownPlacement } from "./useViewportDropdown";
 
 export const deviceSelection = (device: GpuDeviceOption): GpuSelection => ({
   localDeviceId: device.localDeviceId,
@@ -35,29 +37,6 @@ interface SelectorProps {
 
 const NO_GPUS: GpuDeviceOption[] = [];
 
-/** The trigger is inside the scrollable, scaled editor. Place the popup in the
- * viewport instead, so it never changes the hardware card's layout or clips. */
-export function gpuDropdownPlacement(
-  anchor: Pick<DOMRect, "left" | "top" | "bottom" | "width">,
-  viewport: { width: number; height: number },
-  scale = 1,
-): CSSProperties {
-  const zoom = Number.isFinite(scale) && scale > 0 ? scale : 1;
-  const inset = 8;
-  const gap = 4 * zoom;
-  const width = Math.max(0, Math.min(anchor.width, viewport.width - 2 * inset));
-  const left = Math.max(inset, Math.min(anchor.left, viewport.width - inset - width));
-  const below = viewport.height - inset - anchor.bottom - gap;
-  const above = anchor.top - inset - gap;
-  const opensAbove = below < 120 * zoom && above > below;
-  return {
-    left, width: width / zoom,
-    ...(opensAbove ? { bottom: viewport.height - anchor.top + gap } : { top: anchor.bottom + gap }),
-    maxHeight: Math.max(0, Math.min(280, (opensAbove ? above : below) / zoom)),
-    transform: `scale(${zoom})`, transformOrigin: opensAbove ? "bottom left" : "top left",
-  };
-}
-
 export function GenerationGpuSelector({ hardware, selection, disabled, onSelect, onRefresh }: SelectorProps) {
   const { t } = useI18n();
   const id = useId();
@@ -67,61 +46,15 @@ export function GenerationGpuSelector({ hardware, selection, disabled, onSelect,
   const blocked = Boolean(disabled || !devices.length);
   const [open, setOpen] = useState(false);
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [placement, setPlacement] = useState<CSSProperties>();
-  const trigger = useRef<HTMLButtonElement>(null);
-  const popup = useRef<HTMLDivElement>(null);
   const expanded = open && !blocked;
+  const dismiss = useCallback(() => setOpen(false), []);
+  const { trigger, popup, placement } = useViewportDropdown(expanded, dismiss);
   const active = devices.find(item => item.localDeviceId === activeId) ?? device ?? devices[0];
   const optionId = (item: GpuDeviceOption) => `${id}-option-${devices.indexOf(item)}`;
   const deviceName = (item: GpuDeviceOption) => `${item.name}${item.duplicateModel ? ` · ${item.adapterIndex + 1}` : ""}`;
   const selectedName = device ? deviceName(device) : !hardware ? t("gpu.scanningDevices") : unavailable ? t("gpu.selectedUnavailable") : t("common.unavailable");
 
   useEffect(() => { if (blocked) setOpen(false); }, [blocked]);
-  useLayoutEffect(() => {
-    if (!expanded) return;
-    const measure = () => {
-      if (!trigger.current) return;
-      const frame = trigger.current.closest(".interface-frame");
-      const scale = frame ? Number.parseFloat(getComputedStyle(frame).getPropertyValue("--ui-scale")) : 1;
-      const anchor = trigger.current.getBoundingClientRect();
-      const pane = trigger.current.closest(".control-pane")?.getBoundingClientRect();
-      if (anchor.height > 0 && (anchor.bottom <= Math.max(0, pane?.top ?? 0) || anchor.top >= Math.min(window.innerHeight, pane?.bottom ?? window.innerHeight))) {
-        setOpen(false);
-        return;
-      }
-      setPlacement(gpuDropdownPlacement(anchor, { width: window.innerWidth, height: window.innerHeight }, scale));
-    };
-    const scroll = (event: Event) => {
-      if (!(event.target instanceof Node) || !popup.current?.contains(event.target)) measure();
-    };
-    measure();
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
-    if (trigger.current) observer?.observe(trigger.current);
-    const frame = trigger.current?.closest(".interface-frame");
-    if (frame) observer?.observe(frame);
-    window.addEventListener("resize", measure);
-    window.addEventListener("scroll", scroll, { capture: true, passive: true });
-    return () => {
-      observer?.disconnect(); window.removeEventListener("resize", measure);
-      window.removeEventListener("scroll", scroll, true);
-    };
-  }, [expanded]);
-  useEffect(() => {
-    if (!expanded) return;
-    const outside = (event: PointerEvent) => {
-      if (event.target instanceof Node && !trigger.current?.contains(event.target) && !popup.current?.contains(event.target)) setOpen(false);
-    };
-    const hidden = () => { if (document.hidden) setOpen(false); };
-    const blurred = () => setOpen(false);
-    document.addEventListener("pointerdown", outside, true);
-    window.addEventListener("blur", blurred);
-    document.addEventListener("visibilitychange", hidden);
-    return () => {
-      document.removeEventListener("pointerdown", outside, true);
-      window.removeEventListener("blur", blurred);
-      document.removeEventListener("visibilitychange", hidden);
-    };
-  }, [expanded]);
   const activeOptionId = active ? optionId(active) : undefined;
   useEffect(() => {
     if (expanded && placement && activeOptionId) document.getElementById(activeOptionId)?.scrollIntoView?.({ block: "nearest" });
@@ -159,6 +92,7 @@ export function GenerationGpuSelector({ hardware, selection, disabled, onSelect,
   };
 
   return <div className="generation-gpu-selector">
+    <Gpu className="generation-gpu-icon" size={20} aria-hidden="true" />
     <label id={`${id}-label`} htmlFor={id}>{t("gpu.generationDevice")}</label>
     <button ref={trigger} id={id} className="generation-gpu-trigger" type="button" role="combobox"
       disabled={blocked} aria-labelledby={`${id}-label`} aria-describedby={`${id}-value`}
@@ -194,6 +128,92 @@ export function GenerationHardwareSection({ children }: { children: ReactNode })
   </section>;
 }
 
+function RecordedGpuSelector({ deviceName }: { deviceName?: string | null }) {
+  const { t } = useI18n();
+  const id = useId();
+  return <div className="generation-gpu-selector readonly">
+    <Gpu className="generation-gpu-icon" size={20} aria-hidden="true" />
+    <span id={id} className="generation-gpu-label">{t("gpu.generationDevice")}</span>
+    <div className="generation-gpu-trigger" role="group" aria-labelledby={id}>
+      <span className="generation-gpu-value" title={deviceName || undefined}>{deviceName || "—"}</span>
+      <span className="generation-gpu-arrow" aria-hidden="true"><ChevronDown size={15} /></span>
+    </div>
+  </div>;
+}
+
+function RecordedColmapState({ status, resolved }: { status?: ColmapAccelerationStatus | null; resolved?: ResolvedHardwareSummary | null }) {
+  const { locale, t } = useI18n();
+  const temporary = status?.detectionState === "temporarilyUnavailable";
+  const backend = status?.backend ?? resolved?.colmapBackend;
+  const gpu = !temporary && backend === "gpu";
+  const name = status?.device?.name ?? resolved?.deviceName;
+  const memory = status?.device?.totalMemoryMb ?? resolved?.brushTotalMemoryMb;
+  const detail = temporary ? "—" : gpu ? `${name || "—"}${memory ? ` · ${t("gpu.memory", { value: (memory / 1024).toFixed(1) })}` : ""}`
+    : backend === "cpu" && status?.reason ? localizePipelineMessage(locale, status.reason) : "—";
+  return <div className={`acceleration-status ${temporary ? "warning" : gpu ? "gpu" : "cpu"}`}>
+    <span className="acceleration-icon">{temporary ? <CircleAlert size={17} /> : gpu ? <Zap size={17} fill="currentColor" /> : backend === "cpu" ? <Cpu size={17} /> : <Minus size={17} />}</span>
+    <span><strong>{temporary ? t("gpu.temporarilyUnavailable") : gpu ? t("gpu.enabled") : backend === "cpu" ? t("gpu.cpu") : "COLMAP"}</strong><small>{detail}</small></span>
+  </div>;
+}
+
+function recordedGeometryBackend(observation?: GeometryRunObservation | null) {
+  if (!observation || observation.geometryMode === "off") return null;
+  const inference = observation.inference?.backend;
+  const freeSpace = observation.freeSpace?.backend;
+  if (!inference || (observation.geometryMode !== "normals_only" && !freeSpace)) return null;
+  if (observation.geometryMode !== "normals_only" && inference !== freeSpace) return "mixed";
+  return inference === "webgpu" ? "gpu" : "cpu";
+}
+
+function RecordedGeometryState({ observation, deviceName }: { observation?: GeometryRunObservation | null; deviceName?: string | null }) {
+  const { t } = useI18n();
+  const backend = recordedGeometryBackend(observation);
+  const gpu = backend === "gpu" || backend === "mixed";
+  const detail = backend === "gpu" && deviceName ? t("geometry.usingGpu", { device: deviceName })
+    : backend === "cpu" ? t("geometry.cpuOnly") : backend === "mixed" ? t("geometry.mixedCompute") : "—";
+  return <div className={`acceleration-status ${gpu ? "gpu" : "cpu"}`}>
+    <span className="acceleration-icon">{gpu ? <Zap size={17} fill="currentColor" /> : backend === "cpu" ? <Cpu size={17} /> : <Minus size={17} />}</span>
+    <span><strong>{backend ? t("geometry.available") : t("geometry.label")}</strong><small>{detail}</small>
+      {observation?.geometryMode === "normals_only" && <small>{t("geometry.normalsOnly")}</small>}
+    </span>
+  </div>;
+}
+
+/** Preserve actual historical computation when it exists. For an unfinished
+ * task without such evidence, display the same capability check as the new
+ * task page, but only for its bound or explicitly selected continuation GPU. */
+export function HistoricalHardwarePanel({ completed, resolved, status, observation, selector, selectionAcceleration, geometryCapability, normalsOnly, onGeometryRefresh, active }: {
+  completed: boolean;
+  resolved?: ResolvedHardwareSummary | null;
+  status?: ColmapAccelerationStatus | null;
+  observation?: GeometryRunObservation | null;
+  selector?: ReactNode;
+  selectionAcceleration?: ColmapAccelerationStatus | null;
+  geometryCapability?: DeviceGeometryCapability | null;
+  normalsOnly?: boolean;
+  onGeometryRefresh?: () => void;
+  active?: boolean;
+}) {
+  const editable = !completed && Boolean(selector);
+  const bound = resolved?.selection;
+  const selected = geometryCapability?.selection;
+  const matching = geometryCapability && (editable || !bound || (selected
+    && selected.localDeviceId === bound.localDeviceId && selected.deviceKind === bound.deviceKind
+    && selected.selectionConfidence === bound.selectionConfidence)) ? geometryCapability : null;
+  const recorded = !editable && recordedGeometryBackend(observation);
+  const current = matching?.views?.[normalsOnly ? "normalsOnly" : "full"];
+  return <GenerationHardwareSection>
+    {editable ? selector : <RecordedGpuSelector deviceName={resolved?.deviceName ?? matching?.deviceName} />}
+    {!completed && <div className="generation-hardware-states">
+      <RecordedColmapState status={editable ? selectionAcceleration : status} resolved={editable ? undefined : resolved} />
+      {(!recorded && matching) || editable
+        ? <GeometryCapabilityState deviceName={matching?.deviceName} capability={current} checking={matching?.checking ?? false}
+          normalsOnly={normalsOnly} onRefresh={onGeometryRefresh} disabled={active} />
+        : <RecordedGeometryState observation={observation} deviceName={resolved?.deviceName} />}
+    </div>}
+  </GenerationHardwareSection>;
+}
+
 function ColmapState({ status }: { status: ColmapAccelerationStatus | null }) {
   const { locale, t } = useI18n();
   const temporary = status?.detectionState === "temporarilyUnavailable";
@@ -215,33 +235,48 @@ const reasonKeys: Record<NonNullable<GeometryCapabilityStatus["reason"]>, Transl
   start: "geometry.checkStart", output: "geometry.checkOutput", timeout: "geometry.checkTimeoutDetail",
 };
 
-export function GenerationHardwarePanel({ status, capability, statusId, normalsOnly, ...selector }: SelectorProps & {
+export function GeometryCapabilityState({ deviceName, capability, statusId, normalsOnly, checking = Boolean(deviceName && !capability), onRefresh, disabled }: {
+  deviceName?: string | null;
+  capability?: GeometryCapabilityStatus | null;
+  statusId?: string;
+  normalsOnly?: boolean;
+  checking?: boolean;
+  onRefresh?: () => void;
+  disabled?: boolean;
+}) {
+  const { t } = useI18n();
+  const ready = capabilityReady(capability);
+  const warning = capability?.state === "timeout" || capability?.state === "unavailable";
+  const checkingNow = Boolean(deviceName && !capability && checking);
+  const title = !deviceName ? t("geometry.checkPending") : !capability ? t(checkingNow ? "geometry.checking" : "geometry.checkPending")
+    : ready ? t("geometry.available") : capability.state === "timeout" ? t("geometry.checkTimeout") : t("geometry.checkUnavailable");
+  const detail = !deviceName ? t("geometry.checkSelectGpu") : !capability ? (checkingNow ? t("geometry.checkingDetail") : "—")
+    : capability.state === "gpu" ? t("geometry.usingGpu", { device: deviceName })
+    : capability.state === "cpu" ? t("geometry.cpuOnly") : capability.state === "mixed" ? t("geometry.mixedCompute")
+    : t(reasonKeys[capability.reason ?? "start"]);
+  return <div id={statusId} className={`acceleration-status ${warning ? "warning" : capability?.state === "gpu" || capability?.state === "mixed" ? "gpu" : "cpu"}`} aria-live="polite">
+    <span className="acceleration-icon">{warning ? <CircleAlert size={17} /> : checkingNow ? <LoaderCircle className="spin" size={17} /> : capability?.state === "gpu" || capability?.state === "mixed" ? <Zap size={17} fill="currentColor" /> : <Cpu size={17} />}</span>
+    <span><strong>{title}</strong><small>{detail}</small>
+      {deviceName && normalsOnly && <small>{t("geometry.normalsOnly")}</small>}
+      {warning && deviceName && onRefresh && <button type="button" className="hardware-check-again" onClick={onRefresh} disabled={disabled}>{t("geometry.checkAgain")}</button>}
+    </span>
+  </div>;
+}
+
+export function GenerationHardwarePanel({ status, capability, statusId, normalsOnly, checking, ...selector }: SelectorProps & {
   status: ColmapAccelerationStatus | null;
   capability?: GeometryCapabilityStatus | null;
   statusId: string;
   normalsOnly: boolean;
+  checking?: boolean;
 }) {
-  const { t } = useI18n();
   const device = selectedDevice(selector.hardware, selector.selection);
-  const ready = capabilityReady(capability);
-  const warning = capability?.state === "timeout" || capability?.state === "unavailable";
-  const title = !device ? t("geometry.checkPending") : !capability ? t("geometry.checking")
-    : ready ? t("geometry.available") : capability.state === "timeout" ? t("geometry.checkTimeout") : t("geometry.checkUnavailable");
-  const detail = !device ? t("geometry.checkSelectGpu") : !capability ? t("geometry.checkingDetail")
-    : capability.state === "gpu" ? t("geometry.usingGpu", { device: device.name })
-    : capability.state === "cpu" ? t("geometry.cpuOnly") : capability.state === "mixed" ? t("geometry.mixedCompute")
-    : t(reasonKeys[capability.reason ?? "start"]);
   return <GenerationHardwareSection>
     <GenerationGpuSelector {...selector} />
     <div className="generation-hardware-states">
       <ColmapState status={status} />
-      <div id={statusId} className={`acceleration-status ${warning ? "warning" : capability?.state === "gpu" || capability?.state === "mixed" ? "gpu" : "cpu"}`} aria-live="polite">
-        <span className="acceleration-icon">{warning ? <CircleAlert size={17} /> : device && !capability ? <LoaderCircle className="spin" size={17} /> : capability?.state === "gpu" || capability?.state === "mixed" ? <Zap size={17} fill="currentColor" /> : <Cpu size={17} />}</span>
-        <span><strong>{title}</strong><small>{detail}</small>
-          {device && normalsOnly && <small>{t("geometry.normalsOnly")}</small>}
-          {warning && device && selector.onRefresh && <button type="button" className="hardware-check-again" onClick={selector.onRefresh} disabled={selector.disabled}>{t("geometry.checkAgain")}</button>}
-        </span>
-      </div>
+      <GeometryCapabilityState deviceName={device?.name} capability={capability} checking={checking} statusId={statusId}
+        normalsOnly={normalsOnly} onRefresh={selector.onRefresh} disabled={selector.disabled} />
     </div>
   </GenerationHardwareSection>;
 }

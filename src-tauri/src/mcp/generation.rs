@@ -39,6 +39,7 @@ fn mapped_input(
     let source = inspection.material_source();
     GenerationInputs::Materials {
         items: vec![MaterialInput {
+            masks: None,
             id: "input".into(),
             source,
             identity: Some(identity),
@@ -397,6 +398,9 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
     let legacy_order = args
         .pointer("/reshoot_options/imageMatchingStrategy")
         .is_some();
+    let geometry_explicit = args
+        .pointer("/generation_policy/geometryAssistanceEnabled")
+        .is_some();
     let request: CreateRequest = parse(args)?;
     if request.reshoot_options.is_some() && request.source_project_id.is_none() {
         return Err(ServiceError::new(
@@ -420,7 +424,6 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
             ..Default::default()
         })
         .validate()?;
-    let geometry_explicit = policy.geometry_assistance_enabled.is_some();
     let policy = policy.for_new_task();
     let mut intent = serde_json::to_value(&request)?;
     intent.as_object_mut().unwrap().remove("preflight_id");

@@ -184,6 +184,7 @@ exit 1
             None,
             super::super::super::colmap_ba::ceres_selection("synthetic regression"),
             None,
+            None,
         )
         .await;
         (root, result)

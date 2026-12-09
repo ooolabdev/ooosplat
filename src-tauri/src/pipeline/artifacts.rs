@@ -848,6 +848,7 @@ pub(super) fn invalidate_database_for_rebuild(state: &mut PipelineStateFile) {
         "joint-bridge",
         "panorama-training",
         "undistorted-training",
+        "ud",
         "ordinary-training-model",
         "sphere-training-model",
         "sphere-training-images",
@@ -968,6 +969,7 @@ fn capture_with_cache(
             paths.frames.clone(),
             paths.colmap_frames.clone(),
             paths.masks.clone(),
+            paths.foreground_masks(),
         ];
         if state.reshoot.is_some() {
             roots.extend([
@@ -1287,7 +1289,36 @@ fn normalize_collection_inner(
             .entries
             .insert(PREPARED.into(), previous.entries[PREPARED].clone());
     } else {
+        let masked_preparation = checkpoint
+            .sources
+            .iter()
+            .any(|source| source.mask_preparation.is_some())
+            || !checkpoint.mask_bindings.is_empty();
         invalidate_prepared(state, &mut checkpoint);
+        if masked_preparation {
+            // Do not leave half an explicit foreground set in the next
+            // attempt, or let an old database train on changed mask pixels.
+            // Preserve the immutable reshoot snapshot and the frozen mapping.
+            for name in [
+                "brush",
+                "colmap",
+                "joint-bridge",
+                "panorama-training",
+                "undistorted-training",
+                "ud",
+                "ordinary-training-model",
+                "sphere-training-model",
+                "sphere-training-images",
+                "foreground_masks",
+                "masks",
+                "colmap_frames",
+                "frames",
+            ] {
+                if !state.retry_cache_pending.iter().any(|entry| entry == name) {
+                    state.retry_cache_pending.push(name.into());
+                }
+            }
+        }
     }
 
     let database = usable_validation(
@@ -1954,12 +1985,40 @@ fn capture_prepared_cancellable(
     }
     let mut names = BTreeSet::new();
     let mut files = Vec::new();
+    let mut expected_foreground = BTreeMap::new();
+    let mut bound = BTreeSet::new();
     for source in &checkpoint.sources {
         if source.names.is_empty() {
             return Err(untrusted_artifact());
         }
         if !super::feature_input::saved_masks_match(&paths.masks, source, cancel)? {
             return Err(untrusted_artifact());
+        }
+        if let Some(receipt) = &source.mask_preparation {
+            let prepared = receipt.views.keys().collect::<BTreeSet<_>>();
+            let expected = source.names.iter().collect::<BTreeSet<_>>();
+            if !prepared.is_subset(&expected)
+                || (source.id != "__source"
+                    && (prepared != expected
+                        || checkpoint.mask_bindings.get(&source.id) != Some(&receipt.binding)))
+            {
+                return Err(untrusted_artifact());
+            }
+            if source.id != "__source" {
+                bound.insert(source.id.clone());
+            }
+            receipt.validate(
+                &paths.frames,
+                &paths.colmap_frames,
+                &paths.masks,
+                &paths.foreground_masks(),
+                cancel,
+            )?;
+            for (name, digest) in receipt.foreground() {
+                if expected_foreground.insert(name, digest).is_some() {
+                    return Err(untrusted_artifact());
+                }
+            }
         }
         for name in &source.names {
             check_cancel(cancel)?;
@@ -1977,6 +2036,28 @@ fn capture_prepared_cancellable(
                 )?);
             }
         }
+    }
+    if bound
+        != checkpoint
+            .mask_bindings
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+        || super::material_masks::foreground_inventory(
+            &paths.foreground_masks(),
+            &paths.frames,
+            cancel,
+        )? != expected_foreground
+    {
+        return Err(untrusted_artifact());
+    }
+    for name in expected_foreground.keys() {
+        files.push(describe_file_cancellable(
+            &paths.project,
+            &paths.foreground_masks().join(format!("{name}.png")),
+            true,
+            cancel,
+        )?);
     }
     if optional_directory(&paths.masks)? {
         for path in regular_files_recursive(&paths.masks)? {
@@ -2168,6 +2249,16 @@ fn capture_training_dataset_cancellable(
             true,
             cancel,
         )?);
+    }
+    if let Some(masks) = super::training_masks::verified_manifest(&root, cancel)? {
+        for path in masks.sidecars(&root) {
+            files.push(describe_file_cancellable(
+                &paths.project,
+                &path,
+                true,
+                cancel,
+            )?);
+        }
     }
     for image in &model.images {
         check_cancel(cancel)?;
@@ -3174,6 +3265,29 @@ fn source_identity(
             ))?)
         )
     };
+    let mask_receipts = checkpoint
+        .sources
+        .iter()
+        .filter_map(|source| {
+            source
+                .mask_preparation
+                .as_ref()
+                .map(|receipt| (&source.id, receipt))
+        })
+        .collect::<Vec<_>>();
+    let identity = if checkpoint.mask_bindings.is_empty() && mask_receipts.is_empty() {
+        identity
+    } else {
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(
+                "material-mask-preparation-v1",
+                identity,
+                &checkpoint.mask_bindings,
+                mask_receipts
+            ))?)
+        )
+    };
     let versions = checkpoint
         .sources
         .iter()
@@ -3785,6 +3899,7 @@ mod tests {
         checkpoint.prepared = true;
         checkpoint.reference_image = Some("normal.png".into());
         checkpoint.sources.push(SourceCheckpoint {
+            mask_preparation: None,
             feature_mask_names: None,
             id: "source".into(),
             identity: "identity".into(),
@@ -3836,8 +3951,13 @@ mod tests {
     #[tokio::test]
     async fn moge_unbound_probe_can_record_a_recovered_derivative_but_not_rebind_a_recipe() {
         let mut f = fixture(false);
-        f.state.generation_policy =
-            Some(crate::pipeline::generation_policy::GenerationPolicy::default().for_new_task());
+        f.state.generation_policy = Some(
+            crate::pipeline::generation_policy::GenerationPolicy {
+                geometry_assistance_enabled: Some(true),
+                ..Default::default()
+            }
+            .for_new_task(),
+        );
         f.state.brush_complete = false;
         f.state.artifact_manifests.entries.remove(BRUSH_CANDIDATE);
         std::fs::remove_file(&f.candidate).unwrap();
@@ -3889,8 +4009,13 @@ mod tests {
     #[tokio::test]
     async fn moge_artifact_recapture_cannot_replace_the_saved_base_after_restart() {
         let mut f = fixture(false);
-        f.state.generation_policy =
-            Some(crate::pipeline::generation_policy::GenerationPolicy::default().for_new_task());
+        f.state.generation_policy = Some(
+            crate::pipeline::generation_policy::GenerationPolicy {
+                geometry_assistance_enabled: Some(true),
+                ..Default::default()
+            }
+            .for_new_task(),
+        );
         f.state.brush_complete = false;
         f.state.brush_training.dataset_identity = Some("dataset-key".into());
         f.state.artifact_manifests.entries.remove(BRUSH_CANDIDATE);
@@ -4787,6 +4912,7 @@ mod tests {
             assert!(fixture.state.inputs.as_ref().unwrap().bridge_used && fixture.state.inputs.as_ref().unwrap().expanded_matching);
             assert!(fixture.state.database_recovery_pending.is_some());
             assert!(fixture.state.retry_cache_pending.iter().any(|entry| entry == "colmap"));
+            assert!(fixture.state.retry_cache_pending.iter().any(|entry| entry == "ud"));
             assert!(fixture.paths.colmap.join("database.db").exists());
             assert!(fixture.paths.frames.join("normal.png").exists());
         }
@@ -5462,6 +5588,72 @@ mod tests {
                 .is_none(),
             "stale completion flags must not skip database recovery"
         );
+    }
+
+    #[tokio::test]
+    async fn official_old_geometry_candidates_keep_their_original_identity() {
+        use crate::pipeline::geometry_supervision as geo;
+        use crate::reconstruction::geometry::GeometryConfig;
+        let old_pack = include_bytes!("../../../tests/fixtures/moge/windows-0.9.0-resources.json");
+        let pack: serde_json::Value = serde_json::from_slice(old_pack).unwrap();
+        for raw in [false, true] {
+            let mut f = fixture(false);
+            let mut geometry = geo::rgb_checkpoint(Some(GeometryConfig::default()), false);
+            geometry.effective = GeometryConfig::default();
+            geometry.alpha_channel_restricted = Some(false);
+            geometry.resource_manifest = Some(f.paths.project.join("no-longer-installed.json"));
+            geometry.resource_sha256 = Some(format!("{:x}", Sha256::digest(old_pack)));
+            geometry.brush_sha256 = Some(pack["brushSha256"].as_str().unwrap().into());
+            f.state.brush_training.geometry = Some(geometry);
+            f.state.brush_training.dataset_identity = Some("dataset-key".into());
+            let info = inspect_gaussian_ply(&f.candidate).unwrap();
+            let output = crate::project::ProjectOutput {
+                final_ply: f.paths.project.join("final.ply"),
+                file_size: info.file_size,
+                splat_count: info.splat_count,
+                input_images: 1,
+                registered_images: 1,
+                registered_ratio: 1.,
+                points_3d: 0,
+            };
+            f.state.validated_output = Some(output.clone());
+            let old_recipe = candidate_recipe_identity(&f.state).unwrap();
+            if raw {
+                f.state.brush_training.geometry.as_mut().unwrap().raw = Some(geo::FrozenRaw {
+                    relative_path: f
+                        .candidate
+                        .strip_prefix(&f.paths.project)
+                        .unwrap()
+                        .to_path_buf(),
+                    sha256: format!("{:x}", Sha256::digest(std::fs::read(&f.candidate).unwrap())),
+                    recipe_identity: old_recipe,
+                    output,
+                    connection_proof: None,
+                });
+            } else {
+                record_collection_artifacts(&f.paths, &mut f.state, None).unwrap();
+            }
+            let before = serde_json::to_value(&f.state).unwrap();
+            let cancel = CancellationToken::new();
+            assert_eq!(
+                recover_collection_candidate(&f.paths, &f.state, &cancel)
+                    .await
+                    .unwrap(),
+                Some(f.candidate.clone())
+            );
+            assert_eq!(serde_json::to_value(&f.state).unwrap(), before);
+            // A new executable digest cannot retroactively describe that output.
+            let mut relabeled = f.state.clone();
+            relabeled
+                .brush_training
+                .geometry
+                .as_mut()
+                .unwrap()
+                .brush_sha256 = Some("b".repeat(64));
+            assert!(!recover_collection_candidate(&f.paths, &relabeled, &cancel)
+                .await
+                .is_ok_and(|candidate| candidate.is_some()));
+        }
     }
 
     fn set_consumed_training_recipe(state: &mut PipelineStateFile) {

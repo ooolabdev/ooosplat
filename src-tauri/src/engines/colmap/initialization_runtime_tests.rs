@@ -94,6 +94,7 @@ async fn native_invalid_initialization_recovers_without_reextracting_or_changing
         Some(observer),
         super::super::colmap_ba::ceres_selection("Explicit native regression"),
         None,
+        None,
     )
     .await
     .unwrap();

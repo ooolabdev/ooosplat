@@ -8,7 +8,10 @@ import { useGaussianTransformStore } from "../stores/gaussianTransformStore";
 import { LanguageProvider } from "../i18n";
 import type { ProjectSummary } from "../types/pipeline";
 import packageMetadata from '../../package.json';
-import { createGenerationDraft, saveTaskWorkspace } from './taskWorkspace';
+import { createGenerationDraft, loadTaskWorkspace, saveTaskWorkspace, TASK_WORKSPACE_STORAGE_KEY } from './taskWorkspace';
+import type { GenerationInputs, InputSource, InputsInspection, MaskRole, MaskSource, MaterialInput, MaterialMasks } from '../types/inputs';
+import { sourcePath } from '../types/inputs';
+import { maskSourceKey } from '../lib/materialMasks';
 
 const mocks = vi.hoisted(() => ({
   selectMaterialPaths:vi.fn(),selectColmapDatabase:vi.fn(),classifyMaterialPaths:vi.fn(),classifyGenerationPaths:vi.fn(),inspectMaterialInputs:vi.fn(),estimateMaterialInputs:vi.fn(),startInputsPipeline:vi.fn(),detectMaterialGps:vi.fn(),
@@ -22,6 +25,8 @@ const mocks = vi.hoisted(() => ({
   resumePipeline: vi.fn(),
   continueTaskPipeline: vi.fn(),
   getSharedTasks: vi.fn(),
+  getSharedTask: vi.fn(),
+  getMapperConnectionHint: vi.fn(),
   onTaskUpdate: vi.fn(),
   getAppRuntimeStatus: vi.fn(),
   getProjectOverview: vi.fn(),
@@ -48,7 +53,7 @@ const mocks = vi.hoisted(() => ({
   onInputDragDrop: vi.fn(),
   getGpuSettings: vi.fn(),
   setGpuSettings: vi.fn(),
-  checkGeometryCapability: vi.fn(),
+  checkGeometryCapabilities: vi.fn(),
 }));
 
 vi.mock("../lib/updates", () => ({ checkAppUpdate: mocks.checkAppUpdate, copyUpdateText: vi.fn() }));
@@ -68,6 +73,8 @@ vi.mock("../lib/backend", () => ({
   estimateProjectRuntime: mocks.estimateProjectRuntime,
   exportPly: mocks.exportPly,
   getSharedTasks: mocks.getSharedTasks,
+  getSharedTask: mocks.getSharedTask,
+  getMapperConnectionHint: mocks.getMapperConnectionHint,
   onTaskUpdate: mocks.onTaskUpdate,
   getAppRuntimeStatus: mocks.getAppRuntimeStatus,
   getProjectOverview: mocks.getProjectOverview,
@@ -96,7 +103,7 @@ vi.mock("../lib/backend", () => ({
   startReshootPipeline: mocks.startReshootPipeline,
   getGpuSettings: mocks.getGpuSettings,
   setGpuSettings: mocks.setGpuSettings,
-  checkGeometryCapability: mocks.checkGeometryCapability,
+  checkGeometryCapabilities: mocks.checkGeometryCapabilities,
   cancelGeometryCapability: vi.fn().mockResolvedValue(undefined),
 }));
 
@@ -134,9 +141,89 @@ const flush = async () => {
   });
 };
 
+const maskItem = (id: string, source: InputSource): MaterialInput => ({
+  id, source, projection: 'auto', imageMatchingStrategy: 'exhaustive',
+});
+const externalMask = (source: InputSource, identity?: string): MaskSource => ({
+  kind: 'external', source, ...(identity ? { identity } : {}),
+});
+const maskStamp = (source: InputSource) => 'frozen:' + sourcePath(source);
+const freezeMasks = (masks: MaterialMasks): MaterialMasks => {
+  const freeze = (source: MaskSource | null) => source?.kind === 'external'
+    ? { ...source, identity: source.identity ?? maskStamp(source.source) } : source;
+  return { background: freeze(masks.background), foreground: freeze(masks.foreground) };
+};
+function maskInspection(inputs: GenerationInputs, options: { alphaIds?: string[]; choiceIds?: string[]; imageCount?: number } = {}): InputsInspection {
+  if (inputs.mode !== 'materials') throw new Error('Material inspection fixture expected');
+  return {
+    materials: inputs.items.map(item => {
+      const video = item.source.kind === 'video', hasAlpha = options.alphaIds?.includes(item.id) ?? false;
+      const requiresChoice = options.choiceIds?.includes(item.id) ?? false;
+      const identity = 'media:' + item.id;
+      return {
+        id: item.id, identity,
+        ...(item.masks ? { masks: freezeMasks(item.masks) } : {}),
+        video: video ? { width: 1920, height: 1080, fps: 30, duration: 6, totalFrames: 180,
+          codec: 'prores', pixelFormat: hasAlpha ? 'rgba' : 'rgb', hasAlpha, rotation: 0 } : null,
+        imageSequence: video ? null : { imageCount: options.imageCount ?? 40, width: 800, height: 400, hasAlpha, requiresLargeSequenceConfirmation: false },
+        projectionDetection: { sourceIdentity: identity, confirmedErp: false, requiresChoice, supportedErp: requiresChoice, reason: '', previewJpeg: [] },
+        plan: video ? { estimatedFrames: 48, samplingFps: 8, retentionRatio: 48 / 180 } : null,
+      };
+    }),
+    colmap: null, errors: {},
+  };
+}
+
 describe("App preview workspace", () => {
   let container: HTMLDivElement;
   let root: Root;
+
+  const maskControl = (role: MaskRole) => container.querySelectorAll<HTMLButtonElement>('.material-mask-trigger')[role === 'background' ? 0 : 1];
+  const maskOptions = () => [...document.body.querySelectorAll<HTMLElement>('.material-mask-menu [role=option]')];
+  const maskOptionKeys = async (role: MaskRole) => {
+    const control = maskControl(role);
+    await act(async () => control.click());
+    const keys = maskOptions().map(option => option.dataset.maskKey);
+    await act(async () => control.click());
+    return keys;
+  };
+  const chooseMask = async (role: MaskRole, value: string) => {
+    const control = maskControl(role);
+    expect(control?.disabled).toBe(false);
+    await act(async () => control.click());
+    const option = maskOptions().find(option => option.dataset.maskKey === value);
+    expect(option).toBeDefined();
+    await act(async () => option!.click());
+    await flush();
+  };
+  const addMask = async (role: MaskRole, source: InputSource, directory = source.kind === 'imageFolder') => {
+    mocks.selectMaterialPaths.mockResolvedValueOnce(source.kind === 'images' ? source.paths : [source.path]);
+    mocks.classifyMaterialPaths.mockResolvedValueOnce([maskItem('mask-only', source)]);
+    await chooseMask(role, directory ? 'add-folder' : 'add-files');
+    expect(mocks.selectMaterialPaths).toHaveBeenLastCalledWith(directory);
+  };
+  const addMaskTestMaterials = async (items: MaterialInput[]) => {
+    mocks.selectMaterialPaths.mockResolvedValueOnce(items.flatMap(item => item.source.kind === 'images' ? item.source.paths : [item.source.path]));
+    mocks.classifyGenerationPaths.mockResolvedValueOnce({ kind: 'materials', items });
+    await act(async () => container.querySelector<HTMLButtonElement>('.material-input-menu button:first-child')!.click());
+    await flush();
+  };
+  const selectMaterial = async (id: string) => {
+    await act(async () => container.querySelector<HTMLButtonElement>(`[data-material-id="${id}"] .material-row-main`)!.click());
+    await flush();
+  };
+  const savedDraft = () => {
+    const workspace = loadTaskWorkspace();
+    return workspace.drafts.find(draft => draft.id === workspace.selected.id)!;
+  };
+  const savedMaterialMasks = (id: string) => {
+    const inputs = savedDraft().inputs;
+    return inputs?.mode === 'materials' ? inputs.items.find(item => item.id === id)?.masks : undefined;
+  };
+  const expectNoMaskHistory = () => {
+    expect(savedDraft()).not.toHaveProperty('maskSources');
+    expect(localStorage.getItem(TASK_WORKSPACE_STORAGE_KEY)).not.toContain('"maskSources"');
+  };
 
   beforeEach(async () => {
     (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -151,6 +238,8 @@ describe("App preview workspace", () => {
     useGaussianTransformStore.getState().close();
     mocks.checkAppUpdate.mockReset().mockResolvedValue(null);
     mocks.getSharedTasks.mockReset().mockResolvedValue([]);
+    mocks.getSharedTask.mockReset().mockResolvedValue(null);
+    mocks.getMapperConnectionHint.mockReset().mockResolvedValue(null);
     mocks.onTaskUpdate.mockReset().mockResolvedValue(() => undefined);
     useAppStore.setState({
       inputPath: null, inputType: "video", projectsRoot: "E:\\Projects", projects: [], quality: "balanced", colmapAcceleration: null, taskColmapAcceleration: null,
@@ -172,7 +261,9 @@ describe("App preview workspace", () => {
       }] },
     });
     mocks.setGpuSettings.mockReset();
-    mocks.checkGeometryCapability.mockReset().mockResolvedValue({ state: "gpu", reason: null });
+    mocks.checkGeometryCapabilities.mockReset().mockResolvedValue({
+      full: { state: "gpu", reason: null }, normalsOnly: { state: "gpu", reason: null },
+    });
     mocks.cancelPipeline.mockReset().mockResolvedValue(undefined);
     mocks.estimateProjectRuntime.mockReset().mockResolvedValue({
       estimatedMs: 4_000_000,
@@ -358,7 +449,7 @@ describe("App preview workspace", () => {
 
   it("shows the current package version and a start action without a trailing arrow", () => {
     expect(container.querySelector(".brand-name")?.textContent).toBe("OOOSplat");
-    expect(container.querySelector(".version-tag")?.textContent).toBe(`LOCAL / ${packageMetadata.version}`);
+    expect(container.querySelector(".version-tag")?.textContent).toBe(packageMetadata.version);
     const startButton = container.querySelector(".primary-action");
     expect(startButton?.textContent?.trim()).toBe("开始生成");
     expect(startButton?.querySelectorAll("svg")).toHaveLength(1);
@@ -391,7 +482,8 @@ describe("App preview workspace", () => {
     await act(async () => container.querySelector<HTMLButtonElement>('.primary-action')!.click()); await flush();
     expect(container.querySelector('.preflight-dialog')).toBeNull();
     expect(mocks.startPipeline).toHaveBeenCalledTimes(1);
-    expect(mocks.startPipeline).toHaveBeenCalledWith('E:/Download/LocalSend/IMG_8023.MOV', 'balanced', 'E:\\Projects', true, expect.any(String), 'perspective', 'phone-mov', 'exhaustive', { version: 9, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
+    expect(mocks.startInputsPipeline.mock.calls.at(-1)?.[4]).toMatchObject({geometryAssistanceEnabled:false});
+    expect(mocks.startPipeline).toHaveBeenCalledWith('E:/Download/LocalSend/IMG_8023.MOV', 'balanced', 'E:\\Projects', true, expect.any(String), 'perspective', 'phone-mov', 'exhaustive', { version: 9, autoRetryEnabled: true, geometryAssistanceEnabled: false, frameSamplingRatio: null, frameSamplingFps:null });
   });
 
   it("requires an inline choice for ambiguous ERP and never opens a projection dialog", async () => {
@@ -403,8 +495,8 @@ describe("App preview workspace", () => {
     expect(container.querySelector<HTMLButtonElement>(".primary-action")!.disabled).toBe(true);
     expect(container.querySelector(".panorama-preview")).toBeNull();
     await act(async () => { select.value = 'equirectangular'; select.dispatchEvent(new Event('change', { bubbles: true })); });
-    expect(container.querySelector('.media-source-copy > strong')?.getAttribute('title')).toContain('已选择完整全景视频');
-    expect(container.querySelector('.media-source-copy > strong')?.getAttribute('title')).not.toContain('已识别完整 ERP 元数据');
+    expect(container.querySelector('.media-source-type-line > strong')?.getAttribute('title')).toContain('已选择完整全景视频');
+    expect(container.querySelector('.media-source-type-line > strong')?.getAttribute('title')).not.toContain('已识别完整 ERP 元数据');
     expect(container.querySelector<HTMLButtonElement>(".primary-action")!.disabled).toBe(false);
     // The choice remains editable, and only the final choice is submitted.
     await act(async () => { select.value = 'perspective'; select.dispatchEvent(new Event('change', { bubbles: true })); });
@@ -576,29 +668,34 @@ describe("App preview workspace", () => {
     expect(container.querySelector('.frame-sampling-control output')?.textContent).toBe('9 FPS');
     expect(mocks.probeAndPlan).toHaveBeenCalledTimes(1);
     expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[0]).toMatchObject({mode:'materials',items:[expect.objectContaining({frameRemovalFps:21})]});
-    expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[2]).toEqual({version:9,autoRetryEnabled:true,geometryAssistanceEnabled:true,frameSamplingRatio:null,frameSamplingFps:null});
+    expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[2]).toEqual({version:9,autoRetryEnabled:true,geometryAssistanceEnabled:false,frameSamplingRatio:null,frameSamplingFps:null});
     const calls = mocks.probeAndPlan.mock.calls.length;
     await act(async () => container.querySelector<HTMLButtonElement>('.planner-switch')!.click()); await flush();
     expect(mocks.probeAndPlan).toHaveBeenCalledTimes(calls);
     await act(async () => container.querySelectorAll<HTMLButtonElement>('.quality-option')[2].click()); await flush();
     expect(container.querySelector('.frame-sampling-control output')?.textContent).toBe('12 FPS');
-    expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[2]).toEqual({version:9,autoRetryEnabled:false,geometryAssistanceEnabled:true,frameSamplingRatio:null,frameSamplingFps:null});
+    expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[2]).toEqual({version:9,autoRetryEnabled:false,geometryAssistanceEnabled:false,frameSamplingRatio:null,frameSamplingFps:null});
   });
 
   it('keeps the Beta assistance switch independent of quality, retry and material analysis', async () => {
     const control = () => container.querySelector<HTMLButtonElement>('.geometry-assistance-switch')!;
-    expect(control().getAttribute('aria-checked')).toBe('true');
+    expect(control().getAttribute('aria-checked')).toBe('false');
+    expect(control().disabled).toBe(false);
     expect(control().textContent).toContain('Beta');
     const priorCalls = mocks.inspectMaterialInputs.mock.calls.length;
     await act(async () => control().click()); await flush();
-    expect(control().getAttribute('aria-checked')).toBe('false');
+    expect(control().getAttribute('aria-checked')).toBe('true');
     expect(mocks.inspectMaterialInputs).toHaveBeenCalledTimes(priorCalls);
     await act(async () => container.querySelector<HTMLButtonElement>('.planner-switch')!.click());
     await act(async () => container.querySelectorAll<HTMLButtonElement>('.quality-option')[2].click());
     await flush();
-    expect(control().getAttribute('aria-checked')).toBe('false');
+    expect(control().getAttribute('aria-checked')).toBe('true');
     const saved = JSON.parse(localStorage.getItem('ooo-splat-task-workspace-v1')!);
-    expect(saved.drafts.find((draft: { id: string }) => draft.id === saved.selected.id)).toMatchObject({ geometryAssistanceEnabled: false, autoRetryEnabled: false, quality: 'high' });
+    expect(saved.drafts.find((draft: { id: string }) => draft.id === saved.selected.id)).toMatchObject({ geometryAssistanceEnabled: true, autoRetryEnabled: false, quality: 'high' });
+    await act(async () => control().click()); await flush();
+    expect(control().getAttribute('aria-checked')).toBe('false');
+    const off = JSON.parse(localStorage.getItem('ooo-splat-task-workspace-v1')!);
+    expect(off.drafts.find((draft: { id: string }) => draft.id === off.selected.id)).toMatchObject({ geometryAssistanceEnabled: false, autoRetryEnabled: false, quality: 'high' });
   });
 
   it('leaves the editable draft intact when geometry resources fail admission', async () => {
@@ -606,7 +703,10 @@ describe("App preview workspace", () => {
     mocks.probeAndPlan.mockResolvedValueOnce({ inputType: 'video', video: { duration:60,width:1920,height:1080,fps:30,totalFrames:1800,hasAlpha:false }, projectionDetection: { sourceIdentity:'clip',confirmedErp:false,requiresChoice:false,supportedErp:false,reason:'',previewJpeg:[] }, imageSequence:null, plan:{estimatedFrames:480} });
     mocks.startInputsPipeline.mockRejectedValueOnce({ code: 'GEOMETRY_UNAVAILABLE', message: '深度与法线辅助暂不可用，请关闭该选项后再生成。' });
     await act(async () => container.querySelector<HTMLButtonElement>('.material-input-menu button:first-child')!.click()); await flush();
+    await act(async () => container.querySelector<HTMLButtonElement>('.geometry-assistance-switch')!.click()); await flush();
+    expect(container.querySelector('.geometry-assistance-switch')?.getAttribute('aria-checked')).toBe('true');
     await act(async () => container.querySelector<HTMLButtonElement>('.primary-action')!.click()); await flush();
+    expect(mocks.startInputsPipeline.mock.calls.at(-1)?.[4]).toMatchObject({geometryAssistanceEnabled:true});
     expect(container.querySelector('.detail-error')?.textContent).toContain('深度与法线辅助暂不可用，请关闭该选项后再生成。');
     expect(container.querySelector('.failure-guidance-dialog')).toBeNull();
     expect(container.querySelector('.material-row')?.textContent).toContain('clip.mp4');
@@ -618,7 +718,11 @@ describe("App preview workspace", () => {
   });
 
   it('keeps normal generation available while the requested assistance capability is unavailable', async () => {
-    mocks.checkGeometryCapability.mockResolvedValue({ state:'unavailable', reason:'device' });
+    await act(async () => container.querySelector<HTMLButtonElement>('.geometry-assistance-switch')!.click()); await flush();
+    expect(container.querySelector('.geometry-assistance-switch')?.getAttribute('aria-checked')).toBe('true');
+    mocks.checkGeometryCapabilities.mockResolvedValue({
+      full: { state:'unavailable', reason:'device' }, normalsOnly: { state:'unavailable', reason:'device' },
+    });
     await act(async()=>root.render(<LanguageProvider><App key="unavailable-capability" /></LanguageProvider>));
     await flush();
     const control=container.querySelector<HTMLButtonElement>('.geometry-assistance-switch')!;
@@ -651,7 +755,7 @@ describe("App preview workspace", () => {
     mocks.probeAndPlan.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     await act(async () => container.querySelector<HTMLButtonElement>('.quality-option:not(.selected)')!.click()); await flush();
     expect(container.querySelector('.frame-sampling-control output')?.textContent).toBe('分析中');
-    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith('E:/clip.mp4', 'fast', true, { inputType: 'video', video, imageSequence: null, projectionDetection }, expect.any(Function), { version: 9, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
+    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith('E:/clip.mp4', 'fast', true, { inputType: 'video', video, imageSequence: null, projectionDetection }, expect.any(Function), { version: 9, autoRetryEnabled: true, geometryAssistanceEnabled: false, frameSamplingRatio: null, frameSamplingFps:null });
     expect(container.querySelector('.media-source-status.checking')).toBeNull();
     expect(container.querySelector<HTMLSelectElement>('.video-type-select')?.value).toBe(projection);
     expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(true);
@@ -660,7 +764,7 @@ describe("App preview workspace", () => {
     expect(mocks.probeAndPlan).toHaveBeenCalledTimes(2);
     mocks.probeAndPlan.mockResolvedValueOnce({ ...probe, plan: { estimatedFrames: 80 } });
     await act(async () => finish(probe)); await flush();
-    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith('E:/clip.mp4', 'high', true, { inputType: 'video', video, imageSequence: null, projectionDetection }, expect.any(Function), { version: 9, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
+    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith('E:/clip.mp4', 'high', true, { inputType: 'video', video, imageSequence: null, projectionDetection }, expect.any(Function), { version: 9, autoRetryEnabled: true, geometryAssistanceEnabled: false, frameSamplingRatio: null, frameSamplingFps:null });
     expect(container.querySelector<HTMLSelectElement>('.video-type-select')?.value).toBe(projection);
     expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(false);
     await act(async () => container.querySelector<HTMLButtonElement>('.quality-option.selected')!.click()); await flush();
@@ -684,9 +788,9 @@ describe("App preview workspace", () => {
     expect(container.querySelector('.media-source-status.checking')).not.toBeNull();
     mocks.probeAndPlan.mockResolvedValueOnce(probe);
     await act(async () => finish(probe)); await flush();
-    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith('E:/clip.mp4', 'fast', true, { inputType: 'video', video, imageSequence: null, projectionDetection }, expect.any(Function), { version: 9, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
+    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith('E:/clip.mp4', 'fast', true, { inputType: 'video', video, imageSequence: null, projectionDetection }, expect.any(Function), { version: 9, autoRetryEnabled: true, geometryAssistanceEnabled: false, frameSamplingRatio: null, frameSamplingFps:null });
     expect(container.querySelector('.media-source-status.checking')).toBeNull();
-    expect(container.querySelector('.media-source-copy > strong')?.getAttribute('title')).toContain('已识别完整 ERP');
+    expect(container.querySelector('.media-source-type-line > strong')?.getAttribute('title')).toContain('已识别完整 ERP');
     expect(container.querySelector('.media-source-metadata')).not.toBeNull();
   });
 
@@ -743,10 +847,35 @@ describe("App preview workspace", () => {
     mocks.getProjectTaskDetail.mockResolvedValueOnce({ project: { ...project, status }, inputType: 'video', videoProjection: 'equirectangular', sourcePath: 'E:/old.mp4', projectsRoot: 'E:/Projects', plannerEnabled: true, stage: 'trainingSplats', progress: 60, logs: [] });
     const group = status === 'completed' ? '#completed-task-group-content' : '#unfinished-task-group-content';
     await act(async () => container.querySelector<HTMLElement>(`${group} .project-row`)!.click()); await flush();
-    expect(container.querySelector('.source-input-card.readonly .media-source-copy > strong')?.textContent).toBe('全景视频');
+    expect(container.querySelector('.source-input-card.readonly .media-source-type-line > strong')?.textContent).toBe('全景视频');
     expect(container.querySelector('.source-input-card.readonly .media-source-status')?.textContent).not.toContain('本任务按');
-    expect(container.querySelector('.source-input-card select')).toBeNull();
+    expect(container.querySelector('.source-input-card .video-type-select')).toBeNull();
+    const masks = [...container.querySelectorAll<HTMLButtonElement>('.source-input-card .material-mask-trigger')];
+    expect(masks.map(select => [select.value, select.disabled])).toEqual([['unknown', true], ['unknown', true]]);
+    expect(document.body.querySelector('.material-mask-menu')).toBeNull();
     expect(mocks.probeAndPlan).not.toHaveBeenCalled();
+  });
+
+  it.each(['completed', 'failed'] as const)('uses saved frozen mask bindings on the actual %s project page without a probe', async status => {
+    const saved = {
+      background: externalMask({ kind: 'imageFolder', path: 'E:/masks/saved-bg' }, 'saved-bg-v1'),
+      foreground: externalMask({ kind: 'images', paths: ['E:/masks/saved-fg.png'] }, 'saved-fg-v1'),
+    };
+    const item = { ...maskItem('history', { kind: 'imageFolder', path: 'E:/photos' }), identity: 'history-v1', projection: 'perspective', masks: saved };
+    const previous = { ...project, status };
+    await act(async () => useAppStore.getState().setProjects([previous]));
+    mocks.getProjectTaskDetail.mockResolvedValueOnce({
+      project: previous, inputType: 'images', sourcePath: 'E:/photos', projectsRoot: 'E:/Projects', plannerEnabled: true, logs: [],
+      inputs: { request: { mode: 'materials', items: [item] }, sources: [], importedReconstruction: false, unused: [] },
+    });
+    const group = status === 'completed' ? '#completed-task-group-content' : '#unfinished-task-group-content';
+    await act(async () => container.querySelector<HTMLElement>(`${group} .project-row`)!.click());
+    await flush();
+    expect([maskControl('background'), maskControl('foreground')].map(control => [control.querySelector('.material-mask-value')?.textContent, control.disabled]))
+      .toEqual([['saved-bg', true], ['saved-fg.png', true]]);
+    expect(document.body.querySelector('.material-mask-menu')).toBeNull();
+    expect(mocks.inspectMaterialInputs).not.toHaveBeenCalled();
+    expect(mocks.selectMaterialPaths).not.toHaveBeenCalled();
   });
 
   it('keeps an inline image-order answer across quality replanning', async () => {
@@ -1007,7 +1136,7 @@ describe("App preview workspace", () => {
     await flush();
 
     expect(mocks.classifyMaterialPaths).toHaveBeenCalledWith(["E:\\素材\\测试 clip.mov"]);
-    expect(mocks.probeAndPlan).toHaveBeenCalledWith("E:\\素材\\测试 clip.mov", "balanced", true, undefined, expect.any(Function), { version: 9, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
+    expect(mocks.probeAndPlan).toHaveBeenCalledWith("E:\\素材\\测试 clip.mov", "balanced", true, undefined, expect.any(Function), { version: 9, autoRetryEnabled: true, geometryAssistanceEnabled: false, frameSamplingRatio: null, frameSamplingFps:null });
     expect(container.querySelector(".draft-row .project-path")?.textContent).toContain("测试 clip.mov");
   });
 
@@ -1119,7 +1248,7 @@ describe("App preview workspace", () => {
     await act(async () => planner.click());
     await flush();
     expect(planner.getAttribute("aria-checked")).toBe("false");
-    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith("E:\\Media\\next.mp4", "balanced", true, undefined, expect.any(Function), { version: 9, autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, frameSamplingFps:null });
+    expect(mocks.probeAndPlan).toHaveBeenLastCalledWith("E:\\Media\\next.mp4", "balanced", true, undefined, expect.any(Function), { version: 9, autoRetryEnabled: true, geometryAssistanceEnabled: false, frameSamplingRatio: null, frameSamplingFps:null });
     await act(async () => container.querySelector<HTMLButtonElement>(".group-add-action")?.click());
     expect(container.querySelector<HTMLButtonElement>(".planner-switch")?.getAttribute("aria-checked")).toBe("true");
 
@@ -1392,6 +1521,7 @@ describe("App preview workspace", () => {
     await act(async () => container.querySelector<HTMLButtonElement>('.reshoot-task-page .material-input-menu button:first-child')!.click()); await flush();
     if (!allowFallback) await act(async () => container.querySelector<HTMLButtonElement>('.reshoot-task-page .planner-switch')!.click());
     expect(container.querySelector<HTMLButtonElement>('.reshoot-task-page .planner-switch')?.getAttribute('aria-checked')).toBe(String(allowFallback));
+    expect(container.querySelector('.reshoot-task-page .geometry-assistance-switch')?.getAttribute('aria-checked')).toBe('false');
     await act(async () => container.querySelector<HTMLButtonElement>('.reshoot-task-page .primary-action')!.click()); await flush();
     expect(mocks.startReshootPipeline).not.toHaveBeenCalled();
     expect(container.querySelectorAll('.preflight-dialog input:checked')).toHaveLength(0);
@@ -1407,7 +1537,7 @@ describe("App preview workspace", () => {
     await act(async () => container.querySelector<HTMLInputElement>(`.preflight-dialog input[value="${cameraRelation}"]`)!.click());
     await act(async () => container.querySelector<HTMLButtonElement>('.preflight-dialog footer .primary-action')!.click()); await flush();
     expect(mocks.startReshootPipeline).toHaveBeenCalledTimes(1);
-    expect(mocks.startReshootPipeline).toHaveBeenCalledWith(expect.objectContaining({plannerEnabled:true,generationPolicy:expect.objectContaining({autoRetryEnabled:allowFallback}),reshootOptions:expect.objectContaining({condition:'good',cameraRelation,allowFallback,sourceIdentity:'source-v1',inputIdentity:expect.any(String),projection:'perspective'})}));
+    expect(mocks.startReshootPipeline).toHaveBeenCalledWith(expect.objectContaining({plannerEnabled:true,generationPolicy:expect.objectContaining({autoRetryEnabled:allowFallback,geometryAssistanceEnabled:false}),reshootOptions:expect.objectContaining({condition:'good',cameraRelation,allowFallback,sourceIdentity:'source-v1',inputIdentity:expect.any(String),projection:'perspective'})}));
   });
 
   it("accepts different reshoot resolution while keeping source integrity errors blocking",async()=>{
@@ -1644,7 +1774,7 @@ describe("App preview workspace", () => {
     mocks.probeAndPlan.mockResolvedValueOnce({ inputType: 'video', video: { duration: 1, width: 1920, height: 1080 }, imageSequence: null, plan: { estimatedFrames: 6 } });
     await act(async () => container.querySelector<HTMLButtonElement>('.media-retry')!.click()); await flush();
     expect(container.querySelector('.source-analysis-error')).toBeNull();
-    expect(container.querySelector('.media-source-copy > strong')?.textContent).toBe('普通视频');
+    expect(container.querySelector('.media-source-type-line > strong')?.textContent).toBe('普通视频');
     expect(container.querySelector('.material-inspector .media-source-metadata')?.textContent).toContain('1920 × 1080');
     expect(container.querySelector('.media-source-status')?.textContent).not.toContain('将按');
   });
@@ -1702,6 +1832,7 @@ describe("App preview workspace", () => {
 
   it("shows actionable mapper guidance and opens the validated project log folder", async () => {
     const unfinished = { ...project, status: "failed" as const, finalPly: null, completedAt: null };
+    mocks.getProjectOverview.mockResolvedValue({ projectsRoot: "E:\\Projects", projects: [unfinished] });
     mocks.resumePipeline.mockRejectedValueOnce({
       code: "pipeline_failed",
       message: "Could not find a good initial image pair",
@@ -1725,9 +1856,101 @@ describe("App preview workspace", () => {
     await flush();
     expect(mocks.revealProjectLogs).toHaveBeenCalledWith(project.id);
 
-    await act(async () => { dialog?.querySelector<HTMLButtonElement>("button.primary")?.click(); });
+    const closeButton = dialog?.querySelector<HTMLButtonElement>("button.primary");
+    expect(closeButton?.textContent).toBe("关闭");
+    expect(dialog?.textContent).not.toContain("继续生成");
+    await act(async () => { closeButton?.click(); });
     await flush();
+    expect(container.querySelector(".failure-guidance-dialog")).toBeNull();
+    expect(mocks.resumePipeline).toHaveBeenCalledOnce();
+    expect([...container.querySelectorAll<HTMLButtonElement>("button")].some(button => button.textContent === "继续生成" && !button.disabled)).toBe(true);
+  });
+
+  it('opens the failure dialog only after the evidence and both thumbnail decodes finish', async () => {
+    const unfinished = { ...project, status:'failed' as const, finalPly:null, completedAt:null };
+    const hint: import('../types/tasks').MapperConnectionHint = {taskId:'failed-task',runId:'failed-run',kind:'initialization',views:[
+      {name:'first.jpg',source:null,timestampMs:null,thumbnail:[255,216,255,217]},
+      {name:'second.jpg',source:null,timestampMs:null,thumbnail:[255,216,255,217]},
+    ]};
+    let resolveHint!: (hint: import('../types/tasks').MapperConnectionHint)=>void;
+    mocks.getMapperConnectionHint.mockImplementationOnce(()=>new Promise(resolve=>{resolveHint=resolve;}));
+    mocks.resumePipeline.mockRejectedValueOnce({code:'pipeline_failed',message:'Failed to create any sparse model',failedStage:'reconstructing',engine:'colmap',failureKind:'mapper_source',projectId:project.id,taskId:hint.taskId,runId:hint.runId});
+    mocks.getProjectOverview.mockResolvedValue({projectsRoot:'E:/Projects',projects:[unfinished]});
+    const resolves: Array<()=>void> = [];
+    const decode = vi.fn(()=>new Promise<void>(resolve=>resolves.push(resolve)));
+    const original = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'decode');
+    Object.defineProperty(HTMLImageElement.prototype,'decode',{configurable:true,value:decode});
+    try {
+      await act(async()=>useAppStore.setState({projects:[unfinished]}));
+      await act(async()=>[...container.querySelectorAll<HTMLButtonElement>('button')].find(button=>button.textContent==='继续生成')!.click());
+      await flush();
+      expect(mocks.getMapperConnectionHint).toHaveBeenCalledWith(hint.taskId,hint.runId);
+      expect(container.querySelector('.failure-guidance-dialog')).toBeNull();
+      expect(container.querySelector('.failure-guidance-loading')?.textContent).toBe('');
+      expect(container.querySelector('.failure-guidance-loading-backdrop')?.getAttribute('aria-label')).toBe('加载数据');
+      expect(container.querySelector('.failure-guidance-loading .spin')).not.toBeNull();
+      expect(document.activeElement).toBe(container.querySelector('.failure-guidance-backdrop'));
+      await act(async()=>resolveHint(hint));
+      await flush();
+      expect(decode).toHaveBeenCalledTimes(2);
+      expect(container.querySelector('.failure-guidance-dialog')).toBeNull();
+      expect(container.querySelector('.failure-guidance-loading')).not.toBeNull();
+      await act(async()=>resolves[0]());
+      expect(container.querySelector('.failure-guidance-dialog')).toBeNull();
+      expect(container.querySelector('.failure-guidance-loading')).not.toBeNull();
+      await act(async()=>resolves[1]());
+      await flush();
+      const dialog=container.querySelector('.failure-guidance-dialog');
+      expect(container.querySelector('.failure-guidance-loading')).toBeNull();
+      expect(document.activeElement).toBe(container.querySelector('.failure-guidance-backdrop'));
+      expect(dialog?.textContent).toContain('无法从素材中还原拍摄空间');
+      expect([...dialog!.querySelectorAll('img')].map(image=>image.alt)).toEqual(['first.jpg','second.jpg']);
+      expect(mocks.getMapperConnectionHint).toHaveBeenCalledTimes(1);
+      expect(dialog?.querySelector<HTMLButtonElement>('.primary')?.disabled).toBe(false);
+      expect(dialog?.querySelector<HTMLButtonElement>('.primary')?.textContent).toBe('关闭');
+    } finally {
+      if(original) Object.defineProperty(HTMLImageElement.prototype,'decode',original);
+      else Reflect.deleteProperty(HTMLImageElement.prototype,'decode');
+    }
+  });
+
+  it.each([false,true])('still opens the error dialog if the optional evidence is absent or unreadable (%s)',async reject=>{
+    const unfinished={...project,status:'failed' as const,finalPly:null};
+    mocks.getProjectOverview.mockResolvedValue({projectsRoot:'E:/Projects',projects:[unfinished]});
+    if(reject) mocks.getMapperConnectionHint.mockRejectedValueOnce(new Error('hint unavailable'));
+    else mocks.getMapperConnectionHint.mockResolvedValueOnce(null);
+    mocks.resumePipeline.mockRejectedValueOnce({code:'pipeline_failed',message:'Failed to create any sparse model',failedStage:'reconstructing',engine:'colmap',failureKind:'mapper_source',projectId:project.id,taskId:'failed-task',runId:'failed-run'});
+    await act(async()=>useAppStore.setState({projects:[unfinished]}));
+    await act(async()=>[...container.querySelectorAll<HTMLButtonElement>('button')].find(button=>button.textContent==='继续生成')!.click());
+    await flush();
+    expect(container.querySelector('.failure-guidance-dialog h2')?.textContent).toBe('无法从素材中还原拍摄空间');
+    expect(container.querySelector('.failure-guidance-dialog .mapper-connection-hint')).toBeNull();
+    expect(container.querySelector('.failure-guidance-loading')).toBeNull();
+  });
+
+  it('does not reopen an old failure after a new attempt supersedes its pending evidence',async()=>{
+    const unfinished={...project,status:'failed' as const,finalPly:null};
+    const hint: import('../types/tasks').MapperConnectionHint={taskId:'failed-task',runId:'old-run',kind:'initialization',views:[
+      {name:'first.jpg',source:null,timestampMs:null,thumbnail:null},{name:'second.jpg',source:null,timestampMs:null,thumbnail:null},
+    ]};
+    let resolveHint!: (hint:import('../types/tasks').MapperConnectionHint)=>void;
+    mocks.getMapperConnectionHint.mockImplementationOnce(()=>new Promise(resolve=>{resolveHint=resolve;}));
+    mocks.getProjectOverview.mockResolvedValue({projectsRoot:'E:/Projects',projects:[unfinished]});
+    mocks.resumePipeline.mockRejectedValueOnce({code:'pipeline_failed',message:'Failed to create any sparse model',failedStage:'reconstructing',engine:'colmap',failureKind:'mapper_source',projectId:project.id,taskId:hint.taskId,runId:hint.runId})
+      .mockRejectedValueOnce({code:'pipeline_failed',message:'Unable to read database',failedStage:'reconstructing',engine:'colmap',failureKind:'mapper_storage',classificationVersion:1,projectId:project.id});
+    await act(async()=>useAppStore.setState({projects:[unfinished]}));
+    const clickContinue=()=>act(async()=>[...container.querySelectorAll<HTMLButtonElement>('button')].find(button=>button.textContent==='继续生成')!.click());
+    await clickContinue(); await flush();
+    expect(container.querySelector('.failure-guidance-dialog')).toBeNull();
+    expect(container.querySelector('.failure-guidance-loading')).not.toBeNull();
+    await clickContinue(); await flush();
     expect(mocks.resumePipeline).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('.failure-guidance-dialog h2')?.textContent).toBe('重建文件访问失败');
+    expect(container.querySelector('.failure-guidance-loading')).toBeNull();
+    await act(async()=>resolveHint(hint)); await flush();
+    expect(container.querySelector('.failure-guidance-dialog h2')?.textContent).toBe('重建文件访问失败');
+    expect(container.querySelector('.failure-guidance-dialog .mapper-connection-hint')).toBeNull();
+    expect(container.querySelector('.failure-guidance-loading')).toBeNull();
   });
 
   it('shows the approved memory protection suggestion directly in the failure dialog', async () => {
@@ -1738,6 +1961,19 @@ describe("App preview workspace", () => {
     await flush();
     expect(container.querySelector('.failure-guidance-dialog > p')?.textContent).toBe(message);
     expect(container.querySelector('.failure-guidance-dialog > ul')).toBeNull();
+  });
+
+  it('shows the approved project path explanation without speculative reconstruction tips', async () => {
+    const message = '项目路径过长，请选择层级较少的保存位置，或缩短项目名称。';
+    const raw = `文件读写失败：${message}\nengine_path_budget_role=undistort_output_image; path_utf16_units=260; limit=259`;
+    mocks.resumePipeline.mockRejectedValueOnce({ code: 'pipeline_failed', message: raw, failedStage: 'extractingFeatures', engine: 'system', classificationVersion: 1, projectId: project.id });
+    await act(async () => useAppStore.setState({ projects: [{ ...project, status: 'failed', finalPly: null }] }));
+    await act(async () => { [...container.querySelectorAll('button')].find(button => button.textContent === '继续生成')?.click(); });
+    await flush();
+    expect(container.querySelector('.failure-guidance-dialog > p')?.textContent).toBe(message);
+    expect(container.querySelector('.failure-guidance-dialog > ul')).toBeNull();
+    expect(container.querySelector('.failure-guidance-dialog .mapper-connection-hint')).toBeNull();
+    expect(container.querySelector('.inline-error .compact-error')?.textContent).toBe(message);
   });
 
   it.each([
@@ -1757,8 +1993,10 @@ describe("App preview workspace", () => {
     expect(container.querySelector(".inline-error .compact-error")?.textContent).toBe(zh);
     expect(container.querySelector(".failure-guidance-dialog pre")?.textContent).toBe(message);
     expect(container.querySelector(".failure-guidance-dialog")?.textContent).not.toContain("重新拍摄时缓慢");
+    expect(container.querySelector(".failure-guidance-dialog .primary")?.textContent).toBe("关闭");
     await act(async () => container.querySelector<HTMLButtonElement>(".language-action")?.click());
     expect(container.querySelector(".failure-guidance-dialog h2")?.textContent).toBe(en);
+    expect(container.querySelector(".failure-guidance-dialog .primary")?.textContent).toBe("Close");
   });
 
   it("classifies Brush dataset read errors separately and translates the open dialog", async () => {
@@ -1793,7 +2031,7 @@ describe("App preview workspace", () => {
     expect(container.querySelector(".failure-guidance-dialog")).toBeNull();
   });
 
-  it.each([false, true])('continues a failure before project creation using the dialog-captured run (stale: %s)', async stale => {
+  it.each([false, true])('closes a failure before project creation without repeating the run (newer snapshot: %s)', async stale => {
     mocks.selectMaterialPaths.mockResolvedValueOnce(['E:/before-project.mov']);
     mocks.probeAndPlan.mockResolvedValueOnce({ inputType: 'video', video: { duration: 10, fps: 30, width: 800, height: 600 }, imageSequence: null, plan: { estimatedFrames: 80 } });
     mocks.startInputsPipeline.mockImplementationOnce(async (...args) => {
@@ -1806,17 +2044,17 @@ describe("App preview workspace", () => {
     await flush();
     const taskId = mocks.startInputsPipeline.mock.calls[0][3];
     const action = container.querySelector<HTMLButtonElement>('.failure-guidance-dialog .primary')!;
-    expect(action.textContent).toBe('继续生成');
+    expect(action.textContent).toBe('关闭');
     expect(action.disabled).toBe(false);
+    expect(container.querySelector('.failure-guidance-dialog')?.textContent).not.toContain('继续生成');
     expect(container.querySelector<HTMLButtonElement>('.failure-guidance-dialog .secondary')!.disabled).toBe(true);
     if (stale) {
       await publishTask(sharedTask({ task_id: taskId, run_id: 'newer-run', project_id: null, project_path: null,
         status: 'failed', stage: null, revision: 2, result: null }));
-      mocks.continueTaskPipeline.mockRejectedValueOnce({ code: 'STALE_RUN_ID', message: 'stale execution' });
     }
     await act(async () => action.click());
     await flush();
-    expect(mocks.continueTaskPipeline).toHaveBeenCalledExactlyOnceWith(taskId, 'failed-before-project', expect.any(Object));
+    expect(mocks.continueTaskPipeline).not.toHaveBeenCalled();
     expect(mocks.resumePipeline).not.toHaveBeenCalled();
     expect(mocks.startInputsPipeline).toHaveBeenCalledOnce();
     expect(container.querySelector('.queue-toggle')?.getAttribute('aria-checked')).toBe('false');
@@ -2518,6 +2756,7 @@ describe("App preview workspace", () => {
     expect(container.querySelectorAll('[role="alertdialog"]')).toHaveLength(1);
     expect(container.querySelector('.material-list')).not.toBeNull();
     expect(container.querySelectorAll('.colmap-path')).toHaveLength(0);
+    expect(container.querySelector('.material-mask-selectors')).toBeNull();
     expect(container.querySelector<HTMLButtonElement>('.primary-action')!.disabled).toBe(true);
     await act(async()=>container.querySelector<HTMLButtonElement>('.unsupported-input-dialog footer button')!.click());await flush();
     await act(async()=>container.querySelector<HTMLButtonElement>('.quality-option:not(.selected)')!.click());await flush();
@@ -2525,6 +2764,326 @@ describe("App preview workspace", () => {
     expect(mocks.startInputsPipeline).not.toHaveBeenCalled();
     await act(async()=>container.querySelector<HTMLButtonElement>('.material-remove')!.click());await flush();
     expect(container.querySelector('.material-empty')).not.toBeNull();
+  });
+
+  it('edits and submits independent frozen mask roles without remembering replaced or cleared sources', async () => {
+    const items = [
+      maskItem('alpha', { kind: 'imageFolder', path: 'E:/photos/alpha' }),
+      maskItem('opaque', { kind: 'imageFolder', path: 'E:/photos/opaque' }),
+    ];
+    mocks.inspectMaterialInputs.mockImplementation(async inputs => maskInspection(inputs, { alphaIds: ['alpha'], choiceIds: ['alpha'], imageCount: 101 }));
+    await addMaskTestMaterials(items);
+    expect(container.querySelector('.material-row .material-mask-selectors')).toBeNull();
+    expect([maskControl('background').value, maskControl('foreground').value]).toEqual(['source-alpha', 'none']);
+    expect(savedMaterialMasks('alpha')).toBeUndefined(); // untouched default retains the legacy wire shape
+    await act(async () => {
+      const projection = container.querySelector<HTMLSelectElement>('.video-type-select')!;
+      projection.value = 'equirectangular';
+      projection.dispatchEvent(new Event('change', { bubbles: true }));
+      container.querySelector<HTMLInputElement>('.material-order-options input[value="sequential"]')!.click();
+    });
+    await flush();
+    await selectMaterial('opaque');
+    await act(async () => container.querySelector<HTMLInputElement>('.material-order-options input[value="exhaustive"]')!.click());
+    await flush();
+    expect([maskControl('background').value, maskControl('foreground').value]).toEqual(['none', 'none']);
+    expect(await maskOptionKeys('background')).not.toContain('source-alpha');
+    await selectMaterial('alpha');
+
+    await chooseMask('foreground', 'source-alpha');
+    expect(savedMaterialMasks('alpha')).toEqual({ background: null, foreground: { kind: 'sourceAlpha' } });
+    const imageFiles: InputSource = { kind: 'images', paths: ['E:/masks/a.png', 'F:/masks/b.png'] };
+    const folder: InputSource = { kind: 'imageFolder', path: 'E:/masks/foreground' };
+    await addMask('background', imageFiles);
+    expect(mocks.classifyMaterialPaths).toHaveBeenLastCalledWith(imageFiles.paths,true);
+    expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[0].items[0].masks).toEqual({
+      background: externalMask(imageFiles), foreground: { kind: 'sourceAlpha' },
+    });
+    await addMask('foreground', folder);
+    const filesFrozen = externalMask(imageFiles, maskStamp(imageFiles)), folderFrozen = externalMask(folder, maskStamp(folder));
+    expect(savedMaterialMasks('alpha')).toEqual({ background: filesFrozen, foreground: folderFrozen });
+    expect(mocks.classifyGenerationPaths).toHaveBeenCalledTimes(1); // masks are not extra generation groups
+    expect(container.querySelectorAll('.material-item')).toHaveLength(2);
+
+    const fileKey = maskSourceKey(filesFrozen), folderKey = maskSourceKey(folderFrozen);
+    await chooseMask('foreground', fileKey);
+    expect(savedMaterialMasks('alpha')).toEqual({ background: null, foreground: filesFrozen });
+    expect(await maskOptionKeys('background')).toContain(fileKey);
+    expect(await maskOptionKeys('background')).not.toContain(folderKey);
+    expectNoMaskHistory();
+    expect(localStorage.getItem(TASK_WORKSPACE_STORAGE_KEY)).not.toContain(folder.path);
+    await addMask('background', folder);
+    expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[0].items[0].masks.background).toEqual(externalMask(folder));
+    expect(savedMaterialMasks('alpha')).toEqual({ background: folderFrozen, foreground: filesFrozen });
+    const inspections = mocks.inspectMaterialInputs.mock.calls.length;
+    const classifications = mocks.classifyMaterialPaths.mock.calls.length;
+    for (const [role, value] of [['background', 'add-files'], ['foreground', 'add-folder']] as const) {
+      mocks.selectMaterialPaths.mockResolvedValueOnce([]);
+      await chooseMask(role, value);
+      expect(savedMaterialMasks('alpha')).toEqual({ background: folderFrozen, foreground: filesFrozen });
+    }
+    expect(mocks.inspectMaterialInputs).toHaveBeenCalledTimes(inspections);
+    expect(mocks.classifyMaterialPaths).toHaveBeenCalledTimes(classifications);
+    await selectMaterial('opaque');
+    expect(await maskOptionKeys('foreground')).toEqual(['none', 'add-files', 'add-folder']);
+    expect(savedMaterialMasks('opaque')).toBeUndefined();
+    await selectMaterial('alpha');
+    await chooseMask('foreground', 'none');
+    expect(await maskOptionKeys('foreground')).not.toContain(fileKey);
+    expect(await maskOptionKeys('foreground')).toContain(folderKey);
+    expectNoMaskHistory();
+    expect(localStorage.getItem(TASK_WORKSPACE_STORAGE_KEY)).not.toContain(imageFiles.paths[0]);
+    await addMask('foreground', imageFiles);
+    expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[0].items[0].masks.foreground).toEqual(externalMask(imageFiles));
+    expect(savedMaterialMasks('alpha')).toEqual({ background: folderFrozen, foreground: filesFrozen });
+    expectNoMaskHistory();
+    expect(container.querySelector<HTMLInputElement>('.material-order-options input[value="sequential"]')?.checked).toBe(true);
+    expect(container.querySelector<HTMLSelectElement>('.video-type-select')?.value).toBe('equirectangular');
+
+    mocks.startInputsPipeline.mockImplementationOnce(() => new Promise(() => undefined));
+    await act(async () => container.querySelector<HTMLButtonElement>('.primary-action')!.click());
+    await flush();
+    expect(mocks.startInputsPipeline).toHaveBeenCalledTimes(1);
+    expect(mocks.startInputsPipeline.mock.calls[0][0]).toMatchObject({ mode: 'materials', items: [
+      { id: 'alpha', identity: 'media:alpha', projection: 'equirectangular', imageMatchingStrategy: 'sequential',
+        confirmedImageOrder: true, masks: { background: folderFrozen, foreground: filesFrozen } },
+      { id: 'opaque', identity: 'media:opaque' },
+    ] });
+    expect(mocks.startInputsPipeline.mock.calls[0][0].items[1].masks).toBeUndefined();
+  });
+
+  it.each(['generation', 'reshoot'] as const)('blocks %s on an invalid pairing, keeps the chosen source and revalidates it on retry', async kind => {
+    if (kind === 'reshoot') {
+      mocks.inspectReshootSource.mockResolvedValue({ projectId: project.id, projectName: project.name, quality: 'balanced',
+        eligible: true, plannerEnabled: true, sourceIdentity: 'ancestor-v1', projection: 'perspective', warmAvailable: true });
+      await act(async () => container.querySelector<HTMLButtonElement>('.reshoot-link')!.click());
+      await flush();
+    }
+    const source: InputSource = { kind: 'imageFolder', path: 'E:/masks/invalid' };
+    let invalid = true;
+    mocks.inspectMaterialInputs.mockImplementation(async (inputs: GenerationInputs) => {
+      const result = maskInspection(inputs, { alphaIds: ['alpha'] });
+      if (invalid && inputs.mode === 'materials' && inputs.items[0].masks?.foreground) {
+        return { ...result, materials: [], errors: { alpha: '遮罩与素材无法一一对应，请检查文件名和分辨率。' } };
+      }
+      return result;
+    });
+    await addMaskTestMaterials([maskItem('alpha', { kind: 'imageFolder', path: 'E:/capture' })]);
+    await addMask('foreground', source);
+    expect(container.querySelector('.source-analysis-error')?.textContent).toContain('遮罩与素材无法一一对应');
+    expect(maskControl('background').value).toBe('source-alpha');
+    expect(maskControl('foreground').value).toBe(maskSourceKey(externalMask(source)));
+    expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(true);
+    await act(async () => container.querySelector<HTMLButtonElement>('.primary-action')!.click());
+    expect(mocks.startInputsPipeline).not.toHaveBeenCalled();
+    expect(savedMaterialMasks('alpha')).toEqual({ background: { kind: 'sourceAlpha' }, foreground: externalMask(source) });
+    const classifications = mocks.classifyMaterialPaths.mock.calls.length;
+    invalid = false;
+    await act(async () => container.querySelector<HTMLButtonElement>('.media-retry')!.click());
+    await flush();
+    expect(mocks.classifyMaterialPaths).toHaveBeenCalledTimes(classifications);
+    expect(savedMaterialMasks('alpha')).toEqual({ background: { kind: 'sourceAlpha' }, foreground: externalMask(source, maskStamp(source)) });
+    expect(container.querySelector('.source-analysis-error')).toBeNull();
+    expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(false);
+    mocks.startInputsPipeline.mockImplementationOnce(() => new Promise(() => undefined));
+    await act(async () => container.querySelector<HTMLButtonElement>('.primary-action')!.click());
+    await flush();
+    if (kind === 'reshoot') {
+      await act(async () => container.querySelector<HTMLInputElement>('.preflight-dialog input[value="good"]')!.click());
+      await act(async () => container.querySelector<HTMLButtonElement>('.preflight-dialog footer .primary-action')!.click());
+      await flush();
+      await act(async () => container.querySelector<HTMLInputElement>('.preflight-dialog input[value="same"]')!.click());
+      await act(async () => container.querySelector<HTMLButtonElement>('.preflight-dialog footer .primary-action')!.click());
+      await flush();
+    }
+    expect(mocks.startInputsPipeline).toHaveBeenCalledTimes(1);
+    expect(mocks.startInputsPipeline.mock.calls[0][0]).toMatchObject({ mode: 'materials', items: [
+      { id: 'alpha', masks: { background: { kind: 'sourceAlpha' }, foreground: externalMask(source, maskStamp(source)) } },
+    ] });
+    expect(mocks.startInputsPipeline.mock.calls[0][5]).toBe(kind === 'reshoot' ? project.id : null);
+    if (kind === 'reshoot') expect(mocks.startInputsPipeline.mock.calls[0][6]).toMatchObject({ sourceIdentity: 'ancestor-v1' });
+  });
+
+  it.each(['picker', 'classification'] as const)('discards a late mask %s after changing the active group, even when returning to it', async stage => {
+    mocks.inspectMaterialInputs.mockImplementation(async inputs => maskInspection(inputs));
+    await addMaskTestMaterials([
+      maskItem('a', { kind: 'imageFolder', path: 'E:/a' }), maskItem('b', { kind: 'imageFolder', path: 'E:/b' }),
+    ]);
+    const path = 'E:/masks/old.mov';
+    let finish!: () => void;
+    if (stage === 'picker') {
+      mocks.selectMaterialPaths.mockImplementationOnce(() => new Promise<string[]>(resolve => { finish = () => resolve([path]); }));
+    } else {
+      mocks.selectMaterialPaths.mockResolvedValueOnce([path]);
+      mocks.classifyMaterialPaths.mockImplementationOnce(() => new Promise<MaterialInput[]>(resolve => {
+        finish = () => resolve([maskItem('late-mask', { kind: 'video', path })]);
+      }));
+    }
+    const inspections = mocks.inspectMaterialInputs.mock.calls.length;
+    await chooseMask('background', 'add-files');
+    expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(true);
+    await selectMaterial('b');
+    await selectMaterial('a');
+    expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(false);
+    await act(async () => finish());
+    await flush();
+    expect(mocks.inspectMaterialInputs).toHaveBeenCalledTimes(inspections);
+    expect(savedMaterialMasks('a')).toBeUndefined();
+    expect(savedMaterialMasks('b')).toBeUndefined();
+    expect(maskControl('background').value).toBe('none');
+    expectNoMaskHistory();
+  });
+
+  it.each(['success', 'failure'] as const)('ignores a superseded mask inspection (%s) after moving the source to another role', async outcome => {
+    const item = maskItem('video', { kind: 'video', path: 'E:/capture.mov' });
+    mocks.inspectMaterialInputs.mockImplementation(async inputs => maskInspection(inputs));
+    await addMaskTestMaterials([item]);
+    const source: InputSource = { kind: 'video', path: 'E:/mask.mov' };
+    let finishOld!: () => void;
+    mocks.inspectMaterialInputs.mockImplementationOnce((inputs: GenerationInputs) => new Promise((resolve, reject) => {
+      finishOld = () => outcome === 'success' ? resolve(maskInspection(inputs)) : reject(new Error('遮罩文件已发生变化，请重新选择遮罩。'));
+    }));
+    await addMask('background', source);
+    expect(maskControl('background').value).toBe(maskSourceKey(externalMask(source)));
+    expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(true);
+    await chooseMask('foreground', maskSourceKey(externalMask(source)));
+    const latest = { background: null, foreground: externalMask(source, maskStamp(source)) };
+    expect(savedMaterialMasks('video')).toEqual(latest);
+    await act(async () => finishOld());
+    await flush();
+    expect(savedMaterialMasks('video')).toEqual(latest);
+    expect(container.querySelector('.material-error, .source-analysis-error')).toBeNull();
+    expect(maskControl('background').value).toBe('none');
+    expect(maskControl('foreground').value).toBe(maskSourceKey(externalMask(source)));
+    expect(maskControl('foreground').title).toContain('遮罩视频已选择');
+    expect(container.querySelector('.generation-hardware-states')?.textContent).toContain('当前素材仅使用法线辅助');
+    const capabilityChecks = mocks.checkGeometryCapabilities.mock.calls.length;
+    await chooseMask('foreground', 'none');
+    expect(savedMaterialMasks('video')).toEqual({ background: null, foreground: null });
+    expect(container.querySelector('.generation-hardware-states')?.textContent).not.toContain('当前素材仅使用法线辅助');
+    expect(mocks.checkGeometryCapabilities.mock.calls.length).toBe(capabilityChecks);
+  });
+
+  it('invalidates a pending mask classification on a newer binding or removal rather than writing into the old group', async () => {
+    mocks.inspectMaterialInputs.mockImplementation(async inputs => maskInspection(inputs, { alphaIds: ['alpha'] }));
+    await addMaskTestMaterials([maskItem('alpha', { kind: 'imageFolder', path: 'E:/photos' })]);
+    const path = 'E:/masks/late';
+    for (const action of ['move', 'remove'] as const) {
+      let finish!: () => void;
+      mocks.selectMaterialPaths.mockResolvedValueOnce([path]);
+      mocks.classifyMaterialPaths.mockImplementationOnce(() => new Promise<MaterialInput[]>(resolve => {
+        finish = () => resolve([maskItem('late', { kind: 'imageFolder', path })]);
+      }));
+      await chooseMask('background', 'add-folder');
+      if (action === 'move') await chooseMask('foreground', 'source-alpha');
+      else {
+        await act(async () => container.querySelector<HTMLButtonElement>('.material-remove')!.click());
+        await flush();
+      }
+      const inspections = mocks.inspectMaterialInputs.mock.calls.length;
+      await act(async () => finish());
+      await flush();
+      expect(mocks.inspectMaterialInputs).toHaveBeenCalledTimes(inspections);
+      expect(savedMaterialMasks('alpha')).toEqual(action === 'move' ? { background: null, foreground: { kind: 'sourceAlpha' } } : undefined);
+      expectNoMaskHistory();
+    }
+  });
+
+  it('does not revive a mask picker when switching drafts and returning to the original material', async () => {
+    mocks.inspectMaterialInputs.mockImplementation(async inputs => maskInspection(inputs));
+    await addMaskTestMaterials([maskItem('first', { kind: 'video', path: 'E:/first.mov' })]);
+    const firstId = savedDraft().id;
+    let finish!: (paths: string[]) => void;
+    mocks.selectMaterialPaths.mockImplementationOnce(() => new Promise<string[]>(resolve => { finish = resolve; }));
+    const classifications = mocks.classifyMaterialPaths.mock.calls.length;
+    await chooseMask('foreground', 'add-files');
+    await act(async () => container.querySelector<HTMLButtonElement>('.new-task-group .group-add-action')!.click());
+    await flush();
+    expect(container.querySelector('.material-empty')).not.toBeNull();
+    await act(async () => container.querySelector<HTMLElement>(`[data-draft-id="${firstId}"]`)!.click());
+    await flush();
+    expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(false);
+    await act(async () => finish(['E:/late-mask.mov']));
+    await flush();
+    expect(mocks.classifyMaterialPaths).toHaveBeenCalledTimes(classifications);
+    expect(savedMaterialMasks('first')).toBeUndefined();
+  });
+
+  it('uses the approved pairing error for an ambiguous mask selection without replacing the old binding', async () => {
+    mocks.inspectMaterialInputs.mockImplementation(async inputs => maskInspection(inputs, { alphaIds: ['alpha'] }));
+    await addMaskTestMaterials([maskItem('alpha', { kind: 'imageFolder', path: 'E:/photos' })]);
+    mocks.selectMaterialPaths.mockResolvedValueOnce(['E:/masks/one', 'E:/masks/two']);
+    mocks.classifyMaterialPaths.mockResolvedValueOnce([
+      maskItem('one', { kind: 'imageFolder', path: 'E:/masks/one' }),
+      maskItem('two', { kind: 'imageFolder', path: 'E:/masks/two' }),
+    ]);
+    const inspections = mocks.inspectMaterialInputs.mock.calls.length;
+    await chooseMask('foreground', 'add-folder');
+    expect(mocks.inspectMaterialInputs).toHaveBeenCalledTimes(inspections);
+    expect(maskControl('background').value).toBe('source-alpha');
+    expect(maskControl('foreground').value).toBe('none');
+    expect(savedMaterialMasks('alpha')).toBeUndefined();
+    expect(container.querySelector('.source-analysis-error')?.textContent).toContain('遮罩与素材无法一一对应');
+    expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(true);
+    await act(async () => container.querySelector<HTMLButtonElement>('.media-retry')!.click());
+    await flush();
+    expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(false);
+  });
+
+  it('restores frozen current mask bindings, drops legacy history and requires explicit reselection when identity changes', async () => {
+    const source: InputSource = { kind: 'imageFolder', path: 'E:/masks/old' };
+    const spare: InputSource = { kind: 'imageFolder', path: 'E:/masks/spare' };
+    const original = externalMask(source, 'old-stamp');
+    const item = { ...maskItem('restored', { kind: 'imageFolder', path: 'E:/capture' }), identity: 'media:restored',
+      projection: 'perspective' as const, masks: { background: original, foreground: null } };
+    const draft = { ...createGenerationDraft(1), inputPath: sourcePath(item.source), inputType: 'images' as const,
+      inputs: { mode: 'materials' as const, items: [item] } };
+    await act(async () => root.unmount());
+    saveTaskWorkspace([draft], { kind: 'draft', id: draft.id }, 2);
+    const legacy = JSON.parse(localStorage.getItem(TASK_WORKSPACE_STORAGE_KEY)!);
+    legacy.drafts[0].maskSources = { restored: [original, externalMask(spare, 'spare-stamp')], orphan: [externalMask(spare)] };
+    localStorage.setItem(TASK_WORKSPACE_STORAGE_KEY, JSON.stringify(legacy));
+    mocks.inspectMaterialInputs.mockImplementation(async (inputs: GenerationInputs) => {
+      const selection = inputs.mode === 'materials' ? inputs.items[0].masks?.background : null;
+      if (selection?.kind === 'external' && selection.identity === 'old-stamp') {
+        throw new Error('遮罩文件已发生变化，请重新选择遮罩。');
+      }
+      return maskInspection(inputs);
+    });
+    root = createRoot(container);
+    await act(async () => root.render(<LanguageProvider><App /></LanguageProvider>));
+    await flush();
+    expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[0].items[0].masks.background).toEqual(original);
+    expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(true);
+    expect(container.textContent).toContain('遮罩文件已发生变化，请重新选择遮罩。');
+    expectNoMaskHistory();
+    expect(await maskOptionKeys('background')).toContain(maskSourceKey(original));
+    expect(await maskOptionKeys('background')).not.toContain(maskSourceKey(externalMask(spare)));
+    expect(localStorage.getItem(TASK_WORKSPACE_STORAGE_KEY)).not.toContain(spare.path);
+    await addMask('background', source);
+    expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[0].items[0].masks.background).toEqual(externalMask(source));
+    expect(savedMaterialMasks('restored')).toEqual({ background: externalMask(source, maskStamp(source)), foreground: null });
+    expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(false);
+    await act(async () => container.querySelector<HTMLButtonElement>('.material-remove')!.click());
+    await flush();
+    expectNoMaskHistory();
+  });
+
+  it('does not accept a successful raw-media analysis that omits an explicit mask selection', async () => {
+    mocks.inspectMaterialInputs.mockImplementation(async inputs => maskInspection(inputs, { alphaIds: ['alpha'] }));
+    await addMaskTestMaterials([maskItem('alpha', { kind: 'imageFolder', path: 'E:/photos' })]);
+    mocks.inspectMaterialInputs.mockImplementationOnce(async inputs => {
+      const result = maskInspection(inputs, { alphaIds: ['alpha'] });
+      delete result.materials[0].masks;
+      return result;
+    });
+    await chooseMask('background', 'none');
+    expect(savedMaterialMasks('alpha')).toEqual({ background: null, foreground: null });
+    expect(container.querySelector('.source-analysis-error')?.textContent).toContain('遮罩与素材无法一一对应');
+    expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(true);
+    await act(async () => container.querySelector<HTMLButtonElement>('.media-retry')!.click());
+    await flush();
+    expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(false);
   });
 
   it('keeps successful source detection visible while another source failed, blocking generation',async()=>{
@@ -2651,6 +3210,7 @@ describe("App preview workspace", () => {
   it.each([false, true])("shows completed-project statistics without plan details or a duplicate action bar (reshoot: %s)", async reshoot => {
     mocks.getProjectTaskDetail.mockResolvedValueOnce({
       project,
+      resolvedHardware: { selection: { localDeviceId: 'recorded-gpu', deviceKind: 'discreteGpu', selectionConfidence: 'pciIdentity' }, deviceName: 'NVIDIA GeForce RTX 3060 Ti', colmapBackend: 'gpu', brushTotalMemoryMb: 8192 },
       inputType: "video",
       sourcePath: "E:\\Capture\\input.mp4",
       projectsRoot: "E:\\Projects",
@@ -2701,7 +3261,9 @@ describe("App preview workspace", () => {
     expect(detail?.querySelector<HTMLButtonElement>(".planner-switch")?.disabled).toBe(true);
     expect(detail?.querySelector(".locked-setting")).toBeNull();
     for (const caption of ['补拍方案', '整体结构正常，但生成效果不满意', '增量重建', '允许失败后']) expect(detail?.querySelector('.project-configuration-detail')?.textContent).not.toContain(caption);
-    expect(detail?.textContent).toContain("COLMAP GPU 加速开启");
+    expect(detail?.querySelector('.generation-gpu-value')?.textContent).toBe('NVIDIA GeForce RTX 3060 Ti');
+    expect(detail?.querySelector('.generation-hardware-states')).toBeNull();
+    expect(detail?.textContent).not.toContain("COLMAP GPU 加速开启");
     expect(detail?.textContent).not.toContain("COLMAP GPU 加速已开启");
     expect(detail?.querySelector('.source-input-card .material-inspector .alpha-source-status')?.textContent).toBe("透明通道");
     expect(detail?.querySelector('.alpha-source-status')?.classList.contains('readonly')).toBe(true);
@@ -2807,24 +3369,65 @@ describe("App preview workspace", () => {
     await flush();
   };
 
-  it('keeps the restored shared task selected without probing a new draft during startup', async () => {
-    const task = sharedTask({status:'interrupted', stage:'exporting'});
+  it('opens the first new task immediately, qualifies hardware in parallel with history, and avoids the duplicate startup scan', async () => {
+    const task = sharedTask({status:'interrupted', stage:'exporting',
+      gpu_selection:{localDeviceId:'test-gpu',deviceKind:'discreteGpu',selectionConfidence:'uniqueModel'},
+      generation_policy:{version:8,autoRetryEnabled:true,frameSamplingRatio:null,geometryAssistanceEnabled:true},
+    });
     const standby = createGenerationDraft(1);
+    const second = createGenerationDraft(2);
     await act(async () => root.unmount());
-    saveTaskWorkspace([standby], {kind:'task', id:task.task_id}, 2);
+    saveTaskWorkspace([standby, second], {kind:'task', id:task.task_id}, 3);
     let resolveSnapshot!: (tasks: import('../types/tasks').SharedTask[]) => void;
+    let resolveOverview!: (overview: import('../types/pipeline').ProjectOverview) => void;
     mocks.getSharedTasks.mockImplementation(() => new Promise(resolve => { resolveSnapshot = resolve; }));
-    mocks.getProjectOverview.mockResolvedValue({projectsRoot:'E:/Projects', projects:[{...project, workspaceTaskId:task.task_id, status:'interrupted', finalPly:null}]});
-    mocks.checkGeometryCapability.mockClear();
+    mocks.getProjectOverview.mockClear().mockImplementation(() => new Promise(resolve => { resolveOverview = resolve; }));
+    mocks.getProjectTaskDetail.mockClear();
+    mocks.checkGeometryCapabilities.mockClear();
     root = createRoot(container);
     await act(async () => root.render(<LanguageProvider><App/></LanguageProvider>));
     await flush();
-    expect(JSON.parse(localStorage.getItem('ooo-splat-task-workspace-v1')!).selected).toEqual({kind:'task', id:task.task_id});
-    expect(mocks.checkGeometryCapability).not.toHaveBeenCalled();
-    await act(async () => resolveSnapshot([task]));
+    expect(JSON.parse(localStorage.getItem('ooo-splat-task-workspace-v1')!).selected).toEqual({kind:'draft', id:standby.id});
+    expect(container.querySelector('.control-pane h1')?.textContent).toBe('创建新任务');
+    expect(container.querySelector('.geometry-assistance-switch')?.getAttribute('aria-checked')).toBe('false');
+    expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(1);
+    expect(mocks.getProjectTaskDetail).not.toHaveBeenCalled();
+    expect((container.querySelector('.primary-action') as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => {
+      resolveSnapshot([task]);
+      resolveOverview({projectsRoot:'E:/Projects',plannerEnabled:true,projects:[{...project, workspaceTaskId:task.task_id, status:'interrupted', finalPly:null}]});
+    });
     await flush();
-    expect(JSON.parse(localStorage.getItem('ooo-splat-task-workspace-v1')!).selected).toEqual({kind:'task', id:task.task_id});
-    expect(mocks.checkGeometryCapability).not.toHaveBeenCalled();
+    expect(JSON.parse(localStorage.getItem('ooo-splat-task-workspace-v1')!).selected).toEqual({kind:'draft', id:standby.id});
+    expect(mocks.getProjectOverview).toHaveBeenCalledTimes(1);
+    expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(1);
+    await act(async () => container.querySelector<HTMLElement>(`.project-row[data-task-id="${task.task_id}"]`)!.click());
+    await flush();
+    expect(container.querySelector('.shared-task-detail .geometry-assistance-switch')?.getAttribute('aria-checked')).toBe('true');
+    expect(container.querySelector('.shared-task-detail .generation-hardware-states')?.textContent).toContain('深度与法线辅助可用');
+    expect(container.querySelector('.shared-task-detail .generation-hardware-states')?.textContent).toContain('使用 Test GPU');
+    await act(async () => container.querySelector<HTMLButtonElement>(`.project-row[data-draft-id="${standby.id}"]`)!.click());
+    await flush();
+    expect(container.querySelector('.generation-hardware-states')?.textContent).toContain('深度与法线辅助可用');
+    expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])('selects the first visible new row only if the user has not already chosen a task (manual=%s)', async manual => {
+    const first = createGenerationDraft(1), second = createGenerationDraft(2);
+    const older = sharedTask({task_id:'older-new',run_id:null,status:'created',stage:null,project_id:null,project_path:null,created_at:'2026-10-01T00:00:00Z'});
+    const newest = {...older,task_id:'first-new',created_at:'2026-11-01T00:00:00Z'};
+    await act(async()=>root.unmount());
+    saveTaskWorkspace([first,second],{kind:'project',id:project.id},3);
+    let resolveSnapshot!: (tasks: import('../types/tasks').SharedTask[])=>void;
+    mocks.getSharedTasks.mockImplementation(()=>new Promise(resolve=>{resolveSnapshot=resolve;}));
+    root=createRoot(container);
+    await act(async()=>root.render(<LanguageProvider><App/></LanguageProvider>));
+    await flush();
+    if(manual) await act(async()=>container.querySelector<HTMLElement>(`.project-row[data-draft-id="${second.id}"]`)!.click());
+    await act(async()=>resolveSnapshot([older,newest]));
+    await flush();
+    expect(container.querySelector('#new-task-group-content .project-row:first-child')?.getAttribute('data-task-id')).toBe(newest.task_id);
+    expect(JSON.parse(localStorage.getItem('ooo-splat-task-workspace-v1')!).selected).toEqual(manual?{kind:'draft',id:second.id}:{kind:'task',id:newest.task_id});
   });
 
   it('changes the unified material GPS hint from the actual run summary, not from unrelated log text', async () => {

@@ -885,8 +885,23 @@ pub struct Inspection {
     pub camera_count: usize,
     pub has_erp: bool,
     pub reshoot_eligible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_has_alpha: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub masks: Option<Box<crate::pipeline::material_masks::MaterialMasks>>,
     #[serde(skip)]
     names: Vec<String>,
+}
+
+/// Per-request role metadata is never cached under the base model identity.
+pub fn inspect_with_masks(input: &ColmapInput) -> Result<Inspection> {
+    let mut result = inspect(input)?;
+    if let Some(masks) = &input.masks {
+        let views = crate::pipeline::material_masks::colmap_views(input)?;
+        masks.pair_images(&views, true)?;
+        result.masks = Some(Box::new(masks.frozen()?));
+    }
+    Ok(result)
 }
 pub fn inspect(input: &ColmapInput) -> Result<Inspection> {
     let mut normalized = input.clone();
@@ -1039,9 +1054,11 @@ fn inspect_impl(input: &ColmapInput) -> Result<Inspection> {
             hash.update(std::fs::read(path)?);
         }
     }
+    let mut source_has_alpha = false;
     for image in &model.images {
         let path = image_path(&input.images, &image.pose.name)?;
         let header = crate::video::image_projection::inspect(&path)?;
+        source_has_alpha |= header.alpha;
         let camera = model
             .cameras
             .iter()
@@ -1102,6 +1119,8 @@ fn inspect_impl(input: &ColmapInput) -> Result<Inspection> {
                 .any(|c| c.id == i.pose.camera_id && c.model_id == 17)
         }),
         reshoot_eligible,
+        source_has_alpha: Some(source_has_alpha),
+        masks: None,
         names,
     })
 }
@@ -1601,6 +1620,7 @@ pub(crate) mod tests {
         .write(&model)
         .unwrap();
         ColmapInput {
+            masks: None,
             model,
             images: root.join("images"),
             database: None,

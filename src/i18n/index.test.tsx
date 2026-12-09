@@ -5,6 +5,15 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { detectSystemLocale, LanguageProvider, localizePipelineMessage, readInitialLocale, translate, useI18n } from ".";
 
+it('localizes the Windows path budget explanation and preserves technical context', () => {
+  const zh = '项目路径过长，请选择层级较少的保存位置，或缩短项目名称。';
+  const en = 'The project path is too long. Choose a shallower save location or shorten the project name.';
+  const suffix = '\nengine_path_budget_role=undistort_output_image; path_utf16_units=260; limit=259';
+  expect(localizePipelineMessage('zh-CN', `文件读写失败：${zh}${suffix}`)).toBe(zh + suffix);
+  expect(localizePipelineMessage('en', `文件读写失败：${zh}${suffix}`)).toBe(en + suffix);
+  expect(localizePipelineMessage('en', zh)).toBe(en);
+});
+
 it('localizes the agreed initial memory-limit suggestion with both actual counts', () => {
   const message = '初始点数（4000001）超过本次生成的显存保护上限（4000000）。建议降低档位或减少素材量后重新生成。';
   const english = 'The initial splat count (4000001) exceeds the memory protection limit (4000000) for this run. Try a lower quality preset or use less input material and generate again.';

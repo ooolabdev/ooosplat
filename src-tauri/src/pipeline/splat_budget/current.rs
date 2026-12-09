@@ -191,11 +191,13 @@ pub(crate) fn calculate_current(
     identity_path(&project, &input.dataset)?;
     identity_path(&project, &input.authority)?;
     let (ordinary_coefficient, erp_coefficient) = coefficients(input.quality);
+    let mask_manifest = crate::pipeline::training_masks::verified_manifest(&input.dataset, cancel)?;
     let mut details = CurrentBudgetDetails {
         ordinary_pixels: 0,
         erp_pixels: 0,
         erp_views: 0,
         erp_faces: 0,
+        excluded_erp_faces: 0,
         ordinary_coefficient,
         erp_coefficient,
         legacy_no_tracks: false,
@@ -208,6 +210,7 @@ pub(crate) fn calculate_current(
             &input.dataset.join("sparse/0"),
             &input.dataset.join("images"),
             Some((input.quality, input.max_resolution)),
+            mask_manifest.as_ref(),
             cancel,
         )?;
         details.ordinary_pixels = measured.effective_pixels;
@@ -221,7 +224,7 @@ pub(crate) fn calculate_current(
         );
     }
 
-    let authority = read_model(&input.authority)?;
+    let mut authority = read_model(&input.authority)?;
     check(cancel)?;
     let derived = read_model(&input.dataset.join("sparse/0"))?;
     let work = input.project.join("work");
@@ -253,11 +256,37 @@ pub(crate) fn calculate_current(
         &manifest,
         alias.as_deref(),
         prefix,
+        mask_manifest.as_ref().map(|m| &m.excluded),
         cancel,
     )?;
     let parents: HashSet<_> = face_parents.values().copied().collect();
-    details.erp_views = parents.len() as u64;
-    details.erp_faces = face_parents.len() as u64;
+    let adopted: HashSet<_> = derived
+        .images
+        .iter()
+        .filter_map(|view| face_parents.get(&view.pose.name).copied())
+        .collect();
+    details.erp_views = adopted.len() as u64;
+    details.erp_faces = derived
+        .images
+        .iter()
+        .filter(|view| face_parents.contains_key(&view.pose.name))
+        .count() as u64;
+    details.excluded_erp_faces = details
+        .erp_views
+        .checked_mul(6)
+        .and_then(|v| v.checked_sub(details.erp_faces))
+        .ok_or_else(invalid)?;
+    if let Some(manifest) = &mask_manifest {
+        let paths = crate::project::manager::ProjectPaths::existing(
+            uuid::Uuid::nil(),
+            input.project.clone(),
+        );
+        crate::pipeline::training_masks::filter_observations(
+            &mut authority,
+            |name| manifest.source_effective(&paths, name, cancel),
+            cancel,
+        )?;
+    }
     let ordinary_by_name: HashMap<_, _> = authority
         .images
         .iter()
@@ -296,6 +325,10 @@ pub(crate) fn calculate_current(
             Some(input.max_resolution),
             core,
             is_face && input.proven_opaque,
+            mask_manifest
+                .as_ref()
+                .and_then(|manifest| manifest.foreground_path(&input.dataset, &image.pose.name))
+                .as_deref(),
             cancel,
         )?;
         if (u64::from(dimensions.0), u64::from(dimensions.1)) != (camera.width, camera.height) {
@@ -308,7 +341,14 @@ pub(crate) fn calculate_current(
         };
         *total = total.checked_add(count).ok_or_else(invalid)?;
     }
-    if ordinary_views.len() != ordinary_by_name.len()
+    if ordinary_views.len()
+        + mask_manifest.as_ref().map_or(0, |m| {
+            m.excluded
+                .iter()
+                .filter(|name| ordinary_by_name.contains_key(name.as_str()))
+                .count()
+        })
+        != ordinary_by_name.len()
         || derived.points.len() != authority.points.len()
     {
         return Err(invalid());
@@ -333,7 +373,7 @@ pub(crate) fn calculate_current(
         }
         seen.clear();
         for &(id, _) in &original.track {
-            if parents.contains(&id) && seen.insert(id) {
+            if adopted.contains(&id) && seen.insert(id) {
                 erp_observations = erp_observations.checked_add(1).ok_or_else(invalid)?;
             }
         }
@@ -351,13 +391,18 @@ pub(crate) fn calculate_current(
     }
     if erp_observations == 0 || tracked == 0 {
         if !input.external_input {
+            if mask_manifest.is_some() {
+                return Err(crate::pipeline::training_masks::insufficient());
+            }
             return Err(invalid());
         }
         details.legacy_no_tracks = true;
     }
     make_budget(
         input,
-        authority.images.len() as u64,
+        (ordinary_views.len() as u64)
+            .checked_add(details.erp_views)
+            .ok_or_else(invalid)?,
         authority.points.len() as u64,
         tracked,
         observations,
@@ -386,7 +431,10 @@ pub(super) fn validate_current(
         || sparse == 0
         || budget.registered_images == 0
         || d.erp_views > budget.registered_images
-        || d.erp_faces != d.erp_views.checked_mul(6).ok_or_else(invalid)?
+        || d.erp_faces
+            .checked_add(d.excluded_erp_faces)
+            .ok_or_else(invalid)?
+            != d.erp_views.checked_mul(6).ok_or_else(invalid)?
         || (d.erp_views == 0 && (d.erp_pixels != 0 || d.legacy_no_tracks))
         || d.ordinary_coefficient != ordinary
         || d.erp_coefficient != erp
@@ -626,6 +674,7 @@ mod tests {
                 erp_pixels: 0,
                 erp_views: 0,
                 erp_faces: 0,
+                excluded_erp_faces: 0,
                 ordinary_coefficient: 0.,
                 erp_coefficient: 0.,
                 legacy_no_tracks: false,
@@ -682,6 +731,7 @@ mod tests {
             erp_pixels: 10_000_000,
             erp_views: 1,
             erp_faces: 6,
+            excluded_erp_faces: 0,
             ordinary_coefficient: 0.2,
             erp_coefficient: 0.6,
             legacy_no_tracks: false,
@@ -726,6 +776,7 @@ mod tests {
                         erp_pixels: 10_000_000,
                         erp_views: 1,
                         erp_faces: 6,
+                        excluded_erp_faces: 0,
                         ordinary_coefficient: 0.,
                         erp_coefficient: 0.,
                         legacy_no_tracks,

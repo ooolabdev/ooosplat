@@ -19,6 +19,20 @@ async function expectStartupTheme(app: NativeApp, scheme: 'light' | 'dark', back
   await expect(app.page.locator('body')).toHaveCSS('background-color', `rgb(${background.slice(0, 3).join(', ')})`);
 }
 
+test('the topbar shares the task detail panel background in both themes', async ({ app }) => {
+  const expectMatchedBackground = async (theme: 'light' | 'dark', color: string) => {
+    await expect(app.page.locator('html')).toHaveAttribute('data-theme', theme);
+    await expect(app.page.locator('.control-pane')).toHaveCSS('background-color', color);
+    await expect(app.page.locator('.topbar')).toHaveCSS('background-color', color);
+  };
+  await expectMatchedBackground('light', 'rgb(247, 248, 250)');
+  const appearance = await openAppearance(app);
+  await appearance.selectOption('dark');
+  await expectMatchedBackground('dark', 'rgb(20, 23, 29)');
+  await appearance.selectOption('light');
+  await expectMatchedBackground('light', 'rgb(247, 248, 250)');
+});
+
 test('appearance switches by keyboard and restores dark before the Windows window is shown', async ({ app }, info) => {
   await expectStartupTheme(app, 'light', [238, 241, 245, 255]);
   await app.chooseInputs();

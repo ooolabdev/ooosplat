@@ -113,7 +113,7 @@ export function EngineStatusPopover({ engines }: { engines: EngineStatus[] }) {
   }} onBlur={event => {
     if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) dismiss();
   }}>
-    <button ref={trigger} id={`${id}-trigger`} className="engine-summary" type="button" aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => {
+    <button ref={trigger} id={`${id}-trigger`} className="engine-summary" type="button" data-engines-ready={!checking && issueCount === 0} aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => {
       clearTimers(); setOpen(true);
     }}>
       <span className={`status-light${checking ? " checking" : issueCount ? " warning" : ""}`} aria-hidden="true" />

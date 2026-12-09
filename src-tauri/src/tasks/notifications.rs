@@ -15,6 +15,11 @@ pub(super) const MAX_PENDING_LOG_BYTES: usize = 64 * 1024;
 /// Only fields consumed by the UI. Full records remain available to query tools.
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskView {
+    /// The immutable request is available even if creation failed before a
+    /// project checkpoint was written. Expose only explicit mask selections
+    /// to the local read-only detail, without inventing historical defaults.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_mask_inputs: Option<crate::pipeline::inputs::GenerationInputs>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gps_assistance: Option<crate::pipeline::inputs::GpsAssistance>,
     pub imported_reconstruction: bool,
@@ -32,6 +37,10 @@ pub struct TaskView {
     pub planner_enabled: bool,
     pub generation_policy: Option<crate::pipeline::generation_policy::GenerationPolicy>,
     pub automatically_retried: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_selection: Option<crate::engines::gpu_selection::GpuSelection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_hardware: Option<crate::engines::gpu_selection::ResolvedHardwarePlan>,
     pub projects_root: PathBuf,
     pub status: TaskStatus,
     pub stage: Option<PipelineStage>,
@@ -53,17 +62,43 @@ pub struct TaskView {
     pub result: Option<Value>,
     pub runs: Vec<RunView>,
     pub recent_events: Vec<PipelineEvent>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub recent_events_deferred: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RunView {
     pub run_id: Uuid,
     pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_observations: Option<Box<crate::pipeline::run_observation::RunObservations>>,
 }
 
 impl From<&TaskRecord> for TaskView {
     fn from(task: &TaskRecord) -> Self {
         Self {
+            saved_mask_inputs: task
+                .request_parameters
+                .as_ref()
+                .and_then(|p| p.get("inputs"))
+                .and_then(|inputs| {
+                    serde_json::from_value::<crate::pipeline::inputs::GenerationInputs>(
+                        inputs.clone(),
+                    )
+                    .ok()
+                })
+                .filter(|inputs| match inputs {
+                    crate::pipeline::inputs::GenerationInputs::Materials { items } => {
+                        items.iter().any(|item| item.masks.is_some())
+                    }
+                    crate::pipeline::inputs::GenerationInputs::Colmap { input } => {
+                        input.masks.is_some()
+                    }
+                }),
             gps_assistance: task
                 .actual_configuration
                 .as_ref()
@@ -95,6 +130,8 @@ impl From<&TaskRecord> for TaskView {
             planner_enabled: task.planner_enabled,
             generation_policy: task.generation_policy,
             automatically_retried: task.automatically_retried,
+            gpu_selection: task.gpu_selection.clone(),
+            resolved_hardware: task.resolved_hardware.clone(),
             projects_root: task.projects_root.clone(),
             status: task.status,
             stage: task.stage,
@@ -122,11 +159,49 @@ impl From<&TaskRecord> for TaskView {
                 .map(|run| RunView {
                     run_id: run.run_id,
                     kind: run.kind.clone(),
+                    run_observations: run.run_observations.clone(),
                 })
                 .into_iter()
                 .collect(),
             recent_events: Vec::new(),
+            recent_events_deferred: !task.status.active() && !task.recent_events.is_empty(),
         }
+    }
+}
+
+impl TaskView {
+    pub(super) fn snapshot(task: &TaskRecord) -> Self {
+        let mut view = Self::from(task);
+        if task.status.active() {
+            // There is only one active generation; retain its bounded live
+            // tail for immediate progress and log recovery.
+            view.recent_events = task.recent_events.clone();
+        } else {
+            // History rows need just enough structured evidence for their
+            // status and acceleration. Opening a detail fetches its full
+            // existing tail once, and the normal journal reader still runs.
+            let latest_progress = task.recent_events.iter().rev().find(|event| {
+                matches!(event.kind, EventKind::Progress | EventKind::Stage)
+                    && !matches!(
+                        event.stage,
+                        PipelineStage::Completed | PipelineStage::Failed | PipelineStage::Cancelled
+                    )
+            });
+            let latest_acceleration = task
+                .recent_events
+                .iter()
+                .rev()
+                .find(|event| event.acceleration.is_some());
+            view.recent_events = [latest_progress, latest_acceleration]
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            view.recent_events.sort_by_key(|event| event.sequence);
+            view.recent_events.dedup_by_key(|event| event.sequence);
+            view.recent_events_deferred = view.recent_events.len() < task.recent_events.len();
+        }
+        view
     }
 }
 

@@ -216,6 +216,7 @@ pub fn classify_media_paths(paths: Vec<PathBuf>) -> Result<Vec<MaterialInput>> {
         };
         if let Some(source) = source {
             items.push(MaterialInput {
+                masks: None,
                 id: Uuid::new_v4().to_string(),
                 source,
                 identity: None,
@@ -231,6 +232,7 @@ pub fn classify_media_paths(paths: Vec<PathBuf>) -> Result<Vec<MaterialInput>> {
     if !images.is_empty() {
         images = InputSource::Images { paths: images }.members()?;
         items.push(MaterialInput {
+            masks: None,
             id: Uuid::new_v4().to_string(),
             source: InputSource::Images { paths: images },
             identity: None,
@@ -301,6 +303,7 @@ pub fn classify(paths: Vec<PathBuf>) -> Result<GenerationPathSelection> {
     if candidates.len() == 1 && candidates[0].image_candidates.len() == 1 {
         return Ok(GenerationPathSelection::Colmap {
             input: ColmapInput {
+                masks: None,
                 model: candidates[0].model.clone(),
                 images: candidates[0].image_candidates[0].clone(),
                 database,

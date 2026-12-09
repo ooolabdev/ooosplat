@@ -45,6 +45,7 @@ fn saved_dataset_identity(
     let model_root = dataset.join("sparse/0");
     let model = direct_input::read_model(&model_root)?;
     direct_input::inspect(&crate::pipeline::inputs::ColmapInput {
+        masks: None,
         model: model_root.clone(),
         images: dataset.join("images"),
         database: None,
@@ -427,6 +428,7 @@ fn source_checkpoint(
         VideoProjection::Auto
     };
     SourceCheckpoint {
+        mask_preparation: None,
         feature_mask_names: None,
         id: id.into(),
         identity,
@@ -950,6 +952,7 @@ impl PipelineRunner {
         let projection = source.projection;
         sources.push(source);
         let item = MaterialInput {
+            masks: None,
             id: item_id.into(),
             source: input_source,
             identity: Some(input_identity),

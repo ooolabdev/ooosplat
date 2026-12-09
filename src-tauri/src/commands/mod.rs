@@ -470,11 +470,19 @@ pub struct InputsInspection {
 #[tauri::command]
 pub async fn classify_material_paths(
     paths: Vec<PathBuf>,
+    for_masks: Option<bool>,
 ) -> Result<Vec<crate::pipeline::inputs::MaterialInput>> {
     let paths = paths
         .into_iter()
         .map(std::fs::canonicalize)
         .collect::<std::io::Result<Vec<_>>>()?;
+    if for_masks == Some(true) {
+        return crate::presets::spawn_pipeline_blocking(move || {
+            crate::pipeline::material_masks::classify_paths(paths)
+        })
+        .await
+        .map_err(|error| SplatError::Process(error.to_string()))?;
+    }
     crate::pipeline::input_admission::ensure_new_paths_supported(&paths)?;
     crate::pipeline::input_discovery::classify_media_paths(paths)
 }
@@ -517,7 +525,7 @@ pub async fn inspect_material_inputs(
         crate::pipeline::inputs::GenerationInputs::Colmap { input } => {
             colmap = Some(
                 crate::presets::spawn_pipeline_blocking(move || {
-                    crate::reconstruction::direct_input::inspect(&input)
+                    crate::reconstruction::direct_input::inspect_with_masks(&input)
                 })
                 .await
                 .map_err(|e| SplatError::Process(e.to_string()))??,
@@ -1318,13 +1326,13 @@ pub async fn get_project_overview(
         .reconcile_projects(&overview.projects)
         .await
         .map_err(|error| SplatError::Process(error.to_string()))?;
-    let tasks = state
-        .all()
+    let statuses = state
+        .project_statuses()
         .await
         .map_err(|e| SplatError::Process(e.to_string()))?;
     for project in &mut overview.projects {
-        if let Some(task) = tasks.iter().find(|t| t.project_id == Some(project.id)) {
-            project.status = task.status.project_status();
+        if let Some(status) = statuses.get(&project.id) {
+            project.status = status.project_status();
         }
     }
     if state.active.lock().await.is_none() {
@@ -1772,6 +1780,26 @@ pub async fn check_geometry_capability(
 }
 
 #[tauri::command]
+pub async fn check_geometry_capabilities(
+    app: tauri::AppHandle,
+    selection: crate::engines::gpu_selection::GpuSelection,
+    refresh: Option<bool>,
+) -> crate::pipeline::geometry_supervision::capability::Views {
+    use crate::pipeline::geometry_supervision::capability;
+    let lock = match crate::tasks::TaskService::desktop_execution_lock() {
+        Ok(lock) => lock,
+        Err(_) => return capability::Views::failed(capability::Issue::Start),
+    };
+    capability::check_selection_views(
+        &paths_for_app(&app),
+        &selection,
+        refresh.unwrap_or(false),
+        &lock,
+    )
+    .await
+}
+
+#[tauri::command]
 pub fn cancel_geometry_capability() {
     crate::pipeline::geometry_supervision::capability::cancel_preview();
 }
@@ -1977,6 +2005,7 @@ fn legacy_gui_materials(
     let identity = source.identity()?;
     Ok(crate::pipeline::inputs::GenerationInputs::Materials {
         items: vec![crate::pipeline::inputs::MaterialInput {
+            masks: None,
             id: "input".into(),
             source,
             identity: Some(identity),
@@ -2030,8 +2059,8 @@ pub async fn start_gui_task(
 #[tauri::command]
 pub async fn get_shared_tasks(
     state: State<'_, PipelineController>,
-) -> std::result::Result<Vec<crate::tasks::TaskRecord>, crate::tasks::ServiceError> {
-    state.all().await
+) -> std::result::Result<Vec<crate::tasks::TaskView>, crate::tasks::ServiceError> {
+    state.desktop_views().await
 }
 #[tauri::command]
 pub async fn read_shared_task_logs(
@@ -2204,10 +2233,16 @@ pub async fn get_app_runtime_status(
         .as_ref()
         .and_then(|runner| runner.current_acceleration());
     drop(active_pipeline);
-    let active_task = pipeline
-        .running()
-        .await
-        .map_err(|e| SplatError::Process(e.to_string()))?;
+    // A startup/idle runtime query should not wait for every historical
+    // publication checksum, or clone the full task registry.
+    let active_task = if pipeline_running {
+        pipeline
+            .running()
+            .await
+            .map_err(|e| SplatError::Process(e.to_string()))?
+    } else {
+        None
+    };
     let preview_project_id = preview
         .active
         .lock()

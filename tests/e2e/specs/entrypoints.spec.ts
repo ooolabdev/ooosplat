@@ -75,7 +75,7 @@ test.describe('independent geometry compute shared entrypoints',()=>{
   });
 });
 
-test.describe('default-enabled assistance through shared entrypoints', () => {
+test.describe('default-disabled and explicitly enabled assistance through shared entrypoints', () => {
   test.use({ scenario: { name: 'entrypoint-alpha-assistance', geometry: true, inputs: [
     { name: 'photos', kind: 'images', count: 30, width: 256, height: 256, alpha: true, transparent: false },
   ] } });
@@ -84,14 +84,27 @@ test.describe('default-enabled assistance through shared entrypoints', () => {
     expect(train).toMatchObject({ '--geometry-supervision': 'on', '--geometry-orientation': 'true', '--geometry-free-space': 'false', '--geometry-depth-distortion': 'false' });
     expect(snapshot.calls.filter(c => c.operation === 'predict')).toHaveLength(1);
   };
-  test('MCP default choice uses normal-only assistance for source alpha', async ({ app }) => {
+  const assertOff = (snapshot: Awaited<ReturnType<NativeApp['snapshot']>>) => {
+    const train = flags(snapshot.calls.find(c => c.operation === 'train')!.args);
+    expect(train['--geometry-supervision']).toBe('off');
+    expect(snapshot.calls.filter(c => c.operation === 'predict')).toHaveLength(0);
+  };
+  test('MCP omitted choice uses ordinary training even for source alpha', async ({ app }) => {
     const { snapshot, taskId } = await mcpBalanced(app, false, 'default');
+    assertOff(snapshot);
+    expect(app.project(snapshot, taskId).state.generationPolicy.geometryAssistanceEnabled).toBe(false);
+  });
+  test('CLI omitted choice uses ordinary training even for source alpha', async ({ app }) => {
+    assertOff(await cliFast(app, 'default'));
+  });
+  test('MCP explicitly enabled assistance uses normal-only mode for source alpha', async ({ app }) => {
+    const { snapshot, taskId } = await mcpBalanced(app, false, true);
     assertNormals(snapshot);
     expect(app.project(snapshot, taskId).state.generationPolicy.geometryAssistanceEnabled).toBe(true);
     expect(app.project(snapshot, taskId).state.brushTraining.geometry.alphaChannelRestricted).toBe(true);
   });
-  test('CLI default choice uses the same normal-only recipe', async ({ app }) => {
-    const snapshot = await cliFast(app, 'default');
+  test('CLI explicitly enabled assistance uses the same normal-only recipe', async ({ app }) => {
+    const snapshot = await cliFast(app, true);
     assertNormals(snapshot);
   });
 });

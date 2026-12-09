@@ -15,7 +15,7 @@ use crate::{
 const BRUSH_GPU_LOG_FILTER: &str =
     "brush_cli=info,brush_process=info,cubecl_wgpu=info,burn_wgpu=info";
 
-/// Capabilities verified against OOOBrush 262406cdce65afd80dd95749587c1a6bfdedbd58.
+/// Capabilities verified against OOOBrush 9a811038d3727917220a8d26f251f13364fc7ba8.
 /// Its COLMAP reader and renderer both apply these distortion models. A matching
 /// name/version string is not sufficient: custom runtimes retain conversion.
 pub(crate) fn supports_native_colmap(executable: &Path, model_id: u32) -> bool {
@@ -32,6 +32,11 @@ pub(crate) fn pinned_sha256(sha: &str) -> bool {
     if crate::testing::enabled() {
         return crate::testing::pinned_geometry_brush_digest(sha);
     }
+    pinned_release_sha256(sha)
+}
+
+/// The build-time release lock, without the synthetic E2E runtime exception.
+pub(crate) fn pinned_release_sha256(sha: &str) -> bool {
     native_colmap_capability().is_some_and(|c| c.runtime_binary_sha256.eq_ignore_ascii_case(sha))
 }
 
@@ -46,18 +51,26 @@ fn binary_identity(executable: &Path) -> Option<BrushBinaryIdentity> {
     }
     Some((path, m.len(), m.modified().ok()?))
 }
+fn brush_release_for_version(
+    version: Option<&str>,
+) -> Option<crate::pipeline::run_observation::EngineRelease> {
+    use crate::pipeline::run_observation::EngineRelease;
+    match version {
+        Some("1.1.0") => Some(EngineRelease::Brush110),
+        Some("1.2.0") => Some(EngineRelease::Brush120),
+        _ => None,
+    }
+}
 fn observed_brush_release(
     executable: &Path,
 ) -> Option<crate::pipeline::run_observation::EngineRelease> {
-    if native_colmap_capability()?.version.as_deref() != Some("1.1.0") {
-        return None;
-    }
+    let release = brush_release_for_version(native_colmap_capability()?.version.as_deref())?;
     let identity = binary_identity(executable)?;
     let cache = RUNTIME_CACHE.get()?.lock().ok()?;
     cache
         .as_ref()
         .filter(|(key, ok)| *ok && *key == identity)
-        .map(|_| crate::pipeline::run_observation::EngineRelease::Brush110)
+        .map(|_| release)
 }
 
 pub(crate) fn is_pinned_runtime(executable: &Path) -> bool {
@@ -197,6 +210,9 @@ pub struct BrushTrainingOptions<'a> {
     pub geometry: Option<crate::reconstruction::geometry::GeometryConfig>,
     pub init_sh_degree: Option<u32>,
     pub alpha_mode: Option<&'static str>,
+    /// SHA-256 of the approved dataset signature, not a guess based on files
+    /// which may have disappeared since the prepared checkpoint.
+    pub expected_mask_signature: Option<&'a str>,
     pub warm: Option<crate::pipeline::reshoot::WarmStartParameters>,
     pub preset: BrushTrainingPreset,
     pub panorama: bool,
@@ -434,6 +450,57 @@ pub fn require_verified_cli(executable: &Path) -> Result<()> {
     }
 }
 
+pub(crate) async fn require_foreground_cli(
+    executable: &Path,
+    manager: &ProcessManager,
+) -> Result<()> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<BrushBinaryIdentity>>> =
+        std::sync::OnceLock::new();
+    let identity = binary_identity(executable)
+        .ok_or_else(|| SplatError::EngineMissing(executable.display().to_string()))?;
+    if CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        == Some(&identity)
+    {
+        return Ok(());
+    }
+    let output = manager
+        .clone()
+        .with_output_capture_limit(256 * 1024)
+        .run(ProcessSpec {
+            executable: executable.to_owned(),
+            args: vec!["--help".into()],
+            working_directory: None,
+            log_path: None,
+            observer: None,
+        })
+        .await?;
+    if !output.success
+        || !output
+            .stdout
+            .split_whitespace()
+            .chain(output.stderr.split_whitespace())
+            .any(|flag| flag == "--foreground-masks")
+    {
+        return Err(SplatError::UnsupportedEngine(
+            "Brush foreground masks".into(),
+        ));
+    }
+    if binary_identity(executable).as_ref() != Some(&identity) {
+        return Err(SplatError::UnsupportedEngine(
+            "Brush foreground masks".into(),
+        ));
+    }
+    *CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(identity);
+    Ok(())
+}
+
 pub async fn train(
     executable: &Path,
     dataset: &Path,
@@ -444,6 +511,35 @@ pub async fn train(
 ) -> Result<PathBuf> {
     if manager.child_token().is_cancelled() {
         return Err(SplatError::Cancelled);
+    }
+    let root = dataset.to_owned();
+    let token = manager.child_token();
+    let expected_signature = options.expected_mask_signature.map(str::to_owned);
+    let strict_foreground = crate::presets::spawn_pipeline_blocking(move || {
+        let manifest = crate::pipeline::training_masks::verified_manifest(&root, &token)?;
+        if let Some(expected) = expected_signature {
+            if manifest.is_none()
+                || crate::video::panorama::fingerprint_cancellable(
+                    &root.join("inputs-dataset.json"),
+                    &token,
+                )? != expected
+            {
+                return Err(SplatError::Process(
+                    crate::pipeline::material_masks::IDENTITY_ERROR.into(),
+                ));
+            }
+        }
+        Ok::<_, SplatError>(manifest.is_some_and(|manifest| !manifest.foreground.is_empty()))
+    })
+    .await
+    .map_err(|error| SplatError::Process(error.to_string()))??;
+    if strict_foreground {
+        if options.alpha_mode.is_some() {
+            return Err(SplatError::Process(
+                crate::pipeline::material_masks::IDENTITY_ERROR.into(),
+            ));
+        }
+        require_foreground_cli(executable, manager).await?;
     }
     tokio::fs::create_dir_all(output_directory).await.map_err(SplatError::from)
         .map_err(|error| error.with_io_diagnostic(
@@ -470,6 +566,9 @@ pub async fn train(
         options.preset,
         options.panorama && options.warm.is_none(),
     );
+    if strict_foreground {
+        args.push("--foreground-masks".into());
+    }
     if let Some(geometry) = options.geometry {
         geometry.validate().map_err(SplatError::Process)?;
         args.extend(geometry.cli_args());
@@ -523,6 +622,9 @@ pub async fn train(
     let cancellation = manager.clone();
     let cap = options.preset.max_splats;
     let is_retry = options.oom_retry;
+    let geometry_mode = options
+        .geometry
+        .map(crate::pipeline::run_observation::GeometryMode::from);
     let runtime = executable.to_owned();
     let observer: ProcessObserver = std::sync::Arc::new(move |update| {
         if cancellation.observes_run_facts()
@@ -532,6 +634,7 @@ pub async fn train(
             cancellation.observe_fact(Fact::BrushStarted {
                 oom_retry: is_retry,
                 cap,
+                geometry_mode,
             });
             if let Some(release) = observed_brush_release(&runtime) {
                 cancellation.observe_fact(Fact::Release(release));
@@ -681,6 +784,7 @@ mod tests {
                 geometry: None,
                 init_sh_degree: None,
                 alpha_mode: None,
+                expected_mask_signature: None,
                 warm: None,
                 preset: resolve_brush_training_preset(Quality::Fast, false, None, 128, 0).preset,
                 panorama: false,
@@ -722,6 +826,7 @@ mod tests {
                 geometry: None,
                 init_sh_degree: None,
                 alpha_mode: None,
+                expected_mask_signature: None,
                 warm: None,
                 preset: resolve_brush_training_preset(Quality::Fast, false, None, 128, 0).preset,
                 panorama: false,
@@ -754,15 +859,15 @@ mod tests {
         let cases = [
             (
                 include_str!("../../../engines/manifest.json"),
-                "799cafcfc6b5fa8181520194977326c6a71c3bba927625830b87be31b2a373e7",
+                "e82018b4c4075117b7222ad48e7ff837bb386ae9966b785e1cc7b88dfcf62ab4",
             ),
             (
                 include_str!("../../../engines/manifest.linux.json"),
-                "6aaf2b511031279794705e894d7dfe46a636cf31925c37bf665dae5f7ca596b2",
+                "cb66cd2875cc5e4f45ce05b8a935f730011389297d9a7184c2b0d40c957151ee",
             ),
             (
                 include_str!("../../../engines/manifest.macos.json"),
-                "27824ff91016d40e3ff4d1f93dfe25fb3bcfb496a384863f9924b84eb9c3e17c",
+                "f1bfdb43260268f7e8a1ea28f8e9edb3aac6498c03399ee9d8c1ffecb06db020",
             ),
         ];
         for (manifest, digest) in cases {
@@ -783,6 +888,21 @@ mod tests {
         let expected = format!("{:x}", Sha256::digest(b"signed runtime bytes"));
         assert!(verified_native_binary(&binary, &expected));
         assert!(!verified_native_binary(&binary, &"0".repeat(64)));
+    }
+
+    #[test]
+    fn known_brush_release_labels_follow_the_verified_manifest_version() {
+        use crate::pipeline::run_observation::EngineRelease;
+        assert!(matches!(
+            brush_release_for_version(Some("1.1.0")),
+            Some(EngineRelease::Brush110)
+        ));
+        assert!(matches!(
+            brush_release_for_version(Some("1.2.0")),
+            Some(EngineRelease::Brush120)
+        ));
+        assert!(brush_release_for_version(Some("1.2.1")).is_none());
+        assert!(brush_release_for_version(None).is_none());
     }
 
     fn args_as_strings(args: Vec<OsString>) -> Vec<String> {

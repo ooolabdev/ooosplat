@@ -1,6 +1,10 @@
 //! Reuse supported native training views; derive ERP/compatibility views only.
 use super::*;
 use crate::pipeline::generation_policy::RegisteredTrainingDimensions;
+use crate::pipeline::{
+    material_masks,
+    training_masks::{self, TrainingMaskManifest},
+};
 use crate::reconstruction::direct_input::{
     self, read_model, read_undistorted_training_model, Model, UndistortionRepair,
 };
@@ -23,6 +27,8 @@ pub(super) struct Dataset {
     /// evidence to the final binary model (including any merged ERP views).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) undistortion_repair: Option<UndistortionRepairReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mask_training: Option<Box<TrainingMaskManifest>>,
     /// Invocation-local dimensions, recovered from the validated final model
     /// even on cache hits. Keep the historical on-disk dataset key unchanged.
     #[serde(skip)]
@@ -153,6 +159,7 @@ pub(super) fn verify_moge_rasters(
         })?;
     let training = read_model(&root.join("sparse/0"))?;
     dataset.verify_undistortion_repair(&root.join("sparse/0"), cancel)?;
+    training_masks::verified_manifest(root, cancel)?;
     if actual_source.is_some_and(|actual| actual != source)
         || model_pixel_identity(&training, &root.join("images"), cancel)?
             != dataset.output_pixel_identity.as_deref().unwrap_or(source)
@@ -231,22 +238,202 @@ async fn reuse_prepared_image(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Keep ordinary and geometry-only conversions separately isolatable. The
+/// long-lived derived dataset and its saved identity are unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UndistortionScope {
+    Base,
+    Geometry,
+}
+
+impl UndistortionScope {
+    fn component(self) -> &'static str {
+        match self {
+            Self::Base => "b",
+            Self::Geometry => "g",
+        }
+    }
+}
+
+const UNDISTORTION_ATTEMPT_LEN: usize = 16;
+
+fn undistortion_root(paths: &ProjectPaths, scope: UndistortionScope) -> PathBuf {
+    paths.project.join("work/ud").join(scope.component())
+}
+
+#[cfg(any(windows, test))]
+const WINDOWS_DIRECTORY_LIMIT: usize = 247;
+#[cfg(any(windows, test))]
+const WINDOWS_FILE_LIMIT: usize = 259;
+
+#[cfg(any(windows, test))]
+fn legacy_path_units(path: &Path) -> usize {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().count()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().encode_utf16().count()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn check_legacy_path(path: &Path, directory: bool, role: &str) -> Result<()> {
+    // Reserve the terminating NUL. The locked Windows COLMAP runtime has no
+    // longPathAware manifest and its directory APIs also reserve 8.3 space.
+    let limit = if directory {
+        WINDOWS_DIRECTORY_LIMIT
+    } else {
+        WINDOWS_FILE_LIMIT
+    };
+    let units = legacy_path_units(path);
+    if units > limit {
+        // This is a preflight rejection, not an invented OS error. Keep the
+        // existing I/O classification and exclude it from geometry/OOM rescue.
+        return Err(SplatError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "项目路径过长，请选择层级较少的保存位置，或缩短项目名称。",
+        ))
+        .with_io_diagnostic(format!(
+            "engine_path_budget_role={role}; path_utf16_units={units}; limit={limit}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn check_undistortion_layout(
+    frames: &Path,
+    input: &Path,
+    output: &Path,
+    names: &[&str],
+) -> Result<()> {
+    for (path, role) in [
+        (frames, "undistort_source_directory"),
+        (input, "undistort_input_directory"),
+        (output, "undistort_output_directory"),
+    ] {
+        // All three roots already exist when COLMAP starts. Only its newly
+        // created descendants require the stricter directory-creation budget.
+        check_legacy_path(path, false, role)?;
+    }
+    for relative in [
+        "images",
+        "sparse",
+        "stereo",
+        "stereo/depth_maps",
+        "stereo/normal_maps",
+        "stereo/consistency_graphs",
+    ] {
+        check_legacy_path(
+            &output.join(relative),
+            true,
+            "undistort_output_subdirectory",
+        )?;
+    }
+    for name in [
+        "cameras.bin",
+        "images.bin",
+        "points3D.bin",
+        "rigs.bin",
+        "frames.bin",
+    ] {
+        check_legacy_path(&input.join(name), false, "undistort_input_model")?;
+        check_legacy_path(
+            &output.join("sparse").join(name),
+            false,
+            "undistort_output_model",
+        )?;
+    }
+    for relative in [
+        "stereo/patch-match.cfg",
+        "stereo/fusion.cfg",
+        "run-colmap-geometric.sh",
+        "run-colmap-photometric.sh",
+    ] {
+        check_legacy_path(&output.join(relative), false, "undistort_output_config")?;
+    }
+    for &name in names {
+        let relative = Path::new(name);
+        if relative.as_os_str().is_empty()
+            || relative
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(direct_input::invalid());
+        }
+        check_legacy_path(&frames.join(relative), false, "undistort_source_image")?;
+        check_legacy_path(
+            &output.join("images").join(relative),
+            false,
+            "undistort_output_image",
+        )?;
+        if let Some(parent) = relative.parent().filter(|p| !p.as_os_str().is_empty()) {
+            for directory in [
+                "images",
+                "stereo/depth_maps",
+                "stereo/normal_maps",
+                "stereo/consistency_graphs",
+            ] {
+                check_legacy_path(
+                    &output.join(directory).join(parent),
+                    true,
+                    "undistort_image_subdirectory",
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Predict exactly the paths a fresh conversion will use without allocating an
+/// attempt or starting the external engine. On other platforms the Windows
+/// legacy limits do not apply. Use the same check before actual conversion.
+#[cfg(windows)]
+fn validate_undistortion_budget(
+    paths: &ProjectPaths,
+    scope: UndistortionScope,
+    names: &[&str],
+) -> Result<()> {
+    let run = undistortion_root(paths, scope).join("0".repeat(UNDISTORTION_ATTEMPT_LEN));
+    check_undistortion_layout(&paths.frames, &run.join("i"), &run.join("o"), names)
+}
+
 /// Give every actual conversion its own empty, application-owned input and
-/// output. An earlier partial run (including a text model) must never serve
-/// as the current successful conversion's provenance. Preserve old files.
-async fn undistortion_workspace(paths: &ProjectPaths) -> Result<(PathBuf, PathBuf)> {
-    let run = paths
-        .work
-        .join("undistorted-training")
-        .join(uuid::Uuid::new_v4().to_string());
-    check_owned_derivation_path(&paths.project, &run)?;
-    tokio::fs::create_dir_all(run.parent().expect("derivation parent")).await?;
-    tokio::fs::create_dir(&run).await?;
-    let input = run.join("input");
-    let output = run.join("output");
-    tokio::fs::create_dir(&input).await?;
-    tokio::fs::create_dir(&output).await?;
-    Ok((input, output))
+/// output. A short root avoids the long geometry-preparation nesting while a
+/// collision never reuses a partial conversion. Preserve all old files.
+async fn undistortion_workspace(
+    paths: &ProjectPaths,
+    scope: UndistortionScope,
+) -> Result<(PathBuf, PathBuf)> {
+    let parent = undistortion_root(paths, scope);
+    check_owned_derivation_path(&paths.project, &parent)?;
+    tokio::fs::create_dir_all(&parent).await?;
+    check_owned_derivation_path(&paths.project, &parent)?;
+    for _ in 0..8 {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let run = parent.join(&id[..UNDISTORTION_ATTEMPT_LEN]);
+        check_owned_derivation_path(&paths.project, &run)?;
+        match tokio::fs::create_dir(&run).await {
+            Ok(()) => {
+                let input = run.join("i");
+                let output = run.join("o");
+                check_owned_derivation_path(&paths.project, &input)?;
+                check_owned_derivation_path(&paths.project, &output)?;
+                tokio::fs::create_dir(&input).await?;
+                tokio::fs::create_dir(&output).await?;
+                return Ok((input, output));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(SplatError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Could not allocate an independent undistortion workspace",
+    )))
 }
 
 fn check_owned_derivation_path(root: &Path, path: &Path) -> Result<()> {
@@ -387,7 +574,222 @@ pub(super) fn registered_training_dimensions(
     dimensions.max_edge()?;
     Ok(dimensions)
 }
+
+fn mask_context(
+    paths: &ProjectPaths,
+    cancel: &CancellationToken,
+) -> Result<Option<Box<TrainingMaskManifest>>> {
+    let state = match crate::project::manager::read_durable_json_bytes_sync(&paths.state) {
+        Ok(bytes) => Some(serde_json::from_slice::<PipelineStateFile>(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let mut views = std::collections::BTreeMap::new();
+    let mut expected = std::collections::BTreeMap::new();
+    let mut bound = HashSet::new();
+    if let Some(inputs) = state.as_ref().and_then(|state| state.inputs.as_ref()) {
+        for source in &inputs.sources {
+            if let Some(receipt) = &source.mask_preparation {
+                if source.id != "__source" {
+                    if inputs.mask_bindings.get(&source.id) != Some(&receipt.binding) {
+                        return Err(SplatError::Process(material_masks::IDENTITY_ERROR.into()));
+                    }
+                    bound.insert(source.id.clone());
+                }
+                receipt.validate(
+                    &paths.frames,
+                    &paths.colmap_frames,
+                    &paths.masks,
+                    &paths.foreground_masks(),
+                    cancel,
+                )?;
+                for (name, view) in &receipt.views {
+                    if !source.names.contains(name)
+                        || views.insert(name.clone(), view.clone()).is_some()
+                    {
+                        return Err(SplatError::Process(material_masks::IDENTITY_ERROR.into()));
+                    }
+                }
+                expected.extend(receipt.foreground());
+            }
+        }
+        if inputs.mask_bindings.keys().any(|id| !bound.contains(id)) {
+            return Err(SplatError::Process(material_masks::IDENTITY_ERROR.into()));
+        }
+    }
+    if material_masks::foreground_inventory(&paths.foreground_masks(), &paths.frames, cancel)?
+        != expected
+    {
+        return Err(SplatError::Process(material_masks::IDENTITY_ERROR.into()));
+    }
+    let legacy = state
+        .as_ref()
+        .map(|state| super::inputs_runner::inherited_masked_names(&paths.project, state))
+        .transpose()?
+        .unwrap_or_default();
+    if views.is_empty() && legacy.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Box::new(TrainingMaskManifest::new(views, legacy)?)))
+}
+
+fn save_reprojected_foreground(
+    source: &Path,
+    dest: &Path,
+    input: &ColmapCamera,
+    output: &ColmapCamera,
+    mask: &image::GrayImage,
+    cancel: &CancellationToken,
+) -> Result<image::GrayImage> {
+    use image::GenericImageView;
+    let source = material_masks::decode_oriented(source)?;
+    if mask.dimensions() != source.dimensions() || output.model_id != 1 {
+        return Err(direct_input::invalid());
+    }
+    let alpha = source.color().has_alpha();
+    let rgba = source.into_rgba8();
+    let width = u32::try_from(output.width).map_err(|_| direct_input::invalid())?;
+    let height = u32::try_from(output.height).map_err(|_| direct_input::invalid())?;
+    if u64::from(width) * u64::from(height) > panorama::MAX_DECODE_BYTES / 8 {
+        return Err(direct_input::invalid());
+    }
+    let mut result = image::RgbaImage::new(width, height);
+    let mut foreground = image::GrayImage::new(width, height);
+    for y in 0..height {
+        crate::reconstruction::geometry::cancelled(cancel)?;
+        for x in 0..width {
+            let (px, py) = project(
+                input,
+                (x as f64 + 0.5 - output.params[2]) / output.params[0],
+                (y as f64 + 0.5 - output.params[3]) / output.params[1],
+            )?;
+            let (px, py) = (px - 0.5, py - 0.5);
+            if px < 0.
+                || py < 0.
+                || px > f64::from(rgba.width() - 1)
+                || py > f64::from(rgba.height() - 1)
+            {
+                continue;
+            }
+            let valid = material_masks::bilinear_valid(mask, px, py, false);
+            let (x0, y0) = (px.floor() as u32, py.floor() as u32);
+            let (x1, y1) = (
+                (x0 + 1).min(rgba.width() - 1),
+                (y0 + 1).min(rgba.height() - 1),
+            );
+            let (dx, dy) = (px.fract(), py.fract());
+            let mut p = [0.; 4];
+            for (sx, sy, w) in [
+                (x0, y0, (1. - dx) * (1. - dy)),
+                (x1, y0, dx * (1. - dy)),
+                (x0, y1, (1. - dx) * dy),
+                (x1, y1, dx * dy),
+            ] {
+                for (out, v) in p.iter_mut().zip(rgba.get_pixel(sx, sy).0) {
+                    *out += f64::from(v) * w;
+                }
+            }
+            result.put_pixel(
+                x,
+                y,
+                image::Rgba(p.map(|v| v.round().clamp(0., 255.) as u8)),
+            );
+            // The ignored output is still a normal RGBA raster. Preserve
+            // the independently transformed background target and colors;
+            // only the validity sidecar controls whether a pixel trains.
+            if valid {
+                foreground.put_pixel(x, y, image::Luma([255]));
+            }
+        }
+    }
+    let raster = if alpha {
+        image::DynamicImage::ImageRgba8(result)
+    } else {
+        image::DynamicImage::ImageRgb8(image::DynamicImage::ImageRgba8(result).into_rgb8())
+    };
+    std::fs::remove_file(dest)?;
+    material_masks::save_png(&raster, dest)?;
+    Ok(foreground)
+}
+
+fn projected_face_validity(
+    mask: &image::GrayImage,
+    face: &str,
+    size: u32,
+    cancel: &CancellationToken,
+) -> Result<image::GrayImage> {
+    let (_, rotation) = panorama::FACES
+        .iter()
+        .find(|(name, _)| *name == face)
+        .ok_or_else(direct_input::invalid)?;
+    let mut validity = image::GrayImage::new(size, size);
+    for y in 0..size {
+        crate::reconstruction::geometry::cancelled(cancel)?;
+        for x in 0..size {
+            let (u, v) = panorama::erp_pixel(*rotation, x, y, size, mask.width(), mask.height());
+            if material_masks::bilinear_valid(mask, u, v, true) {
+                validity.put_pixel(x, y, image::Luma([255]));
+            }
+        }
+    }
+    Ok(validity)
+}
 impl PipelineRunner {
+    #[cfg(windows)]
+    pub(super) fn preflight_new_undistortion_paths(
+        &self,
+        paths: &ProjectPaths,
+        sources: &[crate::pipeline::inputs::SourceCheckpoint],
+        geometry: bool,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + use<> {
+        // Ordinary newly reconstructed cameras are SIMPLE_RADIAL. Geometry
+        // needs pinhole views; native RGB-only training can bypass conversion.
+        // ERP-only datasets do their own face derivation, not this converter.
+        let names = sources
+            .iter()
+            .filter(|source| source.projection != panorama::VideoProjection::Equirectangular)
+            .flat_map(|source| source.names.iter().map(String::as_str))
+            .collect::<Vec<_>>();
+        let scope = if geometry {
+            UndistortionScope::Geometry
+        } else {
+            UndistortionScope::Base
+        };
+        let checked = if names.is_empty() {
+            Ok(())
+        } else {
+            validate_undistortion_budget(paths, scope, &names)
+        };
+        let executable = self.engines.brush.clone();
+        // Finish the borrowed name traversal before constructing the async
+        // future; only owned results cross the optional blocking probe.
+        async move {
+            let Err(error) = checked else {
+                return Ok(());
+            };
+            if geometry
+                || !error
+                    .io_error()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::InvalidInput)
+            {
+                return Err(error);
+            }
+            // Only consult the runtime on an actual over-budget RGB-only path,
+            // so healthy tasks do not gain an additional binary hash/probe.
+            let native = crate::presets::spawn_pipeline_blocking(move || {
+                brush::supports_native_colmap(&executable, 0)
+                    || crate::pipeline::geometry_supervision::local_brush_support(&executable)
+            })
+            .await
+            .map_err(|error| SplatError::Process(error.to_string()))?;
+            if native {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+    }
+
     pub(super) async fn input_dataset(
         &self,
         paths: &ProjectPaths,
@@ -404,6 +806,7 @@ impl PipelineRunner {
             order,
             None,
             DatasetReuse::Normal,
+            UndistortionScope::Base,
         )
         .await
     }
@@ -427,6 +830,7 @@ impl PipelineRunner {
             order,
             Some(native_runtime),
             DatasetReuse::Normal,
+            UndistortionScope::Base,
         )
         .await
     }
@@ -441,6 +845,7 @@ impl PipelineRunner {
         order: &[String],
         native_runtime: Option<bool>,
         reuse: DatasetReuse,
+        scope: UndistortionScope,
     ) -> Result<Dataset> {
         let native_runtime = if let Some(value) = native_runtime {
             value
@@ -461,6 +866,7 @@ impl PipelineRunner {
             order,
             native_runtime,
             reuse,
+            scope,
         ))
         .await
         .map_err(|error| {
@@ -480,6 +886,7 @@ impl PipelineRunner {
         order: &[String],
         native_runtime: bool,
         reuse: DatasetReuse,
+        scope: UndistortionScope,
     ) -> Result<Dataset> {
         let reuse_only = reuse == DatasetReuse::Frozen;
         if self.process_manager.child_token().is_cancelled() {
@@ -506,6 +913,12 @@ impl PipelineRunner {
             None,
         );
         let root = paths.brush.join("dataset");
+        let mask_paths = paths.clone();
+        let mask_token = self.process_manager.child_token();
+        let mut mask_training =
+            crate::presets::spawn_pipeline_blocking(move || mask_context(&mask_paths, &mask_token))
+                .await
+                .map_err(|error| SplatError::Process(error.to_string()))??;
         self.events.training_substage("trainingValidation");
         let verification = Arc::new(self.application_activity(
             PipelineStage::TrainingSplats,
@@ -548,7 +961,7 @@ impl PipelineRunner {
         })
         .await
         .map_err(|error| SplatError::Process(error.to_string()))??;
-        let key = serde_json::to_string(&(
+        let base_key = (
             "content-bound-dataset-v1",
             DATASET_DERIVATION_VERSION,
             &model_identity,
@@ -557,7 +970,16 @@ impl PipelineRunner {
             quality,
             crate::video::panorama::CONVERSION_VERSION,
             native_runtime,
-        ))?;
+        );
+        let key = if let Some(masks) = &mask_training {
+            let mut key = serde_json::to_value(base_key)?;
+            key.as_array_mut()
+                .expect("tuple")
+                .push(serde_json::Value::String(masks.binding.clone()));
+            serde_json::to_string(&key)?
+        } else {
+            serde_json::to_string(&base_key)?
+        };
         let signature = root.join("inputs-dataset.json");
         let signature_bytes = match tokio::fs::read(&signature).await {
             Ok(bytes) => Some(bytes),
@@ -587,7 +1009,8 @@ impl PipelineRunner {
                     }
                 }
                 if (previous == key
-                    || (reuse == DatasetReuse::Normal
+                    || (mask_training.is_none()
+                        && reuse == DatasetReuse::Normal
                         && (previous == old_key
                             || (dataset.derivation_version == 0 && previous == legacy_key))))
                     && dataset.path == root
@@ -608,17 +1031,49 @@ impl PipelineRunner {
                             .collect::<Vec<_>>();
                         let expected_images =
                             ordinary.len() + (authority.images.len() - ordinary.len()) * 6;
-                        let complete = model.images.len() == expected_images
+                        let mask_complete = match (&mask_training, &dataset.mask_training) {
+                            (Some(expected), Some(saved))
+                                if expected.binding == saved.binding
+                                    && saved.views.len() == expected_images =>
+                            {
+                                let actual = training_masks::verified_manifest(
+                                    &root,
+                                    &self.process_manager.child_token(),
+                                )?;
+                                actual.as_ref() == Some(saved.as_ref())
+                                    && saved.views.values().collect::<HashSet<_>>()
+                                        == authority
+                                            .images
+                                            .iter()
+                                            .map(|view| &view.pose.name)
+                                            .collect::<HashSet<_>>()
+                            }
+                            (None, None) => {
+                                training_masks::verified_manifest(
+                                    &root,
+                                    &self.process_manager.child_token(),
+                                )?;
+                                model.images.len() == expected_images
+                            }
+                            _ => false,
+                        };
+                        let complete = mask_complete
                             && dataset.has_erp == has_erp
                             && model
                                 .images
                                 .iter()
                                 .any(|image| image.pose.name == dataset.reference)
                             && ordinary.iter().all(|expected| {
-                                model
-                                    .images
-                                    .iter()
-                                    .any(|image| image.pose.name == expected.pose.name)
+                                dataset
+                                    .mask_training
+                                    .as_ref()
+                                    .is_some_and(|m| m.excluded.contains(&expected.pose.name))
+                                    || {
+                                        model
+                                            .images
+                                            .iter()
+                                            .any(|image| image.pose.name == expected.pose.name)
+                                    }
                             })
                             && model
                                 .cameras
@@ -645,7 +1100,9 @@ impl PipelineRunner {
                             })
                         {
                             let dimensions = registered_training_dimensions(&authority, &model)?;
-                            let pixels_match = if reuse == DatasetReuse::FirstMogeBinding {
+                            let pixels_match = if reuse == DatasetReuse::FirstMogeBinding
+                                || mask_training.is_some()
+                            {
                                 let images = root.join("images");
                                 let cancel = self.process_manager.child_token();
                                 let actual = crate::presets::spawn_pipeline_blocking(move || {
@@ -700,6 +1157,30 @@ impl PipelineRunner {
             .await?;
         }
         tokio::fs::create_dir_all(root.join("images")).await?;
+        if mask_training.is_some() {
+            // First invalidate the signature; archive old app-derived mask
+            // directories outside Brush's mounted dataset before rebuilding.
+            for folder in ["foreground_masks", "masks"] {
+                let from = root.join(folder);
+                if from.try_exists()? {
+                    check_owned_derivation_path(&paths.project, &from)?;
+                    let to = paths.brush.join(format!(
+                        "dataset-{folder}-previous-{}",
+                        uuid::Uuid::new_v4()
+                    ));
+                    check_owned_derivation_path(&paths.project, &to)?;
+                    super::rename_initialization_entry(
+                        &from,
+                        &to,
+                        &self.process_manager.child_token(),
+                    )
+                    .await?;
+                }
+            }
+        } else if root.join("foreground_masks").try_exists()? {
+            // A promised foreground cannot disappear from the source state.
+            training_masks::verified_manifest(&root, &self.process_manager.child_token())?;
+        }
         let normal = training_model_subset(&authority, false);
         let mut derived = Model {
             cameras: vec![],
@@ -744,6 +1225,19 @@ impl PipelineRunner {
                     }
                     reuse_prepared_image(&source, &root.join("images").join(&image.pose.name))
                         .await?;
+                    if let Some(masks) = &mut mask_training {
+                        let token = self.process_manager.child_token();
+                        let name = &image.pose.name;
+                        let foreground = masks
+                            .source_views
+                            .get(name)
+                            .map(|view| {
+                                training_masks::source_foreground(paths, name, view, &token)
+                            })
+                            .transpose()?
+                            .flatten();
+                        training_masks::record_view(masks, &root, name, name, foreground, &token)?;
+                    }
                     #[cfg(feature = "e2e")]
                     crate::testing::lifecycle::at(
                         &root,
@@ -758,7 +1252,25 @@ impl PipelineRunner {
                 }
                 derived = normal;
             } else {
-                let (input, output) = undistortion_workspace(paths).await?;
+                #[cfg(windows)]
+                {
+                    let names = normal
+                        .images
+                        .iter()
+                        .map(|image| image.pose.name.as_str())
+                        .collect::<Vec<_>>();
+                    validate_undistortion_budget(paths, scope, &names)?;
+                }
+                let (input, output) = undistortion_workspace(paths, scope).await?;
+                #[cfg(windows)]
+                {
+                    let names = normal
+                        .images
+                        .iter()
+                        .map(|image| image.pose.name.as_str())
+                        .collect::<Vec<_>>();
+                    check_undistortion_layout(&paths.frames, &input, &output, &names)?;
+                }
                 normal.write(&input)?;
                 colmap::undistort_training_images(
                     &self.engines.colmap,
@@ -816,6 +1328,19 @@ impl PipelineRunner {
                     tokio::fs::create_dir_all(dest.parent().unwrap()).await?;
                     unlink_destination(&dest).await?;
                     tokio::fs::copy(converted_image, &dest).await?;
+                    let foreground = mask_training
+                        .as_ref()
+                        .and_then(|masks| masks.source_views.get(&image.pose.name))
+                        .map(|view| {
+                            training_masks::source_foreground(
+                                paths,
+                                &image.pose.name,
+                                view,
+                                &cancel,
+                            )
+                        })
+                        .transpose()?
+                        .flatten();
                     let (source, dest, original, target, cancel) = (
                         source,
                         dest,
@@ -823,11 +1348,29 @@ impl PipelineRunner {
                         target.clone(),
                         self.process_manager.child_token(),
                     );
-                    crate::presets::spawn_pipeline_blocking(move || {
-                        restore_undistorted_alpha(&source, &dest, &original, &target, &cancel)
+                    let foreground = crate::presets::spawn_pipeline_blocking(move || {
+                        if let Some(mask) = foreground {
+                            save_reprojected_foreground(
+                                &source, &dest, &original, &target, &mask, &cancel,
+                            )
+                            .map(Some)
+                        } else {
+                            restore_undistorted_alpha(&source, &dest, &original, &target, &cancel)
+                                .map(|_| None)
+                        }
                     })
                     .await
                     .map_err(|error| SplatError::Process(error.to_string()))??;
+                    if let Some(masks) = &mut mask_training {
+                        training_masks::record_view(
+                            masks,
+                            &root,
+                            &image.pose.name,
+                            &image.pose.name,
+                            foreground,
+                            &self.process_manager.child_token(),
+                        )?;
+                    }
                     references.insert(image.pose.name.clone(), image.pose.name.clone());
                     progress.update((index + 1) as u64);
                 }
@@ -966,6 +1509,18 @@ impl PipelineRunner {
                 .filter(|row| row["face"] == "front")
                 .filter_map(|row| Some((row["image_name"].as_str()?, row["erp_name"].as_str()?)))
                 .collect::<HashMap<_, _>>();
+            let face_sources = manifest["faces"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| {
+                    Some((
+                        row["image_name"].as_str()?,
+                        (row["erp_name"].as_str()?, row["face"].as_str()?),
+                    ))
+                })
+                .collect::<HashMap<_, _>>();
+            let mut cached_foreground: Option<(String, Option<image::GrayImage>)> = None;
             self.events.training_substage("trainingPreparation");
             let copy_progress = self.application_activity(
                 PipelineStage::TrainingSplats,
@@ -983,7 +1538,48 @@ impl PipelineRunner {
                 let dest = root.join("images").join(&name);
                 tokio::fs::create_dir_all(dest.parent().unwrap()).await?;
                 unlink_destination(&dest).await?;
-                tokio::fs::copy(cache.join("images").join(&i.pose.name), dest).await?;
+                tokio::fs::copy(cache.join("images").join(&i.pose.name), &dest).await?;
+                if let Some(masks) = &mut mask_training {
+                    let (alias, face) = face_sources
+                        .get(i.pose.name.as_str())
+                        .ok_or_else(direct_input::invalid)?;
+                    let parent = source_names.get(*alias).ok_or_else(direct_input::invalid)?;
+                    let token = self.process_manager.child_token();
+                    if let Some(view) = masks.source_views.get(parent) {
+                        if !cached_foreground
+                            .as_ref()
+                            .is_some_and(|(name, _)| name == parent)
+                        {
+                            cached_foreground = Some((
+                                parent.clone(),
+                                training_masks::source_foreground(paths, parent, view, &token)?,
+                            ));
+                        }
+                        if !view.background_alpha {
+                            let opaque = material_masks::decode_oriented(&dest)?.into_rgb8();
+                            std::fs::remove_file(&dest)?;
+                            material_masks::save_png(
+                                &image::DynamicImage::ImageRgb8(opaque),
+                                &dest,
+                            )?;
+                        }
+                    }
+                    let foreground = if let Some((source, Some(mask))) = &cached_foreground {
+                        if source == parent {
+                            let (width, height) = image::image_dimensions(&dest)
+                                .map_err(crate::reconstruction::geometry::image_error)?;
+                            if width != height {
+                                return Err(direct_input::invalid());
+                            }
+                            Some(projected_face_validity(mask, face, width, &token)?)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    training_masks::record_view(masks, &root, &name, parent, foreground, &token)?;
+                }
                 if let Some(erp) = fronts.get(i.pose.name.as_str()) {
                     references.insert(
                         source_names.get(*erp).cloned().ok_or_else(|| {
@@ -1005,6 +1601,33 @@ impl PipelineRunner {
             1.,
             "正在校验训练图片和相机数据",
         );
+        if let Some(masks) = &mask_training {
+            training_masks::filter_derived(
+                masks,
+                &root,
+                &mut derived,
+                &self.process_manager.child_token(),
+            )?;
+            if !has_erp && derived.points.iter().all(|point| point.track.is_empty()) {
+                return Err(training_masks::insufficient());
+            }
+            if has_erp
+                && !derived
+                    .images
+                    .iter()
+                    .any(|view| view.pose.name.starts_with("erp/"))
+            {
+                return Err(training_masks::insufficient());
+            }
+            references.retain(|_, name| !masks.excluded.contains(name));
+            for view in &derived.images {
+                if let Some(parent) = masks.views.get(&view.pose.name) {
+                    references
+                        .entry(parent.clone())
+                        .or_insert_with(|| view.pose.name.clone());
+                }
+            }
+        }
         derived.validate()?;
         derived.write(&root.join("sparse/0"))?;
         let undistortion_repair = if let Some(repair) = undistortion_repair {
@@ -1032,7 +1655,7 @@ impl PipelineRunner {
                 .cameras
                 .iter()
                 .all(|c| matches!(c.model_id, 0 | 1 | 2 | 3 | 4 | 6));
-        let output_pixel_identity = if converted {
+        let output_pixel_identity = if converted || mask_training.is_some() {
             let pixels = derived
                 .images
                 .iter()
@@ -1074,6 +1697,7 @@ impl PipelineRunner {
             derivation_version: DATASET_DERIVATION_VERSION,
             output_pixel_identity,
             undistortion_repair,
+            mask_training,
             registered_dimensions: registered_training_dimensions(&authority, &derived)?,
         };
         crate::project::manager::atomic_write_json(&signature, &(&key, &dataset)).await?;
@@ -1194,6 +1818,112 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_path_budget_counts_utf16_and_reserves_the_terminator() {
+        for (directory, limit) in [(true, WINDOWS_DIRECTORY_LIMIT), (false, WINDOWS_FILE_LIMIT)] {
+            let boundary = PathBuf::from(format!("{}😀", "中".repeat(limit - 2)));
+            assert_eq!(legacy_path_units(&boundary), limit);
+            check_legacy_path(&boundary, directory, "test_path").unwrap();
+            let overflow = PathBuf::from(format!("{}😀", "中".repeat(limit - 1)));
+            let error = check_legacy_path(&overflow, directory, "test_path").unwrap_err();
+            let io = error.io_error().unwrap();
+            assert_eq!(io.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(io.raw_os_error(), None);
+            let detail = error.to_string();
+            assert!(detail.contains("engine_path_budget_role=test_path"));
+            assert!(detail.contains(&format!("path_utf16_units={}; limit={limit}", limit + 1)));
+            assert!(!detail.contains('中'));
+        }
+    }
+
+    #[test]
+    fn short_conversion_layout_fits_the_original_deep_project_and_rejects_real_overflow() {
+        let root = if cfg!(windows) { "E:\\" } else { "/" };
+        let project = PathBuf::from(format!("{root}{}", "x".repeat(147 - root.len())));
+        let paths = ProjectPaths::existing(uuid::Uuid::nil(), project);
+        let image = format!("{}.png", "p".repeat(60));
+        let run = undistortion_root(&paths, UndistortionScope::Geometry).join("0123456789abcdef");
+        let output = run.join("o");
+        let input = run.join("i");
+        let old_output = paths.work.join("geometry-training-preparation/undistorted-training/12345678-1234-1234-1234-123456789012/output");
+        assert!(legacy_path_units(&old_output.join("images").join(&image)) > WINDOWS_FILE_LIMIT);
+        check_undistortion_layout(&paths.frames, &input, &output, &[&*image]).unwrap();
+        // The maximal legal file name can be read even when the old layout
+        // would have failed. One unit farther, or a traversal, cannot pass.
+        let file_prefix = legacy_path_units(&output.join("images").join("a")) - 1;
+        let boundary = "z".repeat(WINDOWS_FILE_LIMIT - file_prefix);
+        check_undistortion_layout(&paths.frames, &input, &output, &[&*boundary]).unwrap();
+        let overflow = format!("{boundary}z");
+        assert!(check_undistortion_layout(&paths.frames, &input, &output, &[&*overflow]).is_err());
+        assert!(
+            check_undistortion_layout(&paths.frames, &input, &output, &["../outside.png"]).is_err()
+        );
+        assert!(
+            check_undistortion_layout(&paths.frames, &input, &output, &["nested/view.png"]).is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn conversion_attempts_have_unique_owned_short_workspaces_and_leave_legacy_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = ProjectPaths::existing(uuid::Uuid::nil(), temp.path().join("project"));
+        let old = paths
+            .work
+            .join("geometry-training-preparation/undistorted-training/old/output");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("partial"), b"legacy").unwrap();
+        let (input, output) = undistortion_workspace(&paths, UndistortionScope::Base)
+            .await
+            .unwrap();
+        std::fs::write(output.join("partial"), b"first attempt").unwrap();
+        let (next_input, next_output) = undistortion_workspace(&paths, UndistortionScope::Base)
+            .await
+            .unwrap();
+        let (geo_input, geo_output) = undistortion_workspace(&paths, UndistortionScope::Geometry)
+            .await
+            .unwrap();
+        for (i, o, scope) in [
+            (&input, &output, UndistortionScope::Base),
+            (&next_input, &next_output, UndistortionScope::Base),
+            (&geo_input, &geo_output, UndistortionScope::Geometry),
+        ] {
+            assert_eq!(i.file_name().unwrap(), "i");
+            assert_eq!(o.file_name().unwrap(), "o");
+            assert_eq!(i.parent(), o.parent());
+            let attempt = i.parent().unwrap();
+            assert_eq!(
+                attempt.parent(),
+                Some(undistortion_root(&paths, scope).as_path())
+            );
+            let id = attempt.file_name().unwrap().to_str().unwrap();
+            assert_eq!(id.len(), UNDISTORTION_ATTEMPT_LEN);
+            assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        assert_ne!(input, next_input);
+        assert_ne!(output, next_output);
+        assert!(std::fs::read_dir(&next_output).unwrap().next().is_none());
+        assert_eq!(
+            std::fs::read(output.join("partial")).unwrap(),
+            b"first attempt"
+        );
+        assert_eq!(std::fs::read(old.join("partial")).unwrap(), b"legacy");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn conversion_workspace_rejects_redirected_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = ProjectPaths::existing(uuid::Uuid::nil(), temp.path().join("project"));
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&paths.work).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, paths.work.join("ud")).unwrap();
+        assert!(undistortion_workspace(&paths, UndistortionScope::Base)
+            .await
+            .is_err());
+        assert!(std::fs::read_dir(outside).unwrap().next().is_none());
+    }
+
+    #[test]
     fn projection_subsets_reuse_authority_without_changing_model_bytes_or_source_identity() {
         for mixed in [false, true] {
             let root = tempfile::tempdir().unwrap();
@@ -1310,6 +2040,236 @@ mod tests {
         (paths, input)
     }
 
+    #[test]
+    fn strict_undistortion_preserves_background_alpha_even_inside_ignore_region() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source.png");
+        let dest = temp.path().join("derived.png");
+        let image =
+            image::RgbaImage::from_fn(32, 32, |x, y| image::Rgba([x as u8, y as u8, 100, 96]));
+        image.save(&source).unwrap();
+        image.save(&dest).unwrap();
+        let foreground =
+            image::GrayImage::from_fn(32, 32, |x, _| image::Luma([if x < 16 { 0 } else { 255 }]));
+        let camera = ColmapCamera {
+            id: 1,
+            model_id: 1,
+            model: "PINHOLE".into(),
+            width: 32,
+            height: 32,
+            params: vec![32., 32., 16., 16.],
+        };
+        let mask = save_reprojected_foreground(
+            &source,
+            &dest,
+            &camera,
+            &camera,
+            &foreground,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(mask.get_pixel(4, 4)[0], 0);
+        assert_eq!(mask.get_pixel(24, 4)[0], 255);
+        let derived = image::open(dest).unwrap().to_rgba8();
+        assert_eq!(derived.get_pixel(4, 4), image.get_pixel(4, 4));
+        assert_eq!(derived.get_pixel(24, 4), image.get_pixel(24, 4));
+    }
+
+    #[tokio::test]
+    async fn explicit_masks_bind_actual_native_and_erp_dataset_budget_and_moge_pixels() {
+        use crate::pipeline::training_masks;
+        use crate::pipeline::{
+            inputs::{GenerationInputs, InputCheckpoint, SourceCheckpoint},
+            material_masks::{PreparedMaskSet, ViewMask, ViewMasks},
+        };
+        use crate::video::panorama::VideoProjection;
+        use image::GenericImageView;
+        for erp in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let input = direct_input::tests::fixture(temp.path(), erp);
+            let paths = ProjectPaths::existing(uuid::Uuid::new_v4(), temp.path().join("project"));
+            std::fs::create_dir_all(&paths.logs).unwrap();
+            let runner = PipelineRunner::new(
+                default_engine_paths(Some(temp.path().join("no-engines"))),
+                |_| {},
+            );
+            let cancel = runner.process_manager.child_token();
+            let authority = paths.colmap.join("authoritative");
+            read_model(&input.model).unwrap().write(&authority).unwrap();
+            let original = super::super::gps_runner::model_identity(&authority).unwrap();
+            let mut receipt = PreparedMaskSet {
+                binding: "frozen-test".into(),
+                views: Default::default(),
+            };
+            for name in ["normal.png", "second.png"] {
+                let source = input.images.join(name);
+                let dims = image::image_dimensions(&source).unwrap();
+                let mask = temp.path().join(format!("{name}.gray.png"));
+                image::GrayImage::from_fn(dims.0, dims.1, |x, _| {
+                    image::Luma([
+                        if (name == "normal.png" && x >= 38)
+                            || (name == "second.png" && erp && (60..96).contains(&x))
+                            || (name == "second.png" && !erp)
+                        {
+                            255
+                        } else {
+                            0
+                        },
+                    ])
+                })
+                .save(&mask)
+                .unwrap();
+                let roles = ViewMasks {
+                    background: (name == "normal.png").then_some(ViewMask::SourceAlpha),
+                    foreground: Some(ViewMask::External(mask)),
+                };
+                let view = material_masks::prepare_view(
+                    &paths.work,
+                    name,
+                    &source,
+                    &roles,
+                    None,
+                    false,
+                    &cancel,
+                )
+                .unwrap();
+                receipt.views.insert(name.to_owned(), view);
+            }
+            let mut checkpoint = InputCheckpoint::new(GenerationInputs::Colmap {
+                input: input.clone(),
+            });
+            checkpoint
+                .mask_bindings
+                .insert("fixture".into(), receipt.binding.clone());
+            checkpoint.sources.push(SourceCheckpoint {
+                id: "fixture".into(),
+                identity: "fixture".into(),
+                mask_preparation: Some(Box::new(receipt)),
+                feature_mask_names: None,
+                ordinary_image_preparation_version: None,
+                camera_ids: vec![],
+                camera_assignment: None,
+                projection: VideoProjection::Perspective,
+                names: vec!["normal.png".into(), "second.png".into()],
+                originals: vec![],
+                video: None,
+                image_sequence: None,
+                dimensions: vec![],
+                working_dimensions: None,
+                frames: None,
+                panorama_records: vec![],
+                adopted: 2,
+                bridge_frames: vec![],
+            });
+            let mut state = PipelineStateFile::created(Quality::Fast);
+            state.inputs = Some(checkpoint);
+            std::fs::write(&paths.state, serde_json::to_vec(&state).unwrap()).unwrap();
+            let records = [crate::pipeline::reshoot::PanoramaFrameRecord {
+                prepared_name: "second.png".into(),
+                batch_id: "fixture".into(),
+                source_name: "second.png".into(),
+                source_sha256: String::new(),
+                orientation: Some(1),
+                source_index: 0,
+                timestamp_seconds: None,
+                pts: None,
+            }];
+            let order = ["normal.png".into(), "second.png".into()];
+            let dataset = runner
+                .prepare_input_dataset(
+                    &paths,
+                    &authority,
+                    Quality::Fast,
+                    &records,
+                    &order,
+                    Some(true),
+                    DatasetReuse::Normal,
+                    UndistortionScope::Base,
+                )
+                .await
+                .unwrap();
+            let manifest = training_masks::verified_manifest(&dataset.path, &cancel)
+                .unwrap()
+                .unwrap();
+            let model = read_model(&dataset.path.join("sparse/0")).unwrap();
+            assert_eq!(
+                model
+                    .images
+                    .iter()
+                    .find(|view| view.pose.name == "normal.png")
+                    .unwrap()
+                    .observations[0]
+                    .point,
+                None
+            );
+            assert_eq!(
+                super::super::gps_runner::model_identity(&authority).unwrap(),
+                original
+            );
+            assert!(manifest.foreground.contains_key("normal.png"));
+            let normal = image::open(dataset.path.join("images/normal.png")).unwrap();
+            assert_eq!(normal.get_pixel(8, 8)[3], 0);
+            assert_eq!(normal.get_pixel(20, 8)[3], 255); // foreground does NOT erase background alpha
+            let budget = crate::pipeline::splat_budget::calculate_current(
+                &crate::pipeline::splat_budget::BudgetInput {
+                    project: paths.project.clone(),
+                    authority: authority.clone(),
+                    dataset: dataset.path.clone(),
+                    has_erp: erp,
+                    quality: Quality::Fast,
+                    max_resolution: 64,
+                    proven_opaque: false,
+                    external_input: false,
+                    memory_mib: Some(8192),
+                },
+                &cancel,
+            )
+            .unwrap();
+            if erp {
+                assert!(!manifest.excluded.is_empty());
+                assert_eq!(model.images.len() + manifest.excluded.len(), 7);
+                assert!(budget.current.unwrap().excluded_erp_faces > 0);
+            } else {
+                assert_eq!(budget.effective_pixels, (26 + 64) * 48);
+                assert_eq!((budget.tracked_points, budget.observations), (1, 1));
+                assert!(!image::open(dataset.path.join("images/second.png"))
+                    .unwrap()
+                    .color()
+                    .has_alpha());
+            }
+            let views = crate::reconstruction::geometry::views(&model).unwrap();
+            let moge =
+                training_masks::moge_inputs(&dataset.path, &views, 64, true, &cancel).unwrap();
+            let sanitized = image::open(moge.root.join("normal.png"))
+                .unwrap()
+                .to_rgba8();
+            assert_eq!(sanitized.get_pixel(20, 8).0, [0; 4]);
+            assert_eq!(sanitized.get_pixel(50, 8)[3], 255);
+            assert_eq!(
+                training_masks::moge_inputs(&dataset.path, &views, 64, false, &cancel)
+                    .unwrap()
+                    .images,
+                moge.images
+            );
+            let reused = runner
+                .prepare_input_dataset(
+                    &paths,
+                    &authority,
+                    Quality::Fast,
+                    &records,
+                    &order,
+                    Some(true),
+                    DatasetReuse::Frozen,
+                    UndistortionScope::Base,
+                )
+                .await
+                .unwrap();
+            assert_eq!(reused.mask_training, dataset.mask_training);
+            std::fs::remove_file(dataset.path.join("foreground_masks/normal.png.png")).unwrap();
+            assert!(training_masks::verified_manifest(&dataset.path, &cancel).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn native_colmap_models_reuse_rgba_without_undistortion() {
         for (id, name, params) in [
@@ -1402,6 +2362,7 @@ mod tests {
                 &order,
                 Some(true),
                 DatasetReuse::Normal,
+                UndistortionScope::Base,
             )
             .await
             .unwrap();
@@ -1438,7 +2399,8 @@ mod tests {
                 &[],
                 &order,
                 Some(true),
-                DatasetReuse::Frozen
+                DatasetReuse::Frozen,
+                UndistortionScope::Base,
             )
             .await
             .is_err());
@@ -1481,6 +2443,7 @@ mod tests {
                 &order,
                 Some(true),
                 reuse,
+                UndistortionScope::Base,
             )
         };
         let original = prepare(DatasetReuse::Normal).await.unwrap();
@@ -1587,7 +2550,8 @@ mod tests {
                 &[],
                 &order,
                 Some(false),
-                DatasetReuse::Frozen
+                DatasetReuse::Frozen,
+                UndistortionScope::Base,
             )
             .await
             .is_err());
@@ -2201,6 +3165,7 @@ mod tests {
                 Quality::Fast,
                 crate::pipeline::inputs::GenerationInputs::Colmap {
                     input: crate::pipeline::inputs::ColmapInput {
+                        masks: None,
                         model: owned_model,
                         images: source.join("work/frames"),
                         database: None,

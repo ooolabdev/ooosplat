@@ -275,6 +275,7 @@ impl PipelineRunner {
             } else {
                 super::input_dataset::DatasetReuse::Normal
             },
+            super::input_dataset::UndistortionScope::Geometry,
         ))
         .await?;
         let converted_path = derived.path.join("sparse/0");
@@ -1021,6 +1022,7 @@ mod real_smoke {
                 geometry: checkpoint.cli(),
                 init_sh_degree: None,
                 alpha_mode: None,
+                expected_mask_signature: None,
                 warm: None,
                 preset: preset.preset,
                 panorama: false,

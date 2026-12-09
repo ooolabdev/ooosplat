@@ -1,4 +1,4 @@
-import { test, expect } from '../fixtures/native';
+import { test, expect, expectStartupCapabilityChecks } from '../fixtures/native';
 import { ordinary, flags } from '../expected/recipes';
 import { readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -7,10 +7,33 @@ import path from 'node:path';
 const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const photos = { name: 'photos', kind: 'images' as const, width: 256, height: 256, count: 30 };
 
+test.describe('Windows conversion path budget', () => {
+  test.use({ scenario: { name: 'geometry-path-budget', inputs: [photos], geometry: true } });
+  test('rejects an over-budget derived image path before feature extraction', async ({ app }) => {
+    const parent = path.join(app.root, 'projects');
+    const deep = path.join(parent, 'd'.repeat(Math.max(1, 180 - parent.length - 1)));
+    expect(deep.length).toBe(180);
+    await app.page.evaluate(p => (window as any).__e2eDialogResults.push(p), deep);
+    const picker = app.page.locator('.control-pane button.path-picker.compact').first();
+    await picker.click();
+    await expect(picker).toContainText(path.basename(deep));
+    await app.chooseInputs();
+    await app.setGeometryAssistance(true);
+    await app.quality('fast');
+    await app.generate();
+    const done = await app.waitTerminal('failed');
+    const message = '项目路径过长，请选择层级较少的保存位置，或缩短项目名称。';
+    expect(app.task(done).error).toMatchObject({message: expect.stringContaining(message)});
+    expect(app.task(done).error).toMatchObject({message: expect.stringContaining('engine_path_budget_role=')});
+    expect(done.calls.filter(call => ['feature_extractor', 'sequential_matcher', 'exhaustive_matcher', 'mapper', 'image_undistorter', 'predict', 'train'].includes(call.operation))).toHaveLength(0);
+    await expect(app.page.locator('.failure-guidance-dialog')).toContainText(message);
+  });
+});
+
 test.describe('WebGPU without compatibility fallback', () => {
   test.use({ scenario: { name: 'geometry-webgpu', inputs: [photos], geometry: true, geometryWebgpu: true } });
   test('uses the qualified Dawn index, not the Brush ordinal', async ({ app }) => {
-    await app.chooseInputs(); await app.quality('fast'); await app.generate();
+    await app.chooseInputs(); await app.setGeometryAssistance(true); await app.quality('fast'); await app.generate();
     const done = await app.waitTerminal();
     expect(done.calls.filter(c => c.operation === 'predict')).toHaveLength(1);
     const project = app.project(done);
@@ -23,7 +46,7 @@ test.describe('WebGPU failure isolation', () => {
   test.use({ scenario: { name: 'geometry-webgpu-crash', inputs: [photos], geometry: true, geometryWebgpu: true,
     faults: [{ operation:'inference:predict', occurrence:1, outcome:'crash' }] } });
   test('isolates an abnormal exit without retrying CPU and finishes with ordinary training', async ({ app }) => {
-    await app.chooseInputs(); await app.quality('fast'); await app.generate();
+    await app.chooseInputs(); await app.setGeometryAssistance(true); await app.quality('fast'); await app.generate();
     const done = await app.waitTerminal();
     expect(done.calls.filter(c => c.operation === 'predict')).toHaveLength(1);
     const trains = done.calls.filter(c => c.engine === 'brush' && c.operation === 'train');
@@ -38,7 +61,7 @@ test.describe('WebGPU failure with an untrusted resource', () => {
   test.use({ scenario: { name: 'geometry-webgpu-resource-changed', inputs: [photos], geometry: true, geometryWebgpu: true,
     faults: [{ operation: 'inference:predict', occurrence: 1, outcome: 'crash', gate: 'before-inference-crash' }] } });
   test('does not start CPU or Brush when the model identity changed', async ({ app }) => {
-    await app.chooseInputs(); await app.quality('fast'); await app.generate();
+    await app.chooseInputs(); await app.setGeometryAssistance(true); await app.quality('fast'); await app.generate();
     await expect.poll(async () => (await app.snapshot()).pending).toContain('before-inference-crash');
     await writeFile(path.join(app.root, 'engines', 'geometry', 'model.onnx'), 'corrupted test resource');
     await app.release('before-inference-crash');
@@ -53,7 +76,7 @@ test.describe('qualified MoGe device', () => {
   test.use({ scenario: { name: 'geometry-webgpu-fallback', inputs: [photos], geometry: true, geometryWebgpu: true,
     faults: [{ operation: 'inference:check-predict', occurrence: 1, outcome: 'webgpu_incompatible' }] } });
   test('qualifies CPU at preflight and uses it without runtime GPU retry', async ({ app }) => {
-    await app.chooseInputs(); await app.quality('fast'); await app.generate();
+    await app.chooseInputs(); await app.setGeometryAssistance(true); await app.quality('fast'); await app.generate();
     const done = await app.waitTerminal();
     expect(done.calls.filter(c => c.operation === 'check-predict').map(c=>c.capabilityRequest.device.kind)).toEqual(['webgpu','cpu']);
     expect(done.calls.filter(c => c.operation === 'predict')).toHaveLength(1);
@@ -66,7 +89,7 @@ test.describe('geometry work order', () => {
   test.use({ scenario: { name: 'geometry', inputs: [photos, { ...photos, name: 'additional' }], geometry: true } });
   for (const quality of ['fast', 'balanced', 'high'] as const) {
     test(`${quality} keeps its ordinary recipe and explicitly enables all three losses`, async ({ app }) => {
-      await app.chooseInputs(); await app.quality(quality); await app.generate();
+      await app.chooseInputs(); await app.setGeometryAssistance(true); await app.quality(quality); await app.generate();
       const done = await app.waitTerminal();
       const training = done.calls.filter(c => c.engine === 'brush' && c.operation === 'train');
       expect(training).toHaveLength(1);
@@ -78,9 +101,15 @@ test.describe('geometry work order', () => {
       expect(Number(args['--max-splats'])).toBe(Math.round(expected.coefficient * Math.sqrt(2462476 * .063362106 * 256 * 256)));
       const inference = done.calls.filter(c => c.operation === 'predict');
       expect(inference).toHaveLength(1);
-      expect(done.calls.filter(c => c.operation === 'image_undistorter')).toHaveLength(1);
-      expect(inference[0].sequence).toBeLessThan(training[0].sequence);
+      const conversions = done.calls.filter(c => c.operation === 'image_undistorter');
+      expect(conversions).toHaveLength(1);
+      const conversion = flags(conversions[0].args);
       const project = app.project(done);
+      const input = path.relative(project.path, conversion['--input_path']).replaceAll('\\', '/');
+      const output = path.relative(project.path, conversion['--output_path']).replaceAll('\\', '/');
+      expect(input).toMatch(/^work\/ud\/g\/[0-9a-f]{16}\/i$/);
+      expect(output).toBe(input.slice(0, -1) + 'o');
+      expect(inference[0].sequence).toBeLessThan(training[0].sequence);
       if (quality === 'fast') {
         const content = await readFile(path.join(project.path, `logs/activity-${app.task(done).run_id}.log`), 'utf8');
         const events = content.trim().split(/\r?\n/).map(line => JSON.parse(line) as { message?: string; stage?: string; substage?: string; current?: number | null });
@@ -151,7 +180,7 @@ test.describe('geometry work order', () => {
         const stride = (raw.length - headerEnd) / 64;
         const effective = Buffer.concat([Buffer.from(raw.subarray(0, headerEnd).toString().replace('element vertex 64', 'element vertex 63')), raw.subarray(headerEnd + stride)]);
         const before = await Promise.all(['project.json', 'state.json', 'final.ply', g.rawPath, g.votesPath].map(async name => sha(await readFile(path.join(project.path, name)))));
-        await app.reshoot(); await app.chooseInputs([1]); await app.generate(); await app.answerReshoot('good', 'same');
+        await app.reshoot(); await app.chooseInputs([1]); await app.setGeometryAssistance(true); await app.generate(); await app.answerReshoot('good', 'same');
         const reshoot = await app.waitCompleted(2);
         const second = reshoot.calls.filter(c => c.engine === 'brush' && c.operation === 'train').at(-1)!;
         expect(second.datasetInitFiles).toEqual(['init.ply']);
@@ -165,7 +194,7 @@ test.describe('geometry work order', () => {
 test.describe('geometry publication interruption', () => {
   test.use({ scenario: { name: 'geometry-publish', inputs: [photos], geometry: true, faults: [{ operation: 'publication:prepared', occurrence: 1, outcome: 'io', gate: 'geometry-publish' }] } });
   test('retains raw and votes, reconciles without a second inference or training execution', async ({ app }) => {
-    await app.chooseInputs(); await app.quality('fast'); await app.generate();
+    await app.chooseInputs(); await app.setGeometryAssistance(true); await app.quality('fast'); await app.generate();
     await expect.poll(async () => (await app.snapshot()).pending).toContain('geometry-publish');
     const before = await app.snapshot();
     const project = app.project(before);
@@ -174,9 +203,11 @@ test.describe('geometry publication interruption', () => {
     expect(project.state.brushTraining.geometry.raw.sha256).toBe(tx.identity.geometry.rawSha256);
     await app.release('geometry-publish'); await app.waitTerminal('failed');
     await app.stop(); await app.start();
-    let after = await app.snapshot();
+    const restarted = await app.snapshot();
+    expectStartupCapabilityChecks(before,restarted,['brush:help','inference:check-predict']);
+    let after = restarted;
     if (app.task(after).status !== 'completed') { await app.continueTask(); after = await app.waitTerminal(); }
-    expect(after.calls.filter(c => c.engine !== 'publication')).toEqual(before.calls.filter(c => c.engine !== 'publication'));
+    expect(after.calls.filter(c => c.engine !== 'publication')).toEqual(restarted.calls.filter(c => c.engine !== 'publication'));
     expect(app.project(after).metadata.output.splatCount).toBe(32);
   });
 });
@@ -184,16 +215,19 @@ test.describe('geometry publication interruption', () => {
 test.describe('geometry postprocessing interruption', () => {
   test.use({ scenario: { name: 'geometry-raw', inputs: [photos], geometry: true, barriers: [{ id: 'raw-frozen', operation: 'geometryRaw', boundary: 'checkpoint', task: 1 }] } });
   test('resumes from the immutable raw output before a vote receipt exists', async ({ app }) => {
-    await app.chooseInputs(); await app.quality('fast'); await app.generate();
+    await app.chooseInputs(); await app.setGeometryAssistance(true); await app.quality('fast'); await app.generate();
     await app.waitHit('raw-frozen');
     const before = await app.snapshot(); const project = app.project(before);
     const raw = project.state.brushTraining.geometry.raw;
     expect(raw.output.splatCount).toBe(64);
     const hash = sha(await readFile(path.join(project.path, raw.relativePath)));
     expect(hash).toBe(raw.sha256);
-    await app.crash(); await app.start(); await app.continueTask();
+    await app.crash(); await app.start();
+    const restarted = await app.snapshot();
+    expectStartupCapabilityChecks(before,restarted,['brush:help','inference:check-predict']);
+    await app.continueTask();
     const after = await app.waitTerminal();
-    expect(after.calls.filter(c => c.engine !== 'publication')).toEqual(before.calls.filter(c => c.engine !== 'publication'));
+    expect(after.calls.filter(c => c.engine !== 'publication')).toEqual(restarted.calls.filter(c => c.engine !== 'publication'));
     expect(sha(await readFile(path.join(project.path, raw.relativePath)))).toBe(hash);
     expect(app.project(after).metadata.output.splatCount).toBe(32);
   });

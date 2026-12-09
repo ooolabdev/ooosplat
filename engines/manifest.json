@@ -54,17 +54,17 @@
     },
     {
       "name": "Brush",
-      "version": "1.1.0",
-      "releaseTag": "ooo-v1.1.0",
-      "commit": "262406cdce65afd80dd95749587c1a6bfdedbd58",
+      "version": "1.2.0",
+      "releaseTag": "ooo-v1.2.0",
+      "commit": "9a811038d3727917220a8d26f251f13364fc7ba8",
       "target": "x86_64-pc-windows-msvc",
-      "sourceUrl": "https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.1.0/OOOBrush-x86_64-pc-windows-msvc.zip",
+      "sourceUrl": "https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.2.0/OOOBrush-x86_64-pc-windows-msvc.zip",
       "archiveName": "OOOBrush-x86_64-pc-windows-msvc.zip",
-      "archiveSha256": "A00A633C723D9CB8AF77F855FC8945A443D02C3B7DAF29AFFA924673A9CE896F",
-      "binarySha256": "799CAFCFC6B5FA8181520194977326C6A71C3BBA927625830B87BE31B2A373E7",
-      "runtimeBinarySha256": "799CAFCFC6B5FA8181520194977326C6A71C3BBA927625830B87BE31B2A373E7",
+      "archiveSha256": "7EF66F2109C0F2DF4E1411DD6C2BD4EF85A68805A0ED2FC42301CF9B2F841A8A",
+      "binarySha256": "E82018B4C4075117B7222AD48E7FF837BB386AE9966B785E1CC7B88DFCF62AB4",
+      "runtimeBinarySha256": "E82018B4C4075117B7222AD48E7FF837BB386AE9966B785E1CC7B88DFCF62AB4",
       "nativeColmapModelIds": [0, 1, 2, 3, 4, 6],
-      "buildInfoSha256": "0F615B2DEDB02245B047BFF0496058546E024FC3DBA7D7436775630080ACE9D9",
+      "buildInfoSha256": "DE00378BC8CFCABB7CE43D87577A817BCC184DF89CFA19AC28A0228F2EAB5AA8",
       "licenseSha256": "3DDF9BE5C28FE27DAD143A5DC76EEA25222AD1DD68934A047064E56ED2FA40C5",
       "buildPolicy": "Pinned OOOBrush headless brush-cli.exe renamed brush_app.exe; viewer excluded",
       "license": "Apache-2.0",
@@ -90,6 +90,6 @@
     { "path": "engines/ffmpeg/swresample-6.dll", "sha256": "3BAAD8AC0C8F0050CFD5742F5104603A27127397521409BF7D1742E6D02F955B" },
     { "path": "engines/ffmpeg/swscale-9.dll", "sha256": "D217A08BCD92B3A4B7ECB02E841724460A5C94A103D957370CFE75E892AC3DC2" },
     { "path": "engines/colmap/SHA256SUMS", "sha256": "0E166FA65831AB0A2CAB1A46E5F6AD9BF2AE1BCD6D6D1778B65D7A1BB5C71D0C" },
-    { "path": "engines/brush/brush_app.exe", "sha256": "799CAFCFC6B5FA8181520194977326C6A71C3BBA927625830B87BE31B2A373E7" }
+    { "path": "engines/brush/brush_app.exe", "sha256": "E82018B4C4075117B7222AD48E7FF837BB386AE9966B785E1CC7B88DFCF62AB4" }
   ]
 }

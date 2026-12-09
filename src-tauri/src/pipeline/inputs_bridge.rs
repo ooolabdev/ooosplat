@@ -357,6 +357,14 @@ impl PipelineRunner {
                     if mask.is_file() {
                         link_copy(&mask, &p.masks.join(format!("{name}.png"))).await?;
                     }
+                    let foreground = paths.foreground_masks().join(format!("{name}.png"));
+                    if foreground.try_exists()? {
+                        link_copy(
+                            &foreground,
+                            &p.foreground_masks().join(format!("{name}.png")),
+                        )
+                        .await?;
+                    }
                 }
             }
             let list = p.colmap.join("bridge-pairs.txt");
@@ -393,29 +401,49 @@ impl PipelineRunner {
                     .map(|(prefix, _)| prefix)
                     .ok_or_else(|| SplatError::Process("Invalid video frame namespace".into()))?;
                 let output = attempt.join(format!("source-{index:04}"));
-                let extracted = crate::engines::ffmpeg::extract_selected_frames(
-                    &self.engines.ffmpeg,
-                    input.source.path(),
-                    &output.join("frames"),
-                    &output.join("colmap_frames"),
-                    &output.join("masks"),
-                    &s.bridge_frames,
-                    video.has_alpha,
-                    Some((dimensions.width, dimensions.height)),
-                    Some(paths.logs.join("joint-bridge-frames.log")),
-                    &self.process_manager,
-                    Some(self.process_observer(
-                        PipelineStage::ExtractingFrames,
-                        PipelineEngine::Ffmpeg,
-                        Some(s.bridge_frames.len() as u64),
-                        ObserverMode::Ffmpeg,
-                    )),
-                )
-                .await?;
-                if extracted.frame_count != s.bridge_frames.len() as u64 {
+                let (extracted_frames, has_alpha, mut mask_receipt) =
+                    if let Some(receipt) = &s.mask_preparation {
+                        let rebuilt = Box::pin(self.prepare_masked_video_frozen(
+                            paths,
+                            input,
+                            video,
+                            &s.bridge_frames,
+                            &output,
+                            (dimensions.width, dimensions.height),
+                            &receipt.binding,
+                        ))
+                        .await?;
+                        (
+                            rebuilt.views.len() as u64,
+                            rebuilt.views.values().any(|view| view.background_alpha),
+                            Some(rebuilt),
+                        )
+                    } else {
+                        let extracted = crate::engines::ffmpeg::extract_selected_frames(
+                            &self.engines.ffmpeg,
+                            input.source.path(),
+                            &output.join("frames"),
+                            &output.join("colmap_frames"),
+                            &output.join("masks"),
+                            &s.bridge_frames,
+                            video.has_alpha,
+                            Some((dimensions.width, dimensions.height)),
+                            Some(paths.logs.join("joint-bridge-frames.log")),
+                            &self.process_manager,
+                            Some(self.process_observer(
+                                PipelineStage::ExtractingFrames,
+                                PipelineEngine::Ffmpeg,
+                                Some(s.bridge_frames.len() as u64),
+                                ObserverMode::Ffmpeg,
+                            )),
+                        )
+                        .await?;
+                        (extracted.frame_count, extracted.has_alpha, None)
+                    };
+                if extracted_frames != s.bridge_frames.len() as u64 {
                     return Err(SplatError::Process("Incomplete bridge extraction".into()));
                 }
-                extracted_count = extracted_count.saturating_add(extracted.frame_count);
+                extracted_count = extracted_count.saturating_add(extracted_frames);
                 let times: Vec<crate::video::panorama::FrameTime> = serde_json::from_slice(
                     &tokio::fs::read(
                         paths
@@ -426,7 +454,11 @@ impl PipelineRunner {
                 )?;
                 let mut new_names = vec![];
                 for frame in &s.bridge_frames {
-                    let extension = if extracted.has_alpha { "png" } else { "jpg" };
+                    let extension = if has_alpha || mask_receipt.is_some() {
+                        "png"
+                    } else {
+                        "jpg"
+                    };
                     let local = format!("frame_{:010}.{extension}", frame.source_frame_index);
                     let name = format!("{source_prefix}{local}");
                     for (from, to) in [
@@ -438,6 +470,33 @@ impl PipelineRunner {
                     let mask = output.join("masks").join(format!("{local}.png"));
                     if mask.is_file() {
                         tokio::fs::copy(mask, p.masks.join(format!("{name}.png"))).await?;
+                    }
+                    if let Some(receipt) = mask_receipt.as_mut() {
+                        let view = receipt.views.remove(&local).ok_or_else(|| {
+                            SplatError::Process(
+                                crate::pipeline::material_masks::PAIRING_ERROR.into(),
+                            )
+                        })?;
+                        let foreground =
+                            output.join("foreground_masks").join(format!("{local}.png"));
+                        if view.foreground_sha256.is_some() {
+                            link_copy(
+                                &foreground,
+                                &p.foreground_masks().join(format!("{name}.png")),
+                            )
+                            .await?;
+                        }
+                        if s.mask_preparation
+                            .as_mut()
+                            .unwrap()
+                            .views
+                            .insert(name.clone(), view)
+                            .is_some()
+                        {
+                            return Err(SplatError::Process(
+                                crate::pipeline::material_masks::PAIRING_ERROR.into(),
+                            ));
+                        }
                     }
                     s.panorama_records.push(PanoramaFrameRecord {
                         prepared_name: name.clone(),
@@ -454,6 +513,27 @@ impl PipelineRunner {
                     });
                     new_names.push(name.clone());
                     additions.push(name);
+                }
+                if let Some(receipt) = mask_receipt {
+                    if !receipt.views.is_empty() {
+                        return Err(SplatError::Process(
+                            crate::pipeline::material_masks::PAIRING_ERROR.into(),
+                        ));
+                    }
+                    // An initially unmasked group may acquire its first
+                    // effective mask during Bridge. Complete only this
+                    // group's required COLMAP padding in the isolated attempt.
+                    let mut names = s.names.clone();
+                    names.extend(new_names.clone());
+                    s.feature_mask_names =
+                        Some(crate::pipeline::feature_input::complete_material_masks(
+                            &p.frames,
+                            &p.colmap_frames,
+                            &p.masks,
+                            &[names],
+                            &self.process_manager.child_token(),
+                            &mut crate::pipeline::feature_input::WhiteTemplates::new(),
+                        )?);
                 }
                 let camera = initial
                     .images
@@ -480,7 +560,9 @@ impl PipelineRunner {
                 let masks = feature_masks_for_group(
                     &p,
                     &new_names,
-                    extracted.has_alpha,
+                    s.feature_mask_names.as_ref().map_or(has_alpha, |expected| {
+                        new_names.iter().any(|name| expected.contains(name))
+                    }),
                     self.process_manager.child_token(),
                 )
                 .await?;
@@ -804,6 +886,7 @@ fn validate_pending_publication(
     let attempt = paths.work.join("joint-bridge");
     let mut actual_additions = HashSet::new();
     let mut all_names = HashSet::new();
+    let mut expected_foreground = std::collections::BTreeMap::new();
     for (before, after) in current.sources.iter().zip(&pending.checkpoint.sources) {
         if cancel.is_cancelled() {
             return Err(SplatError::Cancelled);
@@ -811,6 +894,40 @@ fn validate_pending_publication(
         let mut unchanged = after.clone();
         unchanged.names = before.names.clone();
         unchanged.panorama_records = before.panorama_records.clone();
+        if let Some(receipt) = &before.mask_preparation {
+            let updated = after.mask_preparation.as_ref().ok_or_else(invalid)?;
+            if updated.binding != receipt.binding
+                || receipt
+                    .views
+                    .iter()
+                    .any(|(name, view)| updated.views.get(name) != Some(view))
+                || updated.views.keys().any(|name| !after.names.contains(name))
+                || (before.id != "__source" && updated.views.len() != after.names.len())
+            {
+                return Err(invalid());
+            }
+            unchanged.mask_preparation = before.mask_preparation.clone();
+            unchanged.feature_mask_names = before.feature_mask_names.clone();
+            if !crate::pipeline::feature_input::saved_masks_match(
+                &attempt.join("masks"),
+                after,
+                cancel,
+            )? {
+                return Err(invalid());
+            }
+            updated.validate(
+                &attempt.join("frames"),
+                &attempt.join("colmap_frames"),
+                &attempt.join("masks"),
+                &attempt.join("foreground_masks"),
+                cancel,
+            )?;
+            for (name, hash) in updated.foreground() {
+                if expected_foreground.insert(name, hash).is_some() {
+                    return Err(invalid());
+                }
+            }
+        }
         if let (Some(expected), Some(actual)) = (&before.frames, unchanged.frames.as_mut()) {
             actual.extracted_frames = expected.extracted_frames;
         }
@@ -845,10 +962,15 @@ fn validate_pending_publication(
                 let rgb =
                     crate::video::image_projection::inspect(&attempt.join("frames").join(name))?;
                 let mask = attempt.join("masks").join(format!("{name}.png"));
-                let needs_mask = before
-                    .frames
-                    .as_ref()
-                    .is_some_and(|frames| frames.has_alpha);
+                let needs_mask = after.feature_mask_names.as_ref().map_or_else(
+                    || {
+                        before
+                            .frames
+                            .as_ref()
+                            .is_some_and(|frames| frames.has_alpha)
+                    },
+                    |expected| expected.contains(name),
+                );
                 if needs_mask || mask.is_file() {
                     let mask = crate::reconstruction::direct_input::image_path(
                         &attempt.join("masks"),
@@ -895,6 +1017,14 @@ fn validate_pending_publication(
     if additions != actual_additions {
         return Err(invalid());
     }
+    if crate::pipeline::material_masks::foreground_inventory(
+        &attempt.join("foreground_masks"),
+        &attempt.join("frames"),
+        cancel,
+    )? != expected_foreground
+    {
+        return Err(invalid());
+    }
     let model = publication_model(paths, pending)?;
     let database = std::fs::canonicalize(attempt.join("colmap/database.db"))?;
     if !database.starts_with(std::fs::canonicalize(attempt.join("colmap"))?) {
@@ -917,6 +1047,7 @@ fn validate_pending_publication(
         return Err(invalid());
     }
     let input = ColmapInput {
+        masks: None,
         model,
         images: attempt.join("colmap_frames"),
         database: Some(database),
@@ -1010,6 +1141,35 @@ async fn publish(
                 cancel,
             )
             .await?;
+        }
+        let foreground = attempt.join("foreground_masks").join(format!("{name}.png"));
+        if foreground.try_exists()? {
+            super::super::reshoot_runner::copy_reshoot_file(
+                &foreground,
+                &paths.foreground_masks().join(format!("{name}.png")),
+                cancel,
+            )
+            .await?;
+        }
+    }
+    // Only newly necessary white padding of an existing image can be added
+    // by a masked Bridge; all actual source receipts were verified unchanged.
+    for source in &pending.checkpoint.sources {
+        if source.mask_preparation.is_none() {
+            continue;
+        }
+        if let Some(names) = &source.feature_mask_names {
+            for name in names {
+                let destination = paths.masks.join(format!("{name}.png"));
+                if !destination.try_exists()? {
+                    let source = crate::reconstruction::direct_input::image_path(
+                        &attempt.join("masks"),
+                        &format!("{name}.png"),
+                    )?;
+                    super::super::reshoot_runner::copy_reshoot_file(&source, &destination, cancel)
+                        .await?;
+                }
+            }
         }
     }
     read_model(&candidate)?.write(&paths.colmap.join("authoritative"))?;
@@ -1566,6 +1726,7 @@ mod tests {
         let identity = source.identity().unwrap();
         let mut checkpoint = InputCheckpoint::new(GenerationInputs::Materials {
             items: vec![MaterialInput {
+                masks: None,
                 id: "clip".into(),
                 source,
                 identity: Some(identity.clone()),
@@ -1591,6 +1752,7 @@ mod tests {
             pts: Some(index as i64),
         };
         checkpoint.sources.push(SourceCheckpoint {
+            mask_preparation: None,
             feature_mask_names: None,
             id: "clip".into(),
             identity,

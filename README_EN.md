@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat" alt="License: Apache-2.0"></a>
-  <a href="https://github.com/ooolabdev/ooosplat/tree/main"><img src="https://img.shields.io/badge/version-v0.9.0-blue?style=flat" alt="Version: v0.9.0"></a>
+  <a href="https://github.com/ooolabdev/ooosplat/tree/main"><img src="https://img.shields.io/badge/version-v0.9.1-blue?style=flat" alt="Version: v0.9.1"></a>
   <a href="#system-requirements"><img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue?style=flat" alt="Platforms: Windows, Linux, macOS"></a>
 </p>
 
@@ -24,7 +24,9 @@ Windows and the Apple Silicon macOS Alpha provide FFmpeg, FFprobe, COLMAP, and B
 
 See the [OOOSplat Roadmap](ROADMAP_EN.md) for planned work.
 
-> **0.9.0** introduces depth and normal assistance (Beta), adjustable floater removal, and a dark theme. It includes the MoGe-2 model and improves camera reconstruction efficiency, generation reliability, and the MCP experience.
+> **0.9.1** improves generation reliability and everyday usability, adds independent background and foreground masks, and refines GPU selection, depth and normal assistance, reconstruction error guidance, previews, and exports.
+>
+> This page describes the 0.9.1 source on `main`. See the [Releases](https://github.com/ooolabdev/ooosplat/releases) for available installers and platform support.
 
 ## Why OOOSplat
 
@@ -56,14 +58,16 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 - **Image-count confirmation**: Individual photos can be added before starting. A new image-only task requires at least two images and displays one warning when the combined count is below 30. These count checks do not apply to tasks containing video or to reshoots.
 - **Image GPS**: Detect embedded location metadata and assist matching and reconstruction on the validated Windows x64 path. Reliable observations provide estimated north orientation and metric scale; otherwise the original workflow is used. [Scope and validation](docs/IMAGE_GPS.md)
 - **External model import**: Import standard/compressed PLY, SOG, SPZ, SPLAT, and KSPLAT from the Completed group for preview, editing, and export. New imports no longer attach accompanying COLMAP data. External files remain read-only.
-- **Three quality presets**: Optimizations and backfill are standard. Fast/Balanced/Detailed retain 6/8/12 FPS by default; advanced settings adjust each video's post-sampling rate. Manually changed clips allow at most 20% extra Bridge frames. Ordinary inputs use effective-pixel Splat budgets with coefficients 0.2/0.4/0.5. Panoramas retain separate budgets, with Detailed using 40× the authoritative sparse point count. Detailed preserves source training resolution.
-- **Automatic retry**: Enabled by default; permits a lower splat ceiling after GPU OOM or a reshoot-plan fallback. Completed details mark retries that actually ran.
-- **Depth and normal assistance (Beta)**: Selected by default for new tasks and reshoots. Installers include MoGe-2 and its native inference runtime, with no extra model download. Multiple views help recover shape and reduce floating artifacts, but generation can take longer. Windows uses WebGPU when the selected GPU is verified; otherwise inference uses the CPU. If any input has an alpha channel, the whole task uses surface normals only, without floater removal. [Requirements](docs/GENERATION_POLICY.md)
+- **Three quality presets**: Optimizations and backfill are standard. Fast/Balanced/Detailed retain 6/8/12 FPS by default; advanced settings adjust each video's post-sampling rate. Manually changed clips allow at most 20% extra Bridge frames. Ordinary, panorama, and mixed inputs use point budgets based on effective pixels and reconstruction tracks. Detailed preserves source training resolution.
+- **Automatic retry**: Enabled by default, with a VRAM-based splat limit. It permits a lower point count after GPU OOM and eligible reshoot fallbacks. Turning it off disables this memory-based limit and automatic point-count retries. Completed details mark retries that actually ran.
+- **Depth and normal assistance (Beta)**: Off by default; enable it when needed. The bundled MoGe-2 model and inference runtime help recover shape and reduce floaters without additional downloads, but may increase generation time. Availability is checked at startup. On Windows, verified WebGPU is preferred, with slower CPU inference also supported; the option is disabled when unavailable. Recoverable assistance failures fall back to ordinary generation and are reported in the result. Tasks with active masks or alpha use surface normals only, without floater removal. [Requirements](docs/GENERATION_POLICY.md)
 - **Floater removal in the preview**: Projects with geometry culling data have a strength slider. Higher values hide more splats and may hide real detail. Set it to 0 to turn automatic removal off without undoing manual deletions.
 - **Transparent media**: Transparent MOV and PNG files retain their original color and Alpha. Ordinary transparent photos use separate Alpha-premultiplied RGB images and grayscale masks for SfM; training keeps the original RGBA images.
-- **Multi-task workspace**: Keep and reorder drafts, then automatically run subsequent tasks, one generation at a time. Failed, cancelled and interrupted work uses Continue generation, reusing valid results and preserving its recipe, actual route and consumed allowances. Explicit continuation turns off the automatic queue and runs only that task.
+- **Foreground and background masks**: In each input's details, choose a file, folder, or the source alpha channel independently for either mask. Both can be used together. A background mask treats masked areas as transparent; a foreground mask ignores those areas during training without requiring transparency. For external grayscale masks, black marks masked areas and white marks retained areas. A source alpha channel is used as the background mask by default and can be changed.
+- **GPU selection**: Choose the GPU for the run directly in the Hardware section before generating, with reconstruction acceleration and assistance availability shown below it. When no default device is saved, the recommended device is selected. A default GPU can be saved in Settings.
+- **Multi-task workspace**: Keep and reorder drafts, then automatically run subsequent tasks, one generation at a time. Failed, cancelled and interrupted work uses Continue generation, reusing valid results and preserving its saved policy, actual route and consumed allowances, and recalculating the point budget under current rules when training must run again. Explicit continuation turns off the automatic queue and runs only that task.
 - **Reshoots**: Answer the model-condition question and each ordinary source's camera-setting question. Supports multiple sources, mixed sizes and ordinary/full-ERP combinations. A frozen source snapshot feeds the shared generation workflow, with normal full training recipes in an independent derived project.
-- **Preview and editing**: Supports WebGPU/WebGL2, translation axes, rotation rings, cropping, deletion, inversion, undo, and redo. Static views stop redrawing; interactions run at up to 60 FPS. Use WASD mouse-look at 0.1×–5.0× speed (W/S along the view direction, A/D horizontally) or return to the first training view.
+- **Preview and editing**: Supports WebGPU/WebGL2, translation axes, rotation rings, cropping, deletion, inversion, undo, and redo. Static views stop redrawing; interactions run at up to 60 FPS. Use WASD mouse-look at 0.1×–5.0× speed (W/S along the view direction, A/D horizontally) or return to the first training view. Projects with a trusted training camera open at that first training view by default.
 - **Multiple export formats**: Export standard PLY, compressed PLY, SPZ v4, single-file SOG, portrait or landscape MP4, and standalone offline HTML. Out-of-range SPZ coordinates can be adjusted on the export copy after confirmation.
 - **Local processing**: COLMAP reconstruction and Brush training run on the user's computer, using GPU acceleration when available.
 - **Appearance**: Choose Light, Dark, or Follow system in Settings.
@@ -92,7 +96,8 @@ Videos or image sets
   ├─ COLMAP: auto-select CPU/CUDA for features; sequential video matching, exhaustive images by default, ordered matching above 100 images, and preset loop detection
   ├─ COLMAP: incremental reconstruction and registration validation, with bridge-frame recovery; two-view triangulation only for actual transparent images
   ├─ Panoramas: jointly reconstruct ordinary and ERP cameras; derive six faces only from registered ERP views
-  ├─ Brush: train Gaussian Splats with an available GPU backend; Detailed plans training at source resolution
+  ├─ MoGe-2 (optional): verified assistance when enabled; recoverable assistance errors fall back to ordinary training
+  ├─ Brush: train Gaussian Splats on the selected GPU; Detailed plans training at source resolution
   └─ Validate the PLY and atomically publish final.ply
 ```
 
@@ -110,7 +115,7 @@ Videos or image sets
 
 > The current deliverable is an unsigned, unnotarized `.app`/`.dmg` Alpha for M1 or newer Apple Silicon Macs. Intel Macs and Universal Binaries are not supported.
 
-- Bundles native arm64 FFmpeg 8.1.2, a real standalone FFprobe, COLMAP 4.2.1 Ceres CPU CLI-only, and OOOBrush ooo-v1.1.0 CLI.
+- Bundles native arm64 FFmpeg 8.1.2, a real standalone FFprobe, COLMAP 4.2.1 Ceres CPU CLI-only, and OOOBrush ooo-v1.2.0 CLI.
 - Users do not install Homebrew, and OOOSplat never falls back to a Homebrew or system `PATH` engine.
 - COLMAP always uses CPU in this Alpha. Brush independently selects an available Metal graphics backend, and the UI explains this distinction.
 - Gatekeeper may block the unsigned Alpha on first launch. After confirming the app's source and integrity, follow [Apple's opening instructions](https://support.apple.com/en-us/102445) to use Open Anyway under System Settings → Privacy & Security. [macOS 15 and later no longer support the Control-click override](https://developer.apple.com/news/?id=saqachfa).
@@ -123,7 +128,7 @@ Videos or image sets
 - A graphics backend and driver supported by Brush. Brush officially supports AMD, Intel, and NVIDIA GPUs. Current end-to-end validation used NVIDIA; CPU-only software graphics backends remain unverified but are not artificially blocked by startup checks.
 - Source builds require Node.js 22.12+, Rust stable, and Tauri 2's WebKitGTK development dependencies; `.deb` users do not need these development tools.
 - Ubuntu system `ffmpeg`/`ffprobe`; self-built, hash-locked COLMAP 4.2.1 is bundled, never selected from apt or PATH.
-- OOOBrush ooo-v1.1.0 Linux x86_64 CLI, installed and verified by `npm run setup:engines`.
+- OOOBrush ooo-v1.2.0 Linux x86_64 CLI, installed and verified by `npm run setup:engines`.
 
 Install Ubuntu dependencies with:
 
@@ -137,10 +142,10 @@ sudo apt install -y \
 
 Install a working Vulkan driver for the graphics adapter, such as the proprietary NVIDIA driver or Mesa for AMD/Intel. Bundled COLMAP uses CUDA/Caspar on compatible NVIDIA devices and CPU/Ceres otherwise; Brush selects its graphics backend independently. Fully CPU-only software Vulkan has not yet been validated end to end.
 
-After downloading the `OOOSplat-0.9.0-x64-linux` Artifact from the main-branch GitHub Actions run, install it with:
+After downloading the `OOOSplat-0.9.1-x64-linux` Artifact from the main-branch GitHub Actions run, install it with:
 
 ```bash
-sudo apt install ./OOOSplat-0.9.0-x64-linux.deb
+sudo apt install ./OOOSplat-0.9.1-x64-linux.deb
 ```
 
 The `.deb` installs only FFmpeg/FFprobe through Ubuntu's package manager; pinned COLMAP and Brush runtimes are included.
@@ -149,12 +154,12 @@ The `.deb` installs only FFmpeg/FFprobe through Ubuntu's package manager; pinned
 
 Sample media: [Download from Quark Drive](https://pan.quark.cn/s/1dde892a1324) to test or try the generation workflow.
 
-1. For version 0.9.0: On Windows, run `OOOSplat-0.9.0-x64-windows.exe`. On an Apple Silicon Mac, open `OOOSplat-0.9.0-arm64-macos.dmg` and drag OOOSplat into Applications. On Ubuntu 24.04, run `sudo apt install ./OOOSplat-0.9.0-x64-linux.deb`.
+1. Once the 0.9.1 installers are released: On Windows, run `OOOSplat-0.9.1-x64-windows.exe`. On an Apple Silicon Mac, open `OOOSplat-0.9.1-arm64-macos.dmg` and drag OOOSplat into Applications. On Ubuntu 24.04, run `sudo apt install ./OOOSplat-0.9.1-x64-linux.deb`.
 2. Start OOOSplat and confirm that the bundled engine status in the top bar is healthy. Use the `EN / 中文` action in the upper-right corner to switch the interface language instantly.
-3. Select a draft under “Task List → New Tasks,” or choose Add, then use Add files, Add folders, or drag and drop. Wait for each source's detection; choose ordinary or panorama processing inside that source if the type is uncertain.
+3. Select a draft under “Task List → New Tasks,” or choose Add, then use Add files, Add folders, or drag and drop. Wait for each source's detection; choose ordinary or panorama processing inside that source if the type is uncertain. To use masks, select an input and set its background or foreground mask in the details.
 4. Choose the projects root; OOOSplat remembers the last location.
 5. Select the Fast, Balanced, or Detailed quality preset. Videos retain 6/8/12 FPS by default; expand More settings to adjust each clip's retained frame rate.
-6. Review COLMAP acceleration and select “Start Generation.” Each image set above 100 images requires an inline capture-order answer before starting. Choose Unordered for focus-stacked macro images.
+6. In Hardware, confirm or change the GPU and review COLMAP acceleration and assistance availability. Enable the optional depth and normal assistance if needed, then select “Start Generation.” Each image set above 100 images requires an inline capture-order answer before starting. Choose Unordered for focus-stacked macro images.
 7. Follow the selected task's stages, progress, and logs on the left. Click any task on the right to switch details. Generated projects appear under Completed or Unfinished; completed projects offer Preview.
 8. Edit the model in “Preview → Adjust.” Transforms, crops, and deletions are saved automatically in the project; each project's view is stored locally on this device. “Save edits” confirms that the current edits and view have been saved. Choose standard PLY, compressed PLY, SPZ, or SOG directly from “Export,” with no second format confirmation. Both Adjust and Animation support model export.
 9. Switch to Animation, choose Portrait or Landscape, and use Export → Export video for a 30 FPS, 23-second MP4 at 1080×1920 or 1920×1080 respectively. Both Adjust and Animation can export offline HTML. Exports use the current edits, can be cancelled, and provide access to the output folder on completion.
@@ -170,21 +175,21 @@ For new manually sampled runs, initial registration below 80% with a valid initi
 
 Previous optimization behavior is now standard. Fast/Balanced retain working-resolution limits; Detailed uses source training resolution without upscaling. Images keep every valid input. Fast/Balanced/Detailed video sampling retains 6/8/12 FPS by default. Video controls select the post-sampling frame rate, from a dynamic minimum that preserves at least 1 FPS and 30 frames up to the full source rate. See [generation defaults](docs/GENERATION_POLICY.md) and the [legacy configuration guide](docs/pipeline-optimization-config.en.md).
 
-The table below describes ordinary inputs. New tasks budget splats from registered training views' effective pixels and mean reconstruction track length, with coefficients 0.2/0.4/0.5 for Fast/Balanced/Detailed. Pixels are counted at the actual training dimensions; fully transparent pixels are excluded and initialization points are never silently removed. Continue generation preserves the saved budget. See the [Splat budget formula and scope](docs/FINE_SPLAT_BUDGET.md).
+The table below describes ordinary inputs. Splat budgets use registered training views' effective pixels and mean reconstruction track length, with coefficients 0.2/0.3/0.4 for Fast/Balanced/Detailed. Pixel counts use actual training dimensions and exclude fully transparent and ignored foreground regions. Initialization points are never silently removed. See the [Splat budget formula and scope](docs/FINE_SPLAT_BUDGET.md).
 
-Panoramas use dedicated training recipes and point budgets. Detailed retains native ERP and derives faces at `floor(ERP width / 4)` without upscaling. Point budgets use the original spherical model and are not multiplied by six. Caps guarantee neither achieved counts, quality, nor sufficient memory.
+Panoramas keep dedicated training recipes but use the effective-pixel budget rule, with coefficients 0.6/0.8/1.0 for Fast/Balanced/Detailed. Detailed retains native ERP and derives faces at `floor(ERP width / 4)` without upscaling. The budget uses non-overlapping valid cube-face areas and the original spherical reconstruction tracks. Mixed inputs share one combined budget. Caps guarantee neither achieved counts, quality, nor sufficient memory.
 
 | Preset | Default initial / bridge-candidate target | Video working long edge | COLMAP long edge / maximum features | Brush training |
 | --- | ---: | ---: | ---: | --- |
 | Fast | 6 / 9 FPS | Up to 1,600 | 1,200 / 4,096 | 8,000 iterations, training long edge up to 1,600, effective-pixel/track budget (coefficient 0.2) |
-| Balanced | 8 / 12 FPS | Up to 1,920 | 1,600 / 8,192 | 15,000 iterations, training long edge up to 1,920, effective-pixel/track budget (coefficient 0.4) |
-| Detailed | 12 / 15 FPS | Source resolution | 3,200 / 16,384 | 30,000 iterations, source training resolution, effective-pixel/track budget (coefficient 0.5) |
+| Balanced | 8 / 12 FPS | Up to 1,920 | 1,600 / 8,192 | 15,000 iterations, training long edge up to 1,920, effective-pixel/track budget (coefficient 0.3) |
+| Detailed | 12 / 15 FPS | Source resolution | 3,200 / 16,384 | 30,000 iterations, source training resolution, effective-pixel/track budget (coefficient 0.4) |
 
 Short videos target a minimum of 30 selected frames when the source provides enough frames. Initial and candidate sampling rates can therefore exceed the table's targets, but never exceed the source FPS or frame count.
 
-Detailed training resolution no longer uses VRAM tiers. With Automatic retry enabled, all three presets may retry once after explicit GPU OOM, at 80% of the splat count Brush confirms at failure, without lowering resolution. Missing counts, no actual reduction, or budgets below initialization fail directly. Backend compatibility fallbacks and frame backfill remain enabled independently.
+Detailed training resolution no longer uses VRAM tiers. With Automatic retry enabled, the splat budget for every input and preset is capped at 500,000 points per GiB of the selected GPU's verified memory (a conservative one million points when memory capacity is unknown). If initialization exceeds this cap, try a lower quality preset or less input material and generate again. A confirmed GPU OOM permits at most one retry at 80% of the splat count Brush confirms at failure, without lowering resolution or guessing missing counts. Turning Automatic retry off disables this memory-based cap and OOM point-count retries. Backend compatibility fallbacks and frame backfill are independent. The cap does not guarantee that OOM will never occur.
 
-Failed, cancelled and interrupted tasks use the same Continue generation action. It validates and reuses completed work while preserving the saved policy, actual parameters, reshoot route and consumed automatic-remedy allowances. Continuing does not upgrade recipes or renew allowances. Valid training candidates only need publication recovery; unfinished training does not resume optimizer state. Source files, published models and edits remain protected.
+Failed, cancelled and interrupted tasks use the same Continue generation action. It validates and reuses completed work while preserving the saved policy, training resolution and steps, reshoot route, and consumed automatic-remedy allowances. When training must run again, the point budget is recalculated using current rules and the selected GPU without lifting an already-consumed OOM reduction or renewing allowances. Valid training candidates only need publication recovery; unfinished training does not resume optimizer state. Source files, published models and edits remain protected.
 
 ## Project and File Locations
 
@@ -238,12 +243,13 @@ What is sent:
 | Field | Description |
 | --- | --- |
 | Install ID | A random UUID generated on first launch. No hardware serial, MAC address, or device fingerprint is read |
-| App version, OS, CPU architecture | For example `0.9.0` / `windows` / `x86_64` |
+| App version, OS, CPU architecture | For example `0.9.1` / `windows` / `x86_64` |
 | Event name | `daily_active`, `generation_started`, `generation_completed`, `generation_failed`, `pipeline_stage_completed`, `planner_evaluation`. `daily_active` is sent at most once a day, and once more on the day the app version changes |
-| Quality preset and input type | Enumerated values such as `balanced` / `video`; an image-sequence input reports `images` |
+| Quality preset and input type | Enumerated values such as `balanced` / `video`; image inputs report `images`, and combined image and video inputs report `mixed` |
 | Stage and total durations | Milliseconds |
 | Frame count and video duration in basic generation events | Bucketed values; Planner evaluation also includes actual media and reconstruction counts |
-| Auto Optimize effectiveness metrics | Anonymous media dimensions and counts, plan, registered images and 3D points, bridge recovery, Brush configuration, Splat count, PLY size, and stage timings. Generation, resume, and reshoot all record them, preserving existing field semantics rather than substituting retry consent for planner status |
+| Auto Optimize effectiveness metrics | Anonymous media dimensions and counts, plan, registered images and 3D points, bridge recovery, Brush configuration, Splat count, PLY size, and stage timings. Generation, resume, and reshoot all record them, preserving existing field semantics rather than substituting retry consent for planner status. Dimensions and frame plans that cannot be represented accurately are left empty |
+| Depth and normal assistance | Saved setting, actual training assistance mode, confirmed CPU/WebGPU backend, elapsed time, cache reuse, and enumerated fallback reason for MoGe-2 inference and pre-training free-space computation. Unconfirmed values are left empty |
 | Planner GPU information | Vendor enumeration and detected total VRAM, without full adapter names or device serials. Unavailable values remain empty or unknown |
 | Failing stage and error code | Enumerated values such as `colmap_mapper_failed`; no raw error text |
 
@@ -251,7 +257,7 @@ Anonymous analytics never sends: source media, including videos, images, and PLY
 
 ### Voluntary error reports
 
-New local records distinguish CPU from WebGPU execution for MoGe-2, note whether the image search index was reused, and record the splat count Brush confirmed when GPU memory ran out. These details are not part of anonymous analytics. A summary of the affected run is attached only if you preview and send an error report. Preview culling settings and results are not collected.
+Other local run records, such as whether the image search index was reused and the splat count Brush confirmed when GPU memory ran out, are not part of anonymous analytics. A summary of the affected run is attached only if you preview and send an error report. Preview culling settings and results are not collected.
 
 After generation fails, choose **Send error report**, review the complete redacted report, then choose **Agree and send**. Reports include the failure reason, error details, the latest failure-time log excerpt (up to 200 lines / 64 KiB), app version, system version, and all detectable graphics cards. They exclude media, models, device serials, and anonymous installation identifiers. Paths, filenames, and usernames are removed. Unavailable hardware fields are left empty; the actual GPU is never guessed.
 
@@ -263,7 +269,7 @@ Consent is separate and one-time: you can send a report even with anonymous anal
 | --- | --- | --- |
 | FFmpeg / FFprobe | Windows x64 pinned 8.1-series LGPL shared month-end build (n8.1.3-9-g29e619e767); macOS arm64 8.1.2 LGPL shared; Ubuntu system packages | Video analysis and frame extraction |
 | COLMAP | `4.2.1-runtime.2`; Windows/Linux CUDA + Caspar/Ceres; macOS Ceres CPU | Feature extraction, matching, and camera reconstruction; reads pixel focal lengths from PNG XMP without an app-side workaround |
-| Brush | OOOBrush ooo-v1.1.0; Windows/Linux x64, macOS arm64 | Headless Gaussian Splatting training and PLY export |
+| Brush | OOOBrush ooo-v1.2.0; Windows/Linux x64, macOS arm64 | Headless Gaussian Splatting training and PLY export |
 
 Windows, Ubuntu, and macOS source and integrity policies are recorded in [`engines/manifest.json`](engines/manifest.json), [`engines/manifest.linux.json`](engines/manifest.linux.json), and [`engines/manifest.macos.json`](engines/manifest.macos.json). Large engine files are not committed to Git; developers restore them with `npm run setup:engines`. Release builds verify sources, hashes, architecture, the dynamic-library closure, and Brush CLI compatibility.
 
@@ -291,6 +297,10 @@ For manual installation, download the package for your platform from each reposi
 Keep the runtime libraries, licenses, and metadata together without adding another wrapper directory. `npm run dev:local` and `npm run build:local` also prepare and verify the pinned OOOBrush release.
 
 See the [engine development package guide](engines/README.md) for directory layout and verification details.
+
+To test depth and normal assistance from source, install Python 3.11 after preparing the engines for your platform and run `npm run prepare:inference` before starting the app. You can skip this step for ordinary generation and UI development. Prepare the resources on first use or when the inference runtime is updated; continue to use `npm run tauri -- dev` for day-to-day development.
+
+To customize local development cache locations, optionally create the Git-ignored `.ooosplat-dev.local.json` (for example, `{"env":{"CARGO_HOME":"../cargo-cache"}}`). It is read only by local `npm run tauri -- dev` invocations; ordinary forks, CI, and packaging do not require it.
 
 ### Windows Development Environment
 
@@ -374,7 +384,7 @@ npm run package:windows
 The NSIS installer is written to:
 
 ```text
-dist-artifacts\OOOSplat-0.9.0-x64-windows.exe
+dist-artifacts\OOOSplat-0.9.1-x64-windows.exe
 ```
 
 Run `npm run setup:engines` before the first build and make Python 3.11 available for packaging only. The formal build downloads and verifies the locked MoGe-2 and native inference resources, then reuses the local cache. Installed users need neither Python nor a model download. The full model alone is about 419 MB.
@@ -415,7 +425,7 @@ Linux FFmpeg/FFprobe retain their individual environment/PATH discovery. Brush d
 
 Enable it under Settings → MCP to let local AI agents such as Codex inspect ordinary/panorama inputs, collect generation and reshoot answers, start/resume tasks, and read status and logs. Agents can also export saved edits as standard PLY, compressed PLY, SPZ, or SOG without opening preview; files stay in the project's `exports/` directory, and SPZ range adjustments require user approval. The service is off by default, listens only on `127.0.0.1`, and needs no token.
 
-Version 0.9.0 also reports bundled geometry resource readiness, actual acceleration and retry records, and supports reading and exporting saved culling settings. Resource readiness does not prove GPU execution; disabling unavailable assistance requires user consent.
+MCP also reports bundled geometry resource readiness, actual acceleration and retry records, and supports reading and exporting saved culling settings. For new tasks, `generation_policy.geometryAssistanceEnabled` defaults to `false`. Resource readiness does not prove GPU execution; turning assistance off after it was explicitly requested but found unavailable requires user consent.
 
 See the [MCP documentation](docs/mcp-v1.md) for connection and configuration examples.
 
@@ -423,28 +433,22 @@ See the [MCP documentation](docs/mcp-v1.md) for connection and configuration exa
 
 ### Why is COLMAP using the CPU instead of the GPU?
 
-On Windows and Ubuntu, OOOSplat enables COLMAP GPU acceleration when the pinned CUDA runtime is healthy and NVIDIA driver 580.00 or newer and Compute Capability 7.5 or higher are confirmed. Caspar additionally requires a successful tiny BA probe; failure selects Ceres CPU without disabling otherwise available SIFT GPU acceleration. Configuration pages show detected capabilities; the running task's details and logs show its actual backend. A temporary background detection timeout does not switch an active task to CPU. macOS COLMAP uses the CPU, while Brush selects its graphics backend independently.
+The Hardware section lets you choose a GPU before generating. On Windows and Ubuntu, OOOSplat enables COLMAP GPU acceleration for the selected device when the pinned CUDA runtime is healthy and NVIDIA driver 580.00 or newer and Compute Capability 7.5 or higher are confirmed. Caspar additionally requires a successful tiny BA probe; failure selects Ceres CPU without disabling otherwise available SIFT GPU acceleration. Configuration pages show detected capabilities; the running task's details and logs show its actual backend. A temporary background detection timeout does not switch an active task to CPU. macOS COLMAP uses the CPU, while Brush selects its graphics backend independently.
 
 New compatible ordinary-generation, reshoot and Bridge runs share BA selection: local Ceres and global Caspar require both keypoint and verified-match totals to meet the default two-million thresholds, plus a compatible GPU, cameras and constraints. ERP, mixed ERP and GPS position-prior reconstruction retain Ceres. Existing tasks retain their saved scope. Caspar-to-Ceres compatibility fallback is independent of Automatic retry; GPU execution is not a speed guarantee.
 
 ### How does OOOSplat handle different GPU combinations?
 
-COLMAP and Brush are separate stages. COLMAP requires a compatible NVIDIA CUDA environment for GPU acceleration. Brush uses Vulkan on Windows and Linux and Metal on Apple Silicon macOS. Common configurations are handled as follows; rows without an explicit platform refer to Windows:
+COLMAP and Brush are separate stages. The default recommendation prefers a compatible NVIDIA GPU, otherwise an available graphics adapter in priority order. You can select a different device directly; each task records its selected device and execution plan.
 
-| Platform and GPU configuration | COLMAP | Brush training |
+| Selected device | COLMAP | Brush training |
 |---|---|---|
-| Windows: one NVIDIA discrete GPU | Uses CUDA when the driver and Compute Capability requirements are met | Explicitly selects the first discrete GPU and runs through Vulkan |
-| Intel integrated GPU + one NVIDIA discrete GPU | Uses the compatible NVIDIA GPU through CUDA | Explicitly selects the first discrete GPU instead of the Intel integrated GPU |
-| AMD integrated GPU + one NVIDIA discrete GPU | Uses the compatible NVIDIA GPU through CUDA | Explicitly selects the first discrete GPU and bypasses the AMD Switchable Graphics implicit layer for the Brush child process only |
-| AMD only, or Intel integrated GPU + AMD discrete GPU | Falls back to CPU | Vulkan automatically selects an AMD GPU; the AMD graphics layer is not disabled |
-| Intel integrated or discrete GPU only | Falls back to CPU | Vulkan automatically selects an Intel GPU |
-| Multiple NVIDIA GPUs | Selects the compatible GPU with the highest Compute Capability, then the lower NVIDIA index on a tie | Does not force a Brush device index because Vulkan and CUDA indices cannot be mapped reliably; Vulkan selects automatically |
-| AMD discrete GPU + NVIDIA discrete GPU | Uses a compatible NVIDIA GPU for COLMAP | Currently enters the single-NVIDIA preference path, but cross-vendor Vulkan ordering cannot be guaranteed; also set `brush_app.exe` to High performance in Windows Graphics settings and verify the actual adapter in the task log |
-| Old NVIDIA driver, unsupported NVIDIA model, or failed detection | Falls back to CPU | Brush still attempts to select an available GPU through Vulkan but does not force NVIDIA |
-| No usable GPU graphics backend | Uses CPU for COLMAP | Brush may not start; CPU-only software graphics has not been validated end to end |
-| macOS: Apple Silicon M series, including Pro, Max, and Ultra | Currently uses the CPU; CUDA is not enabled | Automatically uses the M-series Metal GPU and unified memory |
-| Ubuntu Alpha: compatible NVIDIA GPU | Uses CUDA when the runtime, driver, and Compute Capability checks pass, otherwise CPU | Vulkan selects automatically without Windows-specific adapter overrides |
-| Ubuntu Alpha: AMD, Intel, or no detectable compatible NVIDIA GPU | Uses CPU | Vulkan selects an available GPU automatically |
+| Windows/Ubuntu: CUDA-compatible NVIDIA | CUDA on that device, with Caspar when eligible | Selected Vulkan graphics adapter |
+| Windows/Ubuntu: AMD, Intel, or CUDA-incompatible NVIDIA | CPU/Ceres | Selected Vulkan graphics adapter |
+| macOS: Apple Silicon | CPU | Selected Metal GPU |
+| No usable hardware graphics backend | CPU | Startup is not guaranteed; CPU-only software graphics is not verified end to end |
+
+Multiple identical GPUs can be selected by system adapter order; physical identity is limited to what can be verified locally. Actual execution is reported in the task record and engine logs.
 
 Under the new policy, Detailed uses source training resolution rather than VRAM-based Low, Standard, or Large tiers. Ordinary and panorama budgets follow their respective rules in Quality Presets above. Being able to start training does not guarantee sufficient resources for every resolution or point count.
 
@@ -464,9 +468,9 @@ Each project keeps source copies, input images, COLMAP data, and Brush intermedi
 
 ### Can I view final.ply directly in OOOSplat?
 
-Yes. Select “Preview” on a completed project in the task list to open its `.ply` in the dedicated preview workspace. “Adjust” supports whole-model Transform plus rectangle, sphere, and box Gaussian selection, with non-destructive deletion, cropping, inversion, undo, and redo. Edits are saved automatically in the project; “Save edits” confirms that the current edits and view have been saved without creating a model file. Choosing a model format directly from “Export” creates or safely replaces the edited model, while the original `final.ply` remains unchanged. Reopening restores the edits and the view saved on this device; yellow selections and undo history do not persist between sessions. “Animation” adds a 5-second reveal, an 8-second shockwave, a continuous orbit, watermarked portrait/landscape MP4 export, and offline HTML export. External standard/compressed PLY, SOG, SPZ, SPLAT, and KSPLAT files can be imported from “Completed → Import”; LCC/LCC2, Streamed SOG, 2DGS, and ordinary point-cloud PLY files are not supported.
+Yes. Select “Preview” on a completed project in the task list to open its `.ply` in the dedicated preview workspace. “Adjust” supports whole-model Transform plus rectangle, sphere, and box Gaussian selection, with non-destructive deletion, cropping, inversion, undo, and redo. Edits are saved automatically in the project; “Save edits” confirms that the current edits and view have been saved without creating a model file. Choosing a model format directly from “Export” creates or safely replaces the edited model, while the original `final.ply` remains unchanged. Reopening restores edits; projects with a trusted training camera open at the first training view by default, and other projects retain the existing compatible view. Yellow selections and undo history do not persist between sessions. “Animation” adds a 5-second reveal, an 8-second shockwave, a continuous orbit, watermarked portrait/landscape MP4 export, and offline HTML export. External standard/compressed PLY, SOG, SPZ, SPLAT, and KSPLAT files can be imported from “Completed → Import”; LCC/LCC2, Streamed SOG, 2DGS, and ordinary point-cloud PLY files are not supported.
 
-`W/S` move forward/backward along the current view direction, with S reversing W; `A/D` strafe horizontally with camera yaw, independently of pitch and roll. The default speed is 15% of the current visible height per second. The bottom-right slider applies a 0.1×–5.0× multiplier; `Shift` gives a further 3× speed. Auto locate view returns from any view to the first training camera, using the earliest registered panorama's front face for panorama projects. It is disabled without a reliable training camera. Opening a preview still restores the saved view first. See the [navigation notes](docs/PREVIEW_NAVIGATION.md).
+`W/S` move forward/backward along the current view direction, with S reversing W; `A/D` strafe horizontally with camera yaw, independently of pitch and roll. The default speed is 15% of the current visible height per second. The bottom-right slider applies a 0.1×–5.0× multiplier; `Shift` gives a further 3× speed. Auto locate view returns from any view to the first training camera, using the earliest registered panorama's front face for panorama projects. It is disabled without a reliable training camera. A project with a trusted training camera opens at that view by default. Other projects retain the existing compatible view behavior. See the [navigation notes](docs/PREVIEW_NAVIGATION.md).
 
 ### Can I preview very large PLY files?
 

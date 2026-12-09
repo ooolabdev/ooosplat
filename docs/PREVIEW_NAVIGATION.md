@@ -38,7 +38,7 @@ The mouse-look implementation verified in this historical run enabled first-pers
 
 ## 参考相机来源
 
-普通任务从实际传给 Brush 的 `work/brush/dataset/sparse/0` 读取，支持二进制和文本 COLMAP 相机／姿态。按当前固定 Brush 加载器的文件名顺序选择首张有效训练图；OOOSplat 当前未传帧下采样或评估集分割参数，不以随机训练批次定义首帧。参考：[固定版本的加载器](https://github.com/ooolabdev/OOOBrush/blob/262406cdce65afd80dd95749587c1a6bfdedbd58/crates/brush-dataset/src/formats/colmap.rs)。
+普通任务从实际传给 Brush 的 `work/brush/dataset/sparse/0` 读取，支持二进制和文本 COLMAP 相机／姿态。按当前固定 Brush 加载器的文件名顺序选择首张有效训练图；OOOSplat 当前未传帧下采样或评估集分割参数，不以随机训练批次定义首帧。参考：[固定版本的加载器](https://github.com/ooolabdev/OOOBrush/blob/9a811038d3727917220a8d26f251f13364fc7ba8/crates/brush-dataset/src/formats/colmap.rs)。
 
 全景任务读取 `work/panorama-training/manifest.json`，按实际时间戳选择最早已注册全景帧的 `front` 面，再读取训练稀疏模型中对应的针孔相机；不使用按名字排在前面的 `back` 面，也不把 ERP 的球面内参用于透视预览。
 

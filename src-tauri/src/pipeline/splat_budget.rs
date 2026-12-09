@@ -53,12 +53,18 @@ pub struct CurrentBudgetDetails {
     pub erp_pixels: u64,
     pub erp_views: u64,
     pub erp_faces: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_erp_faces: u64,
     pub ordinary_coefficient: f64,
     pub erp_coefficient: f64,
     /// A legally imported spherical model can lack all original tracks.
     pub legacy_no_tracks: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protection: Option<MemoryProtection>,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -381,7 +387,7 @@ fn effective_pixels(
     max_resolution: Option<u32>,
     cancel: &CancellationToken,
 ) -> Result<((u32, u32), u64)> {
-    effective_pixels_region(path, max_resolution, None, false, cancel)
+    effective_pixels_region(path, max_resolution, None, false, None, cancel)
 }
 
 /// Crop only the budget's pixel count, not the training raster. Pinhole
@@ -391,6 +397,7 @@ fn effective_pixels_region(
     max_resolution: Option<u32>,
     core: Option<[f64; 4]>,
     proven_opaque: bool,
+    foreground: Option<&Path>,
     cancel: &CancellationToken,
 ) -> Result<((u32, u32), u64)> {
     check(cancel)?;
@@ -407,7 +414,11 @@ fn effective_pixels_region(
         if max == 0 {
             return Err(invalid());
         }
-        let decoded_dimensions = jpeg_decode_dimensions(path, dimensions, max, cancel)?;
+        let decoded_dimensions = if foreground.is_some() {
+            dimensions
+        } else {
+            jpeg_decode_dimensions(path, dimensions, max, cancel)?
+        };
         brush_output_dimensions(decoded_dimensions, max)
     } else {
         dimensions
@@ -435,6 +446,29 @@ fn effective_pixels_region(
             output_dimensions.1 as usize,
         )
     };
+    if let Some(foreground) = foreground {
+        // Strict views bypass scaled JPEG decoding. Match Brush's actual
+        // Lanczos3 footprint and count only jointly useful pixels.
+        drop(decoder);
+        let pixels =
+            super::training_masks::load_resized(path, Some(foreground), output_dimensions, cancel)?;
+        if pixels
+            .foreground
+            .as_ref()
+            .is_none_or(|mask| !mask.as_raw().contains(&255))
+        {
+            return Err(super::training_masks::insufficient());
+        }
+        let effective = pixels.effective_mask()?.ok_or_else(invalid)?;
+        let mut count = 0;
+        for y in rect.1..rect.3 {
+            check(cancel)?;
+            for x in rect.0..rect.2 {
+                count += u64::from(effective.get_pixel(x as u32, y as u32)[0] > 0);
+            }
+        }
+        return Ok((dimensions, count));
+    }
     if proven_opaque || !decoder.color_type().has_alpha() {
         return Ok((
             dimensions,
@@ -638,7 +672,7 @@ pub fn calculate(
     image_root: &Path,
     cancel: &CancellationToken,
 ) -> Result<FineSplatBudget> {
-    calculate_internal(model, image_root, None, cancel)
+    calculate_internal(model, image_root, None, None, cancel)
 }
 
 pub fn calculate_for_quality(
@@ -655,7 +689,13 @@ pub fn calculate_for_quality(
         // Do not change the existing Detailed formula or snapshot identity.
         calculate(model, image_root, cancel)
     } else {
-        calculate_internal(model, image_root, Some((quality, max_resolution)), cancel)
+        calculate_internal(
+            model,
+            image_root,
+            Some((quality, max_resolution)),
+            None,
+            cancel,
+        )
     }
 }
 
@@ -663,6 +703,7 @@ fn calculate_internal(
     model: &Path,
     image_root: &Path,
     tier: Option<(Quality, u32)>,
+    mask_manifest: Option<&super::training_masks::TrainingMaskManifest>,
     cancel: &CancellationToken,
 ) -> Result<FineSplatBudget> {
     check(cancel)?;
@@ -687,7 +728,21 @@ fn calculate_internal(
         if !path.starts_with(&root) || !path.is_file() {
             return Err(invalid());
         }
-        let (dimensions, valid) = effective_pixels(&path, tier.map(|(_, max)| max), cancel)?;
+        let foreground = mask_manifest.and_then(|manifest| {
+            manifest.foreground_path(image_root.parent().expect("dataset root"), &image.name)
+        });
+        let (dimensions, valid) = if let Some(foreground) = foreground {
+            effective_pixels_region(
+                &path,
+                tier.map(|(_, max)| max),
+                None,
+                false,
+                Some(&foreground),
+                cancel,
+            )?
+        } else {
+            effective_pixels(&path, tier.map(|(_, max)| max), cancel)?
+        };
         let camera = cameras
             .iter()
             .find(|c| c.id == image.camera)

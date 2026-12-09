@@ -617,28 +617,37 @@ async fn inspect_committed_ply(
 }
 
 async fn hash_committed_output(path: &Path) -> Result<OutputVerification<String>> {
-    let mut input = match tokio::fs::File::open(path).await {
-        Ok(input) => input,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(OutputVerification::Unavailable(
-                CommittedArtifactIssue::Missing,
-            ));
+    let path = path.to_owned();
+    // The catalog can contain gigabytes of sealed models. Keep the full
+    // checksum, but do the sequential read and CPU hashing on a blocking
+    // worker instead of occupying the async runtime during each chunk.
+    crate::presets::spawn_pipeline_blocking(move || {
+        use std::io::Read;
+        let mut input = match std::fs::File::open(path) {
+            Ok(input) => input,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(OutputVerification::Unavailable(
+                    CommittedArtifactIssue::Missing,
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0_u8; 1024 * 1024];
+        loop {
+            let read = input.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
         }
-        Err(error) => return Err(error.into()),
-    };
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 1024 * 1024];
-    loop {
-        let read = input.read(&mut buffer).await?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(OutputVerification::Verified(format!(
-        "{:x}",
-        hasher.finalize()
-    )))
+        Ok(OutputVerification::Verified(format!(
+            "{:x}",
+            hasher.finalize()
+        )))
+    })
+    .await
+    .map_err(|error| SplatError::Process(format!("PLY checksum task failed: {error}")))?
 }
 
 async fn verify_output_against_candidate(

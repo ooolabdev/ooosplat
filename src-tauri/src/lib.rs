@@ -193,6 +193,7 @@ pub fn run_app() {
             commands::set_planner_enabled,
             commands::get_gpu_settings,
             commands::check_geometry_capability,
+            commands::check_geometry_capabilities,
             commands::cancel_geometry_capability,
             commands::set_gpu_settings,
             commands::delete_project,

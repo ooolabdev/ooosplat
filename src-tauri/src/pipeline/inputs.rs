@@ -1,5 +1,6 @@
 //! Ordered, transport-independent input admission. Metadata inspection never stages pixels.
 use super::generation_policy::GenerationPolicy;
+use super::material_masks::MaterialMasks;
 use crate::{
     engines::EnginePaths,
     error::{Result, SplatError},
@@ -43,6 +44,10 @@ pub struct InputCheckpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ordinary_image_preparation_version: Option<u32>,
     pub request: GenerationInputs,
+    /// Content-bound mask inputs are frozen before the first pixel write.
+    /// Absent on legacy tasks; never reset when prepared artifacts are archived.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub mask_bindings: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_plan: Option<super::execution_plan::ExecutionPlan>,
     #[serde(default)]
@@ -94,6 +99,7 @@ impl InputCheckpoint {
             camera_grouping_policy_version: None,
             ordinary_image_preparation_version: None,
             request,
+            mask_bindings: Default::default(),
             execution_plan: None,
             sources: vec![],
             recovery_sources: vec![],
@@ -297,6 +303,8 @@ pub fn source_adoption_warning(checkpoint: &InputCheckpoint) -> Option<String> {
 #[serde(rename_all = "camelCase")]
 pub struct SourceCheckpoint {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_preparation: Option<Box<super::material_masks::PreparedMaskSet>>,
     /// Complete feature groups requiring masks. Absent on historical work orders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feature_mask_names: Option<std::collections::BTreeSet<String>>,
@@ -430,6 +438,8 @@ impl InputSource {
 pub struct MaterialInput {
     pub id: String,
     pub source: InputSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub masks: Option<Box<MaterialMasks>>,
     #[serde(default)]
     pub identity: Option<String>,
     #[serde(default)]
@@ -565,6 +575,14 @@ pub async fn validate_for_camera_policy(
                 }
             }
         }
+    } else if let GenerationInputs::Colmap { input } = inputs {
+        if let Some(masks) = &input.masks {
+            let views = super::material_masks::colmap_views(input)?;
+            masks.pair_images(&views, true)?;
+            if !masks.is_legacy_equivalent(views.iter().any(|v| v.has_alpha)) {
+                return Err(SplatError::UnsupportedEngine("material masks".into()));
+            }
+        }
     }
     Ok(())
 }
@@ -573,6 +591,8 @@ pub async fn validate_for_camera_policy(
 pub struct ColmapInput {
     pub model: PathBuf,
     pub images: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub masks: Option<Box<MaterialMasks>>,
     #[serde(default)]
     pub database: Option<PathBuf>,
     #[serde(default)]
@@ -600,6 +620,9 @@ impl GenerationInputs {
                             }
                         }
                     }
+                    if let Some(masks) = &item.masks {
+                        item.masks = Some(Box::new(masks.frozen()?));
+                    }
                 }
             }
             Self::Colmap { input } => {
@@ -612,6 +635,9 @@ impl GenerationInputs {
                         std::path::absolute(&*db)?
                     };
                 }
+                if let Some(masks) = &input.masks {
+                    input.masks = Some(Box::new(masks.frozen()?));
+                }
             }
         }
         Ok(value)
@@ -623,6 +649,20 @@ impl GenerationInputs {
                 .map(|i| i.source.path())
                 .unwrap_or(Path::new("")),
             Self::Colmap { input } => &input.model,
+        }
+    }
+    pub fn declared_mask_paths(&self) -> Vec<PathBuf> {
+        match self {
+            Self::Materials { items } => items
+                .iter()
+                .filter_map(|item| item.masks.as_deref())
+                .flat_map(MaterialMasks::declared_paths)
+                .collect(),
+            Self::Colmap { input } => input
+                .masks
+                .as_deref()
+                .map(MaterialMasks::declared_paths)
+                .unwrap_or_default(),
         }
     }
     pub fn authorized_paths(&self) -> Result<Vec<PathBuf>> {
@@ -658,6 +698,9 @@ impl GenerationInputs {
                         }
                         paths.push(file);
                     }
+                    if let Some(masks) = &item.masks {
+                        paths.extend(masks.authorized_paths()?);
+                    }
                 }
             }
             Self::Colmap { input } => {
@@ -678,6 +721,9 @@ impl GenerationInputs {
                         &image.name,
                     )?);
                 }
+                if let Some(masks) = &input.masks {
+                    paths.extend(masks.authorized_paths()?);
+                }
             }
         }
         Ok(paths)
@@ -696,10 +742,16 @@ impl GenerationInputs {
                             "INPUT_CHANGED: 素材文件已发生变化，请重新分析后再生成".into(),
                         ));
                     }
+                    if let Some(masks) = &item.masks {
+                        masks.check_identities()?;
+                    }
                 }
             }
             Self::Colmap { input } => {
                 crate::reconstruction::direct_input::inspect(input)?;
+                if let Some(masks) = &input.masks {
+                    masks.check_identities()?;
+                }
             }
         }
         Ok(())
@@ -763,6 +815,9 @@ fn frame_sampling_range(
 pub struct MaterialAnalysis {
     pub id: String,
     pub identity: String,
+    /// Verified explicit role bindings, never fabricated for old/default data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub masks: Option<Box<MaterialMasks>>,
     #[serde(default)]
     pub legacy_identity: Option<String>,
     pub video: Option<VideoInfo>,
@@ -773,6 +828,27 @@ pub struct MaterialAnalysis {
     pub plan: Option<FramePlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_sampling_range: Option<FrameSamplingRange>,
+}
+
+impl MaterialAnalysis {
+    /// Admission has not decoded all selected mask pixels yet. An enabled
+    /// role conservatively requests normals-only capability until the actual
+    /// prepared receipt proves whether it has any effect.
+    pub fn geometry_restriction_hint(&self) -> Option<bool> {
+        if let Some(masks) = &self.masks {
+            return Some(masks.background.is_some() || masks.foreground.is_some());
+        }
+        if let Some(video) = &self.video {
+            return if video.has_alpha {
+                Some(true)
+            } else if video.pixel_format.is_empty() {
+                None
+            } else {
+                Some(false)
+            };
+        }
+        self.image_sequence.as_ref().map(|images| images.has_alpha)
+    }
 }
 
 pub(crate) fn camera_grouping_policy_supported(version: u32) -> bool {
@@ -813,6 +889,7 @@ pub async fn inspect_material(
                 MaterialAnalysis {
                     id: item.id.clone(),
                     identity: identity.clone(),
+                    masks: None,
                     legacy_identity: Some(analysis.projection_detection.source_identity.clone()),
                     video: analysis.video,
                     image_sequence: None,
@@ -859,6 +936,7 @@ pub async fn inspect_material(
                 MaterialAnalysis {
                     id: item.id.clone(),
                     identity: identity.clone(),
+                    masks: None,
                     legacy_identity: match &item.source {
                         InputSource::ImageFolder { path } => {
                             Some(crate::video::image_projection::source_identity(path)?)
@@ -886,6 +964,7 @@ pub async fn inspect_material(
         cache.push_back((identity.clone(), value.clone()));
         value
     };
+    drop(cache);
     value.id = item.id.clone();
     value.projection_detection.source_identity = identity;
     if let Some(video) = value.video.as_ref() {
@@ -896,6 +975,9 @@ pub async fn inspect_material(
         value.plan = None;
         value.frame_sampling_range = None;
     }
+    value.masks =
+        super::material_masks::inspect_material_binding(engines, item, value.video.as_ref())
+            .await?;
     Ok(value)
 }
 
@@ -1145,6 +1227,7 @@ mod tests {
     }
     fn item(path: &Path) -> MaterialInput {
         MaterialInput {
+            masks: None,
             id: "set-1".into(),
             source: InputSource::ImageFolder { path: path.into() },
             identity: None,
@@ -1230,6 +1313,75 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn explicit_material_masks_are_inspected_frozen_and_admitted() {
+        use super::super::material_masks::{MaskSource, MaterialMasks};
+        let root = tempfile::tempdir().unwrap();
+        let photos = root.path().join("photos");
+        let masks = root.path().join("masks");
+        images(&photos, 2);
+        images(&masks, 2);
+        let mut input = item(&photos);
+        input.confirmed_small_images = true;
+        input.projection = VideoProjection::Perspective;
+        let legacy = serde_json::to_value(&input).unwrap();
+        assert!(legacy.get("masks").is_none());
+        assert!(serde_json::from_value::<MaterialInput>(legacy)
+            .unwrap()
+            .masks
+            .is_none());
+        let engines = EnginePaths::from_root(root.path());
+        let policy = GenerationPolicy::default();
+        input.masks = Some(Box::new(MaterialMasks {
+            background: Some(MaskSource::External {
+                source: InputSource::ImageFolder {
+                    path: masks.clone(),
+                },
+                identity: None,
+            }),
+            foreground: None,
+        }));
+        let analysis = inspect_new_material(&engines, &input, Quality::Fast, policy)
+            .await
+            .unwrap();
+        let Some(MaskSource::External {
+            identity: Some(_), ..
+        }) = analysis.masks.unwrap().background
+        else {
+            panic!("preflight did not bind the external source");
+        };
+        let inputs = GenerationInputs::Materials {
+            items: vec![input.clone()],
+        }
+        .canonicalized()
+        .unwrap();
+        inputs.check_identities().unwrap();
+        validate_for_task(&engines, &inputs, Quality::Fast, policy, false)
+            .await
+            .unwrap();
+        image::RgbImage::new(48, 32)
+            .save(masks.join("image0.png"))
+            .unwrap();
+        assert!(inputs.check_identities().is_err());
+        assert!(
+            inspect_new_material(&engines, &input, Quality::Fast, policy)
+                .await
+                .is_err()
+        );
+        // Previously saved absent masks and explicit default/no-alpha do not
+        // change the existing admission behaviour.
+        input.masks = Some(Box::new(MaterialMasks::default()));
+        validate_for_task(
+            &engines,
+            &GenerationInputs::Materials { items: vec![input] },
+            Quality::Fast,
+            policy,
+            false,
+        )
+        .await
+        .unwrap();
     }
 
     #[test]

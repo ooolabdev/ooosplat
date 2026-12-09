@@ -485,6 +485,25 @@ fn generation_policy_schema_accepts_saved_versions_and_defaults_to_v9() {
     assert_eq!(version["minimum"], 1);
     assert_eq!(version["maximum"], 9);
     assert_eq!(version["default"], 9);
+    for name in [
+        "inspect_generation_input",
+        "inspect_reshoot_input",
+        "create_generation_task",
+    ] {
+        let definition = definitions()
+            .into_iter()
+            .find(|tool| tool.name == name)
+            .unwrap();
+        let schema = serde_json::to_value(definition.input_schema).unwrap();
+        assert_eq!(
+            schema
+                .pointer(
+                    "/properties/generation_policy/properties/geometryAssistanceEnabled/default"
+                )
+                .unwrap(),
+            false
+        );
+    }
     for version in 1..=9 {
         let request: CreateRequest = serde_json::from_value(json!({"input_path":"clip.mp4","quality":"fast",
             "client_request_id":"version-test","generation_policy":{"version":version,"frameSamplingRatio":0.9}})).unwrap();
@@ -504,6 +523,93 @@ fn generation_policy_schema_accepts_saved_versions_and_defaults_to_v9() {
             .unwrap(),
         0.0
     );
+}
+
+#[tokio::test]
+async fn omitted_geometry_recovers_saved_on_intent_across_both_mcp_transports() {
+    use crate::pipeline::generation_policy::GenerationPolicy;
+    for materials in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("photos");
+        std::fs::create_dir_all(&input).unwrap();
+        for i in 0..30 {
+            image::RgbImage::new(4, 3)
+                .save(input.join(format!("{i}.png")))
+                .unwrap();
+        }
+        let registry = temp.path().join("registry");
+        let tools = McpTools {
+            app: None,
+            tasks: TaskService::at(registry.clone()),
+            engines: crate::pipeline::runner::default_engine_paths(Some(
+                temp.path().join("missing-engines"),
+            )),
+            settings: McpSettings {
+                enabled: true,
+                port: 39877,
+                input_roots: vec![std::fs::canonicalize(temp.path()).unwrap()],
+            },
+            telemetry: None,
+        };
+        let mut request = json!({"quality":"fast","client_request_id":"old-default-on"});
+        if materials {
+            request["inputs"] = json!({"mode":"materials","items":[{"id":"input","source":{"kind":"imageFolder","path":input},"projection":"perspective"}]});
+        } else {
+            request["input_path"] = json!(input);
+        }
+        let created = tools
+            .dispatch("create_generation_task", request.clone())
+            .await
+            .unwrap();
+        let id = created["task_id"].as_str().unwrap();
+        let path = registry.join("tasks.json");
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let old_policy = serde_json::to_value(GenerationPolicy {
+            version: 8,
+            geometry_assistance_enabled: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+        saved["tasks"][id]["generation_policy"] = old_policy.clone();
+        saved["tasks"][id]["request_parameters"]["generationPolicy"] = old_policy.clone();
+        saved["tasks"][id]["request_parameters"]["mcp_intent"]["generation_policy"] = old_policy;
+        let bytes = serde_json::to_vec(&saved).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let reopened = McpTools {
+            tasks: TaskService::at(registry),
+            ..tools
+        };
+        let replay = reopened
+            .dispatch("create_generation_task", request.clone())
+            .await
+            .unwrap();
+        assert_eq!(replay["task_id"], id);
+        assert_eq!(
+            replay["generation_policy"]["geometry_assistance_enabled"],
+            true
+        );
+        let mut changed = request.clone();
+        changed["generation_policy"] = json!({"geometryAssistanceEnabled":false});
+        assert_eq!(
+            reopened
+                .dispatch("create_generation_task", changed)
+                .await
+                .unwrap_err()
+                .code,
+            "IDEMPOTENCY_CONFLICT"
+        );
+        request["quality"] = json!("high");
+        assert_eq!(
+            reopened
+                .dispatch("create_generation_task", request)
+                .await
+                .unwrap_err()
+                .code,
+            "IDEMPOTENCY_CONFLICT"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert_eq!(reopened.tasks.all().await.unwrap().len(), 1);
+    }
 }
 
 #[test]
@@ -619,10 +725,15 @@ async fn official_client_token_free_http_smoke_and_local_request_rejections() {
         "not_configured"
     );
     assert_eq!(
+        app_status.structured_content.as_ref().unwrap()["geometry_assistance"]["default_enabled"],
+        false
+    );
+    assert_eq!(
         app_status.structured_content.as_ref().unwrap()["authorized_input_roots"][0],
         serde_json::to_value(std::fs::canonicalize(temp.path()).unwrap()).unwrap()
     );
-    let arguments = json!({"input_path":input,"quality":"fast","client_request_id":"protocol-request-1","generation_policy":{"geometryAssistanceEnabled":false}});
+    let arguments =
+        json!({"input_path":input,"quality":"fast","client_request_id":"protocol-request-1"});
     let inspected = client
         .call_tool(
             CallToolRequestParams::new("inspect_generation_input").with_arguments(
@@ -648,10 +759,35 @@ async fn official_client_token_free_http_smoke_and_local_request_rejections() {
     assert_eq!(inspected["plan_is_estimate"], true);
     assert!(inspected["max_splats"].is_null());
     assert!(!inspected.to_string().contains("preview_jpeg"));
-    let initial = client
+    let omitted = client
         .call_tool(
             CallToolRequestParams::new("inspect_generation_input").with_arguments(
                 json!({"input_path":input,"quality":"fast"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(omitted.is_error, Some(false));
+    let omitted = omitted.structured_content.unwrap();
+    assert_eq!(
+        omitted["generation_policy"]["geometry_assistance_enabled"],
+        false
+    );
+    assert_eq!(omitted["geometry_assistance"]["requested"], false);
+    assert!(omitted["geometry_assistance"]["view_policy"].is_null());
+    assert_eq!(omitted["geometry_assistance"]["planned_mode"], "off");
+    assert_eq!(
+        omitted["geometry_assistance"]["requires_confirmation_to_disable"],
+        false
+    );
+    assert_eq!(omitted["preflight_id"], inspected["preflight_id"]);
+    let initial = client
+        .call_tool(
+            CallToolRequestParams::new("inspect_generation_input").with_arguments(
+                json!({"input_path":input,"quality":"fast","generation_policy":{"geometryAssistanceEnabled":true}})
                     .as_object()
                     .unwrap()
                     .clone(),
@@ -676,7 +812,7 @@ async fn official_client_token_free_http_smoke_and_local_request_rejections() {
     assert_ne!(initial["preflight_id"], inspected["preflight_id"]);
     let unavailable = client.call_tool(
         CallToolRequestParams::new("create_generation_task").with_arguments(
-            json!({"input_path":input,"quality":"fast","client_request_id":"unavailable-assistance","preflight_id":initial["preflight_id"],"input_source_identity":initial["input_source_identity"]}).as_object().unwrap().clone()
+            json!({"input_path":input,"quality":"fast","client_request_id":"unavailable-assistance","generation_policy":{"geometryAssistanceEnabled":true},"preflight_id":initial["preflight_id"],"input_source_identity":initial["input_source_identity"]}).as_object().unwrap().clone()
         ),
     ).await.unwrap();
     assert_eq!(unavailable.is_error, Some(true));
@@ -716,6 +852,11 @@ async fn official_client_token_free_http_smoke_and_local_request_rejections() {
         "create_generation_task",
         created.structured_content.as_ref().unwrap(),
         false,
+    );
+    assert_eq!(
+        created.structured_content.as_ref().unwrap()["generation_policy"]
+            ["geometry_assistance_enabled"],
+        false
     );
     let task_id = created.structured_content.as_ref().unwrap()["task_id"]
         .as_str()

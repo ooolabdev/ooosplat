@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
 
 import { beforeEach, describe, expect, it } from "vitest";
+import type { GenerationInputs, MaterialMasks } from '../types/inputs';
 import {
   createGenerationDraft,
   draftGenerationPolicy,
   draftDisplayName,
   createReshootDraft,
   loadTaskWorkspace,
+  loadStartupTaskWorkspace,
   nextGenerationOrdinal,
   saveTaskWorkspace,
   TASK_WORKSPACE_STORAGE_KEY,
@@ -15,7 +17,7 @@ import {
 describe("task workspace persistence", () => {
   it('uses policy v3 for new and restored custom-sampling drafts without changing user choices', () => {
     const draft = { ...createGenerationDraft(1), frameSamplingRatio: .755, autoRetryEnabled: false };
-    expect(draftGenerationPolicy(draft)).toEqual({version:3,frameSamplingRatio:.755,autoRetryEnabled:false,geometryAssistanceEnabled:true});
+    expect(draftGenerationPolicy(draft)).toEqual({version:3,frameSamplingRatio:.755,autoRetryEnabled:false,geometryAssistanceEnabled:false});
     saveTaskWorkspace([draft], {kind:'draft',id:draft.id}, 2);
     expect(draftGenerationPolicy(loadTaskWorkspace().drafts[0])).toEqual(draftGenerationPolicy(draft));
   });
@@ -30,6 +32,27 @@ describe("task workspace persistence", () => {
   });
   beforeEach(() => localStorage.clear());
 
+  it.each(['materials', 'colmap'] as const)('drops legacy mask menu history but preserves current %s bindings on restoration and save', mode => {
+    const masks: MaterialMasks = { background: { kind: 'external', source: { kind: 'imageFolder', path: 'E:/masks/current' }, identity: 'frozen' }, foreground: null };
+    const inputs: GenerationInputs = mode === 'materials'
+      ? { mode, items: [{ id: 'photos', source: { kind: 'imageFolder', path: 'E:/photos' }, projection: 'perspective', imageMatchingStrategy: 'exhaustive', masks }] }
+      : { mode, input: { model: 'E:/sparse', images: 'E:/photos', identity: 'model-v1', masks } };
+    const draft = { ...createGenerationDraft(1), inputType: 'images' as const, inputPath: 'E:/photos', inputs };
+    saveTaskWorkspace([draft], { kind: 'draft', id: draft.id }, 2);
+    const previous = JSON.parse(localStorage.getItem(TASK_WORKSPACE_STORAGE_KEY)!);
+    previous.drafts[0].maskSources = { [mode === 'materials' ? 'photos' : 'colmap']: [masks.background, { kind: 'external', source: { kind: 'imageFolder', path: 'E:/masks/removed' }, identity: 'old' }] };
+    localStorage.setItem(TASK_WORKSPACE_STORAGE_KEY, JSON.stringify(previous));
+    const restored = loadTaskWorkspace();
+    expect(restored.drafts[0].inputs).toEqual(inputs);
+    expect(restored.drafts[0]).not.toHaveProperty('maskSources');
+    expect(restored.drafts[0].needsValidation).toBe(true);
+    saveTaskWorkspace(restored.drafts, restored.selected, restored.nextOrdinal);
+    const raw = localStorage.getItem(TASK_WORKSPACE_STORAGE_KEY)!;
+    expect(raw).not.toContain('"maskSources"');
+    expect(raw).not.toContain('E:/masks/removed');
+    expect(loadTaskWorkspace().drafts[0].inputs).toEqual(inputs);
+  });
+
   it('persists concrete device choices independently across generation and reshoot drafts', () => {
     const first = { ...createGenerationDraft(1), gpuSelection: { localDeviceId:'gpu-0', deviceKind:'discreteGpu' as const, selectionConfidence:'uniqueModel' as const } };
     const second = { ...createReshootDraft(2,'source','Source','fast'), gpuSelection: { ...first.gpuSelection, localDeviceId:'gpu-1' } };
@@ -37,23 +60,33 @@ describe("task workspace persistence", () => {
     expect(loadTaskWorkspace().drafts.map(d=>d.gpuSelection)).toEqual([first.gpuSelection,second.gpuSelection]);
   });
 
-  it('defaults new and reshoot drafts on but persists an explicit off independently of quality and retry', () => {
+  it('defaults new generation and reshoot drafts off but restores explicit choices independently of quality and retry', () => {
     const generation = createGenerationDraft(1);
     const reshoot = createReshootDraft(2, 'source', 'Source', 'balanced');
-    expect(generation.geometryAssistanceEnabled).toBe(true);
-    expect(reshoot.geometryAssistanceEnabled).toBe(true);
+    expect(draftGenerationPolicy(generation).geometryAssistanceEnabled).toBe(false);
+    expect(draftGenerationPolicy(reshoot).geometryAssistanceEnabled).toBe(false);
     const off = { ...generation, geometryAssistanceEnabled: false, autoRetryEnabled: false, quality: 'high' as const };
-    saveTaskWorkspace([off, reshoot], { kind: 'draft', id: off.id }, 3);
-    const [saved, child] = loadTaskWorkspace().drafts;
-    expect(draftGenerationPolicy(saved).geometryAssistanceEnabled).toBe(false);
-    expect(child.geometryAssistanceEnabled).toBe(true);
-    const stored = JSON.parse(localStorage.getItem(TASK_WORKSPACE_STORAGE_KEY)!);
-    delete stored.drafts[0].geometryAssistanceEnabled;
-    delete stored.drafts[1].geometryAssistanceEnabled;
-    stored.drafts[1].linkedProjectId = 'old-project';
-    localStorage.setItem(TASK_WORKSPACE_STORAGE_KEY, JSON.stringify(stored));
-    expect(loadTaskWorkspace().drafts[0].geometryAssistanceEnabled).toBe(true);
-    expect(loadTaskWorkspace().drafts[1].geometryAssistanceEnabled).toBeUndefined();
+    const on = { ...reshoot, geometryAssistanceEnabled: true };
+    const linkedOn = { ...createGenerationDraft(3), linkedProjectId: 'saved-on', geometryAssistanceEnabled: true };
+    const linkedOff = { ...createGenerationDraft(4), linkedProjectId: 'saved-off', geometryAssistanceEnabled: false };
+    const drafts = [off, on, linkedOn, linkedOff];
+    saveTaskWorkspace(drafts, { kind: 'draft', id: off.id }, 5);
+    const restored = loadStartupTaskWorkspace().drafts;
+    expect(restored.map(draft => draft.geometryAssistanceEnabled)).toEqual([false, true, true, false]);
+    expect(draftGenerationPolicy(restored[0])).toEqual(draftGenerationPolicy(off));
+    expect(draftGenerationPolicy(restored[1])).toEqual(draftGenerationPolicy(on));
+  });
+
+  it('defaults only unsubmitted legacy drafts with no saved geometry choice to off', () => {
+    const drafts = [
+      createGenerationDraft(1),
+      createReshootDraft(2, 'source', 'Source', 'balanced'),
+      { ...createGenerationDraft(3), linkedProjectId: 'old-project' },
+      { ...createReshootDraft(4, 'source', 'Source', 'fast'), running: true },
+    ].map(draft => ({ ...draft, geometryAssistanceEnabled: undefined }));
+    saveTaskWorkspace(drafts, { kind: 'draft', id: drafts[0].id }, 5);
+    const restored = loadStartupTaskWorkspace().drafts;
+    expect(restored.map(draft => draft.geometryAssistanceEnabled)).toEqual([false, false, undefined, undefined]);
   });
 
   it("hides display ordinals without changing draft identities or recovery order", () => {
@@ -65,12 +98,19 @@ describe("task workspace persistence", () => {
     const restored = loadTaskWorkspace();
     expect(restored.drafts.map(d => [d.id, d.ordinal])).toEqual(drafts.map(d => [d.id, d.ordinal]));
     expect(restored.selected).toEqual({ kind: 'draft', id: drafts[1].id });
+    expect(loadStartupTaskWorkspace().selected).toEqual({ kind: 'draft', id: drafts[0].id });
+  });
+
+  it.each(['project', 'task'] as const)('opens the first draft instead of the last %s on application restart', kind => {
+    const drafts = [createGenerationDraft(1), createGenerationDraft(2)];
+    saveTaskWorkspace(drafts, { kind, id: 'historical-id' }, 3);
+    expect(loadStartupTaskWorkspace().selected).toEqual({ kind: 'draft', id: drafts[0].id });
   });
 
   it("creates a standby generation draft by default", () => {
     const workspace = loadTaskWorkspace();
     expect(workspace.drafts).toHaveLength(1);
-    expect(workspace.drafts[0]).toMatchObject({ kind: "generation", running: false, generationPolicyVersion: 9 });
+    expect(workspace.drafts[0]).toMatchObject({ kind: "generation", running: false, generationPolicyVersion: 9, geometryAssistanceEnabled: false });
     expect(workspace.drafts[0].id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
   });
 

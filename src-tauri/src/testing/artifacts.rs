@@ -420,11 +420,91 @@ pub(super) fn geometry_maps(h: &Harness, args: &[String]) -> Result<String> {
             return Err(invalid("invalid isolated inference capability fixture"));
         }
     } else {
-        let model = crate::reconstruction::direct_input::read_model(
-            &request.input_root.parent().unwrap().join("sparse/0"),
-        )?;
+        let parent = request
+            .input_root
+            .parent()
+            .ok_or_else(|| invalid("missing inference image parent"))?;
+        let masked = parent
+            .file_name()
+            .is_some_and(|name| name == "moge-mask-inputs");
+        let dataset = if masked {
+            let dataset = parent
+                .parent()
+                .ok_or_else(|| invalid("missing masked dataset"))?
+                .join("dataset");
+            safe_path(&h.root, &dataset)?;
+            let signature = dataset.join("inputs-dataset.json");
+            let hash = inference::sha256(&signature).map_err(invalid)?;
+            let key = request
+                .input_root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| invalid("invalid masked input identity"))?;
+            let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&signature)?)?;
+            if !key
+                .strip_prefix(&format!("{hash}-"))
+                .and_then(|max| max.parse::<u32>().ok())
+                .is_some_and(|max| max > 0)
+                || !value[1]["mask_training"].is_object()
+            {
+                return Err(invalid(
+                    "masked inference identity is not bound to its dataset",
+                ));
+            }
+            dataset
+        } else {
+            parent.to_owned()
+        };
+        let model = crate::reconstruction::direct_input::read_model(&dataset.join("sparse/0"))?;
         if images.len() != model.images.len() {
             return Err(invalid("inference was not scoped to registered views"));
+        }
+        if masked {
+            let names: std::collections::BTreeSet<_> = model
+                .images
+                .iter()
+                .map(|view| view.pose.name.as_str())
+                .collect();
+            if images
+                .iter()
+                .map(|view| view.name.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                != names
+            {
+                return Err(invalid("masked inference view membership mismatch"));
+            }
+            for input in images {
+                let view = model
+                    .images
+                    .iter()
+                    .find(|view| view.pose.name == input.name)
+                    .ok_or_else(|| invalid("unknown masked view"))?;
+                let camera = model
+                    .cameras
+                    .iter()
+                    .find(|cam| cam.id == view.pose.camera_id)
+                    .ok_or_else(|| invalid("missing masked camera"))?;
+                let (fx, fy, cx, cy) = match (camera.model_id, camera.params.as_slice()) {
+                    (0, [f, cx, cy]) => (*f, *f, *cx, *cy),
+                    (1, [fx, fy, cx, cy]) => (*fx, *fy, *cx, *cy),
+                    _ => return Err(invalid("non-pinhole masked inference")),
+                };
+                let sx = f64::from(input.camera.width) / camera.width as f64;
+                let sy = f64::from(input.camera.height) / camera.height as f64;
+                if sx > 1.0
+                    || sy > 1.0
+                    || [
+                        (input.camera.fx, fx * sx),
+                        (input.camera.fy, fy * sy),
+                        (input.camera.cx, cx * sx),
+                        (input.camera.cy, cy * sy),
+                    ]
+                    .iter()
+                    .any(|(a, b)| (a - b).abs() > 1e-8)
+                {
+                    return Err(invalid("masked inference camera scaling mismatch"));
+                }
+            }
         }
     }
     for input in images {
@@ -720,6 +800,7 @@ pub(super) fn mapper(args: &[String], registered: Option<usize>) -> Result<Strin
         registered,
         &std::collections::BTreeMap::new(),
         &lifecycle::Scope::default(),
+        false,
     )
 }
 pub(super) fn mapper_scoped(
@@ -734,13 +815,18 @@ pub(super) fn mapper_scoped(
             .map(|f| f.registered_by_source.clone())
             .unwrap_or_default(),
         scope,
+        false,
     )
+}
+pub(super) fn mapper_rejected_success(args: &[String], scope: &lifecycle::Scope) -> Result<String> {
+    mapper_impl(args, Some(2), &BTreeMap::new(), scope, true)
 }
 fn mapper_impl(
     args: &[String],
     registered: Option<usize>,
     limits: &BTreeMap<String, usize>,
     scope: &lifecycle::Scope,
+    rejected_success: bool,
 ) -> Result<String> {
     let db = sql(Connection::open(engine::argument(args, "--database_path")?))?;
     let mut q = sql(db.prepare("SELECT image_id,name,camera_id FROM images ORDER BY image_id"))?;
@@ -860,9 +946,22 @@ fn mapper_impl(
             }
         }
     }
+    if rejected_success {
+        for camera in &mut model.cameras {
+            if camera.model_id != 2 || camera.params.len() != 4 {
+                return Err(invalid(
+                    "expected SIMPLE_RADIAL for rejected-success fixture",
+                ));
+            }
+            camera.params[3] = 1.9898736274790227;
+        }
+    }
     model.validate()?;
     let out = PathBuf::from(engine::argument(args, "--output_path")?);
     model.write(&out.join("0"))?;
+    if rejected_success {
+        return Ok("Registering initial image pair #1 and #2\nGlobal bundle adjustment\nDiscarding reconstruction due to bad initial pair\nFinding good initial image pair\nNo good initial image pair found.\n".into());
+    }
     Ok(format!(
         "Registering initial image pair #1 and #2\nRegistering image #{} (num_reg_frames={})\n",
         rows.len(),
@@ -981,6 +1080,7 @@ mod tests {
         assert_eq!(model.cameras.len(), 1);
         let inspection =
             crate::reconstruction::direct_input::inspect(&crate::pipeline::inputs::ColmapInput {
+                masks: None,
                 model: output.join("0"),
                 images: frames,
                 database: Some(db),

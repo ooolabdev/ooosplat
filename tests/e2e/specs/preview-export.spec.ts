@@ -117,11 +117,14 @@ test.describe('native model export', () => {
 
 test.describe('native higher-band SOG encoding', () => {
   test.skip(process.env.OOOSPLAT_E2E_REQUIRE_PREVIEW !== '1', 'Opt-in real viewport acceptance: explicitly run preview-export.spec.ts.');
-  test.use({ scenario: { name: 'native-sog-sh3-export', inputs: [{ name: 'photos', kind: 'images', count: 30 }], sogSh3Fixture: true } });
+  // Thirty 144×96 registered views with the fixture's original mean track of
+  // 30 give the Fast recipe a 9,289-splat budget, above the fixed 8,192-point SH3 model.
+  test.use({ scenario: { name: 'native-sog-sh3-export', inputs: [{ name: 'photos', kind: 'images', count: 30, width: 144, height: 96 }], sogSh3Fixture: true } });
   test('keeps SH3 and every Gaussian through the actual WebView2 encoder', async ({ app }) => {
     test.setTimeout(90_000);
     const completed = await completedProject(app), project = app.project(completed), task = app.task(completed);
     const original = digest(await readFile(path.join(project.path, 'final.ply')));
+    expect(project.state.brushTraining.resolved.preset.maxSplats).toBe(9289);
     expect(project.metadata.output.splatCount).toBe(8192);
     await openPreview(app, task.task_id);
     // Observe the production worker's completed result; do not replace the

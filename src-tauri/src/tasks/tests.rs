@@ -333,6 +333,7 @@ async fn new_camera_policy_rejects_mixed_image_dimensions_before_registering_a_t
         let parameters = explicit_inputs.then(|| serde_json::json!({
             "generationPolicy":{"geometryAssistanceEnabled":false},
             "inputs": GenerationInputs::Materials { items: vec![MaterialInput {
+                masks: None,
                 id: "photos".into(), source: InputSource::ImageFolder { path: images.clone() },
                 identity: None, projection: crate::video::panorama::VideoProjection::Perspective,
                 image_matching_strategy: Default::default(), camera_relation: None,
@@ -377,6 +378,7 @@ async fn new_camera_policy_accepts_orientation_swapped_dimensions_for_all_image_
         let parameters = explicit_inputs.then(|| serde_json::json!({
             "generationPolicy":{"geometryAssistanceEnabled":false},
             "inputs": GenerationInputs::Materials { items: vec![MaterialInput {
+                masks: None,
                 id: "photos".into(), source: InputSource::Images { paths: vec![
                     images.join("landscape.png"), images.join("portrait.png")
                 ] },
@@ -419,6 +421,7 @@ async fn geometry_admission_requires_a_verified_runtime_only_for_enabled_new_mat
     }
     let inputs = GenerationInputs::Materials {
         items: vec![MaterialInput {
+            masks: None,
             id: "photos".into(),
             source: InputSource::ImageFolder {
                 path: photos.clone(),
@@ -435,11 +438,19 @@ async fn geometry_admission_requires_a_verified_runtime_only_for_enabled_new_mat
     let service = TaskService::at(root.path().join("registry"));
     let engines = EnginePaths::from_root(root.path().join("missing-engines"));
     let projects = root.path().join("projects");
-    for policy in [
-        serde_json::json!({}),
-        serde_json::json!({"geometryAssistanceEnabled":true}),
+    let error = service.create_with_engines(None, photos.clone(), Quality::Fast,
+        projects.clone(), true, "gui", None,
+        Some(serde_json::json!({"inputs":inputs,"generationPolicy":{"geometryAssistanceEnabled":true}})),
+        engines.clone()).await.unwrap_err();
+    assert_eq!(error.code, "GEOMETRY_UNAVAILABLE");
+    assert!(service.all().await.unwrap().is_empty());
+    assert!(!projects.exists());
+    for request in [
+        serde_json::json!({"inputs":inputs}),
+        serde_json::json!({"inputs":inputs,"generationPolicy":{}}),
+        serde_json::json!({"inputs":inputs,"generationPolicy":{"geometryAssistanceEnabled":false}}),
     ] {
-        let error = service
+        let created = service
             .create_with_engines(
                 None,
                 photos.clone(),
@@ -448,27 +459,20 @@ async fn geometry_admission_requires_a_verified_runtime_only_for_enabled_new_mat
                 true,
                 "gui",
                 None,
-                Some(serde_json::json!({"inputs":inputs,"generationPolicy":policy})),
+                Some(request),
                 engines.clone(),
             )
             .await
-            .unwrap_err();
-        assert_eq!(error.code, "GEOMETRY_UNAVAILABLE");
-        assert!(service.all().await.unwrap().is_empty());
-        assert!(!projects.exists());
+            .unwrap();
+        let policy = created.generation_policy.unwrap();
+        assert_eq!(policy.geometry_assistance_enabled, Some(false));
+        assert_eq!(policy.geometry_view_policy, None);
+        assert_eq!(
+            created.request_parameters.unwrap()["generationPolicy"]["geometryAssistanceEnabled"],
+            false
+        );
     }
-    let created = service.create_with_engines(None, photos, Quality::Fast,
-        projects.clone(), true, "gui", None,
-        Some(serde_json::json!({"inputs":inputs,"generationPolicy":{"geometryAssistanceEnabled":false}})),
-        engines).await.unwrap();
-    assert_eq!(
-        created
-            .generation_policy
-            .unwrap()
-            .geometry_assistance_enabled,
-        Some(false)
-    );
-    assert_eq!(service.all().await.unwrap().len(), 1);
+    assert_eq!(service.all().await.unwrap().len(), 3);
     assert!(!projects.exists());
 }
 
@@ -1081,6 +1085,17 @@ fn generation_defaults_are_not_retry_consent_and_invalid_ratios_are_rejected() {
     let defaults = generation_parameters(None).unwrap();
     assert_eq!(defaults["generationPolicy"]["autoRetryEnabled"], true);
     assert_eq!(
+        defaults["generationPolicy"]["geometryAssistanceEnabled"],
+        false
+    );
+    assert!(defaults["generationPolicy"]
+        .get("geometryViewPolicy")
+        .is_none());
+    let legacy_parameters = normalize_generation_parameters(None, false).unwrap();
+    assert!(legacy_parameters["generationPolicy"]
+        .get("geometryAssistanceEnabled")
+        .is_none());
+    assert_eq!(
         defaults["generationPolicy"]["version"],
         crate::pipeline::generation_policy::VERSION
     );
@@ -1099,6 +1114,22 @@ fn generation_defaults_are_not_retry_consent_and_invalid_ratios_are_rejected() {
     ))
     .unwrap();
     assert_eq!(legacy["generationPolicy"]["autoRetryEnabled"], false);
+    assert_eq!(
+        legacy["generationPolicy"]["geometryAssistanceEnabled"],
+        false
+    );
+    let opted_in = generation_parameters(Some(serde_json::json!({
+        "generationPolicy":{"geometryAssistanceEnabled":true}
+    })))
+    .unwrap();
+    assert_eq!(
+        opted_in["generationPolicy"]["geometryAssistanceEnabled"],
+        true
+    );
+    assert_eq!(
+        opted_in["generationPolicy"]["geometryViewPolicy"],
+        "bounded64V2"
+    );
     for ratio in [0., -1., 1.1] {
         assert!(generation_parameters(Some(
             serde_json::json!({"generationPolicy":{"frameSamplingRatio":ratio}})
@@ -1265,20 +1296,23 @@ async fn failed_retry_uses_the_saved_v5_checkpoint_policy_and_configuration() {
 
 #[tokio::test]
 async fn all_stop_reasons_continue_with_saved_actual_recipe_and_spent_allowances() {
-    for status in [
-        TaskStatus::Failed,
-        TaskStatus::Cancelled,
-        TaskStatus::Interrupted,
+    for (status, geometry) in [
+        (TaskStatus::Failed, None),
+        (TaskStatus::Cancelled, None),
+        (TaskStatus::Interrupted, None),
+        (TaskStatus::Interrupted, Some(true)),
+        (TaskStatus::Interrupted, Some(false)),
     ] {
         let (root, service, task) = fixture().await;
         let previous_run = notification_run(&service, task.task_id);
         let project = root.path().join("saved-work-order");
         std::fs::create_dir_all(&project).unwrap();
         let policy = crate::pipeline::generation_policy::GenerationPolicy {
-            version: 5,
+            version: if geometry.is_none() { 5 } else { 9 },
             auto_retry_enabled: true,
-            geometry_assistance_enabled: None,
-            geometry_view_policy: None,
+            geometry_assistance_enabled: geometry,
+            geometry_view_policy: (geometry == Some(true))
+                .then_some(ooo_splat_inference::geometry_schedule::Policy::Bounded64V2),
             frame_sampling_ratio: Some(0.4),
             frame_sampling_fps: None,
         };
@@ -1395,6 +1429,11 @@ async fn all_stop_reasons_continue_with_saved_actual_recipe_and_spent_allowances
             .await
             .unwrap();
         assert!(restored.automatically_retried);
+        assert_eq!(restored.generation_policy, Some(policy));
+        assert_eq!(
+            restored.request_parameters.unwrap()["generationPolicy"],
+            serde_json::to_value(policy).unwrap()
+        );
         assert_eq!(restored.runs[1].continued_from_status, Some(status));
     }
 }
@@ -2662,6 +2701,67 @@ async fn fixture() -> (tempfile::TempDir, TaskService, TaskRecord) {
         .await
         .unwrap();
     (root, service, task)
+}
+
+#[tokio::test]
+async fn desktop_snapshot_defers_historical_logs_but_keeps_live_events_and_actual_hardware() {
+    use crate::engines::gpu_selection::{BrushDeviceKind, GpuSelection, SelectionConfidence};
+    use crate::pipeline::{
+        run_observation::{GeometryMode, RunObservations},
+        EventKind,
+    };
+    let (_root, service, task) = fixture().await;
+    let run = notification_run(&service, task.task_id);
+    let selection = GpuSelection {
+        local_device_id: "saved-device".into(),
+        device_kind: BrushDeviceKind::DiscreteGpu,
+        selection_confidence: SelectionConfidence::UniqueModel,
+    };
+    {
+        let mut records = service.records();
+        let task = records.tasks.get_mut(&task.task_id).unwrap();
+        task.gpu_selection = Some(selection.clone());
+        task.runs.last_mut().unwrap().run_observations = Some(Box::new(RunObservations {
+            geometry_mode: Some(GeometryMode::NormalsOnly),
+            ..Default::default()
+        }));
+        for sequence in 1..500 {
+            let mut event = notification_event(sequence, EventKind::Log);
+            event.message = "long historical log ".repeat(60);
+            task.recent_events.push(event);
+        }
+        task.recent_events
+            .push(notification_event(500, EventKind::Progress));
+    }
+    let live = service.desktop_views().await.unwrap().pop().unwrap();
+    assert_eq!(live.recent_events.len(), 500);
+    assert!(!live.recent_events_deferred);
+    {
+        let mut records = service.records();
+        records.tasks.get_mut(&task.task_id).unwrap().status = TaskStatus::Failed;
+    }
+    let full = service.get(task.task_id).await.unwrap();
+    let history = service.desktop_views().await.unwrap().pop().unwrap();
+    assert_eq!(history.status, TaskStatus::Failed);
+    assert_eq!(history.run_id, Some(run));
+    assert!(history.recent_events_deferred);
+    assert_eq!(history.recent_events.len(), 1);
+    assert_eq!(history.recent_events[0].sequence, 500);
+    assert_eq!(history.gpu_selection, Some(selection));
+    assert_eq!(
+        history.runs[0]
+            .run_observations
+            .as_ref()
+            .unwrap()
+            .geometry_mode,
+        Some(GeometryMode::NormalsOnly)
+    );
+    let bytes = serde_json::to_vec(&history).unwrap();
+    assert!(bytes.len() * 10 < serde_json::to_vec(&full).unwrap().len());
+    assert_eq!(
+        service.get(task.task_id).await.unwrap().recent_events.len(),
+        500
+    );
 }
 
 async fn persist_bound_project_metadata(service: &TaskService, id: Uuid) {
@@ -4016,6 +4116,315 @@ async fn task_start_reports_runner_metrics_for_generation_resume_and_reshoot() {
 }
 
 #[tokio::test]
+async fn accepted_image_collections_emit_terminal_metrics_even_without_a_scalar_frame_plan() {
+    use crate::pipeline::inputs::{GenerationInputs, InputSource, MaterialInput};
+    let root = tempfile::tempdir().unwrap();
+    let left = root.path().join("photos-a");
+    let right = root.path().join("photos-b");
+    let rotated = root.path().join("photos-rotated");
+    for folder in [&left, &right, &rotated] {
+        std::fs::create_dir(folder).unwrap();
+        image::RgbImage::new(32, 24)
+            .save(folder.join("a.png"))
+            .unwrap();
+        let (w, h) = if folder == &rotated {
+            (24, 32)
+        } else {
+            (32, 24)
+        };
+        image::RgbImage::new(w, h)
+            .save(folder.join("b.png"))
+            .unwrap();
+    }
+    let make_item = |id: &str, path: &Path| MaterialInput {
+        masks: None,
+        id: id.into(),
+        source: InputSource::ImageFolder {
+            path: path.to_owned(),
+        },
+        identity: None,
+        projection: Default::default(),
+        image_matching_strategy: Default::default(),
+        camera_relation: None,
+        confirmed_small_images: true,
+        confirmed_image_order: true,
+        frame_removal_fps: None,
+    };
+    let service = TaskService::at(root.path().join("registry"));
+    let (telemetry, captured) = TelemetryService::recording(root.path().join("telemetry.json"));
+    telemetry.enable_for_test().await;
+    let mut expected_count = 0;
+    for (path, items) in [
+        (
+            left.clone(),
+            vec![make_item("a", &left), make_item("b", &right)],
+        ),
+        (
+            rotated.clone(),
+            vec![make_item("mixed-orientation", &rotated)],
+        ),
+    ] {
+        let task = service
+            .create(
+                None,
+                path,
+                Quality::Fast,
+                root.path().join("projects"),
+                true,
+                "gui",
+                None,
+                Some(serde_json::json!({
+                    "inputs":GenerationInputs::Materials { items },
+                    "generationPolicy":{"geometryAssistanceEnabled":false},
+                })),
+            )
+            .await
+            .unwrap();
+        // The first accepted run fails before a project/reconstruction exists.
+        // It must be counted, and another run of the same task is a resume.
+        for continuing in [false, true] {
+            *service.executor.lock().unwrap() = Some(Arc::new(move |task, runner| {
+                Box::pin(async move {
+                    if !continuing {
+                        return Err(crate::error::SplatError::Io(
+                            std::io::ErrorKind::PermissionDenied.into(),
+                        ));
+                    }
+                    // Even a late legacy per-source metric must not populate
+                    // the task-level scalar for these collections.
+                    let output = write_planner_fixture(&runner, &task, 4, true);
+                    Ok(PipelineResult {
+                        project_id: Uuid::new_v4().to_string(),
+                        project_path: task.projects_root.clone(),
+                        final_ply: output.final_ply,
+                        file_size: output.file_size,
+                        splat_count: output.splat_count,
+                        input_images: output.input_images,
+                        registered_images: output.registered_images,
+                        registered_ratio: output.registered_ratio,
+                        points_3d: output.points_3d,
+                        duration_ms: 100,
+                        completed_at: Utc::now(),
+                        warning: None,
+                        logs_directory: task.projects_root.join("logs"),
+                        source_duration_seconds: None,
+                    })
+                })
+            }));
+            let receipt = service
+                .start_inner(
+                    task.task_id,
+                    default_engine_paths(None),
+                    Some(telemetry.clone()),
+                    continuing,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(receipt.accepted);
+            let final_task = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                service.wait(task.task_id),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                final_task.status,
+                if continuing {
+                    TaskStatus::Completed
+                } else {
+                    TaskStatus::Failed
+                }
+            );
+            if !continuing {
+                assert!(final_task.project_id.is_none());
+            }
+            expected_count += 1;
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let ready = {
+                        let events = captured.lock().unwrap();
+                        events
+                            .iter()
+                            .filter(|e| e["event"] == "planner_evaluation")
+                            .count()
+                            == expected_count
+                            && events
+                                .iter()
+                                .filter(|e| e["event"] == "generation_started")
+                                .count()
+                                == expected_count
+                    };
+                    if ready {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let events = captured.lock().unwrap();
+            let start = events
+                .iter()
+                .rfind(|e| e["event"] == "generation_started")
+                .unwrap();
+            let p = &events
+                .iter()
+                .rfind(|e| e["event"] == "planner_evaluation")
+                .unwrap()["properties"];
+            assert_eq!(start["properties"]["inputType"], "images");
+            assert_eq!(p["inputType"], "images");
+            assert_eq!(p["runKind"], if continuing { "resume" } else { "new" });
+            assert_eq!(
+                p["outcome"],
+                if continuing { "completed" } else { "failed" }
+            );
+            assert!(p["framePlan"].is_null());
+            assert_eq!(p["geometryAssistance"]["requested"], false);
+            assert_eq!(p["geometryAssistance"]["mode"], "not_reached");
+            if !continuing {
+                assert_eq!(p["errorCode"], "io_failed");
+                assert!(p["initialReconstruction"].is_null());
+            } else {
+                assert_eq!(p["finalResult"]["splatCount"], 40);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn continuation_reports_saved_mixed_input_and_only_current_run_geometry() {
+    use crate::pipeline::{
+        generation_policy::GenerationPolicy,
+        inputs::{GenerationInputs, InputCheckpoint},
+        run_observation::{Backend, Fact, GeometryMode, Work},
+    };
+    let (root, service, task) = fixture().await;
+    let project = root.path().join("saved-mixed-project");
+    std::fs::create_dir(&project).unwrap();
+    let mut saved = crate::project::PipelineStateFile::created(Quality::Balanced);
+    let old_run = Uuid::new_v4();
+    saved.generation_policy = Some(GenerationPolicy {
+        geometry_assistance_enabled: Some(true),
+        ..Default::default()
+    });
+    saved.inputs = Some(InputCheckpoint::new(
+        serde_json::from_value::<GenerationInputs>(serde_json::json!({
+            "mode":"materials","items":[
+                {"id":"video","source":{"kind":"video","path":"unused.mp4"},"identity":"vid"},
+                {"id":"images","source":{"kind":"imageFolder","path":"unused"},"identity":"img"}
+            ]
+        }))
+        .unwrap(),
+    ));
+    atomic_write_json(&project.join("state.json"), &saved)
+        .await
+        .unwrap();
+    {
+        let mut records = service.records();
+        let t = records.tasks.get_mut(&task.task_id).unwrap();
+        t.project_id = Some(Uuid::new_v4());
+        t.project_path = Some(project);
+        t.status = TaskStatus::Interrupted;
+        t.run_id = Some(old_run);
+    }
+    persist_bound_project_metadata(&service, task.task_id).await;
+    let (telemetry, captured) = TelemetryService::recording(root.path().join("telemetry.json"));
+    telemetry.enable_for_test().await;
+    let observe = service.clone();
+    *service.executor.lock().unwrap() = Some(Arc::new(move |task, _runner| {
+        let observe = observe.clone();
+        Box::pin(async move {
+            let run = observe.records().tasks[&task.task_id].run_id.unwrap();
+            let send = |r, fact| {
+                observe.on_runner_update(task.task_id, r, RunnerUpdate::Observation(fact))
+            };
+            send(old_run, Fact::Requested(false));
+            send(run, Fact::WorkStarted(Work::Inference));
+            send(run, Fact::Verified(Work::Inference, Backend::Cpu));
+            send(run, Fact::WorkTime(Work::Inference, 42));
+            send(
+                run,
+                Fact::BrushStarted {
+                    oom_retry: false,
+                    cap: Some(1000),
+                    geometry_mode: Some(GeometryMode::NormalsOnly),
+                },
+            );
+            send(
+                old_run,
+                Fact::BrushStarted {
+                    oom_retry: false,
+                    cap: None,
+                    geometry_mode: Some(GeometryMode::Off),
+                },
+            );
+            Err(crate::error::SplatError::BrushOutOfMemory("fixture".into()))
+        })
+    }));
+    let receipt = service
+        .start_inner(
+            task.task_id,
+            default_engine_paths(None),
+            Some(telemetry),
+            true,
+            Some(old_run),
+        )
+        .await
+        .unwrap();
+    assert!(receipt.accepted);
+    let completed = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        service.wait(task.task_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(completed.status, TaskStatus::Failed);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let ready = {
+                let events = captured.lock().unwrap();
+                [
+                    "generation_started",
+                    "planner_evaluation",
+                    "generation_failed",
+                ]
+                .iter()
+                .all(|name| events.iter().any(|e| e["event"] == *name))
+            };
+            if ready {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let events = captured.lock().unwrap();
+    let started = events
+        .iter()
+        .find(|e| e["event"] == "generation_started")
+        .unwrap();
+    assert_eq!(started["properties"]["inputType"], "mixed");
+    let p = &events
+        .iter()
+        .find(|e| e["event"] == "planner_evaluation")
+        .unwrap()["properties"];
+    assert_eq!(p["inputType"], "mixed");
+    assert_eq!(p["runKind"], "resume");
+    assert_eq!(p["outcome"], "failed");
+    assert_eq!(p["errorCode"], "brush_out_of_memory");
+    assert!(p["framePlan"].is_null());
+    let geometry = &p["geometryAssistance"];
+    assert_eq!(geometry["requested"], true);
+    assert_eq!(geometry["mode"], "normals_only");
+    assert_eq!(geometry["inference"]["backend"], "cpu");
+    assert_eq!(geometry["inference"]["elapsedMs"], 42);
+}
+
+#[tokio::test]
 async fn task_cancellation_and_disabled_analytics_send_no_terminal_statistics() {
     for cancelled in [true, false] {
         let (root, service, task) = fixture().await;
@@ -5091,6 +5500,101 @@ async fn invalid_or_mismatched_committed_final_ply_only_interrupts_its_task() {
             TaskStatus::Created
         );
     }
+}
+
+#[tokio::test]
+async fn publication_recovery_persists_the_same_registry_snapshot_as_normal_writes() {
+    use crate::pipeline::publication::{self, PublicationPhase};
+    use crate::presets::BrushDensificationPreset;
+
+    let fixture = committed_task_fixture().await;
+    let registry_root = fixture.root.path().join("registry");
+    let registry_path = registry_root.join("tasks.json");
+    let densification = BrushDensificationPreset {
+        growth_grad_threshold: 0.0022,
+        growth_select_fraction: 0.11,
+        growth_stop_iter: 7000,
+    };
+    let unaffected_before = {
+        let mut registry = fixture.service.records();
+        let affected = registry.tasks.get_mut(&fixture.task.task_id).unwrap();
+        // The model is committed, but an earlier process did not finish
+        // persisting the task view.
+        affected.status = TaskStatus::Running;
+        affected.configuration.brush_profiles.fast.densification = Some(densification);
+        let unaffected = registry.tasks.get_mut(&fixture.other.task_id).unwrap();
+        unaffected.configuration.brush_profiles.fast.densification = Some(densification);
+        serde_json::to_value(unaffected).unwrap()
+    };
+    fixture.service.persist().await.unwrap();
+
+    let restored = TaskService::at(registry_root);
+    *restored.executor.lock().unwrap() = Some(Arc::new(|_, _| {
+        Box::pin(async { panic!("Committed recovery must not execute generation") })
+    }));
+    let recovered = restored.get(fixture.task.task_id).await.unwrap();
+    assert_eq!(recovered.status, TaskStatus::Completed);
+    assert!(recovered.result.is_some());
+    assert_eq!(
+        recovered.configuration.brush_profiles.fast.densification,
+        Some(densification)
+    );
+    assert_eq!(
+        serde_json::to_value(restored.get(fixture.other.task_id).await.unwrap()).unwrap(),
+        unaffected_before
+    );
+    assert_eq!(
+        publication::load_transaction(&fixture.project, &fixture.transaction)
+            .await
+            .unwrap()
+            .unwrap()
+            .phase,
+        PublicationPhase::Reconciled
+    );
+
+    let recovered_bytes = std::fs::read(&registry_path).unwrap();
+    let in_memory_snapshot = serde_json::to_value(&*restored.records()).unwrap();
+    assert_eq!(
+        recovered_bytes,
+        serde_json::to_vec_pretty(&in_memory_snapshot).unwrap()
+    );
+    restored.persist().await.unwrap();
+    assert_eq!(std::fs::read(&registry_path).unwrap(), recovered_bytes);
+}
+
+#[tokio::test]
+async fn clean_startup_does_not_rewrite_registry_but_still_verifies_all_committed_bytes() {
+    let fixture = committed_task_fixture().await;
+    let registry_root = fixture.root.path().join("registry");
+    let registry_path = registry_root.join("tasks.json");
+    let first = TaskService::at(registry_root.clone());
+    assert_eq!(
+        first.get(fixture.task.task_id).await.unwrap().status,
+        TaskStatus::Completed
+    );
+    drop(first);
+    // Valid, distinctive trailing whitespace proves that a clean startup
+    // did not merely replace the registry with equivalent pretty JSON.
+    let mut bytes = std::fs::read(&registry_path).unwrap();
+    bytes.extend_from_slice(b"\n \t \n");
+    std::fs::write(&registry_path, &bytes).unwrap();
+    let healthy = TaskService::at(registry_root.clone());
+    assert_eq!(
+        healthy.get(fixture.task.task_id).await.unwrap().status,
+        TaskStatus::Completed
+    );
+    assert_eq!(std::fs::read(&registry_path).unwrap(), bytes);
+    drop(healthy);
+
+    // Same size and an intact PLY header are not evidence of an unchanged
+    // model. The digest must still find this single payload-byte change.
+    let mut tampered = fixture.model.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    std::fs::write(&fixture.final_ply, &tampered).unwrap();
+    let restarted = TaskService::at(registry_root);
+    let unavailable = restarted.get(fixture.task.task_id).await.unwrap();
+    assert_eq!(unavailable.status, TaskStatus::Interrupted);
+    assert_eq!(unavailable.error.unwrap().code, "ARTIFACT_UNAVAILABLE");
 }
 
 #[tokio::test]

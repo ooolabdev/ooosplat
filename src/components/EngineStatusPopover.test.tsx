@@ -39,6 +39,19 @@ afterEach(async () => {
 });
 
 describe('engine status hover panel', () => {
+  it('keeps static MoGe resource health but does not repeat the hardware capability card in the popover', async () => {
+    const engines = allEngines();
+    engines[3].geometryModel = { state: 'ready', path: 'E:/models/moge2.onnx', detail: '' };
+    await render(engines);
+    expect(trigger().textContent).toBe('引擎就绪');
+    expect(trigger().getAttribute('data-engines-ready')).toBe('true');
+    await hover(); await advance(150);
+    expect(panel()?.querySelector('[aria-label="COLMAP"]')).not.toBeNull();
+    const model = panel()?.querySelector('[aria-label="MoGe-2"]');
+    expect(model?.textContent).toContain('模型状态正常');
+    expect(model?.textContent).not.toContain('深度与法线辅助');
+    expect(model?.querySelector('.acceleration-status')).toBeNull();
+  });
   it.each([
     ['zh-CN', '引擎就绪', '模型状态正常', '1 个引擎异常', '模型状态异常', '模型状态未配置'],
     ['en', 'Engines ready', 'Model statusReady', '1 engine issues', 'Model statusUnavailable', 'Model statusNot configured'],

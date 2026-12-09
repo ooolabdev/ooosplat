@@ -237,6 +237,18 @@ export interface ProjectSummary {
 export type GpuDeviceKind = "discreteGpu" | "integratedGpu";
 export type GpuSelectionConfidence = "pciIdentity" | "uniqueModel" | "ordered";
 export interface GpuSelection { localDeviceId: string; deviceKind: GpuDeviceKind; selectionConfidence: GpuSelectionConfidence; }
+/** Already persisted execution facts; optional on older project/task records. */
+export interface ResolvedHardwareSummary {
+  selection: GpuSelection;
+  deviceName: string;
+  colmapBackend?: ColmapBackend | null;
+  brushTotalMemoryMb?: number | null;
+}
+export interface GeometryRunObservation {
+  geometryMode?: 'off' | 'normals_only' | 'full' | 'custom' | null;
+  inference?: { backend?: 'cpu' | 'webgpu' | null } | null;
+  freeSpace?: { backend?: 'cpu' | 'webgpu' | null } | null;
+}
 export interface GpuDeviceOption {
   localDeviceId: string; name: string; vendor: string; deviceKind: GpuDeviceKind; adapterIndex: number;
   totalMemoryMb: number | null; driver: string | null; colmapCompatible: boolean; colmapGpuIndex: number | null;
@@ -249,6 +261,17 @@ export type GeometryCapabilityReason = "resources" | "device" | "capacity" | "st
 export interface GeometryCapabilityStatus {
   state: "gpu" | "cpu" | "mixed" | "unavailable" | "timeout";
   reason: GeometryCapabilityReason | null;
+}
+/** Both material modes from one verified device qualification. */
+export interface GeometryCapabilityViews {
+  full: GeometryCapabilityStatus;
+  normalsOnly: GeometryCapabilityStatus;
+}
+export interface DeviceGeometryCapability {
+  selection: GpuSelection;
+  deviceName: string;
+  views: GeometryCapabilityViews | null;
+  checking: boolean;
 }
 export interface AppSettings { schemaVersion: number; projectsRoot: string; plannerEnabled: boolean; hardware: HardwareSettings; }
 export interface ProjectOverview { projectsRoot: string; plannerEnabled: boolean; projects: ProjectSummary[]; }
@@ -265,7 +288,7 @@ export interface AppRuntimeStatus {
 export interface ProjectTaskLogLine { source: string; message: string; }
 export interface ProjectTaskDetail {
   gpuSelection?: GpuSelection | null;
-  resolvedHardware?: { selection: GpuSelection; deviceName: string } | null;
+  resolvedHardware?: ResolvedHardwareSummary | null;
   geometryAssistanceEffective?: boolean | null;
   activityEvents?: PipelineEvent[] | null;
   activityJournalPersisted?: boolean;

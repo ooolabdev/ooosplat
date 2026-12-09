@@ -1,0 +1,55 @@
+{
+  "installId": "e9bc8db8-84d9-4eaf-9683-ff9080c75d28",
+  "event": "planner_evaluation",
+  "timestamp": "2026-12-08T00:00:00Z",
+  "appVersion": "0.9.1",
+  "os": "windows",
+  "arch": "x86_64",
+  "properties": {
+    "qualityPreset": "balanced",
+    "inputType": "mixed",
+    "plannerSchemaVersion": 1,
+    "runId": "56c576c2-7452-4064-924b-c880d6874122",
+    "runKind": "resume",
+    "outcome": "completed",
+    "plannerEnabled": true,
+    "plannerVersion": "quality_v2_planner_v1",
+    "totalDurationMs": 1234,
+    "failureStage": null,
+    "errorCode": null,
+    "gpuVendor": "unknown",
+    "framePlan": null,
+    "initialReconstruction": null,
+    "bridge": null,
+    "brush": null,
+    "finalResult": null,
+    "stageDurations": {
+      "probingVideoMs": null,
+      "extractingFramesMs": null,
+      "extractingFeaturesMs": null,
+      "matchingMs": null,
+      "reconstructingMs": null,
+      "validatingReconstructionMs": null,
+      "trainingSplatsMs": null,
+      "exportingMs": null
+    },
+    "geometryAssistance": {
+      "schemaVersion": 1,
+      "requested": true,
+      "mode": "full",
+      "rgbFallbackReason": null,
+      "inference": {
+        "backend": "cpu",
+        "elapsedMs": 560,
+        "cacheOnly": false,
+        "fallbackReason": "unsupported_operator"
+      },
+      "freeSpace": {
+        "backend": null,
+        "elapsedMs": null,
+        "cacheOnly": true,
+        "fallbackReason": null
+      }
+    }
+  }
+}

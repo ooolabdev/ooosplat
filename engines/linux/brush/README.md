@@ -1,4 +1,4 @@
-OOOBrush ooo-v1.1.0 Ubuntu x86_64 runtime. The headless brush-cli is installed
+OOOBrush ooo-v1.2.0 Ubuntu x86_64 runtime. The headless brush-cli is installed
 as brush_app; the viewer is excluded. `npm run setup:brush` downloads and
 verifies `brush_app` into this directory; the binary itself is never committed.
 

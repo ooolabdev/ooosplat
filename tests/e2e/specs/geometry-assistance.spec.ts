@@ -9,11 +9,11 @@ const alpha: Media = { ...photos, name: 'alpha', alpha: true, transparent: true 
 const switchFor = (app: NativeApp) => app.page.getByRole('switch', { name: '深度与法线辅助', exact: true });
 const trains = (snapshot: Snapshot) => snapshot.calls.filter(c => c.engine === 'brush' && c.operation === 'train');
 
-test.describe('upgrading the Brush executable only', () => {
+test.describe('unrecognized old Brush executable', () => {
   test.use({ scenario: { name: 'geometry-runtime-upgrade', geometry: true, inputs: [alpha],
     faults: [{ operation: 'brush:train', occurrence: 1, outcome: 'success', gate: 'before-upgrade' }] } });
-  test('old normals-only task keeps its recipe, inference assets and initializer on the new runtime', async ({ app }) => {
-    await app.chooseInputs(); await app.quality('fast'); await app.generate();
+  test('a self-declared old manifest cannot authorize a new runtime for saved normals', async ({ app }) => {
+    await app.chooseInputs(); await app.setGeometryAssistance(true); await app.quality('fast'); await app.generate();
     await expect.poll(async () => (await app.snapshot()).pending).toContain('before-upgrade');
     await app.cancelTask(); const before = await app.waitTerminal('cancelled');
     const project = app.project(before);
@@ -23,6 +23,7 @@ test.describe('upgrading the Brush executable only', () => {
     const saved = state.brushTraining.geometry;
     const official = saved.brushSha256;
     const old = createHash('sha256').update('retired local Brush (no executable installed)').digest('hex');
+    expect(old).not.toBe(official);
     const manifest = JSON.parse(await readFile(saved.resourceManifest, 'utf8'));
     manifest.brushSha256 = old;
     const oldBytes = JSON.stringify(manifest);
@@ -32,12 +33,15 @@ test.describe('upgrading the Brush executable only', () => {
     await writeFile(saved.resourceManifest, oldBytes, { flag: 'wx' });
     await writeFile(statePath, JSON.stringify(state));
     await app.start(); await app.continueTask();
-    const after = await app.waitTerminal(); const current = app.project(after).state.brushTraining;
-    expect(trains(after)).toHaveLength(2);
-    expect(flags(trains(after)[1].args)).toEqual(flags(trains(before)[0].args));
+    const after = await app.waitTerminal('failed'); const current = app.project(after).state.brushTraining;
+    expect(trains(after)).toEqual(trains(before));
+    for (const op of ['mapper', 'predict']) {
+      expect(after.calls.filter(c => c.operation === op)).toEqual(before.calls.filter(c => c.operation === op));
+    }
+    expect(JSON.stringify(app.task(after).error)).toContain('Saved MoGe Brush identity changed');
     expect(current.resolved).toEqual(state.brushTraining.resolved);
     expect(current.oomRetryUsed).toBe(false);
-    expect(current.geometry).toMatchObject({ brushSha256: official, effective: saved.effective,
+    expect(current.geometry).toMatchObject({ brushSha256: old, effective: saved.effective,
       alphaChannelRestricted: true, resourceManifest: saved.resourceManifest, resourceSha256: saved.resourceSha256,
       device: saved.device, prepared: saved.prepared });
     expect(await readFile(saved.resourceManifest, 'utf8')).toBe(oldBytes);
@@ -105,9 +109,16 @@ async function assertMode(app: NativeApp, snapshot: Snapshot, mode: 'off' | 'nor
 
 test.describe('independent assistance disabled', () => {
   test.use({ scenario: { name: 'geometry-disabled', inputs: [photos], geometry: true } });
+  test('new tasks default to ordinary training even when assistance is available', async ({ app }) => {
+    await app.chooseInputs([0], false);
+    await expect(switchFor(app)).toBeEnabled();
+    await expect(switchFor(app)).toHaveAttribute('aria-checked', 'false');
+    await app.quality('fast'); await app.generate(false);
+    await assertMode(app, await app.waitTerminal(), 'off');
+  });
   test('uses the original training dataset and explicitly switches modern Brush off', async ({ app }) => {
-    await expect(switchFor(app)).toHaveAttribute('aria-checked', 'true');
-    await app.chooseInputs(); await app.setGeometryAssistance(false);
+    await expect(switchFor(app)).toHaveAttribute('aria-checked', 'false');
+    await app.chooseInputs(); await app.setGeometryAssistance(true); await app.setGeometryAssistance(false);
     await app.quality('fast');
     await expect(switchFor(app)).toHaveAttribute('aria-checked', 'false');
     await app.generate();
@@ -135,7 +146,7 @@ test.describe('unavailable assistance', () => {
 test.describe('invalid assistance manifest', () => {
   test.use({ scenario: { name: 'geometry-invalid-manifest', inputs: [photos], geometry: true } });
   test('checks the resources on admission and does not require them for RGB-only work', async ({ app }) => {
-    await app.chooseInputs();
+    await app.chooseInputs(); await app.setGeometryAssistance(true);
     await writeFile(path.join(app.root, 'engines/geometry/resources.json'), '{}');
     await app.generate();
     await expect(app.page.locator('.detail-error')).toContainText('深度与法线辅助暂不可用');
@@ -156,7 +167,7 @@ for (const [label, inputs] of [
   test.describe(label, () => {
     test.use({ scenario: { name: 'geometry-alpha', inputs, geometry: true } });
     test('runs only normal assistance, with no calibration, free-space maps or post-culling', async ({ app }) => {
-      await app.chooseInputs(inputs.map((_, index) => index)); await app.quality('fast'); await app.generate();
+      await app.chooseInputs(inputs.map((_, index) => index)); await app.setGeometryAssistance(true); await app.quality('fast'); await app.generate();
       const snapshot = await app.waitTerminal();
       await assertMode(app, snapshot, 'normals');
       expect(snapshot.calls.filter(c => c.operation === 'predict')).toHaveLength(1);
@@ -169,7 +180,7 @@ test.describe('opaque ERP', () => {
     { name: 'erp.mp4', kind: 'video', width: 128, height: 64, fps: 15, duration: 1, erp: true },
   ] } });
   test('does not mistake the generated cube-face format for source alpha', async ({ app }) => {
-    await app.chooseInputs(); await app.quality('fast'); await app.generate();
+    await app.chooseInputs(); await app.setGeometryAssistance(true); await app.quality('fast'); await app.generate();
     const snapshot = await app.waitTerminal();
     await assertMode(app, snapshot, 'full');
   });
@@ -186,8 +197,8 @@ test.describe('inherited alpha across reshoots', () => {
     let parent = app.taskId;
     for (const [round, condition] of [[1, 'good'], [2, 'appearance']] as const) {
       await app.reshoot(parent);
-      await expect(switchFor(app)).toHaveAttribute('aria-checked', 'true');
-      await app.chooseInputs([round]); await app.generate(); await app.answerReshoot(condition, 'same');
+      await expect(switchFor(app)).toHaveAttribute('aria-checked', 'false');
+      await app.chooseInputs([round]); await app.setGeometryAssistance(true); await app.generate(); await app.answerReshoot(condition, 'same');
       snapshot = await app.waitCompleted(round + 1);
       const derived = await assertMode(app, snapshot, 'normals');
       const context = JSON.parse(await readFile(path.join(derived.path, 'work/reshoot-snapshot-v3/source/context.json'), 'utf8'));
@@ -203,7 +214,7 @@ test.describe('alpha OOM and continuation', () => {
     { operation: 'brush:train', occurrence: 2, outcome: 'success', gate: 'reduced-normal-training' },
   ] } });
   test('retains the normal-only recipe across OOM and restart without calibrating or culling', async ({ app }) => {
-    await app.chooseInputs(); await app.quality('fast'); await app.generate();
+    await app.chooseInputs(); await app.setGeometryAssistance(true); await app.quality('fast'); await app.generate();
     await expect.poll(async () => (await app.snapshot()).pending).toContain('reduced-normal-training');
     const before = await app.snapshot();
     const checkpoint = app.project(before).state.brushTraining.geometry;
@@ -228,7 +239,7 @@ test.describe('alpha reshoot warm fallback', () => {
     await app.chooseInputs(); await app.setGeometryAssistance(false); await app.quality('fast');
     await app.generate(); await app.waitTerminal();
     await app.reshoot(); await app.chooseInputs([1]);
-    await app.generate(); await app.answerReshoot('good', 'same');
+    await app.setGeometryAssistance(true); await app.generate(); await app.answerReshoot('good', 'same');
     const snapshot = await app.waitTerminal();
     const project = await assertMode(app, snapshot, 'normals');
     const attempts = trains(snapshot).slice(1);

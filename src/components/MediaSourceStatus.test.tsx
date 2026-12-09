@@ -51,7 +51,7 @@ it('uses the saved initial sampling plan in readonly task details', async () => 
   expect(container.querySelector('.frame-sampling-control output')?.textContent).toBe('-');
 });
 
-it.each(['zh-CN', 'en'] as const)('keeps media type on the left and GPS in a compact right-side tag without coordinates or false history claims (%s)', async locale => {
+it.each(['zh-CN', 'en'] as const)('keeps GPS in a compact tag beside the media type without coordinates or false history claims (%s)', async locale => {
   localStorage.setItem('ooo-splat-language', locale);
   await render({ inputType: 'images', gpsDetected: true });
   expect(container.querySelectorAll('.media-source-status')).toHaveLength(1);
@@ -61,7 +61,7 @@ it.each(['zh-CN', 'en'] as const)('keeps media type on the left and GPS in a com
   expect(typeRow?.querySelector('.source-status-hint-copy strong')?.textContent).toBe(locale === 'zh-CN' ? '普通图片' : 'Ordinary images');
   expect(typeRow?.querySelector('.source-status-hint-copy p')?.textContent).toBe(locale === 'zh-CN' ? '将按普通图片处理' : 'These images will use ordinary-image processing.');
   expect(typeRow?.querySelector('svg.lucide-images')?.getAttribute('aria-hidden')).toBe('true');
-  expect(typeRow?.lastElementChild).toBe(tags);
+  expect(typeRow?.querySelector('.media-source-type-line > strong')?.nextElementSibling).toBe(tags);
   expect(gps?.textContent).toBe('GPS');
   expect(gps?.title).toContain(locale === 'zh-CN' ? '已识别图片中的 GPS 信息' : 'GPS information detected in images');
   expect(gps?.title).toContain(locale === 'zh-CN' ? '将使用有效位置信息辅助生成' : 'Valid location information will be used to assist generation.');
@@ -92,7 +92,7 @@ it.each(['zh-CN', 'en'] as const)('renders only the two approved metadata tag ty
   const heading = container.querySelector('.media-source-heading')!;
   const copy = heading.querySelector('.media-source-copy')!;
   const tags = heading.querySelector('.source-attribute-tags')!;
-  expect(copy.nextElementSibling).toBe(tags);
+  expect(copy.querySelector('.media-source-type-line > strong')?.nextElementSibling).toBe(tags);
   expect([...tags.querySelectorAll('.source-attribute-tag')].map(tag => tag.textContent)).toEqual(['GPS', locale === 'zh-CN' ? '透明通道' : 'Alpha channel']);
   const alpha = tags.querySelector<HTMLElement>('.alpha-source-status')!;
   expect(alpha.title).toBe(locale === 'zh-CN' ? '检测到 Alpha 通道' : 'Alpha channel detected');
@@ -198,7 +198,9 @@ it.each([true, false])('keeps the readonly saved type without routine copy or in
   await act(async () => root.render(<LanguageProvider><TaskConfiguration {...props} videoProjection="equirectangular" /></LanguageProvider>));
   expect(container.querySelector('.source-input-card.readonly .media-source-copy strong')?.textContent).toBe('全景视频');
   expect(container.querySelector('.source-input-card.readonly .media-source-copy p')).toBeNull();
-  expect(container.querySelector('select')).toBeNull();
+  expect(container.querySelector('.video-type-select')).toBeNull();
+  expect([...container.querySelectorAll<HTMLButtonElement>('.material-mask-trigger')].map(select => [select.value, select.disabled]))
+    .toEqual([['unknown', true], ['unknown', true]]);
   expect(container.querySelector('.source-input-card .media-path svg')).toBeNull();
   expect(container.querySelector('.source-input-card .media-path strong')?.textContent).toBe('old.mp4');
   await act(async () => root.render(<LanguageProvider><TaskConfiguration {...props} videoProjection="perspective" /></LanguageProvider>));

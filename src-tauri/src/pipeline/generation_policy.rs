@@ -11,6 +11,7 @@ use crate::{
 };
 
 pub const VERSION: u32 = 9;
+pub const DEFAULT_GEOMETRY_ASSISTANCE_ENABLED: bool = false;
 
 /// The largest actual prepared view of each projection, considering only
 /// registered images. ERP sizes refer to the derived cube faces, never to the
@@ -61,34 +62,50 @@ pub(crate) fn matches_creation_intent(
         replay[policy_key]["version"] =
             serde_json::json!(saved_version.expect("accepted legacy version"));
     }
-    // An omitted new preference is not a request to change an already
-    // registered legacy task. Explicitly choosing a mode is a new intent.
-    if !geometry_explicit
-        && saved
-            .get(policy_key)
-            .and_then(|p| p.get("geometryAssistanceEnabled"))
-            .is_none()
-        && replay[policy_key]["geometryAssistanceEnabled"] == serde_json::Value::Bool(true)
-    {
-        if let Some(policy) = replay
+    let (Some(saved_policy), Some(replay_policy)) = (
+        saved.get(policy_key).and_then(serde_json::Value::as_object),
+        replay
             .get_mut(policy_key)
-            .and_then(serde_json::Value::as_object_mut)
+            .and_then(serde_json::Value::as_object_mut),
+    ) else {
+        return false;
+    };
+    // Omission is not a request to change a registered task's recipe. The
+    // default changed after 0.9.0, so compare using its saved choice and
+    // legal view policy (including their historical absence).
+    if !geometry_explicit
+        && replay_policy
+            .get("geometryAssistanceEnabled")
+            .is_some_and(serde_json::Value::is_boolean)
+    {
+        let saved_geometry = saved_policy.get("geometryAssistanceEnabled");
+        let saved_view = saved_policy.get("geometryViewPolicy");
+        if !matches!(saved_geometry, None | Some(serde_json::Value::Bool(_)))
+            || saved_view.is_some_and(|view| {
+                saved_geometry.and_then(serde_json::Value::as_bool) != Some(true)
+                    || view != "bounded64V2"
+            })
         {
-            policy.remove("geometryAssistanceEnabled");
+            return false;
+        }
+        for key in ["geometryAssistanceEnabled", "geometryViewPolicy"] {
+            if let Some(value) = saved_policy.get(key) {
+                replay_policy.insert(key.into(), value.clone());
+            } else {
+                replay_policy.remove(key);
+            }
         }
     }
-    if saved
-        .get(policy_key)
-        .and_then(|p| p.get("geometryViewPolicy"))
-        .is_none()
-        && replay
-            .get(policy_key)
-            .and_then(|p| p.get("geometryViewPolicy"))
+    // Preserve the earlier replay rule for an unchanged explicit on choice
+    // made before bounded views were introduced.
+    if saved_policy.get("geometryViewPolicy").is_none()
+        && replay_policy
+            .get("geometryViewPolicy")
             .is_some_and(|v| v == "bounded64V2")
+        && saved_policy.get("geometryAssistanceEnabled") == Some(&serde_json::Value::Bool(true))
+        && replay_policy.get("geometryAssistanceEnabled") == Some(&serde_json::Value::Bool(true))
     {
-        if let Some(p) = replay.get_mut(policy_key).and_then(|v| v.as_object_mut()) {
-            p.remove("geometryViewPolicy");
-        }
+        replay_policy.remove("geometryViewPolicy");
     }
     saved == &replay
 }
@@ -127,7 +144,10 @@ impl Default for GenerationPolicy {
 impl GenerationPolicy {
     pub fn for_new_task(mut self) -> Self {
         self.version = VERSION;
-        if *self.geometry_assistance_enabled.get_or_insert(true) {
+        if *self
+            .geometry_assistance_enabled
+            .get_or_insert(DEFAULT_GEOMETRY_ASSISTANCE_ENABLED)
+        {
             self.geometry_view_policy =
                 Some(ooo_splat_inference::geometry_schedule::Policy::Bounded64V2);
         } else {
@@ -1230,7 +1250,7 @@ mod tests {
         let saved = serde_json::json!({"quality":"fast","generation_policy":{"version":7,"autoRetryEnabled":false}});
         let mut current = saved.clone();
         current["generation_policy"]["version"] = serde_json::json!(VERSION);
-        current["generation_policy"]["geometryAssistanceEnabled"] = serde_json::json!(true);
+        current["generation_policy"]["geometryAssistanceEnabled"] = serde_json::json!(false);
         assert!(matches_creation_intent(
             &saved,
             &current,
@@ -1243,14 +1263,14 @@ mod tests {
             "generation_policy",
             true
         ));
-        current["generation_policy"]["geometryAssistanceEnabled"] = serde_json::json!(false);
+        current["generation_policy"]["geometryAssistanceEnabled"] = serde_json::json!(true);
         assert!(!matches_creation_intent(
             &saved,
             &current,
             "generation_policy",
             true
         ));
-        current["generation_policy"]["geometryAssistanceEnabled"] = serde_json::json!(true);
+        current["generation_policy"]["geometryAssistanceEnabled"] = serde_json::json!(false);
         current["quality"] = serde_json::json!("balanced");
         assert!(!matches_creation_intent(
             &saved,
@@ -1269,6 +1289,82 @@ mod tests {
     }
 
     #[test]
+    fn omitted_geometry_replays_only_the_same_saved_creation_intent() {
+        use ooo_splat_inference::geometry_schedule::Policy;
+        for version in [7, 8, VERSION] {
+            for (geometry, view) in [
+                (None, None),
+                (Some(false), None),
+                (Some(true), None),
+                (Some(true), Some(Policy::Bounded64V2)),
+            ] {
+                let saved_policy = GenerationPolicy {
+                    version,
+                    geometry_assistance_enabled: geometry,
+                    geometry_view_policy: view,
+                    ..Default::default()
+                };
+                let saved = serde_json::json!({"quality":"fast","input_path":"photos",
+                    "generation_policy":saved_policy});
+                let current = serde_json::json!({"quality":"fast","input_path":"photos",
+                    "generation_policy":GenerationPolicy::default().for_new_task()});
+                assert!(matches_creation_intent(
+                    &saved,
+                    &current,
+                    "generation_policy",
+                    false
+                ));
+                // Explicit choices, unlike omission, may not borrow a saved mode.
+                for choice in [false, true] {
+                    let mut explicit = current.clone();
+                    explicit["generation_policy"] = serde_json::to_value(
+                        GenerationPolicy {
+                            geometry_assistance_enabled: Some(choice),
+                            ..Default::default()
+                        }
+                        .for_new_task(),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        matches_creation_intent(&saved, &explicit, "generation_policy", true),
+                        geometry == Some(choice),
+                        "{saved} vs {explicit}"
+                    );
+                }
+                let mut changed = current.clone();
+                changed["input_path"] = serde_json::json!("other");
+                assert!(!matches_creation_intent(
+                    &saved,
+                    &changed,
+                    "generation_policy",
+                    false
+                ));
+                let mut changed = current.clone();
+                changed["generation_policy"]["frameSamplingFps"] = serde_json::json!(12.0);
+                assert!(!matches_creation_intent(
+                    &saved,
+                    &changed,
+                    "generation_policy",
+                    false
+                ));
+            }
+        }
+        let current =
+            serde_json::json!({"generationPolicy":GenerationPolicy::default().for_new_task()});
+        for (geometry, view) in [(false, "bounded64V2"), (true, "unknown")] {
+            let mut invalid = current.clone();
+            invalid["generationPolicy"]["geometryAssistanceEnabled"] = serde_json::json!(geometry);
+            invalid["generationPolicy"]["geometryViewPolicy"] = serde_json::json!(view);
+            assert!(!matches_creation_intent(
+                &invalid,
+                &current,
+                "generationPolicy",
+                false
+            ));
+        }
+    }
+
+    #[test]
     fn geometry_default_is_only_applied_at_new_task_admission() {
         let legacy = serde_json::from_value::<GenerationPolicy>(serde_json::json!({
             "version":7,"autoRetryEnabled":false
@@ -1280,17 +1376,31 @@ mod tests {
             .get("geometryAssistanceEnabled")
             .is_none());
         assert_eq!(
-            legacy.for_new_task().geometry_assistance_enabled,
-            Some(true)
+            GenerationPolicy::default().geometry_assistance_enabled,
+            None
         );
-        let explicit = GenerationPolicy {
-            geometry_assistance_enabled: Some(false),
-            ..legacy
-        };
-        assert_eq!(
-            explicit.for_new_task().geometry_assistance_enabled,
-            Some(false)
-        );
+        assert_eq!(legacy.geometry_view_policy, None);
+        let new = legacy.for_new_task();
+        assert_eq!(new.version, VERSION);
+        assert_eq!(new.geometry_assistance_enabled, Some(false));
+        assert_eq!(new.geometry_view_policy, None);
+        assert!(!new.auto_retry_enabled);
+        assert!(serde_json::to_value(new)
+            .unwrap()
+            .get("geometryViewPolicy")
+            .is_none());
+        for choice in [false, true] {
+            let explicit = GenerationPolicy {
+                geometry_assistance_enabled: Some(choice),
+                ..legacy
+            }
+            .for_new_task();
+            assert_eq!(explicit.geometry_assistance_enabled, Some(choice));
+            assert_eq!(
+                explicit.geometry_view_policy,
+                choice.then_some(ooo_splat_inference::geometry_schedule::Policy::Bounded64V2)
+            );
+        }
     }
 
     #[test]

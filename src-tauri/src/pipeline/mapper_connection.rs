@@ -36,6 +36,80 @@ pub(crate) struct AttemptRequest {
     image_root: PathBuf,
     image_list: Option<PathBuf>,
 }
+/// A successful process retains only its request and bounded observed IDs.
+pub(crate) struct InvocationEvidence {
+    pub(crate) request: AttemptRequest,
+    pub(crate) rejected: Vec<(u32, u32)>,
+}
+
+impl std::fmt::Debug for InvocationEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InvocationEvidence")
+            .field("rejected_pair_count", &self.rejected.len())
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) async fn capture_invocation(
+    invocation: Option<Box<InvocationEvidence>>,
+) -> Option<MapperAttempt> {
+    let invocation = invocation?;
+    let capture = crate::presets::spawn_pipeline_blocking(move || {
+        capture_attempt(invocation.request, &invocation.rejected)
+    });
+    tokio::time::timeout(Duration::from_millis(500), capture)
+        .await
+        .ok()?
+        .ok()?
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TerminalEvidence {
+    attempts: Vec<MapperAttempt>,
+    last_captured: bool,
+}
+
+impl TerminalEvidence {
+    pub(crate) fn push(&mut self, attempt: Option<MapperAttempt>) {
+        // Four initialization slots, at most one compatibility fallback each.
+        // Keep the earliest evidence even if a future caller supplies more.
+        self.last_captured = attempt.is_some() && self.attempts.len() < 8;
+        if self.last_captured {
+            self.attempts.extend(attempt);
+        }
+    }
+
+    pub(crate) fn push_failure(&mut self, failure: &crate::failure::EngineProcessFailure) {
+        for prior in &failure.previous_attempts {
+            if prior.is_mapper_geometry_failure() {
+                self.push(prior.mapper_connection.as_deref().cloned());
+            }
+        }
+        self.push(failure.mapper_connection.as_deref().cloned());
+    }
+
+    pub(crate) fn attach(self, error: SplatError) -> SplatError {
+        if self.attempts.is_empty() {
+            return error;
+        }
+        match error {
+            SplatError::EngineProcess(mut failure) if failure.is_mapper_geometry_failure() => {
+                failure.mapper_connection_history = Some(Box::new(self));
+                SplatError::EngineProcess(failure)
+            }
+            SplatError::Process(_) | SplatError::Diagnostic { .. }
+                if error.io_error().is_none() && !error.is_geometry_execution() =>
+            {
+                SplatError::MapperInitializationEvidence {
+                    source: Box::new(error),
+                    evidence: Box::new(self),
+                }
+            }
+            _ => error,
+        }
+    }
+}
+
 impl AttemptRequest {
     pub(crate) fn from_args(args: &[OsString], work: &Path) -> Option<Self> {
         if args.first()? != "mapper" {
@@ -523,6 +597,7 @@ fn build_hint(
     task: Uuid,
     run: Uuid,
     attempts: &[MapperAttempt],
+    last_captured: bool,
 ) -> Option<MapperConnectionHint> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let state_path = project.join("state.json");
@@ -537,7 +612,7 @@ fn build_hint(
         super::runner::owned_path(project, &attempt.database).is_ok()
             && super::runner::owned_path(project, &attempt.image_root).is_ok()
     };
-    let gap = if safe_attempt(last) {
+    let gap = if last_captured && safe_attempt(last) {
         first_gap(last, &groups, deadline)
     } else {
         None
@@ -571,18 +646,17 @@ fn build_hint(
     })
 }
 
-fn terminal_attempts(error: &SplatError) -> Option<Vec<MapperAttempt>> {
+fn terminal_attempts(error: &SplatError) -> Option<TerminalEvidence> {
     match error {
         SplatError::EngineProcess(failure) if failure.is_mapper_geometry_failure() => {
-            let mut result = failure
-                .previous_attempts
-                .iter()
-                .filter(|f| f.is_mapper_geometry_failure())
-                .filter_map(|f| f.mapper_connection.as_deref().cloned())
-                .collect::<Vec<_>>();
-            result.push(failure.mapper_connection.as_deref()?.clone());
-            Some(result)
+            if let Some(evidence) = failure.mapper_connection_history.as_deref() {
+                return Some(evidence.clone());
+            }
+            let mut evidence = TerminalEvidence::default();
+            evidence.push_failure(failure);
+            (!evidence.attempts.is_empty()).then_some(evidence)
         }
+        SplatError::MapperInitializationEvidence { evidence, .. } => Some((**evidence).clone()),
         SplatError::Diagnostic { source, .. } => terminal_attempts(source),
         _ => None,
     }
@@ -593,8 +667,9 @@ pub(crate) async fn store_terminal_hint(error: &SplatError, project: &Path, task
         return;
     };
     let root = project.to_owned();
-    let job =
-        crate::presets::spawn_pipeline_blocking(move || build_hint(&root, task, run, &attempts));
+    let job = crate::presets::spawn_pipeline_blocking(move || {
+        build_hint(&root, task, run, &attempts.attempts, attempts.last_captured)
+    });
     let Ok(Ok(Some(hint))) = tokio::time::timeout(Duration::from_secs(3), job).await else {
         return;
     };
@@ -765,6 +840,133 @@ mod tests {
         assert_eq!(gap(&attempt, &[group(&[1, 2, 3, 4, 5, 6], true)]), None);
         assert!(!format!("{attempt:?}").contains("frame-4.png"));
         assert!(!format!("{attempt:?}").contains("database.db"));
+    }
+
+    #[tokio::test]
+    async fn rejected_successful_initialization_survives_later_no_pair_failures() {
+        use crate::{
+            failure::{classify, EngineFailureEvidence, EngineProcessFailure},
+            pipeline::{
+                inputs::{GenerationInputs, InputCheckpoint, SourceCheckpoint},
+                PipelineEngine, PipelineStage,
+            },
+            presets::Quality,
+            process::{ProcessOutput, ProcessTermination},
+        };
+        let (root, request) = fixture();
+        // Reproduce the shape of the reported 31-frame connected database.
+        // The first process exits 0 after rejecting #24/#23, but the existing
+        // model admission rejects its intrinsics. Later no-pair attempts
+        // have no explicit image IDs and must not erase that observation.
+        let db = Connection::open(&request.database).unwrap();
+        for id in 7..=31_u32 {
+            db.execute(
+                "INSERT INTO images VALUES(?1,?2)",
+                rusqlite::params![id, format!("frame-{id}.png")],
+            )
+            .unwrap();
+        }
+        drop(db);
+        let connected: Vec<_> = (1..31_u32).map(|id| (id, id + 1, true)).collect();
+        edges(&request, &connected);
+        for id in [23, 24] {
+            image::RgbImage::from_pixel(8, 8, image::Rgb([64, 128, 192]))
+                .save(root.path().join(format!("frame-{id}.png")))
+                .unwrap();
+        }
+        let input: GenerationInputs = serde_json::from_value(serde_json::json!({
+            "mode":"materials", "items":[{"id":"video-1", "source":{"kind":"video", "path":"clip.mp4"}, "projection":"perspective"}]
+        })).unwrap();
+        let prepared_names: Vec<_> = (1..=31).map(|id| format!("frame-{id}.png")).collect();
+        let records: Vec<_> = prepared_names.iter().enumerate().map(|(index, name)| serde_json::json!({
+            "preparedName":name,"batchId":"video-1","sourceName":"clip.mp4","sourceIndex":index,
+            "timestampSeconds":match index {22=>3.458,23=>3.792,_=>index as f64*0.16},"pts":null
+        })).collect();
+        let source: SourceCheckpoint = serde_json::from_value(serde_json::json!({
+            "id":"video-1","identity":"recorded","projection":"perspective","names":prepared_names,"originals":[],
+            "video":{"duration":5.165,"width":768,"height":1344,"fps":24.0,"totalFrames":124,"codec":"h264","rotation":0},
+            "frames":null,"panoramaRecords":records
+        })).unwrap();
+        let mut checkpoint = InputCheckpoint::new(input);
+        checkpoint.sources.push(source);
+        let mut state = PipelineStateFile::created(Quality::Fast);
+        state.inputs = Some(checkpoint);
+        fs::write(
+            root.path().join("state.json"),
+            serde_json::to_vec(&state).unwrap(),
+        )
+        .unwrap();
+        let mut observed = EngineFailureEvidence::default();
+        for line in [
+            "Registering initial image pair #24 and #23",
+            "Global bundle adjustment",
+            "Discarding reconstruction due to bad initial pair",
+            "Finding good initial image pair",
+            "No good initial image pair found.",
+        ] {
+            observed.observe(line);
+        }
+        assert!(observed.mapper_success_evidence_allowed());
+        let first = capture_invocation(Some(Box::new(InvocationEvidence {
+            request: request.clone(),
+            rejected: observed.mapper_rejected_pairs().to_vec(),
+        })))
+        .await
+        .unwrap();
+        assert_eq!(first.rejected, vec![names(24, 23)]);
+        let mut evidence = TerminalEvidence::default();
+        evidence.push(Some(first));
+        let mut final_failure = EngineProcessFailure::from_output(
+            PipelineEngine::Colmap,
+            "mapper",
+            &ProcessOutput {
+                success: false,
+                exit_code: Some(1),
+                termination: ProcessTermination {
+                    exit_code: Some(1),
+                    ..Default::default()
+                },
+                stdout: "No good initial image pair found.".into(),
+                stderr: "Failed to create any sparse model".into(),
+            },
+        );
+        final_failure.mapper_connection = capture_attempt(request.clone(), &[]).map(Box::new);
+        evidence.push_failure(&final_failure);
+        let terminal = evidence
+            .clone()
+            .attach(SplatError::EngineProcess(Box::new(final_failure)));
+        let task = Uuid::new_v4();
+        let run = Uuid::new_v4();
+        store_terminal_hint(&terminal, root.path(), task, run).await;
+        let hint = read_terminal_hint(root.path(), task, run).await.unwrap();
+        assert!(matches!(hint.kind, HintKind::Initialization));
+        assert_eq!(hint.views[0].name, "clip.mp4");
+        assert_eq!(hint.views[0].timestamp_ms, Some(3792));
+        assert_eq!(hint.views[1].timestamp_ms, Some(3458));
+        assert!(hint.views.iter().all(|view| view.thumbnail.is_some()));
+
+        // All exit-0 candidates rejected by the existing geometric admission
+        // have no native failed exit status, but use the same visual diagnosis.
+        let invalid = evidence.clone().attach(SplatError::Process(
+            "COLMAP initialization produced invalid camera parameters".into(),
+        ));
+        assert_eq!(
+            classify(Some(PipelineStage::Reconstructing), &invalid).kind,
+            Some("mapper_source")
+        );
+        assert!(!crate::engines::colmap::is_recoverable_mapper_geometry_failure(&invalid));
+        assert!(terminal_attempts(&invalid).is_some());
+        assert!(terminal_attempts(&evidence.clone().attach(SplatError::Cancelled)).is_none());
+        let io = evidence
+            .clone()
+            .attach(SplatError::Io(std::io::Error::from_raw_os_error(5)));
+        assert!(terminal_attempts(&io).is_none());
+        assert_eq!(
+            io.io_error().and_then(std::io::Error::raw_os_error),
+            Some(5)
+        );
+        let no_pair = capture_attempt(request, &[]).unwrap();
+        assert!(build_hint(root.path(), task, run, &[no_pair], true).is_none());
     }
 
     #[tokio::test]

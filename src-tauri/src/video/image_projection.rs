@@ -125,6 +125,23 @@ fn generation_orientation(
     Ok(actual)
 }
 
+/// Exact generation-side orientation, including PNG EXIF after IDAT.
+/// A changed/bounded preflight orientation must not silently shift masks.
+pub(crate) fn decode_mask_aligned_image(path: &Path) -> Result<image::DynamicImage> {
+    let header = inspect(path)?;
+    let mut decoder = generation_decoder(path)?;
+    let orientation = generation_orientation(&mut decoder, &header)?;
+    if orientation.to_exif() != header.orientation {
+        return Err(invalid());
+    }
+    let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(|_| invalid())?;
+    decoded.apply_orientation(orientation);
+    if (decoded.width(), decoded.height()) != (header.width, header.height) {
+        return Err(invalid());
+    }
+    Ok(decoded)
+}
+
 fn tiff_orientation_from_file(file: &mut File, start: u64, size: u64) -> Result<u8> {
     if size < 8 {
         return Err(invalid());

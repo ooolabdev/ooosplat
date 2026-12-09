@@ -59,9 +59,9 @@ function fixture(t, platform = "windows") {
 
 test("all three manifests pin the fork, architecture and published archive digests", () => {
   const hashes = {
-    windows: "a00a633c723d9cb8af77f855fc8945a443d02c3b7daf29affa924673a9ce896f",
-    linux: "08b0847c27d60ca65e84873af508973bb3329cd41e4b8960349afbaa67a5a8a8",
-    macos: "477d2617f3ef7551fd2e0e71d6328c78a5f3f4665a36a6d0958c87b0ad693f2e",
+    windows: "7ef66f2109c0f2df4e1411dd6c2bd4ef85a68805a0ed2fc42301cf9b2f841a8a",
+    linux: "dffb7b411b340033855364017a73ed9aa682304e80041c3e3436d1cdccac59fc",
+    macos: "831d54303363c9cbb6fbb0a3918cc04496fed25cd6c3a047f393b00fe473f440",
   };
   for (const [platform, digest] of Object.entries(hashes)) {
     const lock = brushLock(platform);
@@ -76,9 +76,9 @@ test("all three manifests pin the fork, architecture and published archive diges
   assert.throws(() => hostPlatform("darwin", "x64"), /no locked runtime/);
   assert.throws(() => hostPlatform("linux", "arm64"), /no locked runtime/);
   const macos = brushLock("macos");
-  assert.equal(macos.binarySha256.toLowerCase(), "27824ff91016d40e3ff4d1f93dfe25fb3bcfb496a384863f9924b84eb9c3e17c");
-  assert.equal(macos.runtimeBinarySha256.toLowerCase(), "27824ff91016d40e3ff4d1f93dfe25fb3bcfb496a384863f9924b84eb9c3e17c");
-  // v1.1.0 is already signed upstream; the macOS bundle preserves those bytes.
+  assert.equal(macos.binarySha256.toLowerCase(), "f1bfdb43260268f7e8a1ea28f8e9edb3aac6498c03399ee9d8c1ffecb06db020");
+  assert.equal(macos.runtimeBinarySha256.toLowerCase(), "f1bfdb43260268f7e8a1ea28f8e9edb3aac6498c03399ee9d8c1ffecb06db020");
+  // v1.2.0 is already signed upstream; the macOS bundle preserves those bytes.
   assert.equal(macos.binarySha256.toLowerCase(), macos.runtimeBinarySha256.toLowerCase());
 });
 

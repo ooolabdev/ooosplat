@@ -31,7 +31,59 @@ describe('unified input controls', () => {
             }
         }
     };
-    it('keeps selected image type on the left and attributes in right-side tags without leaking another source hints', async () => {
+    it('places the prepared mask controls only in the selected inspector, and leaves the main row unchanged', async () => {
+        const ready = { ...input, items: input.items.map(item => ({ ...item, projection: 'perspective' as const })) };
+        const images: MaterialAnalysis = { ...analysis, id: 'p', identity: 'p1', video: null,
+            imageSequence: { imageCount: 2, width: 800, height: 600, hasAlpha: true, requiresLargeSequenceConfirmation: false } };
+        const onChange = vi.fn();
+        await act(async () => root.render(<LanguageProvider><MaterialInputs
+            inputs={ready} analyses={{ v: { ...analysis, video: { ...analysis.video!, hasAlpha: false } }, p: images }}
+            checking={false} disabled={false} maskControls={{ onChange }} /></LanguageProvider>));
+        expect(host.querySelector('.material-row .material-mask-selectors')).toBeNull();
+        await act(async () => host.querySelectorAll<HTMLButtonElement>('.material-row-main')[1].click());
+        expect(host.querySelectorAll('.material-inspector-mask-row .material-mask-trigger')).toHaveLength(2);
+        const [bg, fg] = [...host.querySelectorAll<HTMLButtonElement>('.material-mask-trigger')];
+        expect(bg.value).toBe('source-alpha');
+        expect(fg.value).toBe('none');
+        await act(async () => fg.click());
+        await act(async () => document.body.querySelector<HTMLElement>('.material-mask-menu [data-mask-key="source-alpha"]')!.click());
+        expect(onChange).toHaveBeenCalledWith('p', { background: null, foreground: { kind: 'sourceAlpha' } });
+        await act(async () => host.querySelectorAll<HTMLButtonElement>('.material-row-main')[0].click());
+        expectOnlyExpanded('v');
+        await act(async () => host.querySelector<HTMLButtonElement>('.material-mask-trigger')!.click());
+        expect(document.body.querySelector('.material-mask-menu [data-mask-key="source-alpha"]')).toBeNull();
+    });
+    it('keeps the icon-only retry after the two selectors and removes a stale popup when switching sources', async () => {
+        const onRetry = vi.fn();
+        const onAdd = vi.fn();
+        const alpha = { ...analysis, video: { ...analysis.video!, hasAlpha: true } };
+        const ready = { ...input, items: input.items.map(item => ({ ...item, projection: 'perspective' as const })) };
+        const images: MaterialAnalysis = { ...analysis, id: 'p', identity: 'p1', video: null,
+            imageSequence: { imageCount: 2, width: 800, height: 600, hasAlpha: false, requiresLargeSequenceConfirmation: false } };
+        const render = (error?: string, readOnly = false) => act(async () => root.render(<LanguageProvider><MaterialInputs
+            inputs={ready} analyses={{ v: alpha, p: images }} errors={error ? { v: error } : {}} checking={false} disabled={false}
+            readOnly={readOnly} onRetry={onRetry} maskControls={{ onAdd }} /></LanguageProvider>));
+        await render('读取失败');
+        const row = host.querySelector('.material-inspector-mask-row.has-retry')!;
+        const retry = row.querySelector<HTMLButtonElement>('.media-retry')!;
+        expect(retry).toBe(row.lastElementChild);
+        expect(retry.textContent).toBe('');
+        expect(retry.title).toBe('重新检测');
+        expect(retry.getAttribute('aria-label')).toBe('重新检测');
+        expect(retry.querySelector('.lucide-rotate-ccw')).not.toBeNull();
+        await act(async () => retry.click());
+        expect(onRetry).toHaveBeenCalledOnce();
+        await render();
+        await act(async () => host.querySelector<HTMLButtonElement>('.material-mask-trigger')!.click());
+        expect(document.body.querySelector('.material-mask-menu')).not.toBeNull();
+        await act(async () => host.querySelectorAll<HTMLButtonElement>('.material-row-main')[1].click());
+        expect(document.body.querySelector('.material-mask-menu')).toBeNull();
+        await act(async () => host.querySelectorAll<HTMLButtonElement>('.material-row-main')[0].click());
+        await render('读取失败', true);
+        expect(host.querySelector('.media-retry')).toBeNull();
+    });
+
+    it('keeps attributes beside the selected image type without leaking another source hints', async () => {
         const ready = { ...input, items: input.items.map(item => ({ ...item, projection: 'perspective' as const })) };
         const images: MaterialAnalysis = { ...analysis, id: 'p', identity: 'p1', video: null, gpsDetected: true,
             imageSequence: { imageCount: 2, width: 800, height: 600, hasAlpha: true, requiresLargeSequenceConfirmation: false } };
@@ -42,7 +94,7 @@ describe('unified input controls', () => {
         const inspector = host.querySelector('.material-inspector')!;
         expect(inspector.querySelectorAll('.media-source-status')).toHaveLength(1);
         expect(inspector.querySelector('.media-source-status > .media-source-heading.source-status-hint .lucide-images')).not.toBeNull();
-        expect(inspector.querySelector('.media-source-heading > .source-attribute-tags .gps-source-hint .lucide-map-pin')).not.toBeNull();
+        expect(inspector.querySelector('.media-source-type-line > .source-attribute-tags .gps-source-hint .lucide-map-pin')).not.toBeNull();
         expect(inspector.querySelector('.alpha-source-status .lucide-blend')).not.toBeNull();
         expect(inspector.querySelector('.media-source-copy p')?.textContent).toBe('2 张图片 · 800 × 600');
         expect(inspector.textContent).not.toContain('将按普通图片处理');
@@ -67,7 +119,7 @@ describe('unified input controls', () => {
         const hint = host.querySelector('.material-inspector .alpha-source-status')!;
         expect(hint.textContent).toBe('透明通道');
         expect(hint.getAttribute('title')).toBe('检测到 Alpha 通道');
-        expect(hint.closest('.source-attribute-tags')?.parentElement?.classList.contains('media-source-heading')).toBe(true);
+        expect(hint.closest('.source-attribute-tags')?.parentElement?.classList.contains('media-source-type-line')).toBe(true);
         expect(hint.querySelectorAll('svg')).toHaveLength(1);
         expect(hint.querySelector('small')).toBeNull();
         expect(host.textContent).not.toContain('Mask');

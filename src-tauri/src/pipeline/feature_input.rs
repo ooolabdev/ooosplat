@@ -88,6 +88,31 @@ pub(super) fn complete_photo_masks(
     cancel: &CancellationToken,
     whites: &mut WhiteTemplates,
 ) -> Result<std::collections::BTreeSet<String>> {
+    complete_mask_groups(frames, images, masks, groups, cancel, whites, false)
+}
+
+/// The explicit receipt has already proved when an Alpha image is fully
+/// effective. Only pad groups with a real mask in this new path.
+pub(super) fn complete_material_masks(
+    frames: &Path,
+    images: &Path,
+    masks: &Path,
+    groups: &[Vec<String>],
+    cancel: &CancellationToken,
+    whites: &mut WhiteTemplates,
+) -> Result<std::collections::BTreeSet<String>> {
+    complete_mask_groups(frames, images, masks, groups, cancel, whites, true)
+}
+
+fn complete_mask_groups(
+    frames: &Path,
+    images: &Path,
+    masks: &Path,
+    groups: &[Vec<String>],
+    cancel: &CancellationToken,
+    whites: &mut WhiteTemplates,
+    explicit: bool,
+) -> Result<std::collections::BTreeSet<String>> {
     let mut expected = std::collections::BTreeSet::new();
     for group in groups {
         let mut missing = Vec::new();
@@ -101,7 +126,7 @@ pub(super) fn complete_photo_masks(
                 Ok(meta) if meta.is_file() => masked = true,
                 Ok(_) => return Err(invalid("invalid mask", name)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if inspect(&frame)?.alpha {
+                    if !explicit && inspect(&frame)?.alpha {
                         return Err(invalid("required Alpha mask is missing", name));
                     }
                     missing.push(name);

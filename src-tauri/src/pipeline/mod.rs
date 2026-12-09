@@ -17,6 +17,7 @@ pub mod input_discovery;
 pub mod inputs;
 pub(crate) mod legacy_focal_cache;
 pub(crate) mod mapper_connection;
+pub mod material_masks;
 pub mod progress;
 pub mod publication;
 pub mod reshoot;
@@ -29,6 +30,7 @@ pub mod runtime;
 pub mod splat_budget;
 pub(crate) mod sqlite_recovery;
 pub mod state;
+pub(crate) mod training_masks;
 pub mod work_order;
 
 pub use event::{EventKind, EventLevel, PipelineEngine, PipelineEvent};

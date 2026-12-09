@@ -538,8 +538,9 @@ async fn try_gpu(
         geometry::cancelled(&cancel)?;
         if output.success {
             let copy = request.clone();
-            let receipt =
-                supervision::blocking(move || job::verify_receipt(&copy).map_err(error)).await?;
+            let receipt = supervision::blocking(move || job::verify_receipt(&copy).map_err(error))
+                .await
+                .map_err(|e| e.in_geometry_operation(crate::error::GEOMETRY_COMPUTE_FAILURE))?;
             supervision::log(&log,format!("{op} backend=webgpu adapter={} elapsed_ms={} pairs={} corrected_pairs={} independent_corrections={} buffer_bytes={} dispatches={}",
                 receipt.adapter,receipt.stats.elapsed_ms,receipt.stats.pairs,receipt.stats.corrected_pairs,
                 receipt.stats.independent_corrections,receipt.stats.peak_buffer_bytes,receipt.stats.dispatches));
@@ -595,7 +596,8 @@ async fn try_gpu(
             .lines()
             .any(|line| line.contains("Geometry compute GPU device lost"));
         if reason.is_none() && !output.termination.abnormal() && !device_lost {
-            return Err(geometry::invalid(&detail));
+            return Err(geometry::invalid(&detail)
+                .in_geometry_operation(crate::error::GEOMETRY_COMPUTE_FAILURE));
         }
         // An abnormal process might not have reached its own input checks.
         // Establish the same request and locked-resource identities again
@@ -729,7 +731,7 @@ pub(super) async fn free_space(
             if let Some(failure) = reference_limit(cause.as_ref()) {
                 return Ok(Err(failure));
             }
-            return Err(error(cause));
+            return Err(error(cause).in_geometry_operation(crate::error::GEOMETRY_COMPUTE_FAILURE));
         }
         supervision::log(
             &log,
@@ -852,7 +854,9 @@ pub(super) async fn votes(
                 if let Some(failure) = reference_limit(cause.as_ref()) {
                     return Ok(Err(failure));
                 }
-                return Err(error(cause));
+                return Err(
+                    error(cause).in_geometry_operation(crate::error::GEOMETRY_COMPUTE_FAILURE)
+                );
             }
         };
         supervision::log(

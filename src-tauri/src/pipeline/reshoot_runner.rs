@@ -604,6 +604,36 @@ pub(super) fn source_identity(source: &SourceAssets) -> Result<String> {
     if source.masks.is_dir() {
         hash.update(panorama::source_identity(&source.masks)?.as_bytes());
     }
+    if let Some(inputs) = source
+        .state
+        .as_ref()
+        .and_then(|state| state.inputs.as_ref())
+    {
+        let foreground = source.root.join("work/foreground_masks");
+        for receipt in inputs
+            .sources
+            .iter()
+            .filter_map(|source| source.mask_preparation.as_ref())
+        {
+            for (name, digest) in receipt.foreground() {
+                let path = crate::reconstruction::direct_input::image_path(
+                    &foreground,
+                    &format!("{name}.png"),
+                )?;
+                let stat = path.metadata()?;
+                hash.update(name.as_bytes());
+                hash.update(digest.as_bytes());
+                hash.update(stat.len().to_le_bytes());
+                hash.update(
+                    stat.modified()?
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_err(|_| changed())?
+                        .as_nanos()
+                        .to_le_bytes(),
+                );
+            }
+        }
+    }
     Ok(format!("{:x}", hash.finalize()))
 }
 

@@ -32,8 +32,14 @@ async fn copy_frozen_reshoot_mask(
     if cancel.is_cancelled() {
         return Err(SplatError::Cancelled);
     }
+    let foreground_root = paths.foreground_masks();
+    let target_root = if target.starts_with(&foreground_root) {
+        &foreground_root
+    } else {
+        &paths.masks
+    };
     let relative = target
-        .strip_prefix(&paths.masks)
+        .strip_prefix(target_root)
         .map_err(|_| unsafe_target())?;
     if relative.as_os_str().is_empty()
         || relative
@@ -173,6 +179,12 @@ struct FrozenReshootSourceBatch {
     alpha_channel: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ordinary_image_preparation_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mask_preparation: Option<Box<crate::pipeline::material_masks::PreparedMaskSet>>,
+    /// A legacy global Masked interpretation belongs only to that source's
+    /// historical images, not to all of the child's new material.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    legacy_masked_alpha: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,6 +232,14 @@ fn frozen_source_batches(
     state: &PipelineStateFile,
     source: &SourceCheckpoint,
 ) -> Result<Vec<FrozenReshootSourceBatch>> {
+    let saved_alpha_mode = state.brush_training.alpha_mode(
+        state
+            .reshoot
+            .as_ref()
+            .and_then(|value| value.recipe.as_ref())
+            .is_some(),
+    )?;
+    let legacy_masked_alpha = saved_alpha_mode == Some("masked");
     let fallback = || FrozenReshootSourceBatch {
         id: source.id.clone(),
         identity: source.identity.clone(),
@@ -230,6 +250,8 @@ fn frozen_source_batches(
         video: source.video.is_some(),
         alpha_channel: source_alpha_channel(source),
         ordinary_image_preparation_version: source.ordinary_image_preparation_version,
+        mask_preparation: source.mask_preparation.clone(),
+        legacy_masked_alpha,
     };
     if source.id != "__source" {
         let batch = fallback();
@@ -324,10 +346,26 @@ fn frozen_source_batches(
             "Reshoot snapshot source mapping is inconsistent".into(),
         ));
     }
-    Ok(context.source_batches)
+    let mut batches = context.source_batches;
+    if let Some(mode) = saved_alpha_mode {
+        for batch in &mut batches {
+            if batch.mask_preparation.is_some() && mode == "masked" {
+                return Err(SplatError::Process(
+                    crate::pipeline::material_masks::IDENTITY_ERROR.into(),
+                ));
+            }
+            batch.legacy_masked_alpha = mode == "masked";
+        }
+    }
+    Ok(batches)
 }
 
 fn source_alpha_channel(source: &SourceCheckpoint) -> Option<bool> {
+    if let Some(receipt) = &source.mask_preparation {
+        // The inherited aggregate may contain legacy, independently masked
+        // batches as well. Only a complete explicit batch proves a negative.
+        return (receipt.effective() || source.id != "__source").then_some(receipt.effective());
+    }
     if source_requires_feature_masks(source) {
         Some(true)
     } else if source
@@ -377,7 +415,7 @@ pub(crate) fn recorded_collection_alpha_channel(state: &PipelineStateFile) -> Op
         .geometry
         .as_ref()
         .and_then(|geometry| geometry.alpha_channel_restricted);
-    if saved == Some(true) || legacy_source_alpha_channel(state) == Some(true) {
+    if saved == Some(true) {
         return Some(true);
     }
     if let Some(inputs) = &state.inputs {
@@ -393,14 +431,59 @@ pub(crate) fn recorded_collection_alpha_channel(state: &PipelineStateFile) -> Op
             && inputs.sources.iter().all(|source| {
                 source.id != "__source"
                     && source_alpha_channel(source) == Some(false)
-                    && source.ordinary_image_preparation_version
-                        == Some(crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION)
+                    && (source.mask_preparation.is_some()
+                        || source.ordinary_image_preparation_version
+                            == Some(crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION))
             })
         {
             return Some(false);
         }
     }
-    saved
+    legacy_source_alpha_channel(state)
+        .filter(|alpha| *alpha)
+        .or(saved)
+}
+
+/// Only trusted frozen ancestry can establish the old per-view Masked mode.
+/// Never impose that mode globally on newly supplied background/foreground.
+pub(super) fn inherited_masked_names(
+    project: &Path,
+    state: &PipelineStateFile,
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut names = std::collections::BTreeSet::new();
+    if state
+        .brush_training
+        .alpha_mode(
+            state
+                .reshoot
+                .as_ref()
+                .and_then(|s| s.recipe.as_ref())
+                .is_some(),
+        )?
+        .is_some()
+    {
+        // Existing global-mode runs retain their saved launch behavior.
+        return Ok(names);
+    }
+    if let Some(inputs) = &state.inputs {
+        for source in inputs
+            .sources
+            .iter()
+            .filter(|source| source.id == "__source")
+        {
+            for batch in frozen_source_batches(project, state, source)? {
+                if batch.legacy_masked_alpha {
+                    if batch.mask_preparation.is_some() {
+                        return Err(SplatError::Process(
+                            crate::pipeline::material_masks::IDENTITY_ERROR.into(),
+                        ));
+                    }
+                    names.extend(batch.names);
+                }
+            }
+        }
+    }
+    Ok(names)
 }
 
 fn batch_alpha_channel(
@@ -529,6 +612,7 @@ pub(super) struct FrozenReshootSource {
     frames: PathBuf,
     colmap_frames: PathBuf,
     masks: PathBuf,
+    foreground_masks: PathBuf,
     database: PathBuf,
     model: PathBuf,
     source_ply: Option<PathBuf>,
@@ -678,7 +762,53 @@ impl PipelineRunner {
                             source.metadata.input_type == ProjectInputType::Images
                                 && !source_model_has_erp
                         }),
+                    mask_preparation: None,
+                    legacy_masked_alpha: source
+                        .state
+                        .as_ref()
+                        .map(|state| {
+                            state.brush_training.alpha_mode(
+                                state
+                                    .reshoot
+                                    .as_ref()
+                                    .and_then(|value| value.recipe.as_ref())
+                                    .is_some(),
+                            )
+                        })
+                        .transpose()?
+                        .flatten()
+                        == Some("masked"),
                 });
+            }
+            let foreground = source.root.join("work/foreground_masks");
+            let mut expected_foreground = std::collections::BTreeMap::new();
+            for batch in &source_batches {
+                if let Some(receipt) = &batch.mask_preparation {
+                    receipt.validate(
+                        &source.images,
+                        &source.colmap_images,
+                        &source.masks,
+                        &foreground,
+                        &self.process_manager.child_token(),
+                    )?;
+                    for (name, digest) in receipt.foreground() {
+                        if expected_foreground.insert(name, digest).is_some() {
+                            return Err(SplatError::Process(
+                                crate::pipeline::material_masks::PAIRING_ERROR.into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            if crate::pipeline::material_masks::foreground_inventory(
+                &foreground,
+                &source.images,
+                &self.process_manager.child_token(),
+            )? != expected_foreground
+            {
+                return Err(SplatError::Process(
+                    crate::pipeline::material_masks::IDENTITY_ERROR.into(),
+                ));
             }
             let frames = source.images.clone();
             let masks = source.masks.clone();
@@ -788,6 +918,14 @@ impl PipelineRunner {
                 if mask.is_file() {
                     builder = builder.mask(mask, format!("{name}.png"));
                 }
+                if expected_foreground.contains_key(name) {
+                    builder = builder.asset(SnapshotAssetInput {
+                        role: SnapshotAssetRole::Mask,
+                        source: foreground.join(format!("{name}.png")),
+                        relative_path: PathBuf::from("foreground_masks")
+                            .join(format!("{name}.png")),
+                    });
+                }
             }
             let gps_manifest = source.root.join("work/gps/manifest.json");
             if gps_manifest.is_file() {
@@ -821,6 +959,35 @@ impl PipelineRunner {
         let context: FrozenReshootSourceContext = serde_json::from_slice(
             &tokio::fs::read(snapshot_root.join("source/context.json")).await?,
         )?;
+        let mut expected_foreground = std::collections::BTreeMap::new();
+        for batch in &context.source_batches {
+            if let Some(receipt) = &batch.mask_preparation {
+                receipt.validate(
+                    &snapshot_root.join("frames"),
+                    &snapshot_root.join("colmap_frames"),
+                    &snapshot_root.join("masks"),
+                    &snapshot_root.join("foreground_masks"),
+                    &self.process_manager.child_token(),
+                )?;
+                for (name, digest) in receipt.foreground() {
+                    if expected_foreground.insert(name, digest).is_some() {
+                        return Err(SplatError::Process(
+                            crate::pipeline::material_masks::PAIRING_ERROR.into(),
+                        ));
+                    }
+                }
+            }
+        }
+        if crate::pipeline::material_masks::foreground_inventory(
+            &snapshot_root.join("foreground_masks"),
+            &snapshot_root.join("frames"),
+            &self.process_manager.child_token(),
+        )? != expected_foreground
+        {
+            return Err(SplatError::Process(
+                crate::pipeline::material_masks::IDENTITY_ERROR.into(),
+            ));
+        }
         if !context.reshoot_eligible {
             return Err(SplatError::Process(
                 "Reshoot snapshot is not eligible for reusable reconstruction".into(),
@@ -874,6 +1041,7 @@ impl PipelineRunner {
             frames: snapshot_root.join("frames"),
             colmap_frames: snapshot_root.join("colmap_frames"),
             masks: snapshot_root.join("masks"),
+            foreground_masks: snapshot_root.join("foreground_masks"),
             database: snapshot_root.join("colmap/database.db"),
             model: snapshot_root.join("colmap/sparse"),
             source_ply,
@@ -984,7 +1152,7 @@ impl PipelineRunner {
         if let Some(id) = source_id {
             use crate::pipeline::reshoot::*;
             self.authorize_reshoot_source(id).await?;
-            let source = super::reshoot_runner::source_assets(id).await?;
+            let source = Box::pin(super::reshoot_runner::source_assets(id)).await?;
             let mut options = self
                 .reshoot_options
                 .clone()
@@ -1196,6 +1364,27 @@ impl PipelineRunner {
                 Ordering::Relaxed,
             );
             let action = next_action(&state, ready);
+            #[cfg(windows)]
+            if metadata.reshoot.is_none()
+                && !ready.reconstruction
+                && matches!(
+                    action,
+                    GenerationAction::ExtractFeatures
+                        | GenerationAction::MatchImages
+                        | GenerationAction::Reconstruct
+                )
+            {
+                let geometry = state.brush_training.geometry.as_ref().map_or(
+                    policy.geometry_assistance_enabled == Some(true),
+                    |checkpoint| checkpoint.active(),
+                );
+                Box::pin(self.preflight_new_undistortion_paths(
+                    paths,
+                    &checkpoint.sources,
+                    geometry,
+                ))
+                .await?;
+            }
             match action {
                 GenerationAction::PrepareInputs => {
                     connection_validated = false;
@@ -1250,6 +1439,7 @@ impl PipelineRunner {
                                 })
                                 .collect();
                             checkpoint.sources = vec![SourceCheckpoint {
+                                mask_preparation: None,
                                 feature_mask_names: None,
                                 id: "imported".into(),
                                 identity: info.identity.clone(),
@@ -1363,6 +1553,17 @@ impl PipelineRunner {
                                         )
                                         .await?;
                                     }
+                                    let foreground =
+                                        frozen.foreground_masks.join(format!("{name}.png"));
+                                    if foreground.try_exists()? {
+                                        copy_frozen_reshoot_mask(
+                                            paths,
+                                            &foreground,
+                                            &paths.foreground_masks().join(format!("{name}.png")),
+                                            &self.process_manager.child_token(),
+                                        )
+                                        .await?;
+                                    }
                                     progress.update((i + 1) as u64, old_names.len() as u64);
                                 }
                                 drop(progress);
@@ -1387,7 +1588,30 @@ impl PipelineRunner {
                                         });
                                     }
                                 }
+                                let mut inherited_masks =
+                                    crate::pipeline::material_masks::PreparedMaskSet {
+                                        binding: frozen.manifest.content_identity.clone(),
+                                        views: std::collections::BTreeMap::new(),
+                                    };
+                                for batch in &frozen.context.source_batches {
+                                    if let Some(receipt) = &batch.mask_preparation {
+                                        for (name, view) in &receipt.views {
+                                            if inherited_masks
+                                                .views
+                                                .insert(name.clone(), view.clone())
+                                                .is_some()
+                                            {
+                                                return Err(SplatError::Process(
+                                                    crate::pipeline::material_masks::PAIRING_ERROR
+                                                        .into(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
                                 checkpoint.sources.push(SourceCheckpoint {
+                                    mask_preparation: (!inherited_masks.views.is_empty())
+                                        .then(|| Box::new(inherited_masks)),
                                     feature_mask_names: None,
                                     id: "__source".into(),
                                     identity: source_identity.clone(),
@@ -1461,7 +1685,27 @@ impl PipelineRunner {
                                         &paths.masks,
                                         saved,
                                         &self.process_manager.child_token(),
-                                    )? {
+                                    )? && match &saved.mask_preparation {
+                                        None => !checkpoint.mask_bindings.contains_key(&item.id),
+                                        Some(receipt) => {
+                                            let token = self.process_manager.child_token();
+                                            checkpoint.mask_bindings.get(&item.id)
+                                                == Some(&receipt.binding)
+                                                && crate::pipeline::artifacts::usable_validation(
+                                                    receipt
+                                                        .validate(
+                                                            &paths.frames,
+                                                            &paths.colmap_frames,
+                                                            &paths.masks,
+                                                            &paths.foreground_masks(),
+                                                            &token,
+                                                        )
+                                                        .map(Some),
+                                                    &token,
+                                                )?
+                                                .is_some()
+                                        }
+                                    } {
                                         continue;
                                     }
                                 }
@@ -1474,6 +1718,16 @@ impl PipelineRunner {
                                     .find(|source| source.id == item.id && source.video.is_some())
                                     .cloned()
                                 {
+                                    if let Some(receipt) = &saved.mask_preparation {
+                                        if checkpoint.mask_bindings.get(&item.id)
+                                            != Some(&receipt.binding)
+                                        {
+                                            return Err(SplatError::Process(
+                                                crate::pipeline::material_masks::IDENTITY_ERROR
+                                                    .into(),
+                                            ));
+                                        }
+                                    }
                                     let source = self
                                         .restore_frozen_video_source(paths, item, &saved)
                                         .await?;
@@ -1490,6 +1744,41 @@ impl PipelineRunner {
                                     return Err(SplatError::Process("INPUT_CHANGED".into()));
                                 }
                                 let resolved = projection(item, &a)?;
+                                let mask_binding = if super::masked_preparation::explicit_masks(
+                                    item, &a,
+                                )
+                                .is_some()
+                                {
+                                    let binding = super::masked_preparation::freeze_binding(
+                                        item,
+                                        self.process_manager.child_token(),
+                                    )
+                                    .await?;
+                                    if checkpoint
+                                        .mask_bindings
+                                        .get(&item.id)
+                                        .is_some_and(|saved| saved != &binding)
+                                    {
+                                        return Err(SplatError::Process(
+                                            crate::pipeline::material_masks::IDENTITY_ERROR.into(),
+                                        ));
+                                    }
+                                    checkpoint
+                                        .mask_bindings
+                                        .insert(item.id.clone(), binding.clone());
+                                    // Freeze actual source and mask bytes before any derived
+                                    // image can be written or partially recovered.
+                                    state.inputs = Some(checkpoint.clone());
+                                    manager.write_state(&paths.state, &state).await?;
+                                    Some(binding)
+                                } else {
+                                    if checkpoint.mask_bindings.contains_key(&item.id) {
+                                        return Err(SplatError::Process(
+                                            crate::pipeline::material_masks::IDENTITY_ERROR.into(),
+                                        ));
+                                    }
+                                    None
+                                };
                                 self.observe_collection_source(
                                     &mut checkpoint,
                                     item,
@@ -1516,6 +1805,7 @@ impl PipelineRunner {
                                 }
                                 tokio::fs::create_dir_all(&batch).await?;
                                 let mut source = SourceCheckpoint {
+                                    mask_preparation: None,
                                     feature_mask_names: None,
                                     id: item.id.clone(),
                                     identity: a.identity.clone(),
@@ -1555,21 +1845,40 @@ impl PipelineRunner {
                                         );
                                         (r.working_width, r.working_height)
                                     };
-                                    let prepared = self
-                                        .prepare_frames(
-                                            item.source.path(),
-                                            metadata.quality,
-                                            &batch.join("frames"),
-                                            &batch.join("colmap_frames"),
-                                            &batch.join("masks"),
-                                            Some(&paths.logs),
-                                            true,
-                                            Some(video),
-                                            Some(target),
-                                            erp,
-                                            item.frame_removal_fps,
-                                        )
-                                        .await?;
+                                    let (prepared, mut mask_receipt) =
+                                        if let Some(binding) = mask_binding.as_deref() {
+                                            let (prepared, receipt) =
+                                                Box::pin(self.prepare_masked_video_initial(
+                                                    paths,
+                                                    item,
+                                                    video,
+                                                    metadata.quality,
+                                                    &batch,
+                                                    target,
+                                                    erp,
+                                                    binding,
+                                                ))
+                                                .await?;
+                                            (prepared, Some(receipt))
+                                        } else {
+                                            (
+                                                self.prepare_frames(
+                                                    item.source.path(),
+                                                    metadata.quality,
+                                                    &batch.join("frames"),
+                                                    &batch.join("colmap_frames"),
+                                                    &batch.join("masks"),
+                                                    Some(&paths.logs),
+                                                    true,
+                                                    Some(video),
+                                                    Some(target),
+                                                    erp,
+                                                    item.frame_removal_fps,
+                                                )
+                                                .await?,
+                                                None,
+                                            )
+                                        };
                                     if let Some(frame) = prepared.video.as_ref().and_then(|video| {
                                         PlannerFramePlanMetrics::video(
                                             video,
@@ -1605,7 +1914,7 @@ impl PipelineRunner {
                                             ));
                                     }
                                     let times: Vec<crate::video::panorama::FrameTime> =
-                                        if erp || policy.version >= 4 {
+                                        if mask_receipt.is_some() || erp || policy.version >= 4 {
                                             serde_json::from_slice(
                                                 &tokio::fs::read(
                                                     batch.join("panorama-frame-times.json"),
@@ -1627,6 +1936,7 @@ impl PipelineRunner {
                                             "Missing source frame mapping".into(),
                                         ));
                                     }
+                                    let mut renamed_mask_views = std::collections::BTreeMap::new();
                                     for path in &files {
                                         let local = path.file_name().unwrap().to_string_lossy();
                                         let name = format!("{prefix}{local}");
@@ -1646,19 +1956,53 @@ impl PipelineRunner {
                                                     "Missing source frame mapping".into(),
                                                 )
                                             })?;
-                                        tokio::fs::copy(path, paths.frames.join(&name)).await?;
-                                        tokio::fs::copy(
-                                            batch.join("colmap_frames").join(local.as_ref()),
-                                            paths.colmap_frames.join(&name),
-                                        )
-                                        .await?;
-                                        let mask = batch.join("masks").join(format!("{local}.png"));
-                                        if mask.is_file() {
-                                            tokio::fs::copy(
-                                                mask,
-                                                paths.masks.join(format!("{name}.png")),
+                                        if let Some(receipt) = mask_receipt.as_mut() {
+                                            let view = receipt.views.remove(local.as_ref()).ok_or_else(|| SplatError::Process(crate::pipeline::material_masks::PAIRING_ERROR.into()))?;
+                                            super::masked_preparation::move_prepared_file(
+                                                &paths.project,
+                                                path,
+                                                &paths.frames.join(&name),
                                             )
                                             .await?;
+                                            super::masked_preparation::move_prepared_file(
+                                                &paths.project,
+                                                &batch.join("colmap_frames").join(local.as_ref()),
+                                                &paths.colmap_frames.join(&name),
+                                            )
+                                            .await?;
+                                            super::masked_preparation::move_optional_prepared_file(
+                                                &paths.project,
+                                                &batch.join("masks").join(format!("{local}.png")),
+                                                &paths.masks.join(format!("{name}.png")),
+                                            )
+                                            .await?;
+                                            super::masked_preparation::move_optional_prepared_file(
+                                                &paths.project,
+                                                &batch
+                                                    .join("foreground_masks")
+                                                    .join(format!("{local}.png")),
+                                                &paths
+                                                    .foreground_masks()
+                                                    .join(format!("{name}.png")),
+                                            )
+                                            .await?;
+                                            renamed_mask_views.insert(name.clone(), view);
+                                        } else {
+                                            tokio::fs::copy(path, paths.frames.join(&name)).await?;
+                                            tokio::fs::copy(
+                                                batch.join("colmap_frames").join(local.as_ref()),
+                                                paths.colmap_frames.join(&name),
+                                            )
+                                            .await?;
+                                            let mask =
+                                                batch.join("masks").join(format!("{local}.png"));
+                                            if mask.is_file() {
+                                                tokio::fs::copy(
+                                                    mask,
+                                                    paths.masks.join(format!("{name}.png")),
+                                                )
+                                                .await?;
+                                            }
                                         }
                                         let time = times
                                             .binary_search_by_key(&index, |t| t.source_frame_index)
@@ -1679,6 +2023,16 @@ impl PipelineRunner {
                                             pts: time.map(|t| t.pts),
                                         });
                                         source.names.push(name);
+                                    }
+                                    if let Some(mut receipt) = mask_receipt {
+                                        if !receipt.views.is_empty() {
+                                            return Err(SplatError::Process(
+                                                crate::pipeline::material_masks::PAIRING_ERROR
+                                                    .into(),
+                                            ));
+                                        }
+                                        receipt.views = renamed_mask_views;
+                                        source.mask_preparation = Some(Box::new(receipt));
                                     }
                                     source.frames = Some(frames);
                                 } else {
@@ -1706,25 +2060,43 @@ impl PipelineRunner {
                                         },
                                         Some(files.len() as u64),
                                     );
-                                    let names =
-                                        crate::presets::spawn_pipeline_blocking(move || {
-                                            prepare_images_with_preparation(
-                                                &files,
-                                                &prefix,
-                                                &out,
-                                                &rgb,
-                                                &masks,
-                                                erp,
-                                                quality,
-                                                &cancel,
-                                                Some(&progress),
-                                                preparation_version,
-                                                #[cfg(feature = "e2e")]
-                                                Some(&e2e_source_id),
-                                            )
-                                        })
-                                        .await
-                                        .map_err(|e| SplatError::Process(e.to_string()))??;
+                                    let (names, receipt) = if let Some(binding) =
+                                        mask_binding.clone()
+                                    {
+                                        let item = item.clone();
+                                        let work = paths.work.clone();
+                                        let (names, receipt) =
+                                            crate::presets::spawn_pipeline_blocking(move || {
+                                                super::masked_preparation::prepare_stills(
+                                                    &item, &prefix, &work, erp, quality, &binding,
+                                                    &cancel, &progress,
+                                                )
+                                            })
+                                            .await
+                                            .map_err(|e| SplatError::Process(e.to_string()))??;
+                                        (names, Some(Box::new(receipt)))
+                                    } else {
+                                        let names =
+                                            crate::presets::spawn_pipeline_blocking(move || {
+                                                prepare_images_with_preparation(
+                                                    &files,
+                                                    &prefix,
+                                                    &out,
+                                                    &rgb,
+                                                    &masks,
+                                                    erp,
+                                                    quality,
+                                                    &cancel,
+                                                    Some(&progress),
+                                                    preparation_version,
+                                                    #[cfg(feature = "e2e")]
+                                                    Some(&e2e_source_id),
+                                                )
+                                            })
+                                            .await
+                                            .map_err(|e| SplatError::Process(e.to_string()))??;
+                                        (names, None)
+                                    };
                                     for (i, name) in names.iter().enumerate() {
                                         source.panorama_records.push(PanoramaFrameRecord {
                                             prepared_name: name.clone(),
@@ -1745,9 +2117,14 @@ impl PipelineRunner {
                                         });
                                     }
                                     source.names = names;
-                                    source.ordinary_image_preparation_version =
-                                        (!erp).then_some(preparation_version).flatten();
-                                    if preparation_version == Some(2) {
+                                    source.mask_preparation = receipt;
+                                    source.ordinary_image_preparation_version = (!erp
+                                        && source.mask_preparation.is_none())
+                                    .then_some(preparation_version)
+                                    .flatten();
+                                    if preparation_version == Some(2)
+                                        && source.mask_preparation.is_none()
+                                    {
                                         let grouped =
                                             crate::pipeline::camera_groups::collection_feature_groups(
                                                 paths,
@@ -1779,6 +2156,27 @@ impl PipelineRunner {
                                         source.feature_mask_names = Some(required);
                                     }
                                 }
+                                if source.mask_preparation.is_some() {
+                                    let grouped =
+                                        crate::pipeline::camera_groups::collection_feature_groups(
+                                            paths,
+                                            &checkpoint,
+                                            &source,
+                                        )?;
+                                    let dirs = (
+                                        paths.frames.clone(),
+                                        paths.colmap_frames.clone(),
+                                        paths.masks.clone(),
+                                    );
+                                    let cancel = self.process_manager.child_token();
+                                    let mut templates = std::mem::take(&mut white_templates);
+                                    let (required, templates) = crate::presets::spawn_pipeline_blocking(move || {
+                                        let required = crate::pipeline::feature_input::complete_material_masks(&dirs.0, &dirs.1, &dirs.2, &grouped.groups, &cancel, &mut templates)?;
+                                        Ok::<_, SplatError>((required, templates))
+                                    }).await.map_err(|e| SplatError::Process(e.to_string()))??;
+                                    white_templates = templates;
+                                    source.feature_mask_names = Some(required);
+                                }
                                 if item.source.identity()? != a.identity {
                                     return Err(SplatError::Process("INPUT_CHANGED".into()));
                                 }
@@ -1801,6 +2199,30 @@ impl PipelineRunner {
                         }
                     }
                     checkpoint.request.check_identities()?;
+                    if !checkpoint.mask_bindings.is_empty() {
+                        let usable = checkpoint
+                            .sources
+                            .iter()
+                            .filter(|source| source.id != "__source")
+                            .map(|source| {
+                                source.mask_preparation.as_ref().map_or(
+                                    source.names.len(),
+                                    |receipt| {
+                                        receipt
+                                            .views
+                                            .values()
+                                            .filter(|view| view.usable_pixels > 0)
+                                            .count()
+                                    },
+                                )
+                            })
+                            .sum::<usize>();
+                        if usable < if metadata.reshoot.is_some() { 1 } else { 2 } {
+                            return Err(SplatError::Process(
+                                crate::pipeline::material_masks::INSUFFICIENT_ERROR.into(),
+                            ));
+                        }
+                    }
                     checkpoint.prepared = true;
                     if let Some(r) = state.reshoot.as_mut().and_then(|r| r.recipe.as_mut()) {
                         r.new_names = checkpoint
@@ -1848,6 +2270,15 @@ impl PipelineRunner {
                     manager.write_state(&paths.state, &state).await?;
                 }
                 GenerationAction::ExtractFeatures => {
+                    if checkpoint.sources.iter().any(|source| {
+                        source
+                            .mask_preparation
+                            .as_ref()
+                            .is_some_and(|receipt| !receipt.foreground().is_empty())
+                    }) {
+                        brush::require_foreground_cli(&self.engines.brush, &self.process_manager)
+                            .await?;
+                    }
                     self.collection_features(
                         manager,
                         paths,
@@ -2121,6 +2552,7 @@ impl PipelineRunner {
                             } else {
                                 super::input_dataset::DatasetReuse::Normal
                             },
+                            super::input_dataset::UndistortionScope::Base,
                         )
                         .await?;
                     let dataset_identity = read_training_dataset_identity(&dataset.path).await?;
@@ -4001,6 +4433,12 @@ fn best_model(root: &Path, count: u64) -> Result<(PathBuf, ReconstructionReport)
 fn source_requires_feature_masks(source: &SourceCheckpoint) -> bool {
     // Old frame checkpoints can default an absent Alpha field to false. A
     // saved true source channel must not silently lose its prepared masks.
+    if let Some(receipt) = &source.mask_preparation {
+        return receipt
+            .views
+            .values()
+            .any(|view| view.feature_sha256.is_some());
+    }
     source
         .frames
         .as_ref()

@@ -1,37 +1,68 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { cancelGeometryCapability, checkGeometryCapability, getGpuSettings } from "../lib/backend";
+import { cancelGeometryCapability, checkEngines, checkGeometryCapabilities, getGpuSettings } from "../lib/backend";
 import { capabilityReady, deviceSelection, selectedDevice, defaultDevice } from "../components/GenerationHardwarePanel";
-import type { GeometryCapabilityStatus, GpuSelection, HardwareSettingsView } from "../types/pipeline";
+import type { DeviceGeometryCapability, GeometryCapabilityViews, GpuSelection, HardwareSettingsView } from "../types/pipeline";
 import type { TaskDraft } from "./taskWorkspace";
+import { analyzedSourceAlpha } from '../lib/materialMasks';
 
 export function normalsOnly(draft: TaskDraft) {
+  // An explicitly chosen role is conservative until preparation knows its
+  // effective pixels. A cleared Alpha binding is not a transparent target.
+  if (draft.reshootSource?.sourceAlphaChannel) return true;
+  if (draft.inputs?.mode === 'materials') {
+    return draft.inputs.items.some(item => item.masks
+      ? !!(item.masks.background || item.masks.foreground)
+      : analyzedSourceAlpha(item, draft.inputAnalyses?.[item.id]) === true);
+  }
+  if (draft.inputs?.mode === 'colmap') {
+    const masks = draft.inputs.input.masks;
+    return masks ? !!(masks.background || masks.foreground) : draft.colmapInspection?.sourceHasAlpha === true;
+  }
   return Boolean(draft.video?.hasAlpha || draft.imageSequence?.hasAlpha
-    || draft.reshootPlan?.hasAlpha || draft.reshootSource?.sourceAlphaChannel
+    || draft.reshootPlan?.hasAlpha
     || Object.values(draft.inputAnalyses ?? {}).some(a => a.video?.hasAlpha || a.imageSequence?.hasAlpha));
 }
 
-function capabilityKey(view: HardwareSettingsView | null, selection: GpuSelection | undefined, onlyNormals: boolean) {
+function capabilityKey(view: HardwareSettingsView | null, selection?: GpuSelection | null) {
   const device = selectedDevice(view, selection);
   return device ? JSON.stringify([device.localDeviceId, device.deviceKind, device.selectionConfidence,
-    device.adapterIndex, device.driver, device.colmapGpuIndex, onlyNormals]) : null;
+    device.adapterIndex, device.driver, device.colmapGpuIndex]) : null;
 }
 
-export function useGenerationHardware(draft: TaskDraft | null, previewAllowed: boolean, settingsOpen: boolean) {
+const failedCapability: GeometryCapabilityViews = {
+  full: { state: "unavailable", reason: "start" },
+  normalsOnly: { state: "unavailable", reason: "start" },
+};
+
+export function useGenerationHardware(
+  draft: TaskDraft | null,
+  previewAllowed: boolean,
+  settingsOpen: boolean,
+  continuationDevices: readonly (GpuSelection | null | undefined)[] = [],
+) {
   const [hardware, setHardware] = useState<HardwareSettingsView | null>(null);
   const hardwareRef = useRef(hardware);
-  const receipts = useRef(new Map<string, GeometryCapabilityStatus>());
+  const receipts = useRef(new Map<string, GeometryCapabilityViews>());
+  const cacheEpoch = useRef(0);
   const inventoryRevision = useRef(0);
   const [revision, setRevision] = useState(0);
-  const [refreshRevision, setRefreshRevision] = useState(0);
   const forceCheck = useRef(false);
+  const pending = useRef<{ key: string; epoch: number } | null>(null);
+  const probeQueue = useRef<Promise<void>>(Promise.resolve());
+  const cancelPending = useCallback(() => {
+    if (!pending.current) return;
+    pending.current = null;
+    const cancelled = cancelGeometryCapability().catch(() => undefined);
+    // Never race the new request against the old request's global cancellation.
+    // Wait for the previous IPC to finish/reap its worker before starting it.
+    probeQueue.current = Promise.all([probeQueue.current, cancelled]).then(() => undefined);
+  }, []);
   const applyHardware = useCallback((result: HardwareSettingsView, refresh = false) => {
     if (refresh || JSON.stringify(hardwareRef.current?.inventory) !== JSON.stringify(result.inventory)) {
+      cacheEpoch.current += 1;
       receipts.current.clear();
       setRevision(r => r + 1);
-      // Even if the selected device's key has not changed, clearing the
-      // receipt cache must schedule another capability read.
       if (refresh) forceCheck.current = true;
-      setRefreshRevision(r => r + 1);
     }
     hardwareRef.current = result;
     setHardware(result);
@@ -49,40 +80,57 @@ export function useGenerationHardware(draft: TaskDraft | null, previewAllowed: b
       }
     } catch { /* The selector remains unavailable. Do not invent a device. */ }
   }, [applyHardware]);
+  // One application-startup workflow: the core engines, GPU inventory, and
+  // optional device qualification run together, regardless of the open task.
+  // The backend shares its resource health and admission caches between them.
+  const initialize = useCallback(() => {
+    const status = checkEngines();
+    void load();
+    return status;
+  }, [load]);
+  const wasSettingsOpen = useRef(settingsOpen);
   useEffect(() => {
-    if (!settingsOpen) void load();
+    if (wasSettingsOpen.current && !settingsOpen) void load();
+    wasSettingsOpen.current = settingsOpen;
   }, [settingsOpen, load]);
   const onlyNormals = draft ? normalsOnly(draft) : false;
-  const selection = draft?.gpuSelection ?? (defaultDevice(hardware) ? deviceSelection(defaultDevice(hardware)!) : undefined);
-  const key = draft ? capabilityKey(hardware, selection, onlyNormals) : null;
-  const selectionRef = useRef(selection);
-  selectionRef.current = selection;
+  const defaultGpu = defaultDevice(hardware);
+  const defaultSelection = defaultGpu ? deviceSelection(defaultGpu) : undefined;
+  const selection = draft?.gpuSelection ?? defaultSelection;
+  const requested = draft ? selection : continuationDevices.find(candidate => selectedDevice(hardware, candidate));
+  // Still preflight the default device when starting on a history page or
+  // when a saved device disappeared. Do not change the saved selection itself.
+  const probeSelection = requested && selectedDevice(hardware, requested) ? requested : defaultSelection;
+  const key = capabilityKey(hardware, probeSelection);
+  const selectionRef = useRef(probeSelection);
+  selectionRef.current = probeSelection;
   useEffect(() => {
-    if (!key || !previewAllowed || !selectionRef.current) {
-      void cancelGeometryCapability().catch(() => undefined);
+    if (!key || !previewAllowed || !selectionRef.current || receipts.current.has(key)) {
+      cancelPending();
       return;
     }
-    let current = true;
+    if (pending.current?.key === key && pending.current.epoch === cacheEpoch.current) return;
+    cancelPending();
     const requested = selectionRef.current;
-    const refresh = forceCheck.current;
-    forceCheck.current = false;
-    void checkGeometryCapability(requested, onlyNormals, refresh).then(result => {
-      if (current) {
-        receipts.current.set(key, result);
-        setRevision(r => r + 1);
-      }
-    }).catch(() => {
-      if (current) {
-        receipts.current.set(key, { state: "unavailable", reason: "start" });
-        setRevision(r => r + 1);
-      }
+    const attempt = { key, epoch: cacheEpoch.current };
+    pending.current = attempt;
+    const isCurrent = () => pending.current === attempt && cacheEpoch.current === attempt.epoch;
+    const work = probeQueue.current.then(async () => {
+      if (!isCurrent()) return;
+      const refresh = forceCheck.current;
+      forceCheck.current = false;
+      const result = await checkGeometryCapabilities(requested, refresh).catch(() => failedCapability);
+      if (!isCurrent()) return;
+      pending.current = null;
+      receipts.current.set(key, result);
+      setRevision(r => r + 1);
     });
-    return () => { current = false; };
-  }, [key, previewAllowed, onlyNormals, refreshRevision]);
+    probeQueue.current = work.catch(() => undefined);
+  }, [key, previewAllowed, revision, cancelPending]);
   useEffect(() => () => {
     inventoryRevision.current += 1;
-    void cancelGeometryCapability().catch(() => undefined);
-  }, []);
+    cancelPending();
+  }, [cancelPending]);
   const refresh = useCallback(() => {
     void load(true);
   }, [load]);
@@ -93,14 +141,23 @@ export function useGenerationHardware(draft: TaskDraft | null, previewAllowed: b
     return d ? deviceSelection(d) : undefined;
   };
   const readyFor = (item: TaskDraft, gpu: GpuSelection) => {
-    const k = capabilityKey(hardwareRef.current, gpu, normalsOnly(item));
-    return !!k && capabilityReady(receipts.current.get(k));
+    const k = capabilityKey(hardwareRef.current, gpu);
+    const views = k ? receipts.current.get(k) : undefined;
+    return capabilityReady(normalsOnly(item) ? views?.normalsOnly : views?.full);
   };
-  // revision schedules a render when new results arrive. Keys prevent a
-  // late result from changing the status for a different selected device.
-  void revision;
+  const capabilityFor = (gpu?: GpuSelection | null): DeviceGeometryCapability | null => {
+    const device = selectedDevice(hardware, gpu);
+    const k = capabilityKey(hardware, gpu);
+    if (!device || !k) return null;
+    const views = receipts.current.get(k) ?? null;
+    return { selection: deviceSelection(device), deviceName: device.name, views, checking: !views && previewAllowed && k === key };
+  };
+  const selected = capabilityFor(selection);
+  const checkingDevice = capabilityFor(probeSelection);
   return {
-    hardware, selection, onlyNormals, capability: key ? receipts.current.get(key) ?? null : null,
-    refresh, load, adoptHardware, selectionFor, readyFor,
+    hardware, selection, onlyNormals,
+    capability: (onlyNormals ? selected?.views?.normalsOnly : selected?.views?.full) ?? null,
+    selectedCapability: selected, checkingDevice,
+    initialize, refresh, load, adoptHardware, selectionFor, readyFor, capabilityFor,
   };
 }

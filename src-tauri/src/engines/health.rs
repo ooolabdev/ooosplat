@@ -594,7 +594,7 @@ async fn check_brush(path: &Path) -> EngineStatus {
     }
     if status.version.as_deref() != Some("brush-cli 1.0.0") {
         status.can_start = false;
-        status.detail = "需要 OOOBrush ooo-v1.1.0 的无界面 brush-cli；请重新准备 Brush".into();
+        status.detail = "需要 OOOBrush ooo-v1.2.0 的无界面 brush-cli；请重新准备 Brush".into();
         return status;
     }
     let manager = ProcessManager::new();
@@ -622,7 +622,7 @@ async fn check_brush(path: &Path) -> EngineStatus {
                     .await
                     .unwrap_or(false)
                 {
-                    "OOOBrush ooo-v1.1.0 无界面 CLI 可启动；GPU 训练将在任务中验证".into()
+                    "OOOBrush ooo-v1.2.0 无界面 CLI 可启动；GPU 训练将在任务中验证".into()
                 } else {
                     "Brush 无界面 CLI 可启动；GPU 训练将在任务中验证".into()
                 }

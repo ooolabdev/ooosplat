@@ -6,6 +6,8 @@ export type TaskSelection = { kind: "draft" | "project" | "task"; id: string };
 
 export interface TaskDraft {
   inputs?: import('../types/inputs').GenerationInputs | null;
+  /** A picker/classification in flight is not a persisted or validated choice. */
+  maskSelectionPending?: boolean;
   colmapDiscovery?: import('../types/inputs').ColmapDiscovery | null;
   inputAnalyses?: Record<string, import('../types/inputs').MaterialAnalysis>;
   inputErrors?:Record<string,string>;
@@ -98,7 +100,7 @@ function restoredColmapDiscovery(value: unknown): import('../types/inputs').Colm
 
 export function createGenerationDraft(ordinal: number, plannerEnabled = true, plannerDefaultPending = false): TaskDraft {
   return {
-    autoRetryEnabled: true, geometryAssistanceEnabled: true, frameSamplingRatio: null, generationPolicyVersion: 9,
+    autoRetryEnabled: true, geometryAssistanceEnabled: false, frameSamplingRatio: null, generationPolicyVersion: 9,
     videoProjection: "auto", projectionDetection: null,
     id: newId(), ordinal, kind: "generation", inputType: "video", inputPath: null,
     quality: "balanced", plannerEnabled, plannerDefaultPending, sourceProjectId: null, sourceProjectName: null,
@@ -130,7 +132,10 @@ export function loadTaskWorkspace(): { drafts: TaskDraft[]; selected: TaskSelect
     const value = JSON.parse(raw) as Partial<PersistedWorkspace>;
     if (value.schemaVersion !== 1 || !Array.isArray(value.drafts)) throw new Error("invalid workspace");
     let restoredRunning = false;
-    const drafts: TaskDraft[] = value.drafts.filter((draft) => typeof draft.id === "string").map((draft) => {
+    const drafts: TaskDraft[] = value.drafts.filter((draft) => typeof draft.id === "string").map((saved) => {
+      // Old local drafts may contain a list of no-longer-selected masks. Drop
+      // that field during restoration; the actual bindings live in inputs.
+      const { maskSources: _legacyMaskSources, ...draft } = saved as typeof saved & { maskSources?: unknown };
       const running = Boolean(draft.running) && !restoredRunning;
       restoredRunning ||= running;
       let inputs=restoredInputs(draft.inputs, draft.generationPolicyVersion);
@@ -155,12 +160,13 @@ export function loadTaskWorkspace(): { drafts: TaskDraft[]; selected: TaskSelect
       ...draft,
       inputPath,
       inputs,
+      maskSelectionPending: false,
       colmapDiscovery,
       generationPolicyVersion,
       frameSamplingFps: typeof draft.frameSamplingFps==='number' && Number.isFinite(draft.frameSamplingFps) && draft.frameSamplingFps>=.1 ? draft.frameSamplingFps : null,
       autoRetryEnabled: typeof draft.autoRetryEnabled === 'boolean' ? draft.autoRetryEnabled : true,
       geometryAssistanceEnabled: typeof draft.geometryAssistanceEnabled === 'boolean'
-        ? draft.geometryAssistanceEnabled : running || draft.linkedProjectId ? undefined : true,
+        ? draft.geometryAssistanceEnabled : running || draft.linkedProjectId ? undefined : false,
       gpuSelection: draft.gpuSelection && typeof draft.gpuSelection.localDeviceId === "string"
         && ["discreteGpu", "integratedGpu"].includes(draft.gpuSelection.deviceKind)
         && ["pciIdentity", "uniqueModel", "ordered"].includes(draft.gpuSelection.selectionConfidence)
@@ -195,6 +201,14 @@ export function loadTaskWorkspace(): { drafts: TaskDraft[]; selected: TaskSelect
   } catch {
     return { drafts: [fallback], selected: { kind: "draft", id: fallback.id }, nextOrdinal: 2 };
   }
+}
+
+export function loadStartupTaskWorkspace(): ReturnType<typeof loadTaskWorkspace> {
+  const workspace = loadTaskWorkspace();
+  // Show a new task immediately; the authoritative task/catalog snapshot may
+  // hide submitted drafts or add a created/active task above it at startup.
+  const first = workspace.drafts.find(draft => !draft.running && !draft.linkedProjectId) ?? workspace.drafts[0];
+  return { ...workspace, selected: { kind: "draft", id: first.id } };
 }
 
 export function saveTaskWorkspace(drafts: TaskDraft[], selected: TaskSelection, nextOrdinal: number) {

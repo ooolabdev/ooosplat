@@ -210,6 +210,183 @@ pub(crate) async fn extract_initial_selected_frames(
     .await
 }
 
+/// Mask-aware extraction reads native, lossless RGBA without mirroring or
+/// synthesizing an Alpha mask. The caller composes independent roles before
+/// the first resize. Only the original source's first selection may tolerate
+/// the existing small decoder shortfall; every mask video is exact.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn extract_lossless_selected_frames(
+    executable: &Path,
+    input: &Path,
+    output: &Path,
+    selected: &[PlannedFrame],
+    dimensions: (u32, u32),
+    log_path: Option<PathBuf>,
+    manager: &ProcessManager,
+    observer: Option<ProcessObserver>,
+    allow_small_shortfall: bool,
+) -> Result<FrameExtractionResult> {
+    let selected = validated_selected_frames(selected)?;
+    if !input.is_file() || dimensions.0 == 0 || dimensions.1 == 0 {
+        return Err(SplatError::InvalidPath(input.to_owned()));
+    }
+    tokio::fs::create_dir_all(output).await?;
+    if tokio::fs::read_dir(output)
+        .await?
+        .next_entry()
+        .await?
+        .is_some()
+    {
+        return Err(SplatError::Process(
+            "Lossless frame staging is not empty".into(),
+        ));
+    }
+    let parent = output
+        .parent()
+        .ok_or_else(|| SplatError::InvalidPath(output.to_owned()))?;
+    let id = uuid::Uuid::new_v4();
+    let script = parent.join(format!("frame-selection-{id}.ffscript"));
+    let stats = parent.join(format!("frame-selection-{id}-frames.stats"));
+    let manifest = parent.join("frame-extraction-map.json");
+    let expression = selection_expression(&selected);
+    tokio::fs::write(
+        &script,
+        format!("select='{expression}',setpts=N/TB,format=rgba"),
+    )
+    .await?;
+    let result = manager
+        .run(ProcessSpec {
+            executable: executable.to_owned(),
+            args: vec![
+                "-hide_banner".into(),
+                "-nostdin".into(),
+                "-nostats".into(),
+                "-y".into(),
+                "-copyts".into(),
+                "-i".into(),
+                input.into(),
+                "-map".into(),
+                "0:v:0".into(),
+                "-filter_script:v".into(),
+                script.as_os_str().to_owned(),
+                "-c:v".into(),
+                "png".into(),
+                "-pix_fmt".into(),
+                "rgba".into(),
+                "-fps_mode".into(),
+                "passthrough".into(),
+                "-stats_enc_pre".into(),
+                stats.as_os_str().to_owned(),
+                "-stats_enc_pre_fmt".into(),
+                FRAME_STATS_FORMAT.into(),
+                "-start_number".into(),
+                "1".into(),
+                output.join("frame_%06d.png").into_os_string(),
+                "-progress".into(),
+                "pipe:1".into(),
+            ],
+            working_directory: Some(parent.to_owned()),
+            log_path: log_path.clone(),
+            observer,
+        })
+        .await;
+    let _ = tokio::fs::remove_file(&script).await;
+    let result = match result {
+        Ok(result) if result.success => result,
+        Ok(result) => {
+            cleanup_frame_stats(&stats, None).await;
+            return Err(SplatError::Process(result.failure_detail()));
+        }
+        Err(error) => {
+            cleanup_frame_stats(&stats, None).await;
+            return Err(error);
+        }
+    };
+    let records = read_frame_stats(&stats, selected.len()).await;
+    cleanup_frame_stats(&stats, None).await;
+    let records = records?;
+    let output_count = image_paths(output, "png").await?.len();
+    let assessment = assess_frame_mapping(
+        &selected,
+        &records,
+        None,
+        output_count,
+        0,
+        false,
+        allow_small_shortfall,
+    );
+    let summary = frame_mapping_summary(
+        &selected,
+        &records,
+        output_count,
+        0,
+        last_progress_value(&result.stdout, "drop_frames"),
+        &assessment,
+    );
+    // ffprobe times are decimal seconds rounded to microseconds; preserve
+    // the decoder ordinal as well as the actual time-base/PTS evidence.
+    let timestamps_valid = records.iter().all(|record| {
+        let expected = selected
+            .binary_search_by_key(&record.source_frame_index, |frame| frame.source_frame_index)
+            .ok()
+            .map(|index| selected[index].timestamp_seconds);
+        let actual = record
+            .input_pts
+            .zip(record.input_time_base.split_once('/'))
+            .and_then(|(pts, (num, den))| {
+                Some(pts as f64 * num.parse::<f64>().ok()? / den.parse::<f64>().ok()?)
+            });
+        expected.zip(actual).is_some_and(|(expected, actual)| {
+            actual.is_finite() && (expected - actual).abs() <= 0.0000011
+        })
+    });
+    let valid = assessment.valid && timestamps_valid;
+    persist_frame_manifest(
+        &manifest,
+        &selected,
+        &records,
+        None,
+        output_count,
+        0,
+        last_progress_value(&result.stdout, "drop_frames"),
+        &assessment.missing,
+        &assessment.unexpected,
+        valid,
+        (!valid).then_some(summary.as_str()),
+    )
+    .await;
+    append_frame_mapping_log(log_path.as_deref(), &summary).await;
+    if !valid {
+        return Err(SplatError::Process(
+            crate::pipeline::material_masks::TIMELINE_ERROR.into(),
+        ));
+    }
+    rename_frame_outputs(output, "png", &records).await?;
+    for record in &records {
+        let image = output.join(format!("frame_{:010}.png", record.source_frame_index));
+        let header = crate::video::image_projection::inspect(&image)?;
+        if (header.width, header.height) != dimensions || header.orientation != 1 {
+            return Err(SplatError::Process(
+                crate::pipeline::material_masks::PAIRING_ERROR.into(),
+            ));
+        }
+    }
+    Ok(FrameExtractionResult {
+        frame_count: records.len() as u64,
+        image_format: FrameImageFormat::Png,
+        mask_count: 0,
+        has_alpha: false,
+        width: dimensions.0,
+        height: dimensions.1,
+        source_indices: Some(
+            records
+                .into_iter()
+                .map(|frame| frame.source_frame_index)
+                .collect(),
+        ),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn extract_selected_frames_with_completeness(
     executable: &Path,
@@ -863,6 +1040,31 @@ async fn rename_selected_outputs(
     has_alpha: bool,
 ) -> Result<()> {
     let extension = if has_alpha { "png" } else { "jpg" };
+    rename_frame_outputs(frames, extension, emitted_frames).await?;
+    if has_alpha {
+        let mask_paths = image_paths(masks, "png").await?;
+        if mask_paths.len() != emitted_frames.len() {
+            return Err(SplatError::Process(
+                "Quality v2 alpha mask count mismatch".into(),
+            ));
+        }
+        for frame in emitted_frames {
+            let source = masks.join(format!("frame_{:06}.png.png", frame.output_sequence + 1));
+            tokio::fs::rename(
+                source,
+                masks.join(format!("frame_{:010}.png.png", frame.source_frame_index)),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn rename_frame_outputs(
+    frames: &Path,
+    extension: &str,
+    emitted_frames: &[EncodedFrameMapping],
+) -> Result<()> {
     let frame_paths = image_paths(frames, extension).await?;
     if frame_paths.len() != emitted_frames.len() {
         return Err(SplatError::Process(format!(
@@ -886,22 +1088,6 @@ async fn rename_selected_outputs(
             )),
         )
         .await?;
-    }
-    if has_alpha {
-        let mask_paths = image_paths(masks, "png").await?;
-        if mask_paths.len() != emitted_frames.len() {
-            return Err(SplatError::Process(
-                "Quality v2 alpha mask count mismatch".into(),
-            ));
-        }
-        for frame in emitted_frames {
-            let source = masks.join(format!("frame_{:06}.png.png", frame.output_sequence + 1));
-            tokio::fs::rename(
-                source,
-                masks.join(format!("frame_{:010}.png.png", frame.source_frame_index)),
-            )
-            .await?;
-        }
     }
     Ok(())
 }

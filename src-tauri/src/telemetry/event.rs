@@ -9,6 +9,8 @@ use crate::{
             PlannerFinalResultMetrics, PlannerFramePlanMetrics, PlannerGpuVendor,
             PlannerInitialReconstructionMetrics, PlannerStageDurationMetrics,
         },
+        geometry_supervision::MogeFailureKind,
+        run_observation::{Backend, FallbackReason, GeometryMode, RunObservations, WorkSummary},
         PipelineStage,
     },
     presets::Quality,
@@ -56,6 +58,7 @@ impl From<Quality> for TelemetryQuality {
 pub enum TelemetryInputType {
     Video,
     Images,
+    Mixed,
     Scan,
     Unknown,
 }
@@ -108,6 +111,8 @@ pub enum TelemetryErrorCode {
     BrushFailed,
     BrushOutOfMemory,
     BrushDeviceLost,
+    MogeInferenceFailed,
+    GeometryComputeFailed,
     DiskSpaceLow,
     IoFailed,
     Unknown,
@@ -125,6 +130,114 @@ pub enum TelemetryRunKind {
 pub enum TelemetryPlannerOutcome {
     Completed,
     Failed,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PlannerGeometryMode {
+    Off,
+    NormalsOnly,
+    Full,
+    Custom,
+    NotReached,
+    PublicationOnly,
+}
+
+impl From<GeometryMode> for PlannerGeometryMode {
+    fn from(value: GeometryMode) -> Self {
+        match value {
+            GeometryMode::Off => Self::Off,
+            GeometryMode::NormalsOnly => Self::NormalsOnly,
+            GeometryMode::Full => Self::Full,
+            GeometryMode::Custom => Self::Custom,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PlannerRgbFallbackReason {
+    MogeProbeFailed,
+    MogeProbeResourceExhausted,
+    MogeInferenceFailed,
+    GeometryComputeFailed,
+    DerivedGeometryUnavailable,
+}
+
+impl From<MogeFailureKind> for PlannerRgbFallbackReason {
+    fn from(value: MogeFailureKind) -> Self {
+        match value {
+            MogeFailureKind::ProbeFailed => Self::MogeProbeFailed,
+            MogeFailureKind::ProbeResourceExhausted => Self::MogeProbeResourceExhausted,
+            MogeFailureKind::InferenceFailed => Self::MogeInferenceFailed,
+            MogeFailureKind::GeometryComputeFailed => Self::GeometryComputeFailed,
+            MogeFailureKind::DerivedGeometryUnavailable => Self::DerivedGeometryUnavailable,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlannerGeometryWork {
+    backend: Option<Backend>,
+    elapsed_ms: Option<u64>,
+    cache_only: Option<bool>,
+    fallback_reason: Option<FallbackReason>,
+}
+
+impl From<&WorkSummary> for PlannerGeometryWork {
+    fn from(work: &WorkSummary) -> Self {
+        let executed = work.executions > 0;
+        Self {
+            backend: executed.then_some(work.last_verified_backend).flatten(),
+            // The sum includes failed attempts, not just the last confirmed
+            // backend. Never turn unknown time or reuse into measured work.
+            elapsed_ms: executed
+                .then_some(work.elapsed_ms)
+                .flatten()
+                .filter(|ms| *ms <= 9_007_199_254_740_991),
+            cache_only: if executed {
+                Some(false)
+            } else if work.reused > 0 {
+                Some(true)
+            } else {
+                None
+            },
+            fallback_reason: work.fallback,
+        }
+    }
+}
+
+/// The only new anonymous extension. Deliberately project a small, typed
+/// subset of the current run, not its diagnostic facts or saved task state.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannerGeometryAssistance {
+    schema_version: u32,
+    requested: Option<bool>,
+    mode: Option<PlannerGeometryMode>,
+    rgb_fallback_reason: Option<PlannerRgbFallbackReason>,
+    inference: Option<PlannerGeometryWork>,
+    free_space: Option<PlannerGeometryWork>,
+}
+
+impl From<&RunObservations> for PlannerGeometryAssistance {
+    fn from(run: &RunObservations) -> Self {
+        Self {
+            schema_version: 1,
+            requested: run.geometry_requested,
+            mode: if run.brush_starts > 0 {
+                run.brush_geometry_mode.map(Into::into)
+            } else if run.publication_reused {
+                Some(PlannerGeometryMode::PublicationOnly)
+            } else {
+                Some(PlannerGeometryMode::NotReached)
+            },
+            rgb_fallback_reason: run.geometry_rgb_fallback.map(Into::into),
+            inference: run.inference.as_ref().map(Into::into),
+            free_space: run.free_space.as_ref().map(Into::into),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -219,11 +332,12 @@ pub enum TelemetryEvent {
         planner_enabled: bool,
         planner_version: Option<&'static str>,
         quality_preset: TelemetryQuality,
-        input_type: TelemetryInputType,
+        input_type: Option<TelemetryInputType>,
         total_duration_ms: u64,
         failure_stage: Option<TelemetryStage>,
         error_code: Option<TelemetryErrorCode>,
         snapshot: Box<PlannerEffectivenessSnapshot>,
+        geometry_assistance: Option<PlannerGeometryAssistance>,
     },
 }
 
@@ -287,6 +401,8 @@ struct TelemetryProperties {
     final_result: Option<Option<PlannerFinalResultMetrics>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stage_durations: Option<PlannerStageDurationMetrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    geometry_assistance: Option<PlannerGeometryAssistance>,
 }
 
 impl TelemetryEvent {
@@ -351,11 +467,12 @@ impl TelemetryEvent {
                 failure_stage,
                 error_code,
                 snapshot,
+                geometry_assistance,
             } => (
                 TelemetryEventName::PlannerEvaluation,
                 TelemetryProperties {
                     quality_preset: Some(quality_preset),
-                    input_type: Some(input_type),
+                    input_type,
                     planner_schema_version: Some(planner_schema_version),
                     run_id: Some(run_id),
                     run_kind: Some(run_kind),
@@ -372,6 +489,7 @@ impl TelemetryEvent {
                     brush: Some(snapshot.brush),
                     final_result: Some(snapshot.final_result),
                     stage_durations: Some(snapshot.stage_durations),
+                    geometry_assistance,
                     ..TelemetryProperties::default()
                 },
             ),
@@ -478,6 +596,7 @@ mod tests {
     use crate::pipeline::effectiveness::{
         PlannerEffectivenessSnapshot, PlannerFramePlanMetrics, PLANNER_EFFECTIVENESS_SCHEMA_VERSION,
     };
+    use crate::pipeline::run_observation::{Fact, Work};
 
     #[test]
     fn payload_schema_contains_only_approved_common_fields() {
@@ -615,7 +734,7 @@ mod tests {
                 planner_enabled: false,
                 planner_version: None,
                 quality_preset: TelemetryQuality::Fast,
-                input_type: TelemetryInputType::Video,
+                input_type: Some(TelemetryInputType::Video),
                 total_duration_ms: 42_000,
                 failure_stage: None,
                 error_code: None,
@@ -630,6 +749,7 @@ mod tests {
                     }),
                     ..PlannerEffectivenessSnapshot::default()
                 }),
+                geometry_assistance: None,
             },
         ))
         .unwrap();
@@ -651,6 +771,151 @@ mod tests {
         assert_eq!(value["properties"]["finalResult"], serde_json::Value::Null);
         assert!(value["properties"].get("projectId").is_none());
         assert!(value["properties"].get("path").is_none());
+        assert!(value["properties"].get("geometryAssistance").is_none());
         assert!(validate_privacy(&value));
+    }
+
+    #[test]
+    fn geometry_wire_contract_matches_the_shared_backend_fixture() {
+        let mut run = RunObservations::default();
+        run.apply(Fact::Requested(true));
+        run.apply(Fact::WorkStarted(Work::Inference));
+        run.apply(Fact::WorkTime(Work::Inference, 90));
+        run.apply(Fact::Fallback(
+            Work::Inference,
+            FallbackReason::UnsupportedOperator,
+        ));
+        run.apply(Fact::WorkStarted(Work::Inference));
+        run.apply(Fact::Verified(Work::Inference, Backend::Cpu));
+        run.apply(Fact::WorkTime(Work::Inference, 470));
+        run.apply(Fact::Reused(Work::FreeSpace));
+        run.apply(Fact::BrushStarted {
+            oom_retry: false,
+            cap: Some(200_000),
+            geometry_mode: Some(GeometryMode::Full),
+        });
+        // Local facts must not expand the new anonymous object.
+        run.apply(Fact::Oom {
+            cap: Some(200_000),
+            confirmed: Some(182_000),
+        });
+        run.apply(Fact::Index { reused: true });
+        let mut value = serde_json::to_value(TelemetryPayload::new(
+            Uuid::parse_str("e9bc8db8-84d9-4eaf-9683-ff9080c75d28").unwrap(),
+            TelemetryEvent::PlannerEvaluation {
+                planner_schema_version: PLANNER_EFFECTIVENESS_SCHEMA_VERSION,
+                run_id: Uuid::parse_str("56c576c2-7452-4064-924b-c880d6874122").unwrap(),
+                run_kind: TelemetryRunKind::Resume,
+                outcome: TelemetryPlannerOutcome::Completed,
+                planner_enabled: true,
+                planner_version: Some("quality_v2_planner_v1"),
+                quality_preset: TelemetryQuality::Balanced,
+                input_type: Some(TelemetryInputType::Mixed),
+                total_duration_ms: 1234,
+                failure_stage: None,
+                error_code: None,
+                snapshot: Box::new(PlannerEffectivenessSnapshot::default()),
+                geometry_assistance: Some((&run).into()),
+            },
+        ))
+        .unwrap();
+        // Normalize only the environment-dependent envelope metadata.
+        value["timestamp"] = "2026-12-08T00:00:00Z".into();
+        value["appVersion"] = "0.9.1".into();
+        value["os"] = "windows".into();
+        value["arch"] = "x86_64".into();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../server/telemetry/geometry-assistance-fixture.json"
+        ))
+        .unwrap();
+        assert_eq!(value, fixture);
+        assert!(validate_privacy(&value));
+    }
+
+    #[test]
+    fn geometry_wire_keeps_requested_actual_mode_and_verified_work_separate() {
+        let mut run = RunObservations::default();
+        let project =
+            |r: &RunObservations| serde_json::to_value(PlannerGeometryAssistance::from(r)).unwrap();
+        assert_eq!(project(&run)["requested"], serde_json::Value::Null);
+        run.apply(Fact::Requested(true));
+        run.apply(Fact::Mode(GeometryMode::Full, None));
+        assert_eq!(project(&run)["mode"], "not_reached");
+        run.apply(Fact::PublicationReused);
+        assert_eq!(project(&run)["mode"], "publication_only");
+        assert!(project(&run)["inference"].is_null());
+
+        let mut run = RunObservations::default();
+        run.apply(Fact::Requested(false));
+        run.apply(Fact::BrushStarted {
+            oom_retry: false,
+            cap: None,
+            geometry_mode: Some(GeometryMode::Off),
+        });
+        assert_eq!(project(&run)["requested"], false);
+        assert_eq!(project(&run)["mode"], "off");
+        assert!(project(&run)["rgbFallbackReason"].is_null());
+
+        run.apply(Fact::Requested(true));
+        run.apply(Fact::WorkStarted(Work::Inference));
+        run.apply(Fact::Verified(Work::Inference, Backend::WebGpu));
+        run.apply(Fact::WorkTime(Work::Inference, 42));
+        run.apply(Fact::BrushStarted {
+            oom_retry: false,
+            cap: None,
+            geometry_mode: Some(GeometryMode::NormalsOnly),
+        });
+        let v = project(&run);
+        assert_eq!(v["mode"], "normals_only");
+        assert_eq!(v["inference"]["backend"], "webgpu");
+        assert!(v["freeSpace"].is_null());
+
+        run.apply(Fact::WorkStarted(Work::Inference));
+        run.apply(Fact::WorkTime(Work::Inference, 7));
+        run.apply(Fact::GeometryRgbFallback(MogeFailureKind::InferenceFailed));
+        // Planning a fallback does not rewrite the last actual launch.
+        assert_eq!(project(&run)["mode"], "normals_only");
+        run.apply(Fact::BrushStarted {
+            oom_retry: true,
+            cap: None,
+            geometry_mode: Some(GeometryMode::Off),
+        });
+        let v = project(&run);
+        assert_eq!(v["requested"], true);
+        assert_eq!(v["mode"], "off");
+        assert_eq!(v["rgbFallbackReason"], "moge_inference_failed");
+        assert_eq!(v["inference"]["backend"], "webgpu");
+        assert_eq!(v["inference"]["elapsedMs"], 49);
+        // Only a runtime launch with known args establishes its mode.
+        let persisted = serde_json::to_value(&run).unwrap();
+        assert!(persisted.get("brushGeometryMode").is_none());
+        assert!(persisted.get("geometryRgbFallback").is_none());
+        let old_run: RunObservations = serde_json::from_value(persisted).unwrap();
+        assert!(project(&old_run)["mode"].is_null());
+        assert!(project(&old_run)["rgbFallbackReason"].is_null());
+    }
+
+    #[test]
+    fn geometry_wire_does_not_report_reuse_or_failed_qualification_as_new_compute() {
+        let mut run = RunObservations::default();
+        run.apply(Fact::Fallback(
+            Work::Inference,
+            FallbackReason::ProbeResourceExhausted,
+        ));
+        let project =
+            |r: &RunObservations| serde_json::to_value(PlannerGeometryAssistance::from(r)).unwrap();
+        let v = project(&run);
+        assert!(v["inference"]["cacheOnly"].is_null());
+        assert!(v["inference"]["backend"].is_null());
+        assert!(v["inference"]["elapsedMs"].is_null());
+        run.apply(Fact::Reused(Work::Inference));
+        let v = project(&run);
+        assert_eq!(v["inference"]["cacheOnly"], true);
+        assert!(v["inference"]["elapsedMs"].is_null());
+        run.apply(Fact::WorkStarted(Work::Inference));
+        run.apply(Fact::WorkTime(Work::Inference, u64::MAX));
+        let v = project(&run);
+        assert_eq!(v["inference"]["cacheOnly"], false);
+        assert!(v["inference"]["elapsedMs"].is_null());
     }
 }

@@ -43,6 +43,10 @@ pub(super) fn schema() -> Value {
     let path = json!({"type":"string","minLength":1});
     let source = json!({"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","path"],"properties":{"kind":{"enum":["video","imageFolder"]},"path":path}},{"type":"object","additionalProperties":false,"required":["kind","paths"],"properties":{"kind":{"const":"images"},"paths":{"type":"array","minItems":1,"items":path}}}]});
     let mut schema = json!({"oneOf":[{"type":"object","additionalProperties":false,"required":["mode","items"],"properties":{"mode":{"const":"materials"},"items":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["id","source"],"properties":{"id":{"type":"string","minLength":1},"source":source,"identity":{"type":["string","null"]},"projection":{"enum":["auto","perspective","equirectangular"],"default":"auto"},"imageMatchingStrategy":{"enum":["sequential","exhaustive"]},"cameraRelation":{"enum":["same","different","unsure"]},"confirmedSmallImages":{"type":"boolean"},"confirmedImageOrder":{"type":"boolean"},"frameRemovalFps":{"type":["number","null"],"minimum":0.0}}}}}},{"type":"object","additionalProperties":false,"required":["mode","input"],"properties":{"mode":{"const":"colmap"},"input":{"type":"object","additionalProperties":false,"required":["model","images"],"properties":{"model":path,"images":path,"database":{"type":["string","null"]},"identity":{"type":["string","null"]}}}}}]});
+    let mask_role = json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"sourceAlpha"}}},{"type":"object","additionalProperties":false,"required":["kind","source"],"properties":{"kind":{"const":"external"},"source":source,"identity":{"type":["string","null"]}}}]});
+    let masks = json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"properties":{"background":mask_role,"foreground":mask_role}}]});
+    schema["oneOf"][0]["properties"]["items"]["items"]["properties"]["masks"] = masks.clone();
+    schema["oneOf"][1]["properties"]["input"]["properties"]["masks"] = masks;
     if !crate::pipeline::input_admission::COLMAP_IMPORT_ENABLED {
         schema["oneOf"].as_array_mut().unwrap().retain(|branch| {
             branch
@@ -65,6 +69,9 @@ pub(super) fn extend_schema(schema: &mut Value) {
 }
 pub(super) fn authorize(tools: &McpTools, inputs: &GenerationInputs) -> Result<()> {
     // Authorize declared roots before enumerating members or parsing model data.
+    for path in inputs.declared_mask_paths() {
+        authorize_input(&path, &tools.settings.input_roots)?;
+    }
     match inputs {
         GenerationInputs::Colmap { input } => {
             authorize_input(&input.model, &tools.settings.input_roots)?;
@@ -152,7 +159,9 @@ async fn preflight(tools: &McpTools, mut r: Request) -> Result<Preflight> {
             }
         }
         GenerationInputs::Colmap { input } => {
-            colmap = Some(crate::reconstruction::direct_input::inspect(input)?)
+            colmap = Some(crate::reconstruction::direct_input::inspect_with_masks(
+                input,
+            )?)
         }
     }
     let key = serde_json::to_vec(&json!([
@@ -215,6 +224,7 @@ pub(super) async fn inspect_single(
         Request {
             inputs: GenerationInputs::Materials {
                 items: vec![MaterialInput {
+                    masks: None,
                     id: "input".into(),
                     source,
                     identity: None,
@@ -254,6 +264,7 @@ pub(super) async fn inspect_reshoot_single(
         Request {
             inputs: GenerationInputs::Materials {
                 items: vec![MaterialInput {
+                    masks: None,
                     id: "input".into(),
                     source,
                     identity: None,
@@ -325,6 +336,7 @@ pub(super) fn single_questions(
         identity: inspection.identity.clone(),
         inputs: GenerationInputs::Materials {
             items: vec![MaterialInput {
+                masks: None,
                 id: "input".into(),
                 source,
                 identity: None,
@@ -342,6 +354,7 @@ pub(super) fn single_questions(
         colmap: None,
         estimate: None,
         materials: vec![MaterialAnalysis {
+            masks: None,
             id: "input".into(),
             identity: inspection.identity.clone(),
             legacy_identity: None,
@@ -540,7 +553,7 @@ async fn public(tools: &McpTools, p: &Preflight) -> Result<Value> {
         p.policy,
         p.materials
             .iter()
-            .map(|a| geometry::input_alpha(a.video.as_ref(), a.image_sequence.as_ref())),
+            .map(MaterialAnalysis::geometry_restriction_hint),
         p.source.as_ref(),
     )
     .await;
@@ -591,9 +604,9 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
     object.remove("client_request_id");
     let request: Create = parse(args)?;
     let legacy_intent = intent.clone();
-    let geometry_explicit = request
-        .generation_policy
-        .is_some_and(|policy| policy.geometry_assistance_enabled.is_some());
+    let geometry_explicit = intent
+        .pointer("/generation_policy/geometryAssistanceEnabled")
+        .is_some();
     let normalized_policy = normalized_new_policy(request.generation_policy)?;
     intent["generation_policy"] = serde_json::to_value(normalized_policy)?;
     if let Some(old) = tools
@@ -778,7 +791,7 @@ mod tests {
                 .unwrap();
         }
         let inputs = json!({"mode":"materials","items":[{"id":"rgb","source":{"kind":"imageFolder","path":rgb}},{"id":"rgba","source":{"kind":"imageFolder","path":rgba}}]});
-        let request = json!({"inputs":inputs,"quality":"fast"});
+        let request = json!({"inputs":inputs,"quality":"fast","generation_policy":{"geometryAssistanceEnabled":true}});
         let plan = tools
             .dispatch("inspect_generation_input", request.clone())
             .await
@@ -795,6 +808,11 @@ mod tests {
         assert_eq!(plan["geometry_assistance"]["planned_mode"], "normals_only");
         assert_eq!(plan["geometry_assistance"]["alpha_restricted"], true);
         assert_eq!(
+            plan["geometry_assistance"]["requires_confirmation_to_disable"],
+            true
+        );
+        assert_eq!(plan["geometry_assistance"]["view_policy"], "bounded64V2");
+        assert_eq!(
             tools
                 .dispatch("inspect_generation_input", request.clone())
                 .await
@@ -802,14 +820,27 @@ mod tests {
             plan["preflight_id"]
         );
         let mut off = request;
-        off["generation_policy"] = json!({"geometryAssistanceEnabled":false});
+        off.as_object_mut().unwrap().remove("generation_policy");
         let disabled = tools
-            .dispatch("inspect_generation_input", off)
+            .dispatch("inspect_generation_input", off.clone())
             .await
             .unwrap();
         assert_eq!(disabled["geometry_assistance"]["planned_mode"], "off");
+        assert_eq!(disabled["geometry_assistance"]["requested"], false);
+        assert_eq!(
+            disabled["geometry_assistance"]["requires_confirmation_to_disable"],
+            false
+        );
         assert!(disabled["geometry_assistance"]["alpha_restricted"].is_null());
         assert_ne!(disabled["preflight_id"], plan["preflight_id"]);
+        off["generation_policy"] = json!({"geometryAssistanceEnabled":false});
+        assert_eq!(
+            tools
+                .dispatch("inspect_generation_input", off)
+                .await
+                .unwrap()["preflight_id"],
+            disabled["preflight_id"]
+        );
         assert!(tools.tasks.all().await.unwrap().is_empty());
     }
     #[tokio::test]
@@ -1016,6 +1047,7 @@ mod tests {
     #[test]
     fn ambiguous_reshoot_projection_defers_camera_question_until_perspective_answer() {
         let material = MaterialInput {
+            masks: None,
             id: "ambiguous".into(),
             source: InputSource::Video {
                 path: PathBuf::from("ambiguous.mov"),
@@ -1029,6 +1061,7 @@ mod tests {
             frame_removal_fps: None,
         };
         let analysis = MaterialAnalysis {
+            masks: None,
             id: material.id.clone(),
             identity: "material".into(),
             legacy_identity: None,
@@ -1156,6 +1189,7 @@ mod tests {
         let tools = tools(&allowed);
         let input = GenerationInputs::Materials {
             items: vec![MaterialInput {
+                masks: None,
                 id: "loose".into(),
                 source: InputSource::Images {
                     paths: vec![allowed.join("0.png"), outside.join("1.png")],

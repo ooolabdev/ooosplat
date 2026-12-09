@@ -354,9 +354,11 @@ pub fn verify_geometry_model_fixture(
 pub fn pinned_geometry_brush_digest(sha: &str) -> bool {
     use sha2::{Digest, Sha256};
     geometry_manifest().is_some()
-        && (sha == format!("{:x}", Sha256::digest(artifacts::BRUSH_FIXTURE))
-            || (bundled_geometry()
-                && sha == "799cafcfc6b5fa8181520194977326c6a71c3bba927625830b87be31b2a373e7"))
+        && if bundled_geometry() {
+            crate::engines::brush::pinned_release_sha256(sha)
+        } else {
+            sha == format!("{:x}", Sha256::digest(artifacts::BRUSH_FIXTURE))
+        }
 }
 pub fn validate_path(root: &Path, path: &Path) -> Result<()> {
     safe_path(root, path).map(|_| ())

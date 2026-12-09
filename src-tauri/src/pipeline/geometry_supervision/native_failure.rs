@@ -297,7 +297,8 @@ impl Evidence {
                 detail: diagnostic,
             })));
         }
-        Err(geometry::invalid(&diagnostic))
+        Err(geometry::invalid(&diagnostic)
+            .in_geometry_operation(crate::error::GEOMETRY_INFERENCE_FAILURE))
     }
 
     pub(super) fn inference_failure(
@@ -329,7 +330,8 @@ impl Evidence {
                 detail,
             }));
         }
-        Err(geometry::invalid(&detail))
+        Err(geometry::invalid(&detail)
+            .in_geometry_operation(crate::error::GEOMETRY_INFERENCE_FAILURE))
     }
 }
 

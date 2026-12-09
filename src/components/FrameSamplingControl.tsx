@@ -24,7 +24,7 @@ export function FrameSamplingControl({ video, quality, value, disabled, onChange
   if (!options.some(option => Math.abs(option - ratio) < 1e-10)) options.push(ratio);
   const levels = options.sort((a, b) => a - b).filter((r, i, list) => i === 0 || Math.abs(r - list[i - 1]) >= 1e-10);
   const index = levels.findIndex(option => Math.abs(option - ratio) < 1e-10);
-  return <div className="frame-sampling-control">
+  return <div className={`frame-sampling-control${disabled ? ' disabled' : ''}`}>
     <div className="field-label-row"><label htmlFor={id}>{t('sampling.label')}</label>
       <output htmlFor={id}>{(ratio * 100).toFixed(1)}%</output>
       <button type="button" disabled={disabled || value == null} onClick={() => onChange(null)}>{t('sampling.reset')}</button></div>

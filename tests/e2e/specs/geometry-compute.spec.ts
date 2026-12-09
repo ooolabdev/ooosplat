@@ -1,4 +1,4 @@
-import { test, expect, type NativeApp, type Snapshot } from '../fixtures/native';
+import { test, expect, expectStartupCapabilityChecks, type NativeApp, type Snapshot } from '../fixtures/native';
 import { flags } from '../expected/recipes';
 import { readFile, realpath, rename } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -10,7 +10,7 @@ const base = { inputs: [photos], geometry: true, geometryWebgpu: true, geometryC
 const operation = (s: Snapshot, name: string) => s.calls.filter(c => c.engine === 'geometry' && c.operation === name);
 const training = (s: Snapshot) => s.calls.filter(c => c.engine === 'brush' && c.operation === 'train');
 async function generate(app: NativeApp) {
-  await app.chooseInputs(); await app.quality('fast'); await app.generate();
+  await app.chooseInputs(); await app.setGeometryAssistance(true); await app.quality('fast'); await app.generate();
 }
 async function requests(s: Snapshot, name: string) {
   return Promise.all(operation(s, name).map(async c => JSON.parse(await readFile(c.args[c.args.indexOf('--geometry-request') + 1], 'utf8'))));
@@ -26,6 +26,16 @@ function verifyCompleted(app: NativeApp, s: Snapshot) {
 test.describe('independent GPU compute worker', () => {
   test.use({scenario: {...base, name:'geometry-compute-success'}});
   test('executes both phases sequentially on the selected device', async ({app}) => {
+    // Startup engine readiness includes both tests, even before any input is selected.
+    const startup = await app.snapshot();
+    expect(startup.calls.filter(c=>c.engine==='inference'&&c.operation==='check-predict')).toHaveLength(1);
+    expect(operation(startup, 'check-pair')).toHaveLength(1);
+    await app.page.locator('.engine-summary').hover();
+    const modelHealth=app.page.locator('.engine-diagnostics-panel [aria-label="MoGe-2"]');
+    await expect(modelHealth).toBeVisible();
+    await expect(modelHealth).not.toContainText('深度与法线辅助');
+    await expect(app.page.locator('.generation-hardware')).toContainText('深度与法线辅助可用');
+    await app.page.keyboard.press('Escape');
     await generate(app); const s=await app.waitTerminal();
     verifyCompleted(app,s);
     const free=operation(s,'free_space'), votes=operation(s,'votes');
@@ -33,6 +43,7 @@ test.describe('independent GPU compute worker', () => {
     expect(s.calls.find(c=>c.operation==='predict')!.sequence).toBeLessThan(free[0].sequence);
     const admission = operation(s, 'check-pair');
     expect(admission).toHaveLength(1);
+    expect(s.calls.filter(c=>c.engine==='inference'&&c.operation==='check-predict')).toHaveLength(1);
     expect(admission[0].capabilityRequest.map((r:any)=>r.operation.kind)).toEqual(['freeSpace','votes']);
     expect(free[0].sequence).toBeLessThan(training(s)[0].sequence);
     expect(training(s)[0].sequence).toBeLessThan(votes[0].sequence);
@@ -161,7 +172,7 @@ test.describe('geometry compute during warm reshoot',()=>{
     const project=app.project(original);
     const files=['project.json','state.json','final.ply'];
     const before=await Promise.all(files.map(n=>readFile(path.join(project.path,n))));
-    await app.reshoot(); await app.chooseInputs([1]); await app.generate(); await app.answerReshoot('good','same');
+    await app.reshoot(); await app.chooseInputs([1]); await app.setGeometryAssistance(true); await app.generate(); await app.answerReshoot('good','same');
     const s=await app.waitCompleted(2);
     expect(training(s)).toHaveLength(2);
     expect(training(s).at(-1)!.datasetInitFiles).toEqual(['init.ply']);
@@ -182,10 +193,12 @@ test.describe('geometry compute publication recovery',()=>{
     expect(operation(before,'votes')).toHaveLength(1);
     await app.release('gpu-publish'); await app.waitTerminal('failed');
     await app.stop(); await app.start();
-    let s=await app.snapshot();
+    const restarted=await app.snapshot();
+    expectStartupCapabilityChecks(before,restarted,['brush:help','inference:check-predict','geometry:check-pair']);
+    let s=restarted;
     if(app.task(s).status!=='completed'){await app.continueTask();s=await app.waitTerminal();}
     verifyCompleted(app,s);
-    expect(s.calls.filter(c=>c.engine!=='publication')).toEqual(before.calls.filter(c=>c.engine!=='publication'));
+    expect(s.calls.filter(c=>c.engine!=='publication')).toEqual(restarted.calls.filter(c=>c.engine!=='publication'));
   });
 });
 
@@ -194,7 +207,7 @@ test.describe('geometry runtime allocation failure', () => {
     operation:'geometry:free_space', occurrence:1, outcome:'geometry_oom',
   }]}});
   test('disables optional geometry once without retrying compute or consuming training retries', async ({app})=>{
-    await app.chooseInputs(); await app.quality('fast');
+    await app.chooseInputs(); await app.setGeometryAssistance(true); await app.quality('fast');
     const retry=app.page.locator('.planner-switch:not(.geometry-assistance-switch)');
     if (await retry.getAttribute('aria-checked')==='true') await retry.click();
     await expect(retry).toHaveAttribute('aria-checked','false');
@@ -293,7 +306,12 @@ test.describe('geometry cancellation before training', () => {
 test.describe('alpha restriction',()=>{
   test.use({scenario:{...base,name:'geometry-compute-alpha',inputs:[{...photos,alpha:true,transparent:true}]}});
   test('does not start either free-space worker for normal-only assistance',async({app})=>{
+    const startup=await app.snapshot();
+    expect(startup.calls.filter(c=>c.engine==='inference'&&c.operation==='check-predict')).toHaveLength(1);
+    expect(operation(startup,'check-pair')).toHaveLength(1);
     await generate(app); const s=await app.waitTerminal();
+    expect(s.calls.filter(c=>c.engine==='inference'&&c.operation==='check-predict')).toHaveLength(1);
+    expect(operation(s,'check-pair')).toHaveLength(1);
     expect(s.calls.filter(c=>c.engine==='geometry'&&!c.operation.startsWith('check-'))).toHaveLength(0);
     expect(s.calls.filter(c=>c.operation==='predict')).toHaveLength(1);
     expect(training(s)).toHaveLength(1);

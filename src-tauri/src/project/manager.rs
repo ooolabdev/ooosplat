@@ -45,6 +45,15 @@ pub struct ProjectImportProgress {
 pub type ProjectImportObserver = Arc<dyn Fn(ProjectImportProgress) + Send + Sync + 'static>;
 
 impl ProjectPaths {
+    /// Strict training masks never share COLMAP's feature-mask directory.
+    /// Joint Bridge also supplies its own sibling masks/frames roots.
+    pub fn foreground_masks(&self) -> PathBuf {
+        self.masks
+            .parent()
+            .unwrap_or(&self.work)
+            .join("foreground_masks")
+    }
+
     pub fn existing(id: Uuid, project: PathBuf) -> Self {
         let source = project.join("source");
         let work = project.join("work");
@@ -1257,6 +1266,7 @@ mod tests {
             .with_creation_intent(Some(intent.clone()));
         let inputs = GenerationInputs::Materials {
             items: vec![MaterialInput {
+                masks: None,
                 id: "video".into(),
                 source: InputSource::Video {
                     path: root.path().join("source.mp4"),

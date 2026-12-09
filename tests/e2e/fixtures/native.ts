@@ -16,7 +16,8 @@ export interface Scenario {
   geometry?: boolean; geometryWebgpu?: boolean; geometryBundled?: boolean; geometryCompute?: boolean;
   sogSh3Fixture?: boolean;
   assistanceUnavailable?: boolean;
-  faults?: { operation: string; occurrence: number; outcome: 'success' | 'geometry' | 'mapper_bad_pair' | 'disconnected_matches' | 'oom' | 'oom_unknown' | 'oom_legacy' | 'export' | 'crash' | 'io' | 'zero' | 'webgpu_incompatible' | 'geometry_incompatible' | 'geometry_oom' | 'dxc' | 'queue_oom' | 'fail_fast' | 'native_failed' | 'io_then_incompatible'; gate?: string; registered?: number; task?: number; source?: string; registeredBySource?: Record<string, number> }[];
+  startupWhileChecking?: boolean;
+  faults?: { operation: string; occurrence: number; outcome: 'success' | 'geometry' | 'mapper_bad_pair' | 'mapper_rejected_success' | 'disconnected_matches' | 'oom' | 'oom_unknown' | 'oom_legacy' | 'export' | 'crash' | 'io' | 'zero' | 'webgpu_incompatible' | 'geometry_incompatible' | 'geometry_oom' | 'dxc' | 'queue_oom' | 'fail_fast' | 'native_failed' | 'io_then_incompatible'; gate?: string; registered?: number; task?: number; source?: string; registeredBySource?: Record<string, number> }[];
   barriers?: BarrierRule[];
   lateEvent?: { id: string; task: number; operation: string };
 }
@@ -39,11 +40,25 @@ export interface Snapshot {
   projects: { taskId: string; path: string; state: Record<string, any>; metadata: Record<string, any> }[];
   lifecycle: { hits: Hit[]; consumed: string[]; counts: Record<string, number> };
 }
+/** A new process qualifies the device even when it restores a historical task.
+ * Permit only the exact synthetic startup operations, never a task restart. */
+export function expectStartupCapabilityChecks(before: Snapshot, restarted: Snapshot, expected: string[]) {
+  const old = before.calls.filter(c => c.engine !== 'publication');
+  const current = restarted.calls.filter(c => c.engine !== 'publication');
+  // The harness marks an invocation still running at the previous snapshot
+  // as interrupted on process restart. Preserve every other invocation fact.
+  expect(current.slice(0, old.length)).toEqual(old.map((call, index) =>
+    call.outcome === 'running' && ['cancelled', 'interrupted'].includes(current[index]?.outcome)
+      ? { ...call, outcome: current[index].outcome } : call));
+  const added = current.slice(old.length);
+  expect(added.map(c => `${c.engine}:${c.operation}`)).toEqual(expected);
+  expect(added.every(c => c.scope?.taskId == null && c.scope?.runId == null && c.outcome === 'success')).toBe(true);
+}
 const operations = [
   'colmap:help',
   'ffprobe:probe', 'ffprobe:timestamps', 'ffmpeg:preview', 'ffmpeg:extract',
   'colmap:feature_extractor', 'colmap:sequential_matcher', 'colmap:exhaustive_matcher',
-  'colmap:matches_importer', 'colmap:vocab_tree_matcher', 'colmap:vocab_tree_retriever', 'colmap:mapper', 'colmap:pose_prior_mapper', 'brush:train',
+  'colmap:matches_importer', 'colmap:vocab_tree_matcher', 'colmap:vocab_tree_retriever', 'colmap:mapper', 'colmap:pose_prior_mapper', 'brush:train', 'brush:help',
 ];
 const workspace = path.resolve('.');
 // Launch the binaries built by this invocation, including when Cargo uses a
@@ -66,7 +81,7 @@ export class NativeApp {
   private output = '';
   private readonly configuredAssistance = new Set<string>();
   constructor(public root: string, private token: string, private playwright: typeof import('@playwright/test').chromium, private geometryAvailable = false) {}
-  async start() {
+  async start(waitForAssistance = true) {
     const port = await freePort();
     this.process = spawn(e2eExecutable('ooo-splat-e2e'), [], {
       cwd: workspace, windowsHide: true, env: {
@@ -93,7 +108,14 @@ export class NativeApp {
     await expect(this.page.locator('.quality-option')).toHaveCount(3);
     const language = this.page.locator('.language-action');
     if ((await language.innerText()).includes('中文')) await language.click();
-    await expect(this.page.getByRole('button', { name: '引擎就绪', exact: true })).toBeVisible();
+    await expect(this.page.locator('.engine-summary[data-engines-ready="true"]')).toBeVisible();
+    await expect(this.page.locator('.workspace[data-history-ready="true"]')).toBeVisible();
+    // Core-engine readiness no longer waits for the optional calculation.
+    // Scenarios which verify actual assisted generation explicitly wait for
+    // its independent hardware card, except the intentional stalled probe.
+    if (waitForAssistance && this.geometryAvailable) {
+      await expect(this.page.locator('.generation-hardware').first()).toContainText(/深度与法线辅助(?:可用|不可用|检测超时)/, {timeout:30_000});
+    }
     await this.installDialogBridge();
   }
   async installDialogBridge() {
@@ -129,8 +151,8 @@ export class NativeApp {
     const draft = this.page.locator('.project-row[data-draft-id][aria-pressed="true"]');
     const id = await draft.getAttribute('data-draft-id');
     if (id && !this.configuredAssistance.has(id)) {
-      // Existing RGB recipe cases explicitly decline the Beta feature through
-      // the real UI. Geometry cases exercise the default-enabled setting.
+      // Feature-specific scenarios explicitly opt in through the real UI.
+      // Default-value tests bypass this helper to observe an untouched draft.
       await this.setGeometryAssistance(this.geometryAvailable);
     }
   }
@@ -263,11 +285,11 @@ export const test = base.extend<{ app: NativeApp; scenario: Scenario }>({
     const root = path.join(workspace, '.cache/e2e/runs', `${info.workerIndex}-${token}`);
     await mkdir(path.join(root, 'temp'), { recursive: true });
     await writeFile(path.join(root, '.owner'), token);
-    const { assistanceUnavailable, ...nativeScenario } = scenario;
+    const { assistanceUnavailable, startupWhileChecking, ...nativeScenario } = scenario;
     await writeFile(path.join(root, 'scenario.json'), JSON.stringify({ ...nativeScenario, allowedOperations: scenario.allowedOperations ?? (scenario.geometry ? [...operations, 'brush:help', 'inference:predict', 'inference:check-predict', ...(scenario.geometryBundled ? ['inference:probe', 'inference:check-probe'] : []), 'colmap:image_undistorter', ...(scenario.geometryCompute ? ['geometry:free_space', 'geometry:votes', 'geometry:check-pair'] : [])] : operations) }, null, 2));
     const app = new NativeApp(root, token, playwright.chromium, Boolean(scenario.geometry && !assistanceUnavailable));
     try {
-      await app.start();
+      await app.start(!startupWhileChecking);
       await use(app);
     } finally {
       if (app.browser) {

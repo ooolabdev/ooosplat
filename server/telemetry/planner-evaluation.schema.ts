@@ -94,9 +94,83 @@ export const plannerStageDurationsSchema = z.object({
   exportingMs: nullableCount,
 }).strict();
 
+function safeNullableEnum<const T extends readonly [string, ...string[]]>(values: T) {
+  const allowed = new Set<string>(values);
+  return z.preprocess(
+    (value) => typeof value === "string" && allowed.has(value) ? value : null,
+    z.enum(values).nullable(),
+  );
+}
+
+const safeNullableBoolean = z.preprocess(
+  (value) => typeof value === "boolean" ? value : null,
+  z.boolean().nullable(),
+);
+const safeNullableCount = z.preprocess(
+  (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value : null,
+  nullableCount,
+);
+
+const geometryWorkObject = z.object({
+  backend: safeNullableEnum(["cpu", "webgpu"]),
+  elapsedMs: safeNullableCount,
+  cacheOnly: safeNullableBoolean,
+  fallbackReason: safeNullableEnum([
+    "adapter_unconfirmed",
+    "adapter_unavailable",
+    "backend_not_validated",
+    "worker_unavailable",
+    "protocol_unavailable",
+    "insufficient_buffer_budget",
+    "insufficient_reliable_views",
+    "saved_fallback",
+    "unsupported_operator",
+    "no_gpu_compute",
+    "incompatible_limits",
+    "allocation_oom",
+    "dxc_compile_failed",
+    "device_factory_unavailable",
+    "probe_fail_fast",
+    "probe_failed",
+    "probe_resource_exhausted",
+    "inference_failed",
+  ]),
+});
+const geometryWorkSchema = z.preprocess(
+  (value) => typeof value === "object" && value !== null && !Array.isArray(value)
+    ? value : null,
+  geometryWorkObject.nullable(),
+).transform((work) =>
+  work?.cacheOnly === true ? { ...work, backend: null, elapsedMs: null } : work,
+);
+
+const geometryAssistanceObject = z.object({
+  schemaVersion: z.literal(1),
+  requested: safeNullableBoolean,
+  mode: safeNullableEnum(["off", "normals_only", "full", "custom", "not_reached", "publication_only"]),
+  rgbFallbackReason: safeNullableEnum([
+    "moge_probe_failed",
+    "moge_probe_resource_exhausted",
+    "moge_inference_failed",
+    "geometry_compute_failed",
+    "derived_geometry_unavailable",
+  ]),
+  inference: geometryWorkSchema,
+  freeSpace: geometryWorkSchema,
+});
+
+// An optional extension is independent of the valid base terminal event.
+// z.object strips unexpected keys at each level prior to the byte check.
+export const geometryAssistanceSchema = z.unknown().optional().transform((value) => {
+  const result = geometryAssistanceObject.safeParse(value);
+  return result.success && Buffer.byteLength(JSON.stringify(result.data), "utf8") <= 2048
+    ? result.data : null;
+});
+
 export const plannerEvaluationPropertiesSchema = z.object({
   qualityPreset: z.enum(["fast", "balanced", "high"]),
-  inputType: z.enum(["video", "images"]),
+  inputType: z.enum(["video", "images", "mixed"]).nullish(),
   plannerSchemaVersion: z.literal(1),
   runId: z.string().uuid(),
   runKind: z.enum(["new", "resume"]),
@@ -127,6 +201,8 @@ export const plannerEvaluationPropertiesSchema = z.object({
     "brush_failed",
     "brush_out_of_memory",
     "brush_device_lost",
+    "moge_inference_failed",
+    "geometry_compute_failed",
     "disk_space_low",
     "io_failed",
     "unknown",
@@ -138,6 +214,7 @@ export const plannerEvaluationPropertiesSchema = z.object({
   brush: plannerBrushSchema.nullable(),
   finalResult: plannerFinalResultSchema.nullable(),
   stageDurations: plannerStageDurationsSchema,
+  geometryAssistance: geometryAssistanceSchema,
 }).strict().superRefine((properties, context) => {
   if (properties.plannerEnabled !== (properties.plannerVersion !== null)) {
     context.addIssue({

@@ -45,7 +45,7 @@ Playwright → real Tauri WebView2 UI → real IPC/MCP/CLI
 
 Only external process execution, engine capabilities, hardware facts, sampling and native dialog results are substituted. The frontend does **not** fabricate analysis, task or recipe responses. Real tiny PNG/JPEG fixtures exercise image headers, Alpha/Mask preparation and orientation grouping. Video metadata/PTS and engine output artifacts come from the scenario. The mock does not emulate visual geometry or Gaussian optimization.
 
-The experimental assistance switch defaults on for new drafts. Ordinary RGB recipe fixtures explicitly turn it off through the UI (or the corresponding MCP/CLI policy), so their existing recipe assertions remain meaningful. `geometry-assistance.spec.ts` exercises admission, explicit off, channel-driven normal-only training, inherited source metadata and continuation with the consumed OOM allowance. Geometry availability in the fixture only supplies simulated resources and capabilities; it is not itself the saved user choice.
+The experimental assistance switch defaults off for new drafts. Geometry-assisted recipe fixtures explicitly enable it through the UI (or the corresponding MCP/CLI policy), while ordinary RGB fixtures keep it off. `geometry-assistance.spec.ts` exercises admission, explicit off, channel-driven normal-only training, inherited source metadata and continuation with the consumed OOM allowance. Geometry availability in the fixture only supplies simulated resources and capabilities; it is not itself the saved user choice.
 
 仅替换外部执行、运行库能力、硬件事实、资源采样和原生选择框。素材分析、任务创建、配方解析、候选校验与发布不 mock。图片为真实小型 PNG/JPEG；视频为身份夹具，元数据、PTS 和抽取图片由模拟器提供并通过原映射校验。模拟器不模拟视觉几何或训练效果。
 

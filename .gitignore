@@ -17,6 +17,9 @@ src-tauri/gen/
 # Downloaded archives, extraction caches, and local diagnostics are never committed.
 .cache/
 
+# Machine-local development settings are not shared or disposable build output.
+/.ooosplat-dev.local.json
+
 # Local documentation and analysis reports.
 /docs/
 

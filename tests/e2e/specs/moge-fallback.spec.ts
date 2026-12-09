@@ -1,4 +1,4 @@
-import { test, expect, type NativeApp, type Scenario, type Snapshot } from '../fixtures/native';
+import { test, expect, expectStartupCapabilityChecks, type NativeApp, type Scenario, type Snapshot } from '../fixtures/native';
 import { flags } from '../expected/recipes';
 import { chmod, readFile, readdir, writeFile, rename, mkdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -49,8 +49,13 @@ async function oldReleaseCheckpoint(app: NativeApp, before: Snapshot) {
   const installed = await readFile(geometry.resourceManifest);
   expect(sha256(installed)).toBe(geometry.resourceSha256);
   const oldPack = JSON.parse(oldBytes.toString()), pack = JSON.parse(installed.toString());
+  const oldBrush = oldPack.brushSha256 as string, newBrush = pack.brushSha256 as string;
+  expect(oldBrush).toBe('799cafcfc6b5fa8181520194977326c6a71c3bba927625830b87be31b2a373e7');
+  expect(newBrush).not.toBe(oldBrush);
+  expect(geometry.brushSha256).toBe(newBrush);
+  expect(sha256(await readFile(path.join(app.root, 'engines/brush/brush_app.exe')))).toBe(newBrush);
   expect(pack.worker.sha256).not.toBe(oldPack.worker.sha256);
-  expect({ ...pack, worker: { ...pack.worker, sha256: oldPack.worker.sha256 } }).toEqual(oldPack);
+  expect({ ...pack, brushSha256: oldBrush, worker: { ...pack.worker, sha256: oldPack.worker.sha256 } }).toEqual(oldPack);
   // Model a 0.9.0 checkpoint in the isolated test project, including the
   // request associated with its logged qualification. The installed pack
   // and the project's real COLMAP and training manifests keep their bytes.
@@ -71,13 +76,16 @@ async function oldReleaseCheckpoint(app: NativeApp, before: Snapshot) {
   await writeFile(path.join(root, 'logs/geometry-adapter-probe.log'), JSON.stringify({
     event:'adapterQualified', version:1, jobId:probe.jobId, adapter:probe.expectedAdapter, index:probe.device.index,
   })+'\n');
-  const saved = replaceField(state, ['brushTraining','geometry','resourceSha256'], oldHash);
+  const saved = replaceField(
+    replaceField(state, ['brushTraining','geometry','resourceSha256'], oldHash),
+    ['brushTraining','geometry','brushSha256'], oldBrush,
+  );
   await writeFile(file, saved);
-  return { root, file, saved, oldHash, currentHash: geometry.resourceSha256 };
+  return { root, file, saved, oldHash, currentHash: geometry.resourceSha256, oldBrush, newBrush };
 }
 
 async function start(app: NativeApp) {
-  await app.chooseInputs(); await app.quality('fast');
+  await app.chooseInputs(); await app.setGeometryAssistance(true); await app.quality('fast');
   const retry = app.page.locator('.planner-switch:not(.geometry-assistance-switch)');
   if (await retry.getAttribute('aria-checked') === 'true') await retry.click();
   await app.generate();
@@ -133,10 +141,12 @@ test.describe('runtime inference failure and committed publication', () => {
     expect(app.project(before).state.brushTraining.geometry.reason).toBe('moge_inference_failed');
     expect(app.task(before).result).toBeNull();
     await app.stop(); await app.start();
-    let s = await app.snapshot();
+    const restarted = await app.snapshot();
+    expectStartupCapabilityChecks(before,restarted,['brush:help','inference:check-probe','inference:check-predict']);
+    let s = restarted;
     if (app.task(s).status !== 'completed') { await app.continueTask(); s = await app.waitTerminal(); }
     expect(app.task(s).result.warning).toContain(warning);
-    expect(s.calls.filter(c => c.engine !== 'publication')).toEqual(before.calls.filter(c => c.engine !== 'publication'));
+    expect(s.calls.filter(c => c.engine !== 'publication')).toEqual(restarted.calls.filter(c => c.engine !== 'publication'));
     const identity = (await json(path.join(app.project(s).path, 'work/publish-transaction.json'))).identity;
     expect(identity.geometry).toBeUndefined();
     expect(identity.rgbFallback).toBe(app.project(s).state.brushTraining.geometry.rgbFallback.isolation.archiveId);
@@ -158,9 +168,11 @@ test.describe('CPU failure and restart', () => {
     expect(g.rgbFallback.failure.detail).toContain('ORT dispatch failed');
     const archive = path.join(p.path, 'work/geometry-archive', g.rgbFallback.isolation.archiveId);
     expect(await readdir(archive)).toEqual(expect.arrayContaining(['geometry', 'geometry-inference']));
-    await app.cancelTask(); await app.waitTerminal('cancelled'); await app.stop(); await app.start();
+    await app.cancelTask(); const cancelled = await app.waitTerminal('cancelled'); await app.stop(); await app.start();
+    const restarted = await app.snapshot();
+    expectStartupCapabilityChecks(cancelled,restarted,['brush:help','inference:check-probe','inference:check-predict']);
     await app.continueTask(); const s = await app.waitTerminal(); verifyRgb(app, s);
-    expect(s.calls.filter(c => c.engine === 'inference')).toEqual(before.calls.filter(c => c.engine === 'inference'));
+    expect(s.calls.filter(c => c.engine === 'inference')).toEqual(restarted.calls.filter(c => c.engine === 'inference'));
     expect(app.project(s).state.brushTraining.resolved).toEqual(p.state.brushTraining.resolved);
     expect(app.task(s).result.warning).toContain(warning);
   });
@@ -201,8 +213,9 @@ test.describe('unfinished release cache', () => {
   test('migrates only the official old identity and keeps its frozen recipe', async ({ app }) => {
     await start(app); await expect.poll(async () => (await app.snapshot()).pending).toContain('before-maps');
     await app.cancelTask(); const before = await app.waitTerminal('cancelled'); await app.stop();
-    const { root, saved, oldHash, currentHash } = await oldReleaseCheckpoint(app, before);
+    const { root, saved, oldHash, currentHash, oldBrush, newBrush } = await oldReleaseCheckpoint(app, before);
     const train = JSON.parse(saved).brushTraining;
+    expect(train.geometry.brushSha256).toBe(oldBrush);
     const fragment = 'incomplete-map.tmp';
     await writeFile(path.join(root,'work/geometry-inference',fragment), 'interrupted old output');
     await app.start(); await app.continueTask();
@@ -212,6 +225,7 @@ test.describe('unfinished release cache', () => {
     expect(await readFile(path.join(archive,'geometry-inference',fragment),'utf8')).toBe('interrupted old output');
     expect(await readdir(path.join(root,'work/geometry-inference'))).not.toContain(fragment);
     expect(t.geometry.resourceSha256).toBe(currentHash);
+    expect(t.geometry.brushSha256).toBe(newBrush);
     expect(t.resolved).toEqual(train.resolved);
     expect(t.fineSplatBudget).toEqual(train.fineSplatBudget);
     expect(t.initialResolved).toEqual(train.initialResolved);
@@ -242,6 +256,7 @@ test.describe('unfinished release cache', () => {
       [['artifactManifests','entries','trainingDataset','artifactIdentity'], '0'.repeat(64)],
       [['artifactManifests','entries','reconstruction','artifactIdentity'], 'f'.repeat(64)],
       [['brushTraining','geometry','resourceSha256'], '1'.repeat(64)],
+      [['brushTraining','geometry','brushSha256'], '2'.repeat(64)],
     ];
     expect(manifest.reconstruction).toBeDefined();
     for (const mutation of [...mutations, null]) {
@@ -265,6 +280,53 @@ test.describe('unfinished release cache', () => {
     }
   });
 });
+
+for (const probeOutcome of ['success', 'crash'] as const) {
+  test.describe('interrupted official bundle upgrade: ' + probeOutcome, () => {
+    test.use({ scenario: { ...scenario, faults: [
+      { operation: 'inference:predict', occurrence: 1, outcome: 'success', gate: 'before-maps' },
+      { operation: 'inference:probe', occurrence: 1, outcome: probeOutcome },
+    ], barriers: [{ id: 'upgrade-archived', operation: 'mogeBundleUpgrade', boundary: 'checkpoint', task: 1 }] } });
+    test('replays the durable qualification and archive without rebinding the old pending recipe', async ({ app }) => {
+      await start(app);
+      await expect.poll(async () => (await app.snapshot()).pending).toContain('before-maps');
+      await app.cancelTask(); const before = await app.waitTerminal('cancelled'); await app.stop();
+      const { root, file, saved, oldHash, currentHash, oldBrush, newBrush } = await oldReleaseCheckpoint(app, before);
+      const original = JSON.parse(saved);
+      const fragment = 'old-partial.tmp';
+      await writeFile(path.join(root,'work/geometry-inference',fragment), 'old inference');
+      await app.start(); await app.continueTask(); await app.waitHit('upgrade-archived');
+      const pending = await json(file), checkpoint = pending.brushTraining.geometry;
+      expect(checkpoint).toMatchObject({ resourceSha256: oldHash, brushSha256: oldBrush,
+        bundleUpgrade: { from: oldHash, to: currentHash, isolation: { complete: false } } });
+      const archive = path.join(root,'work/geometry-archive',checkpoint.bundleUpgrade.isolation.archiveId);
+      expect(await readFile(path.join(archive,'geometry-inference',fragment),'utf8')).toBe('old inference');
+      expect(operations(await app.snapshot(),'predict')).toHaveLength(1);
+      expect(operations(await app.snapshot(),'train')).toHaveLength(0);
+      await app.crash(); await app.start(); await app.continueTask();
+      const done = await app.waitTerminal(), state = app.project(done).state, g = state.brushTraining.geometry;
+      expect(g).toMatchObject({ resourceSha256: currentHash, brushSha256: newBrush,
+        bundleUpgrade: { from: oldHash, to: currentHash, isolation: { complete: true, archiveId: checkpoint.bundleUpgrade.isolation.archiveId } } });
+      expect(state.generationPolicy).toEqual(original.generationPolicy);
+      expect(state.resolvedHardware).toEqual(original.resolvedHardware);
+      expect(state.brushTraining.oomRetryUsed).toBe(original.brushTraining.oomRetryUsed);
+      expect(operations(done,'mapper')).toHaveLength(1);
+      expect(operations(done,'probe')).toHaveLength(1);
+      expect(await readFile(path.join(archive,'geometry-inference',fragment),'utf8')).toBe('old inference');
+      if (probeOutcome === 'crash') {
+        verifyRgb(app, done);
+        expect(operations(done,'predict')).toHaveLength(1);
+        expect(g.rgbFallback.failure.kind).toBe('probe_failed');
+        expect(app.task(done).result.warning).toContain(warning);
+      } else {
+        expect(operations(done,'predict')).toHaveLength(2);
+        expect(g.rgbFallback).toBeUndefined();
+        expect(state.brushTraining.resolved).toEqual(original.brushTraining.resolved);
+        expect(await json(operations(done,'predict')[1].args[1])).toMatchObject({ resourceSha256: currentHash, device: checkpoint.device });
+      }
+    });
+  });
+}
 
 test.describe('operational inference failure', () => {
   test.use({ scenario: { ...scenario, faults: [{ operation: 'inference:predict', occurrence: 1, outcome: 'io_then_incompatible' }] } });
@@ -337,6 +399,68 @@ test.describe('complete normals cache', () => {
     expect(app.project(s).state.brushTraining.geometry.prepared).toEqual(prepared);
     for (const op of ['mapper','probe','predict']) expect(operations(s, op)).toEqual(operations(before, op));
     expect(app.task(s).result.warning ?? '').not.toContain(warning);
+  });
+  test('refuses a corrupted complete old cache before changing either identity', async ({ app }) => {
+    await start(app); await expect.poll(async () => (await app.snapshot()).pending).toContain('prepared');
+    await app.cancelTask(); const before = await app.waitTerminal('cancelled'); await app.stop();
+    const { root, saved, oldHash, oldBrush } = await oldReleaseCheckpoint(app, before);
+    const old = JSON.parse(saved).brushTraining.geometry;
+    const map = Object.keys(old.prepared.files).find(name => name.replaceAll('\\','/').includes('/normals/'))!;
+    const file = path.join(root, map);
+    expect(sha256(await readFile(file))).toBe(old.prepared.files[map]);
+    await writeFile(file, 'corrupted saved normal');
+    await app.start(); await app.continueTask();
+    const failed = await app.waitTerminal('failed'), g = app.project(failed).state.brushTraining.geometry;
+    expect(g).toMatchObject({ resourceSha256: oldHash, brushSha256: oldBrush, prepared: old.prepared });
+    for (const op of ['mapper','probe','predict','train']) expect(operations(failed,op)).toEqual(operations(before,op));
+    expect(await readdir(path.join(root,'work'))).not.toContain('geometry-archive');
+  });
+});
+
+test.describe('complete official old cache with a consumed retry', () => {
+  test.use({ scenario: { ...scenario, inputs: [{ ...scenario.inputs[0], width: 256, height: 256 }], faults: [
+    { operation: 'brush:train', occurrence: 1, outcome: 'oom' },
+    { operation: 'brush:train', occurrence: 2, outcome: 'success', gate: 'prepared-retry' },
+    { operation: 'brush:train', occurrence: 3, outcome: 'success', gate: 'after-rebind' },
+  ] } });
+  test('reuses the original maps and reduced recipe across the official Brush upgrade', async ({ app }) => {
+    await app.chooseInputs(); await app.setGeometryAssistance(true); await app.quality('fast'); await app.generate();
+    await expect.poll(async () => (await app.snapshot()).pending).toContain('prepared-retry');
+    await app.cancelTask(); const before = await app.waitTerminal('cancelled'); await app.stop();
+    const { root, saved, oldHash, currentHash, oldBrush, newBrush } = await oldReleaseCheckpoint(app, before);
+    const original = JSON.parse(saved), train = original.brushTraining, old = train.geometry;
+    expect(old.brushSha256).toBe(oldBrush);
+    expect(train.oomRetryUsed).toBe(true);
+    const request = operations(before,'predict')[0].args[1];
+    const requestBytes = await readFile(request);
+    const fileHashes = old.prepared.files as Record<string,string>;
+    await app.start(); await app.continueTask();
+    await expect.poll(async () => (await app.snapshot()).pending).toContain('after-rebind');
+    const rebound = app.project(await app.snapshot()).state.brushTraining.geometry;
+    expect(rebound).toMatchObject({ brushSha256: newBrush, resourceSha256: oldHash, prepared: old.prepared });
+    await app.cancelTask(); await app.waitTerminal('cancelled'); await app.stop();
+    await app.start(); await app.continueTask();
+    const done = await app.waitTerminal(), state = app.project(done).state, current = state.brushTraining;
+    expect(current.geometry).toMatchObject({ brushSha256: newBrush, resourceSha256: oldHash,
+      resourceManifest: old.resourceManifest, device: old.device, prepared: old.prepared, effective: old.effective });
+    expect(current.geometry.bundleUpgrade).toBeUndefined();
+    expect(current.resolved).toEqual(train.resolved);
+    expect(current.initialResolved).toEqual(train.initialResolved);
+    expect(current.oomRetryUsed).toBe(train.oomRetryUsed);
+    expect(current.oomRetryStarted).toBe(train.oomRetryStarted);
+    expect(current.oomRetrySourceCount).toBe(train.oomRetrySourceCount);
+    expect(state.generationPolicy).toEqual(original.generationPolicy);
+    expect(state.resolvedHardware).toEqual(original.resolvedHardware);
+    for (const op of ['mapper','probe','predict']) expect(operations(done,op)).toEqual(operations(before,op));
+    expect(operations(done,'train')).toHaveLength(4);
+    expect(flags(operations(done,'train').at(-1)!.args)).toEqual(flags(operations(before,'train').at(-1)!.args));
+    expect(operations(done,'train').at(-1)!.datasetInitFiles).toEqual(operations(before,'train').at(-1)!.datasetInitFiles);
+    expect(await readFile(request)).toEqual(requestBytes);
+    for (const [relative, expected] of Object.entries(fileHashes)) {
+      expect(sha256(await readFile(path.join(root,relative)))).toBe(expected);
+    }
+    expect(sha256(await readFile(old.resourceManifest))).toBe(currentHash);
+    expect(app.task(done).result.warning ?? '').not.toContain(warning);
   });
 });
 

@@ -201,10 +201,10 @@ assertContains(thirdParty, windowsFfmpeg.sourceUrl, "THIRD_PARTY_NOTICES.txt");
 
 const linuxManifest = JSON.parse(readText("engines/manifest.linux.json"));
 assert(linuxManifest.schemaVersion >= 2, "Linux engine manifest schemaVersion must include license mappings.");
-assert(linuxManifest.brush?.version === "1.1.0", "Linux Brush version is incorrect.");
+assert(linuxManifest.brush?.version === "1.2.0", "Linux Brush version is incorrect.");
 assert(
   linuxManifest.brush?.sourceUrl ===
-    "https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.1.0/OOOBrush-x86_64-unknown-linux-gnu.tar.gz",
+    "https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.2.0/OOOBrush-x86_64-unknown-linux-gnu.tar.gz",
   "Linux Brush release archive is incorrect.",
 );
 assert(linuxManifest.brush?.license === "Apache-2.0", "Linux Brush license identifier is incorrect.");

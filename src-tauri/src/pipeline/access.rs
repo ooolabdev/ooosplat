@@ -36,6 +36,9 @@ impl InvocationAccess {
     /// Check roots before enumerating or parsing their contents, then check
     /// members independently so redirects do not inherit a directory grant.
     pub fn authorize_inputs(&self, inputs: &GenerationInputs) -> Result<()> {
+        for path in inputs.declared_mask_paths() {
+            self.authorize(&path)?;
+        }
         match inputs {
             GenerationInputs::Materials { items } => {
                 for item in items {

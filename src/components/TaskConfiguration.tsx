@@ -1,14 +1,16 @@
-import { CircleAlert, Cpu, FolderOpen, LoaderCircle, Lock, Zap } from 'lucide-react';
-import { localizePipelineMessage, useI18n } from '../i18n';
+import { FolderOpen, Lock } from 'lucide-react';
+import { useI18n } from '../i18n';
 import { taskBasename } from '../app/taskPresentation';
 import { displayPath } from '../lib/displayPath';
 import { MediaSourceStatus } from './MediaSourceStatus';
 import { FrameSamplingControl } from './FrameSamplingControl';
 import {MaterialInputs, materialMetadataSummary} from './MaterialInputs';
+import { MaterialMaskSelectors } from './MaterialMaskSelectors';
 import {FrameFpsControl} from './FrameFpsControl';
 import { GeometryAssistanceSwitch } from './GeometryAssistanceSwitch';
-import { useState } from 'react';
-import type { ColmapAccelerationStatus, FramePlan, ImageSequenceInfo, InputType, Quality, RuntimeEstimate, VideoInfo } from '../types/pipeline';
+import { HistoricalHardwarePanel } from './GenerationHardwarePanel';
+import { useState, type ReactNode } from 'react';
+import type { ColmapAccelerationStatus, DeviceGeometryCapability, FramePlan, GeometryRunObservation, ImageSequenceInfo, InputType, Quality, ResolvedHardwareSummary, RuntimeEstimate, VideoInfo } from '../types/pipeline';
 
 interface Props {
   inputs?:import('../types/inputs').SavedInputs|null;
@@ -24,6 +26,12 @@ interface Props {
   completed: boolean;
   active?: boolean;
   acceleration: ColmapAccelerationStatus | null;
+  resolvedHardware?: ResolvedHardwareSummary | null;
+  geometryObservation?: GeometryRunObservation | null;
+  geometryCapability?: DeviceGeometryCapability | null;
+  onGeometryRefresh?: () => void;
+  hardwareSelector?: ReactNode;
+  selectionAcceleration?: ColmapAccelerationStatus | null;
   video?: VideoInfo | null;
   imageSequence?: ImageSequenceInfo | null;
   estimatedFrames?: number | null;
@@ -32,6 +40,24 @@ interface Props {
   videoProjection?: import('../types/pipeline').VideoProjection | null;
   inputProjection?: import('../types/pipeline').VideoProjection | null;
   reshootRecipe?: import('../types/pipeline').ReshootRecipeSummary | null;
+}
+
+function savedNormalsOnly(inputs: Props['inputs'], observation: Props['geometryObservation'], video: Props['video'], imageSequence: Props['imageSequence']) {
+  if (observation?.geometryMode === 'normals_only') return true;
+  if (observation?.geometryMode === 'full') return false;
+  if (inputs?.request.mode === 'materials') {
+    const items = inputs.request.items;
+    const alpha = (source: NonNullable<Props['inputs']>['sources'][number]) =>
+      Boolean(source.video?.hasAlpha || source.imageSequence?.hasAlpha);
+    return items.some(item => item.masks
+      ? Boolean(item.masks.background || item.masks.foreground)
+      : inputs.sources.some(source => source.id === item.id && alpha(source)))
+      || inputs.sources.some(source => !items.some(item => item.id === source.id) && alpha(source));
+  }
+  if (inputs?.request.mode === 'colmap' && inputs.request.input.masks) {
+    return Boolean(inputs.request.input.masks.background || inputs.request.input.masks.foreground);
+  }
+  return Boolean(video?.hasAlpha || imageSequence?.hasAlpha);
 }
 
 function savedFramePlan(frames: import('../types/inputs').SavedInputs['sources'][number]['frames']): FramePlan | null {
@@ -50,11 +76,11 @@ function savedFramePlan(frames: import('../types/inputs').SavedInputs['sources']
   };
 }
 
-export function TaskConfiguration({ inputs,gpsAssistance = inputs?.gpsAssistance,generationPolicy, geometryAssistanceEffective, automaticallyRetried, sourcePath, projectsRoot, inputType, quality, plannerEnabled, completed, active = false, acceleration, video, imageSequence, inheritedFrom, videoProjection, inputProjection, reshootRecipe }: Props) {
-  const { locale, t } = useI18n();
+export function TaskConfiguration({ inputs,gpsAssistance = inputs?.gpsAssistance,generationPolicy, geometryAssistanceEffective, automaticallyRetried, sourcePath, projectsRoot, inputType, quality, plannerEnabled, completed, active = false, acceleration, resolvedHardware, geometryObservation, geometryCapability, onGeometryRefresh, hardwareSelector, selectionAcceleration, video, imageSequence, inheritedFrom, videoProjection, inputProjection, reshootRecipe }: Props) {
+  const { t } = useI18n();
   const [samplingOpen,setSamplingOpen]=useState(false);
-  const temporary = acceleration?.detectionState === 'temporarilyUnavailable';
-  const warning = acceleration?.backend === 'cpu';
+  const geometryEnabled = geometryAssistanceEffective ?? generationPolicy?.geometryAssistanceEnabled;
+  const onlyNormals = savedNormalsOnly(inputs, geometryObservation, video, imageSequence);
   const visibleSourcePath = displayPath(sourcePath);
   const visibleProjectsRoot = displayPath(projectsRoot);
   const savedAnalyses = Object.fromEntries((inputs?.sources ?? []).map(source => [source.id, {
@@ -75,8 +101,13 @@ export function TaskConfiguration({ inputs,gpsAssistance = inputs?.gpsAssistance
       <label><input type="checkbox" checked={reshootRecipe.options.allowFallback} disabled /> {t('reshoot.allowFallback')}</label>
     </div>}
     <div className="form-section"><label className="field-label">{t('input.label')}</label>
-      {inputs ? <MaterialInputs inputs={inputs.request} analyses={savedAnalyses} checking={false} disabled readOnly />
-        : <div className="source-input-card readonly"><div className="path-picker media-path readonly" title={visibleSourcePath}><span><strong>{taskBasename(visibleSourcePath)}</strong><small>{visibleSourcePath}</small></span></div><div className="material-inspector"><MediaSourceStatus historical inputType={inputType} projection={inputProjection ?? videoProjection} alphaDetected={inputType === 'images' ? imageSequence?.hasAlpha : video?.hasAlpha} metadataSummary={materialMetadataSummary({ video: video ?? null, imageSequence: imageSequence ?? null }, value => t('inputs.count', { count: value }))} /></div></div>}
+      {inputs ? <MaterialInputs inputs={inputs.request} analyses={savedAnalyses} checking={false} disabled readOnly maskControls={{}} />
+        : <div className="source-input-card readonly"><div className="path-picker media-path readonly" title={visibleSourcePath}><span><strong>{taskBasename(visibleSourcePath)}</strong><small>{visibleSourcePath}</small></span></div>
+          <div className="material-inspector"><div className="material-inspector-mask-row">
+            <MediaSourceStatus historical inputType={inputType} projection={inputProjection ?? videoProjection} alphaDetected={inputType === 'images' ? imageSequence?.hasAlpha : video?.hasAlpha} metadataSummary={materialMetadataSummary({ video: video ?? null, imageSequence: imageSequence ?? null }, value => t('inputs.count', { count: value }))} />
+            <MaterialMaskSelectors readOnly sourceHasAlpha={inputType === 'images' ? imageSequence?.hasAlpha : video?.hasAlpha} />
+          </div></div>
+        </div>}
     </div>
     <div className="form-section"><label className="field-label">{t('project.root')}</label>
       <div className="path-picker compact readonly" title={visibleProjectsRoot}><FolderOpen size={18} /><span><strong>{taskBasename(visibleProjectsRoot)}</strong><small>{visibleProjectsRoot}</small></span></div>
@@ -91,13 +122,12 @@ export function TaskConfiguration({ inputs,gpsAssistance = inputs?.gpsAssistance
             : null)}
         <div className="quality-list" role="radiogroup" aria-label={t('quality.label')}>{(['fast', 'balanced', 'high'] as const).map(value => <button key={value} type="button" role="radio" disabled aria-checked={quality === value} className={quality === value ? 'quality-option selected' : 'quality-option'}><span className="radio-mark"><span /></span><span><strong>{t(`quality.${value}`)}</strong><small>{t(`quality.${value}Hint`)}</small></span></button>)}</div>
         <button className="planner-switch" type="button" role="switch" aria-checked={generationPolicy?.autoRetryEnabled ?? plannerEnabled} disabled><span><strong>{t(generationPolicy ? 'retry.label' : 'planner.label')}</strong><small>{t(generationPolicy ? 'retry.hint' : 'planner.hint')}</small></span><i aria-hidden="true"><span /></i></button>
-        {typeof generationPolicy?.geometryAssistanceEnabled === 'boolean' && <GeometryAssistanceSwitch enabled={geometryAssistanceEffective ?? generationPolicy.geometryAssistanceEnabled} disabled />}
+        {typeof geometryEnabled === 'boolean' && <GeometryAssistanceSwitch enabled={geometryEnabled} disabled />}
         {completed && automaticallyRetried && <p className="field-note">{t('retry.used')}</p>}
       </div>
     </div>
-    {(!completed || acceleration) && <div className={`acceleration-status ${temporary ? 'warning' : acceleration?.backend === 'gpu' ? 'gpu' : warning ? 'warning' : 'cpu'}`} aria-live="polite">
-      <span className="acceleration-icon">{acceleration == null ? <LoaderCircle className="spin" size={17} /> : temporary || warning ? <CircleAlert size={17} /> : acceleration.backend === 'gpu' ? <Zap size={17} fill="currentColor" /> : <Cpu size={17} />}</span>
-      <span><strong>{acceleration == null ? t('gpu.detecting') : temporary ? t('gpu.temporarilyUnavailable') : acceleration.backend === 'gpu' ? t(completed ? 'gpu.enabledCompleted' : 'gpu.enabled') : t('gpu.cpu')}</strong><small>{acceleration == null ? t('gpu.reading') : temporary ? t('gpu.temporaryHint') : localizePipelineMessage(locale, acceleration.reason)}</small></span>
-    </div>}
+    <HistoricalHardwarePanel completed={completed} resolved={resolvedHardware} status={acceleration}
+      observation={geometryObservation} selector={hardwareSelector} selectionAcceleration={selectionAcceleration}
+      geometryCapability={geometryCapability} normalsOnly={onlyNormals} onGeometryRefresh={onGeometryRefresh} active={active} />
   </div>;
 }

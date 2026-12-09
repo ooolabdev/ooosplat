@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     pipeline::{
-        generation_policy::GenerationPolicy,
+        generation_policy::{GenerationPolicy, DEFAULT_GEOMETRY_ASSISTANCE_ENABLED},
         geometry_supervision::{self, GeometryModelState},
         publication::{self, PublicationPhase, PublicationTransaction},
         run_observation::GeometryMode,
@@ -44,7 +44,7 @@ fn public_resource_status(state: Option<GeometryModelState>, bundled: bool) -> V
         ),
     };
     // No manifest paths, fingerprints, raw resource errors or device IDs.
-    json!({"default_enabled":true,"development_only":!bundled,"resources_bundled":bundled,
+    json!({"default_enabled":DEFAULT_GEOMETRY_ASSISTANCE_ENABLED,"development_only":!bundled,"resources_bundled":bundled,
         "resource_state":state,"resource_ready":ready,"detail":detail})
 }
 
@@ -86,7 +86,10 @@ fn estimated_plan(
     alpha: Option<bool>,
     config: Option<GeometryConfig>,
 ) -> (Option<GeometryMode>, Option<bool>) {
-    if policy.geometry_assistance_enabled == Some(false) {
+    if !policy
+        .geometry_assistance_enabled
+        .unwrap_or(DEFAULT_GEOMETRY_ASSISTANCE_ENABLED)
+    {
         return (Some(GeometryMode::Off), None);
     }
     let mode = geometry_supervision::assistance_config(config)
@@ -110,7 +113,9 @@ pub(super) async fn preflight(
             .into_iter()
             .chain(source.map(|s| s.source_alpha_channel)),
     );
-    let requested = policy.geometry_assistance_enabled.unwrap_or(true);
+    let requested = policy
+        .geometry_assistance_enabled
+        .unwrap_or(DEFAULT_GEOMETRY_ASSISTANCE_ENABLED);
     let (mode, restriction) = estimated_plan(
         policy,
         alpha,
@@ -281,14 +286,25 @@ mod tests {
             assert_eq!(status["resource_state"], label);
             assert_eq!(status["resource_ready"], ready);
             assert_eq!(status["resources_bundled"], false);
-            assert_eq!(status["default_enabled"], true);
+            assert_eq!(status["default_enabled"], false);
             let installed = public_resource_status(state, true);
             assert_eq!(installed["development_only"], false);
             assert_eq!(installed["resources_bundled"], true);
             assert_eq!(installed["resource_ready"], ready);
         }
-        let policy = GenerationPolicy::default().for_new_task();
+        let default_policy = GenerationPolicy::default().for_new_task();
         let config = Some(GeometryConfig::default());
+        for alpha in [None, Some(false), Some(true)] {
+            assert_eq!(
+                estimated_plan(default_policy, alpha, config),
+                (Some(GeometryMode::Off), None)
+            );
+        }
+        let policy = GenerationPolicy {
+            geometry_assistance_enabled: Some(true),
+            ..Default::default()
+        }
+        .for_new_task();
         for (inputs, mode, restricted) in [
             (vec![Some(false)], Some(GeometryMode::Full), Some(false)),
             (

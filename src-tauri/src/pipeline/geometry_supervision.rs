@@ -852,7 +852,6 @@ impl GeometryCheckpoint {
                 return Ok(false);
             }
             if self.raw.is_some()
-                || self.rgb_fallback.is_some()
                 || self.bundle_upgrade.is_some()
                 || expected.len() != 64
                 || !expected.bytes().all(|b| b.is_ascii_hexdigit())
@@ -860,17 +859,27 @@ impl GeometryCheckpoint {
             {
                 return Err(geometry::invalid("Saved geometry Brush identity changed"));
             }
-            if self.active() {
-                let manifest = self.resource_manifest.as_ref().expect("validated above");
-                if self.resource_sha256.as_deref() != Some(&hash(manifest, &cancel).await?)
-                    || !inference::Resources::read(manifest)
-                        .map_err(inference_error)?
-                        .brush_sha256
-                        .eq_ignore_ascii_case(expected)
+            if self.active() || self.rgb_fallback.is_some() {
+                // Prepared maps have been independently verified by the
+                // continuation and launch paths. Their *old* resource digest
+                // remains authoritative even when installation overwrote its
+                // manifest. Incomplete maps must first complete the durable
+                // bundle transaction; no output identity may be rebound.
+                let complete = if self.active() {
+                    self.prepared.is_some()
+                } else {
+                    self.rgb_fallback
+                        .as_ref()
+                        .is_some_and(|rgb| rgb.isolation.complete)
+                };
+                if !complete
+                    || super::runner::moge_fallback::verified_windows_upgrade_target(
+                        self, exe, &actual,
+                    )
+                    .await?
+                    .is_none()
                 {
-                    return Err(geometry::invalid(
-                        "Saved geometry resource manifest changed",
-                    ));
+                    return Err(geometry::invalid("Saved geometry Brush identity changed"));
                 }
             }
         } else if self.raw.is_some() {
@@ -1349,6 +1358,12 @@ impl PreparedGeometry {
         let model = crate::reconstruction::direct_input::read_model(&dataset.join("sparse/0"))?;
         let views = geometry::views(&model)?;
         let mut expected = std::collections::BTreeSet::new();
+        if let Some(masks) = super::training_masks::verified_manifest(&dataset, cancel)? {
+            expected.insert(self.dataset_relative.join("inputs-dataset.json"));
+            for path in masks.sidecars(&dataset) {
+                expected.insert(rel(root, &path)?);
+            }
+        }
         for view in &views {
             geometry::cancelled(cancel)?;
             expected.insert(self.dataset_relative.join("images").join(&view.name));
@@ -1551,6 +1566,18 @@ pub(super) async fn prepare(
     .await?;
     let effective = checkpoint.effective;
     let mut files = BTreeMap::new();
+    let mask_dataset = dataset.to_owned();
+    let mask_cancel = cancel.clone();
+    if let Some(masks) =
+        blocking(move || super::training_masks::verified_manifest(&mask_dataset, &mask_cancel))
+            .await?
+    {
+        for path in
+            std::iter::once(dataset.join("inputs-dataset.json")).chain(masks.sidecars(dataset))
+        {
+            files.insert(rel(root, &path)?, hash(&path, &cancel).await?);
+        }
+    }
     let started = std::time::Instant::now();
     let saved_manifest = checkpoint
         .resource_manifest
@@ -1610,7 +1637,20 @@ pub(super) async fn prepare(
             Ok((worker, runtime, plugin_dir, adapter_name, resources.bundled))
         })
         .await?;
-        let mut images = Vec::with_capacity(views.len());
+        let mask_dataset = dataset.to_owned();
+        let mask_views = views.clone();
+        let mask_cancel = cancel.clone();
+        let inference_inputs = blocking(move || {
+            super::training_masks::moge_inputs(
+                &mask_dataset,
+                &mask_views,
+                max_resolution,
+                true,
+                &mask_cancel,
+            )
+        })
+        .await?;
+        let images = inference_inputs.images;
         for view in &views {
             let path = crate::reconstruction::direct_input::image_path(
                 &dataset.join("images"),
@@ -1621,11 +1661,6 @@ pub(super) async fn prepare(
                 rel(root, &dataset.join("images").join(&view.name))?,
                 sha.clone(),
             );
-            images.push(inference::ImageInput {
-                name: view.name.clone(),
-                sha256: sha,
-                camera: view.camera,
-            });
         }
         let cache = owned(root, Path::new("work/geometry-inference"))?;
         tokio::fs::create_dir_all(&cache).await?;
@@ -1637,7 +1672,7 @@ pub(super) async fn prepare(
             model_id: inference::MOGE2_MODEL_ID.into(),
             device: checkpoint.device,
             expected_adapter: checkpoint.expected_adapter.clone(),
-            input_root: dataset.join("images"),
+            input_root: inference_inputs.root,
             output_root: cache.join("maps"),
             model: inference::ModelRequest::Moge2 {
                 images: images.clone(),
@@ -1769,8 +1804,12 @@ pub(super) async fn prepare(
                 inference::read_receipt(&request_copy, &image_copy, effective.orientation)
                     .map_err(inference_error)
             })
-            .await?
-            .ok_or_else(|| geometry::invalid("Incomplete inference output"))?;
+            .await
+            .map_err(|e| e.in_geometry_operation(crate::error::GEOMETRY_INFERENCE_FAILURE))?
+            .ok_or_else(|| {
+                geometry::invalid("Incomplete inference output")
+                    .in_geometry_operation(crate::error::GEOMETRY_INFERENCE_FAILURE)
+            })?;
             let dir =
                 inference::receipt_dir(&request, image, effective.orientation).map_err(wrap)?;
             let name = Path::new(&image.name).with_extension("png");
@@ -1778,12 +1817,16 @@ pub(super) async fn prepare(
             owned(root, &rel(root, &depth)?)?;
             install_map(&dir.join("depth.png"), &depth).await?;
             let path = depth.clone();
-            if blocking(move || Ok(geometry::read_depth(&path)?.dimensions())).await?
+            if blocking(move || Ok(geometry::read_depth(&path)?.dimensions()))
+                .await
+                .map_err(|e| e.in_geometry_operation(crate::error::GEOMETRY_INFERENCE_FAILURE))?
                 != (receipt.depth.width, receipt.depth.height)
             {
-                return Err(geometry::invalid("Depth dimensions mismatch"));
+                return Err(geometry::invalid("Depth dimensions mismatch")
+                    .in_geometry_operation(crate::error::GEOMETRY_INFERENCE_FAILURE));
             }
-            files.insert(rel(root, &depth)?, receipt.depth.sha256);
+            let masked = inference_inputs.masked.contains(&image.name);
+            let mut installed_normal = None;
             if let Some(normal) = receipt.normal {
                 let dest = dataset.join("normals").join(&name);
                 owned(root, &rel(root, &dest)?)?;
@@ -1799,8 +1842,34 @@ pub(super) async fn prepare(
                         _ => Err(geometry::invalid("Normal map format mismatch")),
                     },
                 )
-                .await?;
+                .await
+                .map_err(|e| e.in_geometry_operation(crate::error::GEOMETRY_INFERENCE_FAILURE))?;
                 files.insert(rel(root, &dest)?, normal.sha256);
+                installed_normal = Some(dest);
+            }
+            if masked {
+                let input = crate::reconstruction::direct_input::image_path(
+                    &request.input_root,
+                    &image.name,
+                )?;
+                let output = depth.clone();
+                let normal = installed_normal.clone();
+                let token = cancel.clone();
+                blocking(move || {
+                    super::training_masks::invalidate_moge_maps(
+                        &input,
+                        &output,
+                        normal.as_deref(),
+                        &token,
+                    )
+                })
+                .await?;
+                if let Some(normal) = installed_normal {
+                    files.insert(rel(root, &normal)?, hash(&normal, &cancel).await?);
+                }
+                files.insert(rel(root, &depth)?, hash(&depth, &cancel).await?);
+            } else {
+                files.insert(rel(root, &depth)?, receipt.depth.sha256);
             }
         }
         log(
@@ -1843,7 +1912,8 @@ pub(super) async fn prepare(
         let free_space = effective.free_space;
         let (calibration, raster_views) = blocking(move || {
             let anchors = erp.map(|s| s.load(&model, &token)).transpose()?;
-            let cal = geometry::calibrate(&model, &views, &dataset_copy, anchors.as_ref(), &token)?;
+            let cal = geometry::calibrate(&model, &views, &dataset_copy, anchors.as_ref(), &token)
+                .map_err(|e| e.in_geometry_operation(crate::error::GEOMETRY_COMPUTE_FAILURE))?;
             if anchors.is_some() {
                 let faces:Vec<_> = cal.values().filter(|c|c.erp_parent.is_some()).collect();
                 let parents=faces.iter().filter(|c|c.confidence>=0.4).filter_map(|c|c.erp_parent).collect::<std::collections::BTreeSet<_>>();

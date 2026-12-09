@@ -45,6 +45,8 @@ mod legacy_work_order;
 #[cfg(test)]
 #[path = "mapper_progress_tests.rs"]
 mod mapper_progress_tests;
+#[path = "masked_preparation.rs"]
+mod masked_preparation;
 #[path = "moge_fallback.rs"]
 pub(super) mod moge_fallback;
 #[path = "prepared_recovery.rs"]
@@ -1341,7 +1343,7 @@ impl PipelineRunner {
             }
         });
         if let Some(frame) = frame {
-            tracker.record_frame_plan(frame);
+            tracker.record_collection_frame_plan(frame);
         }
         if let Some(saved) = checkpoint.telemetry.as_ref() {
             if let Some(vendor) = saved.gpu_vendor {
@@ -1393,7 +1395,10 @@ impl PipelineRunner {
         else {
             return;
         };
-        if items.len() != 1 || items[0].id != item.id || item.identity.as_deref() != Some(identity)
+        if items.len() != 1
+            || items[0].id != item.id
+            || items[0].identity.as_deref() != Some(identity)
+            || item.identity.as_deref() != Some(identity)
         {
             return;
         }
@@ -1402,7 +1407,7 @@ impl PipelineRunner {
         saved.source_identity = Some(identity.to_owned());
         saved.frame_plan = Some(frame.clone());
         if let Some(tracker) = &self.effectiveness {
-            tracker.record_frame_plan(frame);
+            tracker.record_collection_frame_plan(frame);
         }
     }
 
@@ -1754,6 +1759,39 @@ impl PipelineRunner {
         panorama: bool,
         frame_removal_fps: Option<f64>,
     ) -> Result<PreparedFrames> {
+        Box::pin(self.prepare_frames_mode(
+            input,
+            quality,
+            output,
+            colmap_output,
+            masks,
+            logs,
+            planner_enabled,
+            probed_video,
+            target_dimensions,
+            panorama,
+            frame_removal_fps,
+            false,
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_frames_mode(
+        &self,
+        input: &Path,
+        quality: Quality,
+        output: &Path,
+        colmap_output: &Path,
+        masks: &Path,
+        logs: Option<&Path>,
+        planner_enabled: bool,
+        probed_video: Option<VideoInfo>,
+        target_dimensions: Option<(u32, u32)>,
+        panorama: bool,
+        frame_removal_fps: Option<f64>,
+        mask_lossless: bool,
+    ) -> Result<PreparedFrames> {
         self.authorize_external_path(input)?;
         self.events
             .stage(PipelineStage::ProbingVideo, 0.0, "正在读取视频信息");
@@ -1804,7 +1842,7 @@ impl PipelineRunner {
         );
         // Exact frame timing is shared by ordinary and ERP videos. It does not
         // imply a projection change; only `panorama` selects the ERP path.
-        if panorama || self.policy().is_some_and(|p| p.version >= 4) {
+        if mask_lossless || panorama || self.policy().is_some_and(|p| p.version >= 4) {
             target_dimensions.ok_or_else(|| SplatError::Process("抽帧缺少目标尺寸".into()))?;
             self.events
                 .panorama_phase
@@ -1884,7 +1922,7 @@ impl PipelineRunner {
         self.events.stage(
             PipelineStage::ExtractingFrames,
             0.0,
-            if video.has_alpha {
+            if video.has_alpha && !mask_lossless {
                 "FFmpeg 正在同步提取透明 PNG 画面与 COLMAP Mask"
             } else {
                 "FFmpeg 开始提取画面"
@@ -1905,7 +1943,21 @@ impl PipelineRunner {
             Some(plan.estimated_frames),
             ObserverMode::Ffmpeg,
         );
-        let extraction = if planner_enabled || panorama {
+        let extraction = if mask_lossless {
+            crate::engines::ffmpeg::extract_lossless_selected_frames(
+                &self.engines.ffmpeg,
+                input,
+                output,
+                &plan.selected_frames,
+                target_dimensions
+                    .ok_or_else(|| SplatError::Process("Missing mask source dimensions".into()))?,
+                logs.map(|path| path.join("ffmpeg.log")),
+                &self.process_manager,
+                Some(observer),
+                true,
+            )
+            .await?
+        } else if planner_enabled || panorama {
             extract_initial_selected_frames(
                 &self.engines.ffmpeg,
                 input,
@@ -2578,17 +2630,37 @@ impl PipelineRunner {
             .await;
         }
         if let Some(options) = &self.reshoot_options {
-            return self
-                .generate_reshoot_v2(
-                    source_project_id,
-                    reshoot_input,
-                    input_type,
-                    projects_root,
-                    requested_quality,
-                    options.clone(),
-                )
-                .await;
+            return Box::pin(self.generate_reshoot_v2(
+                source_project_id,
+                reshoot_input,
+                input_type,
+                projects_root,
+                requested_quality,
+                options.clone(),
+            ))
+            .await;
         }
+        // Keep the large legacy V1 workflow out of the shared executor's
+        // suspended stack frame. A new collection reshoot never needs those
+        // local state copies (especially on Windows debug Tokio workers).
+        Box::pin(self.generate_incremental_reshoot_legacy(
+            source_project_id,
+            reshoot_input,
+            input_type,
+            projects_root,
+            requested_quality,
+        ))
+        .await
+    }
+
+    async fn generate_incremental_reshoot_legacy(
+        &self,
+        source_project_id: uuid::Uuid,
+        reshoot_input: &Path,
+        input_type: ReshootInputType,
+        projects_root: &Path,
+        requested_quality: Quality,
+    ) -> Result<PipelineResult> {
         validate_legacy_v1_preparation_policy(self.ordinary_image_preparation_version())?;
         let source = self.inspect_reshoot_source(source_project_id).await?;
         if !source.eligible {
@@ -2886,10 +2958,12 @@ impl PipelineRunner {
                 "frames",
                 "colmap_frames",
                 "masks",
+                "foreground_masks",
                 "panorama-training",
                 "inputs",
                 "joint-bridge",
                 "undistorted-training",
+                "ud",
                 "ordinary-training-model",
                 "sphere-training-model",
                 "sphere-training-images",
@@ -3583,6 +3657,7 @@ impl PipelineRunner {
                 "geometry-compute",
                 "brush/geometry",
                 "geometry-training-preparation",
+                "ud/g",
                 "geometry-archive",
             ] {
                 if paths.work.join(entry).try_exists()? {
@@ -3946,6 +4021,7 @@ impl PipelineRunner {
             return Ok(false);
         };
         let item = crate::pipeline::inputs::MaterialInput {
+            masks: None,
             id: "reshoot-v2-input".into(),
             source,
             identity: Some(identity),
@@ -5577,6 +5653,47 @@ impl PipelineRunner {
                 .and_then(|r| r.recipe.as_ref())
                 .is_some(),
         )?;
+        let expected_mask_signature =
+            if state.inputs.as_ref().is_some_and(|inputs| {
+                !inputs.mask_bindings.is_empty()
+                    || inputs
+                        .sources
+                        .iter()
+                        .any(|source| source.mask_preparation.is_some())
+            }) || !inputs_runner::inherited_masked_names(&paths.project, state)?.is_empty()
+            {
+                let signature = dataset.join("inputs-dataset.json");
+                let relative = signature
+                    .strip_prefix(&paths.project)
+                    .map_err(|_| SplatError::InvalidPath(signature.clone()))?;
+                let expected = if let Some(prepared) = state
+                    .brush_training
+                    .geometry
+                    .as_ref()
+                    .filter(|geometry| geometry.active())
+                    .and_then(|geometry| geometry.prepared.as_ref())
+                {
+                    prepared.files.get(relative).cloned()
+                } else {
+                    let relative = relative.to_string_lossy().replace('\\', "/");
+                    state
+                        .artifact_manifests
+                        .entries
+                        .get("trainingDataset")
+                        .and_then(|manifest| {
+                            manifest
+                                .files
+                                .iter()
+                                .find(|file| file.relative_path.replace('\\', "/") == relative)
+                        })
+                        .and_then(|file| file.sha256.clone())
+                };
+                Some(expected.ok_or_else(|| {
+                    SplatError::Process(crate::pipeline::material_masks::IDENTITY_ERROR.into())
+                })?)
+            } else {
+                None
+            };
         let gpu_launch_policy = brush::BrushGpuLaunchPolicy::from_hardware_plan(
             acceleration,
             self.resolved_hardware().as_ref(),
@@ -5667,6 +5784,7 @@ impl PipelineRunner {
                 geometry: state.brush_training.geometry.as_ref().and_then(|g| g.cli()),
                 init_sh_degree: state.inputs.as_ref().and_then(|i| i.init_sh_degree),
                 alpha_mode,
+                expected_mask_signature: expected_mask_signature.as_deref(),
                 warm,
                 preset: resolved.preset,
                 panorama: resolved.panorama.is_some(),
@@ -5817,6 +5935,7 @@ impl PipelineRunner {
                         geometry: state.brush_training.geometry.as_ref().and_then(|g| g.cli()),
                         init_sh_degree: state.inputs.as_ref().and_then(|i| i.init_sh_degree),
                         alpha_mode,
+                        expected_mask_signature: expected_mask_signature.as_deref(),
                         warm,
                         preset: downgraded.preset,
                         panorama: downgraded.panorama.is_some(),
@@ -7905,6 +8024,7 @@ async fn archive_incompatible_colmap_input_cache(
         (paths.frames.clone(), "frames"),
         (paths.colmap_frames.clone(), "colmap_frames"),
         (paths.masks.clone(), "masks"),
+        (paths.foreground_masks(), "foreground_masks"),
         (paths.colmap.clone(), "colmap"),
         (paths.brush.clone(), "brush"),
         (paths.work.join("reshoot-masks"), "reshoot-masks"),
@@ -7989,6 +8109,17 @@ async fn validate_current_colmap_input_snapshot(
     let masks = project.join("work/masks");
     let has_alpha = frame_state.has_alpha;
     let policies = ordinary_sfm_preparation_policies(project, state)?;
+    let mask_sets = state
+        .inputs
+        .as_ref()
+        .map(|inputs| {
+            inputs
+                .sources
+                .iter()
+                .filter_map(|source| source.mask_preparation.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let versioned = state.inputs.is_some() || policies.values().any(Option::is_some);
     if versioned && policies.len() as u64 != expected_count {
         return Err(SplatError::Process(
@@ -8011,6 +8142,7 @@ async fn validate_current_colmap_input_snapshot(
                 &masks,
                 &policies,
                 has_alpha,
+                &mask_sets,
                 &tokio_util::sync::CancellationToken::new(),
             )
         } else if let Some(names) = expected_names {
@@ -8035,6 +8167,7 @@ fn validate_versioned_colmap_image_snapshot(
     masks: &Path,
     policies: &std::collections::BTreeMap<String, Option<u32>>,
     require_masks: bool,
+    mask_sets: &[Box<crate::pipeline::material_masks::PreparedMaskSet>],
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<crate::video::PreparedImageSequence> {
     let expected = policies
@@ -8071,6 +8204,36 @@ fn validate_versioned_colmap_image_snapshot(
     }
     let mut mask_count = 0;
     let mut has_alpha = false;
+    let foreground_root = masks
+        .parent()
+        .ok_or_else(|| SplatError::InvalidPath(masks.to_owned()))?
+        .join("foreground_masks");
+    let mut explicit = std::collections::BTreeMap::new();
+    let mut expected_foreground = std::collections::BTreeMap::new();
+    for receipt in mask_sets {
+        receipt.validate(frames, colmap_frames, masks, &foreground_root, cancel)?;
+        for (name, view) in &receipt.views {
+            if !policies.contains_key(name) || explicit.insert(name, view).is_some() {
+                return Err(SplatError::Process(
+                    crate::pipeline::material_masks::IDENTITY_ERROR.into(),
+                ));
+            }
+        }
+        for (name, hash) in receipt.foreground() {
+            if expected_foreground.insert(name, hash).is_some() {
+                return Err(SplatError::Process(
+                    crate::pipeline::material_masks::IDENTITY_ERROR.into(),
+                ));
+            }
+        }
+    }
+    if crate::pipeline::material_masks::foreground_inventory(&foreground_root, frames, cancel)?
+        != expected_foreground
+    {
+        return Err(SplatError::Process(
+            crate::pipeline::material_masks::IDENTITY_ERROR.into(),
+        ));
+    }
     for (name, policy) in policies {
         if cancel.is_cancelled() {
             return Err(SplatError::Cancelled);
@@ -8086,6 +8249,19 @@ fn validate_versioned_colmap_image_snapshot(
             Err(error) => return Err(error.into()),
         };
         has_alpha |= header.alpha;
+        if let Some(view) = explicit.get(name) {
+            let counterpart = crate::video::image_projection::inspect(&counterpart)?;
+            if [header.width, header.height] != view.dimensions
+                || [counterpart.width, counterpart.height] != view.dimensions
+                || counterpart.alpha
+            {
+                return Err(SplatError::Process(
+                    crate::pipeline::material_masks::IDENTITY_ERROR.into(),
+                ));
+            }
+            mask_count += u64::from(mask_exists);
+            continue;
+        }
         match policy {
             Some(version) if crate::pipeline::inputs::supported_photo_preparation(*version) => {
                 crate::video::image_sequence::validate_ordinary_sfm_derivatives(
@@ -10444,6 +10620,53 @@ mod tests {
                 .unwrap(),
             b"published"
         );
+    }
+
+    #[tokio::test]
+    async fn retry_archive_preserves_both_short_undistortion_scopes_and_published_output() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ProjectPaths::existing(uuid::Uuid::new_v4(), root.path().join("project"));
+        for scope in ["b", "g"] {
+            let output = paths.work.join("ud").join(scope).join("0123456789abcdef/o");
+            tokio::fs::create_dir_all(&output).await.unwrap();
+            tokio::fs::write(output.join("partial"), scope)
+                .await
+                .unwrap();
+        }
+        tokio::fs::write(paths.project.join("final.ply"), b"published")
+            .await
+            .unwrap();
+        let manager = ProjectManager::with_root(root.path().into());
+        let runner =
+            PipelineRunner::new(EnginePaths::from_root(root.path().join("engines")), |_| {});
+        let mut state = PipelineStateFile::created(Quality::High);
+        state.retry_cache_pending.push("ud".into());
+        manager.write_state(&paths.state, &state).await.unwrap();
+        runner
+            .archive_retry_cache(&manager, &paths, &mut state)
+            .await
+            .unwrap();
+        assert!(state.retry_cache_pending.is_empty());
+        assert!(!paths.work.join("ud").exists());
+        assert_eq!(
+            tokio::fs::read(paths.project.join("final.ply"))
+                .await
+                .unwrap(),
+            b"published"
+        );
+        let mut archives = tokio::fs::read_dir(paths.work.join("cache-archive"))
+            .await
+            .unwrap();
+        let entry = archives.next_entry().await.unwrap().unwrap();
+        for scope in ["b", "g"] {
+            let archived = entry
+                .path()
+                .join("ud")
+                .join(scope)
+                .join("0123456789abcdef/o/partial");
+            assert_eq!(tokio::fs::read(archived).await.unwrap(), scope.as_bytes());
+        }
+        assert!(archives.next_entry().await.unwrap().is_none());
     }
 
     #[cfg(windows)]

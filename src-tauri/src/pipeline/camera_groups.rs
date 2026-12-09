@@ -167,6 +167,7 @@ mod tests {
     fn state(source: InputSource, projection: VideoProjection) -> PipelineStateFile {
         let mut checkpoint = InputCheckpoint::new(GenerationInputs::Materials {
             items: vec![MaterialInput {
+                masks: None,
                 id: "images".into(),
                 source,
                 projection,
@@ -180,6 +181,7 @@ mod tests {
         });
         checkpoint.prepared = true;
         checkpoint.sources.push(SourceCheckpoint {
+            mask_preparation: None,
             feature_mask_names: None,
             id: "images".into(),
             identity: "source-identity".into(),

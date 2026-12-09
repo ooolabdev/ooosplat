@@ -1,5 +1,6 @@
 import type { TaskDraft } from "./taskWorkspace";
 import { insufficientImageGeneration, resolvedProjection } from './generationPreflight';
+import { maskSelectionReady } from '../lib/materialMasks';
 
 export type DraftDisplayStatus = "standby" | "preparing" | "queued" | "running";
 
@@ -12,9 +13,21 @@ export function draftIsRunnable(draft: TaskDraft): boolean {
 }
 
 export function draftProjectionReady(draft: TaskDraft): boolean {
-  if (draft.inputRejection) return false;
-  if(draft.colmapDiscovery)return false;
-  if(draft.inputs){if(draft.inputs.mode==='colmap')return !!draft.colmapInspection?.identity;return draft.inputs.items.length>0&&draft.inputs.items.every(i=>{const a=draft.inputAnalyses?.[i.id];const orderReady=(a?.imageSequence?.imageCount??0)<=100||!!i.confirmedImageOrder;return !!a&&!!i.identity&&i.identity===a.identity&&i.projection!=='auto'&&(i.projection!=='equirectangular'||a.projectionDetection.supportedErp)&&orderReady;});}
+  if (draft.inputRejection || draft.inputError || Object.keys(draft.inputErrors ?? {}).length || draft.maskSelectionPending) return false;
+  if (draft.colmapDiscovery) return false;
+  if (draft.inputs?.mode === 'colmap') {
+    return !!draft.colmapInspection?.identity && draft.inputs.input.identity === draft.colmapInspection.identity
+      && maskSelectionReady(draft.inputs.input.masks, draft.colmapInspection.masks);
+  }
+  if (draft.inputs?.mode === 'materials') {
+    return draft.inputs.items.length > 0 && draft.inputs.items.every(item => {
+      const analysis = draft.inputAnalyses?.[item.id];
+      const orderReady = (analysis?.imageSequence?.imageCount ?? 0) <= 100 || !!item.confirmedImageOrder;
+      return !!analysis && !!item.identity && item.identity === analysis.identity
+        && maskSelectionReady(item.masks, analysis.masks) && item.projection !== 'auto'
+        && (item.projection !== 'equirectangular' || analysis.projectionDetection.supportedErp) && orderReady;
+    });
+  }
   if (draft.kind === 'reshoot' && !draft.projectionDetection) return true;
   const projection = resolvedProjection(draft);
   if (draft.kind === 'reshoot' && draft.reshootSource?.projection && projection !== 'auto' && projection !== draft.reshootSource.projection) return false;
@@ -27,7 +40,7 @@ export function firstQueueInputIssue(drafts: TaskDraft[]): { draft: TaskDraft; r
     if (draft.running || !draft.inputPath) continue;
     if(draft.inputRejection)return {draft,reason:draft.inputRejection==='colmap_disabled'?'colmap':'analysis'};
     if(draft.colmapDiscovery)return {draft,reason:'colmap'};
-    if (draft.inputChecking || draft.needsValidation) return { draft, reason: 'checking' };
+    if (draft.inputChecking || draft.needsValidation || draft.maskSelectionPending) return { draft, reason: 'checking' };
     if (draft.inputError || draft.error || (draft.kind === 'reshoot' ? !draft.reshootPlan?.compatible : !draft.plan)) return { draft, reason: 'analysis' };
     if(draft.inputs?.mode==='materials'&&draft.inputs.items.some(item=>(draft.inputAnalyses?.[item.id]?.imageSequence?.imageCount??0)>100&&!item.confirmedImageOrder))return {draft,reason:'imageOrder'};
     if (!draftProjectionReady(draft)) return { draft, reason: 'projection' };
@@ -81,7 +94,7 @@ export function displayStatusForDraft(
   queued: ReadonlySet<string>,
 ): DraftDisplayStatus {
   if (draft.running) return "running";
-  if (draft.inputChecking) return "preparing";
+  if (draft.inputChecking || draft.maskSelectionPending) return "preparing";
   if (queued.has(draft.id)) return "queued";
   return "standby";
 }

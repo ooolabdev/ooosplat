@@ -1,4 +1,4 @@
-OOOBrush ooo-v1.1.0 Windows x64 runtime. The headless brush-cli.exe is installed
+OOOBrush ooo-v1.2.0 Windows x64 runtime. The headless brush-cli.exe is installed
 as brush_app.exe for OOOSplat path compatibility; the viewer is excluded.
 Use npm run setup:brush independently, or the automatic dev:local/build:local
 preparation. The integration uses the CLI surface verified

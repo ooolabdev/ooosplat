@@ -1,4 +1,5 @@
-//! Run-local facts, NOT part of the anonymous telemetry DTO or any recipe identity.
+//! Run-local facts, not a wire DTO or part of any recipe identity.
+//! Anonymous telemetry projects only its separately approved geometry summary.
 //! All diagnostic values are enums, numbers or booleans (never paths, identifiers or engine output).
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -157,6 +158,10 @@ pub struct WorkSummary {
     pub cpu_ms: Option<u64>,
     pub webgpu_ms: Option<u64>,
     pub fallback: Option<FallbackReason>,
+    // Unlike backend (the current attempt), this retains the last verified
+    // execution if a later attempt fails before its device is established.
+    #[serde(skip)]
+    pub(crate) last_verified_backend: Option<Backend>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -228,6 +233,8 @@ pub struct SfmSummary {
 pub enum EngineRelease {
     #[serde(rename = "ooo-v1.1.0")]
     Brush110,
+    #[serde(rename = "ooo-v1.2.0")]
+    Brush120,
     #[serde(rename = "colmap-4.2.1-runtime.2")]
     Colmap421Runtime2,
 }
@@ -258,6 +265,12 @@ pub struct RunObservations {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub oom: Vec<OomAttempt>,
     pub publication_reused: bool,
+    // Only the current in-memory run may prove these facts. Do not change
+    // persisted task records or the opt-in diagnostic payload.
+    #[serde(skip)]
+    pub(crate) brush_geometry_mode: Option<GeometryMode>,
+    #[serde(skip)]
+    pub(crate) geometry_rgb_fallback: Option<super::geometry_supervision::MogeFailureKind>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -278,7 +291,9 @@ pub enum Fact {
     BrushStarted {
         oom_retry: bool,
         cap: Option<u32>,
+        geometry_mode: Option<GeometryMode>,
     },
+    GeometryRgbFallback(super::geometry_supervision::MogeFailureKind),
     Oom {
         cap: Option<u32>,
         confirmed: Option<u64>,
@@ -318,7 +333,11 @@ impl RunObservations {
                     *slot = Some(slot.unwrap_or(0).saturating_add(ms));
                 }
             }
-            Fact::Verified(w, b) => self.work(w).backend = Some(b),
+            Fact::Verified(w, b) => {
+                let s = self.work(w);
+                s.backend = Some(b);
+                s.last_verified_backend = Some(b);
+            }
             Fact::Fallback(w, f) => self.work(w).fallback = Some(f),
             Fact::Reused(w) => {
                 let s = self.work(w);
@@ -349,14 +368,19 @@ impl RunObservations {
                 *n = n.saturating_add(1);
             }
             Fact::Expansion(e) => self.sfm.get_or_insert_with(Default::default).expansion = Some(e),
-            Fact::Release(EngineRelease::Brush110) => {
-                self.brush_release = Some(EngineRelease::Brush110)
+            Fact::Release(release @ (EngineRelease::Brush110 | EngineRelease::Brush120)) => {
+                self.brush_release = Some(release)
             }
             Fact::Release(EngineRelease::Colmap421Runtime2) => {
                 self.colmap_release = Some(EngineRelease::Colmap421Runtime2)
             }
-            Fact::BrushStarted { oom_retry, cap } => {
+            Fact::BrushStarted {
+                oom_retry,
+                cap,
+                geometry_mode,
+            } => {
                 self.brush_starts = self.brush_starts.saturating_add(1);
+                self.brush_geometry_mode = geometry_mode;
                 if oom_retry {
                     self.oom_retry_starts = self.oom_retry_starts.saturating_add(1);
                     // A resumed retry can have no failed attempt in THIS run.
@@ -366,6 +390,7 @@ impl RunObservations {
                     }
                 }
             }
+            Fact::GeometryRgbFallback(kind) => self.geometry_rgb_fallback = Some(kind),
             Fact::Oom { cap, confirmed } => {
                 self.oom.push(OomAttempt {
                     attempt: self.brush_starts,
@@ -388,5 +413,30 @@ impl RunObservations {
         recent.oom = self.oom.iter().rev().take(2).cloned().collect();
         recent.oom.reverse();
         serde_json::to_string(&recent).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brush_release_observation_preserves_old_records_and_records_new_runtime() {
+        let old_json = serde_json::json!({"brushRelease": "ooo-v1.1.0"});
+        let mut observations: RunObservations = serde_json::from_value(old_json).unwrap();
+        assert_eq!(
+            serde_json::to_value(&observations).unwrap()["brushRelease"],
+            "ooo-v1.1.0"
+        );
+        observations.apply(Fact::Release(EngineRelease::Brush120));
+        assert_eq!(
+            serde_json::to_value(&observations).unwrap()["brushRelease"],
+            "ooo-v1.2.0"
+        );
+        observations.apply(Fact::Release(EngineRelease::Brush110));
+        assert_eq!(
+            serde_json::to_value(&observations).unwrap()["brushRelease"],
+            "ooo-v1.1.0"
+        );
     }
 }

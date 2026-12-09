@@ -193,15 +193,19 @@ async fn inventory_with_verified_acceleration(
             }
         }
     }
-    let adapters = probe_brush_adapters(&paths.brush).await?;
-    let (nvidia, nvidia_identities) =
-        tokio::join!(diagnostic_gpu_devices(), diagnostic_gpu_identities());
-    let automatic = match verified {
-        Some(status) => status.clone(),
-        None if refresh => check_colmap_acceleration(paths).await,
-        None => check_colmap_acceleration_cached(paths).await,
-    };
-    let value = build_inventory(adapters, nvidia, nvidia_identities, &automatic);
+    let (adapters, nvidia, nvidia_identities, automatic) = tokio::join!(
+        probe_brush_adapters(&paths.brush),
+        diagnostic_gpu_devices(),
+        diagnostic_gpu_identities(),
+        async {
+            match verified {
+                Some(status) => status.clone(),
+                None if refresh => check_colmap_acceleration(paths).await,
+                None => check_colmap_acceleration_cached(paths).await,
+            }
+        }
+    );
+    let value = build_inventory(adapters?, nvidia, nvidia_identities, &automatic);
     if key == inventory_key(paths) {
         *guard = Some((Instant::now(), key, value.clone()));
     }
