@@ -431,9 +431,12 @@ test.describe('complete official old cache with a consumed retry', () => {
     const original = JSON.parse(saved), train = original.brushTraining, old = train.geometry;
     expect(old.brushSha256).toBe(oldBrush);
     expect(train.oomRetryUsed).toBe(true);
-    // Cancellation retains the allocated reduced recipe, but the retry's
-    // completion/attempt marker is not recorded until a non-cancelled return.
-    expect(train.oomRetryStarted).toBe(false);
+    // The retry process actually started before the cancellation. Its spent
+    // attempt must remain recorded across the official runtime upgrade.
+    expect(train.oomRetryStarted).toBe(true);
+    expect(app.task(before).runs.at(-1).run_observations).toMatchObject({
+      brushStarts: 2, oomRetryStarts: 1, oom: [{ retryCap: 800, retryStarted: true }],
+    });
     const request = operations(before,'predict')[0].args[1];
     const requestBytes = await readFile(request);
     const fileHashes = old.prepared.files as Record<string,string>;
@@ -446,7 +449,9 @@ test.describe('complete official old cache with a consumed retry', () => {
     expect(rebound.oomRetryUsed).toBe(train.oomRetryUsed);
     expect(rebound.oomRetryStarted).toBe(train.oomRetryStarted);
     expect(rebound.oomRetrySourceCount).toBe(train.oomRetrySourceCount);
-    await app.cancelTask(); await app.waitTerminal('cancelled'); await app.stop();
+    await app.cancelTask(); const interrupted = await app.waitTerminal('cancelled');
+    expect(app.task(interrupted).runs.at(-1).run_observations).toMatchObject({ brushStarts: 1, oomRetryStarts: 0 });
+    await app.stop();
     await app.start(); await app.continueTask();
     const done = await app.waitTerminal(), state = app.project(done).state, current = state.brushTraining;
     expect(current.geometry).toMatchObject({ brushSha256: newBrush, resourceSha256: oldHash,
@@ -455,8 +460,10 @@ test.describe('complete official old cache with a consumed retry', () => {
     expect(current.resolved).toEqual(train.resolved);
     expect(current.initialResolved).toEqual(train.initialResolved);
     expect(current.oomRetryUsed).toBe(train.oomRetryUsed);
-    expect(current.oomRetryStarted).toBe(true);
+    expect(current.oomRetryStarted).toBe(train.oomRetryStarted);
     expect(current.oomRetrySourceCount).toBe(train.oomRetrySourceCount);
+    expect(app.task(done).runs.map((run: any) => run.run_observations.brushStarts)).toEqual([2, 1, 1]);
+    expect(app.task(done).runs.map((run: any) => run.run_observations.oomRetryStarts)).toEqual([1, 0, 0]);
     expect(state.generationPolicy).toEqual(original.generationPolicy);
     expect(state.resolvedHardware).toEqual(original.resolvedHardware);
     for (const op of ['mapper','probe','predict']) expect(operations(done,op)).toEqual(operations(before,op));

@@ -71,6 +71,40 @@ test.describe('spent OOM retry', () => {
     expect(app.task(done).runs.at(-1).run_observations).toMatchObject({brushStarts:1,oomRetryStarts:0});
   });
 });
+test.describe('pending OOM retry and cancellation', () => {
+  test.use({ scenario: { name: 'pending-oom-retry', inputs: [{ name: 'photos', kind: 'images' }], faults: [
+    { operation: 'brush:train', occurrence: 1, outcome: 'oom' },
+    { operation: 'brush:train', occurrence: 2, outcome: 'success', gate: 'pending-retry-started' },
+  ], barriers: [{ id: 'oom-budget-saved', operation: 'oomConsumed', boundary: 'checkpoint', task: 1 }] } });
+  test('records only the first actual retry launch even when it is cancelled', async ({ app }) => {
+    await app.chooseInputs(); await app.quality('fast'); await app.generate();
+    await app.waitHit('oom-budget-saved');
+    await app.cancelTask(); const reserved = await app.waitTerminal('cancelled');
+    const checkpoint = app.project(reserved).state.brushTraining;
+    expect(checkpoint.oomRetryUsed).toBe(true);
+    expect(checkpoint.oomRetryStarted).toBe(false);
+    expect(checkpoint.resolved.preset.maxSplats).toBe(800);
+    expect(reserved.calls.filter(c => c.operation === 'train')).toHaveLength(1);
+    expect(app.task(reserved).runs.at(-1).run_observations).toMatchObject({ brushStarts: 1, oomRetryStarts: 0 });
+    await app.stop(); await app.start(); await app.continueTask();
+    await expect.poll(async () => (await app.snapshot()).pending).toContain('pending-retry-started');
+    await app.cancelTask(); const started = await app.waitTerminal('cancelled');
+    expect(app.project(started).state.brushTraining.oomRetryStarted).toBe(true);
+    expect(app.task(started).runs.at(-1).run_observations).toMatchObject({ brushStarts: 1, oomRetryStarts: 1 });
+    await app.stop(); await app.start(); await app.continueTask();
+    const done = await app.waitTerminal();
+    const train = app.project(done).state.brushTraining;
+    expect(train).toMatchObject({ oomRetryUsed: true, oomRetryStarted: true, resolved: checkpoint.resolved,
+      initialResolved: checkpoint.initialResolved, oomRetrySourceCount: checkpoint.oomRetrySourceCount });
+    const attempts = done.calls.filter(c => c.operation === 'train');
+    expect(attempts).toHaveLength(3);
+    expect(flags(attempts[2].args)).toEqual(flags(attempts[1].args));
+    expect(flags(attempts[2].args)['--max-splats']).toBe('800');
+    expect(done.calls.filter(c => c.operation === 'mapper')).toHaveLength(1);
+    expect(app.task(done).runs.map((run: any) => run.run_observations.oomRetryStarts)).toEqual([0, 1, 0]);
+    expect(app.task(done).automatically_retried).toBe(true);
+  });
+});
 test.describe('cancel and restart', () => {
   test.use({ scenario: { name: 'continue', inputs: [{ name: 'photos', kind: 'images' }], faults: [{ operation: 'brush:train', occurrence: 1, outcome: 'success', gate: 'first-training' }] } });
   test('continuation retains the recipe and reuses reconstruction across application restart', async ({ app }) => {

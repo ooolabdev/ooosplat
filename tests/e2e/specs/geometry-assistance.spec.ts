@@ -219,12 +219,16 @@ test.describe('alpha OOM and continuation', () => {
     const before = await app.snapshot();
     const checkpoint = app.project(before).state.brushTraining.geometry;
     expect(checkpoint.effective.postCull).toBe(false);
-    await app.cancelTask(); await app.waitTerminal('cancelled');
+    await app.cancelTask(); const cancelled = await app.waitTerminal('cancelled');
+    expect(app.project(cancelled).state.brushTraining.oomRetryStarted).toBe(true);
+    expect(app.task(cancelled).runs.at(-1).run_observations).toMatchObject({ brushStarts: 2, oomRetryStarts: 1 });
     await app.stop(); await app.start(); await app.continueTask();
     const snapshot = await app.waitTerminal();
     const project = await assertMode(app, snapshot, 'normals');
     expect(project.state.brushTraining.geometry.effective).toEqual(checkpoint.effective);
     expect(project.state.brushTraining.oomRetryUsed).toBe(true);
+    expect(project.state.brushTraining.oomRetryStarted).toBe(true);
+    expect(app.task(snapshot).runs.at(-1).run_observations).toMatchObject({ brushStarts: 1, oomRetryStarts: 0 });
     expect(snapshot.calls.filter(c => c.operation === 'predict')).toHaveLength(1);
     expect(trains(snapshot).map(call => flags(call.args)['--geometry-free-space'])).toEqual(['false', 'false', 'false']);
     expect(trains(snapshot).slice(1).map(call => flags(call.args)['--max-splats'])).toEqual(['800', '800']);

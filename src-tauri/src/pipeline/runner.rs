@@ -5772,6 +5772,10 @@ impl PipelineRunner {
                 );
             }
         }
+        // A frozen reduced recipe can be pending its first launch, or it
+        // can be an ordinary continuation of an already launched retry.
+        let pending_oom_retry =
+            state.brush_training.oom_retry_used && !state.brush_training.oom_retry_started;
         let first = brush::train(
             &self.engines.brush,
             dataset,
@@ -5779,8 +5783,7 @@ impl PipelineRunner {
             brush::BrushTrainingOptions {
                 // Continuing a previously launched, reduced-cap recipe is not
                 // another automatic retry in this run.
-                oom_retry: state.brush_training.oom_retry_used
-                    && !state.brush_training.oom_retry_started,
+                oom_retry: pending_oom_retry,
                 geometry: state.brush_training.geometry.as_ref().and_then(|g| g.cli()),
                 init_sh_degree: state.inputs.as_ref().and_then(|i| i.init_sh_degree),
                 alpha_mode,
@@ -5795,10 +5798,11 @@ impl PipelineRunner {
             Some(first_observer),
         )
         .await;
-        if matches!(&first, Err(SplatError::Cancelled)) {
-            return first;
-        }
-        if state.brush_training.oom_retry_used && first_started.load(Ordering::Relaxed) {
+        // Cancellation does not undo an actual process start. Persist the
+        // attempt before returning so a later manual continue is not counted
+        // as another automatic retry. A cancellation before Started must
+        // leave the pending retry unstarted.
+        if pending_oom_retry && first_started.load(Ordering::Relaxed) {
             state.brush_training.oom_retry_started = true;
             if let Err(write_error) = project_manager
                 .write_state_for_training(&paths.state, state)
@@ -5810,6 +5814,9 @@ impl PipelineRunner {
                 });
             }
             self.mark_automatic_retry();
+        }
+        if matches!(&first, Err(SplatError::Cancelled)) {
+            return first;
         }
 
         match first {
@@ -5946,9 +5953,6 @@ impl PipelineRunner {
                     Some(retry_observer),
                 )
                 .await;
-                if matches!(&retried, Err(SplatError::Cancelled)) {
-                    return retried;
-                }
                 if retry_started.load(Ordering::Relaxed) {
                     state.brush_training.oom_retry_started = true;
                     if let Err(write_error) = project_manager
@@ -5962,6 +5966,9 @@ impl PipelineRunner {
                         });
                     }
                     self.mark_automatic_retry();
+                }
+                if matches!(&retried, Err(SplatError::Cancelled)) {
+                    return retried;
                 }
                 retried
                     .and_then(|candidate| check_candidate_limit(candidate, retry_limit))
