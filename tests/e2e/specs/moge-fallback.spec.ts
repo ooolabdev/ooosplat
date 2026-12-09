@@ -431,13 +431,21 @@ test.describe('complete official old cache with a consumed retry', () => {
     const original = JSON.parse(saved), train = original.brushTraining, old = train.geometry;
     expect(old.brushSha256).toBe(oldBrush);
     expect(train.oomRetryUsed).toBe(true);
+    // Cancellation retains the allocated reduced recipe, but the retry's
+    // completion/attempt marker is not recorded until a non-cancelled return.
+    expect(train.oomRetryStarted).toBe(false);
     const request = operations(before,'predict')[0].args[1];
     const requestBytes = await readFile(request);
     const fileHashes = old.prepared.files as Record<string,string>;
     await app.start(); await app.continueTask();
     await expect.poll(async () => (await app.snapshot()).pending).toContain('after-rebind');
-    const rebound = app.project(await app.snapshot()).state.brushTraining.geometry;
-    expect(rebound).toMatchObject({ brushSha256: newBrush, resourceSha256: oldHash, prepared: old.prepared });
+    const rebound = app.project(await app.snapshot()).state.brushTraining;
+    expect(rebound.geometry).toMatchObject({ brushSha256: newBrush, resourceSha256: oldHash, prepared: old.prepared });
+    expect(rebound.resolved).toEqual(train.resolved);
+    expect(rebound.initialResolved).toEqual(train.initialResolved);
+    expect(rebound.oomRetryUsed).toBe(train.oomRetryUsed);
+    expect(rebound.oomRetryStarted).toBe(train.oomRetryStarted);
+    expect(rebound.oomRetrySourceCount).toBe(train.oomRetrySourceCount);
     await app.cancelTask(); await app.waitTerminal('cancelled'); await app.stop();
     await app.start(); await app.continueTask();
     const done = await app.waitTerminal(), state = app.project(done).state, current = state.brushTraining;
@@ -447,7 +455,7 @@ test.describe('complete official old cache with a consumed retry', () => {
     expect(current.resolved).toEqual(train.resolved);
     expect(current.initialResolved).toEqual(train.initialResolved);
     expect(current.oomRetryUsed).toBe(train.oomRetryUsed);
-    expect(current.oomRetryStarted).toBe(train.oomRetryStarted);
+    expect(current.oomRetryStarted).toBe(true);
     expect(current.oomRetrySourceCount).toBe(train.oomRetrySourceCount);
     expect(state.generationPolicy).toEqual(original.generationPolicy);
     expect(state.resolvedHardware).toEqual(original.resolvedHardware);
