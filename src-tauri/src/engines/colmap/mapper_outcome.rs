@@ -103,8 +103,34 @@ fn inspect_candidate(path: &Path, input_images: u64) -> Result<Option<Reconstruc
     // Zero image/point records are unambiguous only when the complete empty
     // binary tables really contain just their headers. Do not mask a partial
     // non-empty table, trailing bytes or a camera read failure as geometry.
-    if counts[1] == (0, 8) && counts[2] == (0, 8) {
+    //
+    // COLMAP always keeps its first reconstruction, even below min_model_size.
+    // When bundle adjustment filters every point of a weak seed it leaves a few
+    // registered images with a header-only points3D.bin, while the real model
+    // is a sibling. Like initialization::assess_model (images or points == 0),
+    // such a sub-model is "no model", not a reason to reject the whole output.
+    // The images.bin header must still fit its file (the same minimal 73-byte
+    // record bound assess_model applies), and cameras.bin must read.
+    if counts[2] == (0, 8) {
         crate::reconstruction::colmap_model::read_cameras(path)?;
+        let (images, images_len) = counts[1];
+        let consistent = if images == 0 {
+            images_len == 8
+        } else {
+            images <= images_len.saturating_sub(8) / 73
+        };
+        if !consistent {
+            return Err(SplatError::Process(
+                "Invalid COLMAP registered-image count".into(),
+            ));
+        }
+        if images > 0 {
+            tracing::info!(
+                model = %path.display(),
+                registered_images = images,
+                "Skipping COLMAP sub-model without 3D points"
+            );
+        }
         return Ok(None);
     }
     let model = crate::reconstruction::direct_input::read_model(path)?;
@@ -271,6 +297,62 @@ mod tests {
             select_reconstruction_model(root.path(), 20),
             Err(SplatError::Io(_))
         ));
+    }
+
+    #[test]
+    fn selector_skips_registered_but_pointless_first_model() {
+        let root = tempfile::tempdir().unwrap();
+        let pointless = root.path().join("0");
+        model(&pointless, 4);
+        // Exactly the 8-byte header: COLMAP filtered every point of this seed.
+        std::fs::write(pointless.join("points3D.bin"), 0u64.to_le_bytes()).unwrap();
+        // Alone it is "no model" (callers report their own missing-model error).
+        assert!(select_reconstruction_model(root.path(), 20)
+            .unwrap()
+            .is_none());
+        model(&root.path().join("1"), 12);
+        let (selected, report) = select_reconstruction_model(root.path(), 20)
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected, root.path().join("1"));
+        assert_eq!(report.registered_images, 12);
+        assert_eq!(report.points_3d, 1);
+        // A zero-point table with trailing bytes is not a clean empty table.
+        counted_file(&pointless.join("points3D.bin"), 0);
+        assert!(select_reconstruction_model(root.path(), 20).is_err());
+        // Nor is an images.bin whose header count does not fit the file.
+        std::fs::write(pointless.join("points3D.bin"), 0u64.to_le_bytes()).unwrap();
+        counted_file(&pointless.join("images.bin"), 4);
+        assert!(select_reconstruction_model(root.path(), 20).is_err());
+        // Zero images with trailing bytes stays an error too.
+        counted_file(&pointless.join("images.bin"), 0);
+        assert!(select_reconstruction_model(root.path(), 20).is_err());
+        // An unreadable cameras.bin is never skipped.
+        model(&pointless, 4);
+        std::fs::write(pointless.join("points3D.bin"), 0u64.to_le_bytes()).unwrap();
+        counted_file(&pointless.join("cameras.bin"), 1);
+        assert!(select_reconstruction_model(root.path(), 20).is_err());
+    }
+
+    #[test]
+    fn selector_still_skips_complete_empty_models() {
+        let root = tempfile::tempdir().unwrap();
+        let empty = root.path().join("0");
+        model(&empty, 3);
+        for name in ["images.bin", "points3D.bin"] {
+            std::fs::write(empty.join(name), 0u64.to_le_bytes()).unwrap();
+        }
+        assert!(select_reconstruction_model(root.path(), 20)
+            .unwrap()
+            .is_none());
+        model(&root.path().join("1"), 5);
+        assert_eq!(
+            select_reconstruction_model(root.path(), 20)
+                .unwrap()
+                .unwrap()
+                .0,
+            root.path().join("1")
+        );
     }
 
     #[test]
