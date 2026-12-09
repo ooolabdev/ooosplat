@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -39,7 +39,21 @@ export function localDevOverrides(root, args, parentEnv = process.env, read = re
   return overrides;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function isEntryPoint() {
+  if (!process.argv[1]) return false;
+  const entry = path.resolve(process.argv[1]);
+  const modulePath = fileURLToPath(import.meta.url);
+  if (entry === modulePath) return true;
+  try {
+    // Node may resolve module URLs through a filesystem alias (for example
+    // macOS /var -> /private/var) while argv retains the spelling used to launch.
+    return realpathSync(entry) === realpathSync(modulePath);
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
   try {
     const overrides = localDevOverrides(workspace, process.argv.slice(2));
     // A user may have cleared the disposable cache since the last launch.

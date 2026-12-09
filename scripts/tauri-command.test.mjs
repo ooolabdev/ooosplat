@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -46,7 +46,8 @@ test("invalid configuration fails clearly rather than silently using the system 
 });
 
 test("the executable entry forwards arguments unchanged and applies overrides only in a local dev process", t => {
-  const checkout = mkdtempSync(path.join(tmpdir(), "ooo-tauri-command-"));
+  const entryRoot = mkdtempSync(path.join(tmpdir(), "ooo-tauri-command-"));
+  const checkout = realpathSync(entryRoot);
   t.after(() => rmSync(checkout, { recursive: true, force: true }));
   const scripts = path.join(checkout, "scripts");
   const cli = path.join(checkout, "node_modules", "@tauri-apps", "cli");
@@ -55,8 +56,8 @@ test("the executable entry forwards arguments unchanged and applies overrides on
   copyFileSync(fileURLToPath(new URL("./tauri-command.mjs", import.meta.url)), path.join(scripts, "tauri-command.mjs"));
   writeFileSync(path.join(cli, "tauri.js"), 'console.log(JSON.stringify({args:process.argv.slice(2),cargo:process.env.CARGO_HOME}));');
   const env = { ...process.env, CI: "", CARGO_HOME: "parent-cargo" };
-  const run = (args, extraEnv = {}) => {
-    const result = spawnSync(process.execPath, [path.join(scripts, "tauri-command.mjs"), ...args], {
+  const run = (args, extraEnv = {}, entryDirectory = path.join(entryRoot, "scripts")) => {
+    const result = spawnSync(process.execPath, [path.join(entryDirectory, "tauri-command.mjs"), ...args], {
       cwd: checkout, env: { ...env, ...extraEnv }, encoding: "utf8", timeout: 10000,
     });
     assert.equal(result.status, 0, result.stderr);
@@ -72,4 +73,8 @@ test("the executable entry forwards arguments unchanged and applies overrides on
   assert.deepEqual(run(args, { CI: "true" }), { args, cargo: "parent-cargo" });
   const build = ["build", "--bundles", "nsis"];
   assert.deepEqual(run(build), { args: build, cargo: "parent-cargo" });
+  const linkedScripts = path.join(checkout, "linked scripts");
+  symlinkSync(scripts, linkedScripts, process.platform === "win32" ? "junction" : "dir");
+  assert.deepEqual(run(args, {}, linkedScripts), { args, cargo: path.join(checkout, "cache", "cargo") });
+  assert.deepEqual(run(build, {}, linkedScripts), { args: build, cargo: "parent-cargo" });
 });
