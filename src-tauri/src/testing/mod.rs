@@ -12,7 +12,7 @@ pub use engine::execute;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
@@ -56,11 +56,23 @@ pub struct InputFixture {
     pub duration: f64,
     #[serde(default)]
     pub timestamps: Vec<f64>,
+    /// Zero-based decoder ordinals overridden only in FFprobe's frame rows.
+    #[serde(default)]
+    pub probe_timestamp_overrides: BTreeMap<usize, ProbeTimestampOverride>,
     #[serde(default)]
     pub reported_frame_count: Option<u64>,
     #[serde(default)]
     pub missing_frames: Vec<u64>,
 }
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ProbeTimestampOverride {
+    Unavailable,
+    Missing,
+    Seconds { seconds: f64 },
+}
+
 fn default_count() -> u32 {
     30
 }

@@ -1,6 +1,8 @@
-import { test, expect } from '../fixtures/native';
-import { flags } from '../expected/recipes';
-import { readFile, writeFile } from 'node:fs/promises';
+import { test, expect, type Snapshot } from '../fixtures/native';
+import { replaceField } from '../fixtures/checkpoint';
+import { completed, generate, json, sha } from '../fixtures/lifecycle';
+import { brushOptions, flags } from '../expected/recipes';
+import { lstat, mkdir, readFile, readdir, realpath, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 test.describe('OOM retries', () => {
@@ -57,10 +59,9 @@ test.describe('spent OOM retry', () => {
     const statePath = path.join(project.path, 'state.json');
     await app.stop();
     // Historical observation and effective recipe may differ (legacy profile rules).
-    const state = JSON.parse(await readFile(statePath, 'utf8'));
-    expect(state.brushTraining.oomRetryUsed).toBe(true);
-    state.brushTraining.oomRetrySourceCount = 700;
-    await writeFile(statePath, JSON.stringify(state));
+    const state = await readFile(statePath, 'utf8');
+    expect(JSON.parse(state).brushTraining.oomRetryUsed).toBe(true);
+    await writeFile(statePath, replaceField(state, ['brushTraining', 'oomRetrySourceCount'], 700));
     await app.start(); await app.continueTask();
     const done = await app.waitTerminal();
     const attempts = done.calls.filter(c => c.operation === 'train');
@@ -120,5 +121,250 @@ test.describe('cancel and restart', () => {
     const train = after.calls.filter(c => c.operation === 'train'); expect(train).toHaveLength(2);
     expect(flags(train[0].args)).toEqual(flags(train[1].args));
     expect(app.project(after).state.generationPolicy).toEqual(app.project(before).state.generationPolicy);
+  });
+});
+
+async function holdResumeInput(root: string, evidence: string, source: string, name: string) {
+  const resolved = await realpath(source);
+  const relative = path.relative(root, resolved);
+  if (!relative || path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep)) {
+    throw new Error('Recovery fixture path is outside its isolated case: ' + source);
+  }
+  const held = path.join(evidence, name);
+  await rename(resolved, held);
+  await expect(lstat(resolved)).rejects.toMatchObject({ code: 'ENOENT' });
+  return held;
+}
+
+function resumedEngineCalls(snapshot: Snapshot, taskId: string, runId: string) {
+  return snapshot.calls.filter(call => call.scope?.taskId === taskId && call.scope.runId === runId && call.engine !== 'publication');
+}
+
+async function expectMissingVideoAndDatabase(original: string, database: string) {
+  await expect(lstat(original)).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(lstat(database)).rejects.toMatchObject({ code: 'ENOENT' });
+}
+
+test.describe('retained authoritative reconstruction before training preparation', () => {
+  test.use({ keepMissingVideos: true, scenario: { name: 'resume-authority-without-original-or-db',
+    inputs: [{ name: 'source.mp4', kind: 'video', fps: 15, duration: 2, width: 96, height: 64 }],
+    barriers: [{ id: 'registered-views', operation: 'registeredViews', boundary: 'checkpoint', task: 1 }],
+  } });
+
+  test('builds a training dataset from the retained reconstruction without reopening the original or database', async ({ app }, info) => {
+    const ref = await generate(app);
+    const hit = await app.waitHit('registered-views');
+    expect(hit.scope).toMatchObject({ taskId: ref.taskId, runId: ref.runId });
+    expect(hit.boundary).toBe('checkpoint');
+    await app.cancelTask(ref.taskId);
+    const before = await app.waitTerminal('cancelled', ref.taskId);
+    const project = app.project(before, ref.taskId);
+    const state = await json(path.join(project.path, 'state.json'));
+    const { reconstruction, trainingDataset } = state.artifactManifests.entries;
+    const dataset = path.join(project.path, 'work/brush/dataset');
+    expect(state.reconstructionComplete).toBe(true);
+    expect(reconstruction.artifactIdentity).toBe(hit.evidence.artifactIdentity);
+    expect(reconstruction.expectedCount).toBe(30);
+    expect(state.inputs.sourceAdoption).toMatchObject([{ preparedFrames: 30, registeredFrames: 30, adopted: true }]);
+    expect(state.inputs.referenceImage ?? null).toBeNull();
+    expect(trainingDataset).toBeUndefined();
+    expect(state.brushTraining.resolved ?? null).toBeNull();
+    await expect(lstat(dataset)).rejects.toMatchObject({ code: 'ENOENT' });
+    const firstRun = resumedEngineCalls(before, ref.taskId, ref.runId);
+    expect(firstRun.filter(call => call.operation === 'mapper')).toHaveLength(1);
+    expect(firstRun.filter(call => call.operation === 'train')).toHaveLength(0);
+
+    const authority = ['cameras.bin', 'images.bin', 'points3D.bin'].map(file => `work/colmap/authoritative/${file}`);
+    const authorityHashes = Object.fromEntries(await Promise.all(authority.map(async file => [file, await sha(path.join(project.path, file))])));
+    expect(reconstruction.files.map((file: { relativePath: string }) => file.relativePath).sort()).toEqual(authority);
+    for (const file of reconstruction.files) expect(file.sha256).toBe(authorityHashes[file.relativePath]);
+    expect((await readFile(path.join(project.path, authority[1]))).readBigUInt64LE()).toBe(30n);
+    const names = (await readdir(path.join(project.path, 'work/frames'))).sort();
+    expect(names).toEqual([...state.inputs.sources[0].names].sort());
+    expect(names).toHaveLength(30);
+    const preparedHashes = await Promise.all(names.map(name => sha(path.join(project.path, 'work/frames', name))));
+    const original = before.inputs.find(input => path.basename(input) === 'source.mp4');
+    if (!original) throw new Error('Missing isolated source fixture');
+    const database = path.join(project.path, 'work/colmap/database.db');
+    const originalHashes = [await sha(original), await sha(database)];
+    await app.stop();
+    const root = await realpath(app.root);
+    const evidence = path.join(root, 'resume-evidence');
+    await mkdir(evidence);
+    const heldSource = await holdResumeInput(root, evidence, original, 'source.mp4');
+    const heldDatabase = await holdResumeInput(root, evidence, database, 'database.db');
+    await info.attach('retained-reconstruction', {
+      body: JSON.stringify({ heldSource, heldDatabase, authorityHashes, originalHashes, registeredNames: names }),
+      contentType: 'application/json',
+    });
+    await expectMissingVideoAndDatabase(original, database);
+
+    await app.start();
+    expect(app.task(await app.snapshot(), ref.taskId).status).toBe('cancelled');
+    await expectMissingVideoAndDatabase(original, database);
+    const resumed = await app.continueTask(ref.taskId);
+    expect(resumed.runId).not.toBe(ref.runId);
+    const done = await completed(app, ref.taskId);
+    const calls = resumedEngineCalls(done, ref.taskId, resumed.runId);
+    expect(calls.map(call => [call.engine, call.operation, call.outcome])).toEqual([['brush', 'train', 'success']]);
+    expect(flags(calls[0].args)).toMatchObject(brushOptions('fast'));
+    const datasetArgs = calls[0].args.filter(arg => path.isAbsolute(arg) && path.basename(arg) === 'dataset');
+    expect(datasetArgs).toHaveLength(1);
+    expect(await realpath(datasetArgs[0])).toBe(await realpath(dataset));
+
+    const latest = app.project(done, ref.taskId).state;
+    expect(latest.generationPolicy).toEqual(state.generationPolicy);
+    expect(latest.artifactManifests.entries.reconstruction.artifactIdentity).toBe(reconstruction.artifactIdentity);
+    const produced = latest.artifactManifests.entries.trainingDataset;
+    expect(produced).toMatchObject({ upstreamIdentity: reconstruction.artifactIdentity, expectedCount: 30 });
+    expect(latest.brushTraining.datasetIdentity).toBeTruthy();
+    expect(await readdir(path.join(dataset, 'images')).then(files => files.sort())).toEqual(names);
+    expect(await Promise.all(names.map(name => sha(path.join(dataset, 'images', name))))).toEqual(preparedHashes);
+    for (const file of authority) expect(await sha(path.join(project.path, file))).toBe(authorityHashes[file]);
+    await expectMissingVideoAndDatabase(original, database);
+    expect([await sha(heldSource), await sha(heldDatabase)]).toEqual(originalHashes);
+    expect(done.lifecycle.hits.filter(item => item.ruleId === 'registered-views')).toHaveLength(1);
+  });
+});
+
+for (const damaged of [false, true]) {
+  test.describe(`independent training dataset (${damaged ? 'damaged' : 'intact'})`, () => {
+    test.use({ keepMissingVideos: true, scenario: { name: `resume-standalone-training-${damaged ? 'damaged' : 'intact'}`,
+      inputs: [{ name: 'source.mp4', kind: 'video', fps: 15, duration: 2 }],
+      faults: [{ operation: 'brush:train', occurrence: 1, outcome: 'success', gate: 'first-dataset-use' }],
+    } });
+
+    test(damaged ? 'rejects a damaged training image when its upstream cannot be rebuilt'
+      : 'reuses the complete training dataset after the original and SfM files disappear', async ({ app }, info) => {
+      const ref = await generate(app);
+      await expect.poll(async () => (await app.snapshot()).pending).toContain('first-dataset-use');
+      const running = await app.snapshot();
+      const [first] = resumedEngineCalls(running, ref.taskId, ref.runId).filter(c => c.operation === 'train');
+      expect(first.outcome).toBe('running');
+      await app.cancelTask(ref.taskId);
+      const before = await app.waitTerminal('cancelled', ref.taskId);
+      const project = app.project(before, ref.taskId);
+      const saved = project.state.brushTraining;
+      const manifest = project.state.artifactManifests.entries.trainingDataset;
+      expect(saved.datasetIdentity).toBeTruthy();
+      expect(saved.resolved).toBeTruthy();
+      const images: string[] = manifest.files
+        .map((file: { relativePath: string }) => file.relativePath)
+        .filter((file: string) => file.startsWith('work/brush/dataset/images/'));
+      expect(images).toHaveLength(30);
+      const datasetFiles: string[] = manifest.files.map((file: { relativePath: string }) => file.relativePath);
+      const datasetHashes = async () => Object.fromEntries(await Promise.all(datasetFiles.map(async file => {
+        const absolute = path.join(project.path, file);
+        expect((await lstat(absolute)).isFile()).toBe(true);
+        return [file, await sha(absolute)];
+      })));
+      const originalDataset = await datasetHashes();
+
+      await app.stop();
+      const root = await realpath(app.root);
+      const evidence = path.join(root, 'resume-evidence');
+      await mkdir(evidence);
+      const original = before.inputs.find(input => path.basename(input) === 'source.mp4');
+      if (!original) throw new Error('Missing isolated source fixture');
+      const database = path.join(project.path, 'work/colmap/database.db');
+      const originalHashes = [await sha(original), await sha(database)];
+      const held: Record<string, string> = {
+        source: await holdResumeInput(root, evidence, original, 'source.mp4'),
+      };
+      for (const entry of ['colmap/database.db', 'colmap/authoritative', 'frames', 'colmap_frames', 'inputs']) {
+        held[entry] = await holdResumeInput(root, evidence, path.join(project.path, 'work', entry), path.basename(entry));
+      }
+      expect(await datasetHashes()).toEqual(originalDataset);
+      if (damaged) {
+        // Replacing the directory entry leaves a held hard-linked image intact.
+        const image = path.join(project.path, images[0]);
+        const bytes = await readFile(image);
+        const old = await holdResumeInput(root, evidence, image, 'original-training-image.jpg');
+        await writeFile(image, Buffer.alloc(bytes.length, 0x5a), { flag: 'wx' });
+        expect(await sha(old)).toBe(originalDataset[images[0]]);
+        expect(await sha(image)).not.toBe(originalDataset[images[0]]);
+      }
+      await info.attach('resume-dependencies', {
+        body: JSON.stringify({ held, originalHashes, datasetIdentity: saved.datasetIdentity, originalDataset, damagedImage: damaged ? images[0] : null }),
+        contentType: 'application/json',
+      });
+      await expectMissingVideoAndDatabase(original, database);
+      await app.start();
+      expect(app.task(await app.snapshot(), ref.taskId).status).toBe('cancelled');
+      await expectMissingVideoAndDatabase(original, database);
+      const resumed = await app.continueTask(ref.taskId);
+      expect(resumed.runId).not.toBe(ref.runId);
+      if (damaged) {
+        const failed = await app.waitTerminal('failed', ref.taskId);
+        expect(app.task(failed, ref.taskId).result).toBeNull();
+        expect(resumedEngineCalls(failed, ref.taskId, resumed.runId)).toEqual([]);
+      } else {
+        const done = await completed(app, ref.taskId);
+        const appended = resumedEngineCalls(done, ref.taskId, resumed.runId);
+        expect(appended.map(c => [c.engine, c.operation, c.outcome])).toEqual([['brush', 'train', 'success']]);
+        expect(flags(appended[0].args)).toEqual(flags(first.args));
+        expect(appended[0].datasetInitSha256).toEqual(first.datasetInitSha256);
+        expect(appended[0].environment).toEqual(first.environment);
+        const current = app.project(done, ref.taskId).state;
+        expect(current.brushTraining).toMatchObject({
+          resolved: saved.resolved, initialResolved: saved.initialResolved, datasetIdentity: saved.datasetIdentity,
+          oomRetryUsed: saved.oomRetryUsed, oomRetryStarted: saved.oomRetryStarted,
+        });
+        expect(current.artifactManifests.entries.trainingDataset.artifactIdentity).toBe(manifest.artifactIdentity);
+        expect(await datasetHashes()).toEqual(originalDataset);
+      }
+      await expectMissingVideoAndDatabase(original, database);
+      expect([await sha(held.source), await sha(held['colmap/database.db'])]).toEqual(originalHashes);
+    });
+  });
+}
+
+test.describe('working database required before reconstruction', () => {
+  test.use({ scenario: { name: 'resume-required-database-damaged', inputs: [{ name: 'photos', kind: 'images' }],
+    barriers: [{ id: 'before-reconstruction', operation: 'matching', boundary: 'checkpoint', task: 1 }],
+  } });
+
+  test('rebuilds a damaged working database from retained preparation before starting the mapper', async ({ app }) => {
+    const ref = await generate(app);
+    const hit = await app.waitHit('before-reconstruction');
+    expect(hit.scope).toMatchObject({ taskId: ref.taskId, runId: ref.runId });
+    await app.cancelTask(ref.taskId);
+    const before = await app.waitTerminal('cancelled', ref.taskId);
+    const project = app.project(before, ref.taskId);
+    expect(project.state.matchingComplete).toBe(true);
+    expect(project.state.reconstructionComplete).toBe(false);
+    const prepared = project.state.artifactManifests.entries.prepared;
+    const savedDatabase = project.state.artifactManifests.entries.matching.files
+      .find((file: { relativePath: string }) => file.relativePath === 'work/colmap/database.db');
+    expect(savedDatabase?.sha256).toBeTruthy();
+    const database = path.join(project.path, 'work/colmap/database.db');
+    expect(await sha(database)).toBe(savedDatabase.sha256);
+    await app.stop();
+    const root = await realpath(app.root);
+    const evidence = path.join(root, 'resume-evidence');
+    await mkdir(evidence);
+    const held = await holdResumeInput(root, evidence, database, 'original-database.db');
+    await writeFile(database, 'not a database', { flag: 'wx' });
+
+    await app.start();
+    const resumed = await app.continueTask(ref.taskId);
+    expect(resumed.runId).not.toBe(ref.runId);
+    const done = await completed(app, ref.taskId);
+    const calls = resumedEngineCalls(done, ref.taskId, resumed.runId);
+    expect(calls.map(call => call.operation)).toContain('feature_extractor');
+    const extractor = calls.find(call => call.operation === 'feature_extractor')!;
+    const mapper = calls.find(call => call.operation === 'mapper')!;
+    expect(extractor.outcome).toBe('success');
+    expect(mapper.outcome).toBe('success');
+    expect(extractor.sequence).toBeLessThan(mapper.sequence);
+    expect(calls.filter(c => c.operation === 'train')).toHaveLength(1);
+    expect(calls.filter(c => c.engine === 'ffprobe' || c.engine === 'ffmpeg')).toEqual([]);
+    const latest = app.project(done, ref.taskId).state;
+    expect(latest.artifactManifests.entries.prepared.artifactIdentity).toBe(prepared.artifactIdentity);
+    expect(latest.artifactManifests.entries.matching.files).toEqual(expect.arrayContaining([
+      expect.objectContaining({ relativePath: 'work/colmap/database.db', sha256: await sha(database) }),
+    ]));
+    expect((await readFile(database)).subarray(0, 16).toString()).toBe('SQLite format 3\0');
+    expect(await sha(held)).toBe(savedDatabase.sha256);
   });
 });

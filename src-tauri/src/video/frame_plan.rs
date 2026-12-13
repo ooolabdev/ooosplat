@@ -15,7 +15,8 @@ pub fn minimum_selected_frames() -> u64 {
 #[serde(rename_all = "camelCase")]
 pub struct PlannedFrame {
     pub source_frame_index: u64,
-    pub timestamp_seconds: f64,
+    /// Actual presentation time, when known. Sampling FPS only selects indices.
+    pub timestamp_seconds: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -99,11 +100,7 @@ impl QualityV2FrameSelection {
             as u64;
         PlannedFrame {
             source_frame_index,
-            timestamp_seconds: if video.fps > 0.0 {
-                source_frame_index as f64 / video.fps
-            } else {
-                0.0
-            },
+            timestamp_seconds: None,
         }
     }
 
@@ -168,7 +165,7 @@ impl QualityV2FrameSelection {
         let selected_frames: Vec<_> = (0..video.total_frames)
             .map(|source_frame_index| PlannedFrame {
                 source_frame_index,
-                timestamp_seconds: source_frame_index as f64 / video.fps,
+                timestamp_seconds: None,
             })
             .collect();
         let mut plan = FramePlan {

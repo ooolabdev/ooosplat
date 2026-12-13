@@ -412,6 +412,14 @@ impl ProcessManager {
         self.cancellation.child_token()
     }
 
+    /// Stop one bounded probe without cancelling its parent or sibling runs.
+    pub(crate) fn child_process_manager(&self) -> Self {
+        Self {
+            cancellation: self.child_token(),
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn has_active_processes(&self) -> bool {
         self.active_runs.load(Ordering::Acquire) != 0
     }
@@ -932,6 +940,20 @@ mod tests {
         .unwrap();
         assert!(matches!(result, Err(SplatError::Cancelled)));
         assert!(!manager.has_active_processes());
+    }
+
+    #[test]
+    fn probe_cancellation_is_local_and_parent_cancellation_still_propagates() {
+        let parent = ProcessManager::new();
+        let child = parent.child_process_manager();
+        let sibling = parent.child_process_manager();
+        let _active = ActiveRunGuard::new(&child.active_runs);
+        assert!(parent.has_active_processes());
+        child.cancel();
+        assert!(!parent.child_token().is_cancelled());
+        assert!(!sibling.child_token().is_cancelled());
+        parent.cancel();
+        assert!(sibling.child_token().is_cancelled());
     }
 
     #[test]

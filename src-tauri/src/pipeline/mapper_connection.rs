@@ -313,7 +313,7 @@ fn groups(state: &PipelineStateFile) -> Vec<Group> {
                     .and_then(|r| r.timestamp_seconds)
                     .filter(|t| t.is_finite() && *t >= 0. && *t < 100_000_000.)
                     .map(|t| (t * 1000.).round() as u64);
-                if video && timestamp_ms.is_some() {
+                if video {
                     name = source_label
                         .clone()
                         .filter(|n| !n.is_empty())
@@ -322,7 +322,7 @@ fn groups(state: &PipelineStateFile) -> Vec<Group> {
                 let order = record
                     .map(|r| r.source_index)
                     .or_else(|| (!video && ordered).then_some(position as u64));
-                if order.is_none_or(|n| !indices.insert(n)) || (video && timestamp_ms.is_none()) {
+                if order.is_none_or(|n| !indices.insert(n)) {
                     ordered = false;
                 }
                 let label = source_label
@@ -967,6 +967,32 @@ mod tests {
         );
         let no_pair = capture_attempt(request, &[]).unwrap();
         assert!(build_hint(root.path(), task, run, &[no_pair], true).is_none());
+    }
+
+    #[test]
+    fn video_ordinals_order_the_hint_even_when_time_is_unknown() {
+        use crate::pipeline::inputs::{GenerationInputs, InputCheckpoint};
+        use crate::presets::Quality;
+        let input: GenerationInputs = serde_json::from_value(serde_json::json!({
+            "mode":"materials", "items":[{"id":"clip", "source":{"kind":"video","path":"clip.mp4"}, "projection":"perspective"}]
+        })).unwrap();
+        let mut checkpoint = InputCheckpoint::new(input);
+        checkpoint.sources.push(serde_json::from_value(serde_json::json!({
+            "id":"clip","identity":"recorded","projection":"perspective","names":["b.png","a.png"],"originals":[],
+            "video":{"duration":2.0,"width":64,"height":48,"fps":30.0,"totalFrames":60,"codec":"h264","rotation":0},
+            "frames":null,"panoramaRecords":[
+                {"preparedName":"b.png","batchId":"clip","sourceName":"clip.mp4","sourceIndex":10,"timestampSeconds":4.5,"pts":4500},
+                {"preparedName":"a.png","batchId":"clip","sourceName":"clip.mp4","sourceIndex":8,"timestampSeconds":null,"pts":null}
+            ]
+        })).unwrap());
+        let mut state = PipelineStateFile::created(Quality::Fast);
+        state.inputs = Some(checkpoint);
+        let group = groups(&state).pop().unwrap();
+        assert!(group.ordered);
+        assert_eq!(group.frames[0].order, Some(8));
+        assert_eq!(group.frames[0].name, "clip.mp4");
+        assert_eq!(group.frames[0].timestamp_ms, None);
+        assert_eq!(group.frames[1].timestamp_ms, Some(4500));
     }
 
     #[tokio::test]

@@ -551,7 +551,7 @@ mod tests {
             .into_iter()
             .map(|index| PlannedFrame {
                 source_frame_index: index,
-                timestamp_seconds: index as f64 / 30.,
+                timestamp_seconds: Some(index as f64 / 30.),
             })
             .collect();
         for frame in &selected {

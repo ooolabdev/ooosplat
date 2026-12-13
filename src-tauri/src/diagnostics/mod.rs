@@ -1,4 +1,5 @@
 //! Explicit, one-shot diagnostic consent. Never uses the anonymous telemetry service.
+pub(crate) mod colmap;
 mod hardware;
 pub(crate) mod logs;
 pub(crate) mod redact;
@@ -174,6 +175,7 @@ impl DiagnosticService {
             true,
             terminal,
             None,
+            None,
         )
     }
 
@@ -200,7 +202,17 @@ impl DiagnosticService {
         current: Option<usize>,
     ) -> Uuid {
         self.capture_with_execution_log(
-            stage, engine, kind, message, project_id, paths, executions, current, None, None, None,
+            stage,
+            engine,
+            kind,
+            message,
+            project_id,
+            paths,
+            executions,
+            current,
+            Default::default(),
+            None,
+            None,
         )
         .await
     }
@@ -216,7 +228,7 @@ impl DiagnosticService {
         paths: &[PathBuf],
         executions: &[crate::pipeline::brush_execution::BrushExecutionSnapshot],
         current: Option<usize>,
-        log: Option<logs::FrozenLog>,
+        evidence: logs::FailureEvidence,
         terminal: Option<&crate::pipeline::runner::TerminalSaveContext>,
         observations: Option<&crate::pipeline::run_observation::RunObservations>,
     ) -> Uuid {
@@ -231,7 +243,10 @@ impl DiagnosticService {
         }
         // Missing provenance is not permission to search an old run's files.
         // Preparation failures use their separate bounded in-memory capture.
-        let (log, logs_truncated) = log.map(|log| (log.text, log.truncated)).unwrap_or_default();
+        let (log, logs_truncated) = evidence
+            .log
+            .map(|log| (log.text, log.truncated))
+            .unwrap_or_default();
         let mut private = redact::private_values(&private_paths);
         private.extend(private_names.into_iter().filter(|v| !v.is_empty()));
         self.capture_with_log(
@@ -247,6 +262,7 @@ impl DiagnosticService {
             false,
             terminal,
             observations,
+            evidence.colmap.as_ref(),
         )
     }
 
@@ -265,6 +281,7 @@ impl DiagnosticService {
         preparation_text_is_safe: bool,
         terminal: Option<&crate::pipeline::runner::TerminalSaveContext>,
         observations: Option<&crate::pipeline::run_observation::RunObservations>,
+        colmap: Option<&colmap::Summary>,
     ) -> Uuid {
         let id = Uuid::new_v4();
         let actual_device = current
@@ -295,7 +312,9 @@ impl DiagnosticService {
             .map(|o| o.diagnostic_summary())
             .filter(|s| !s.is_empty() && s.len() <= 2 * 1024)
             .map(|s| format!("\nrun_observations_v1={s}"));
-        let reserved = facts.as_ref().map_or(0, String::len)
+        let colmap = colmap.map(|summary| format!("\n{}", summary.detail()));
+        let reserved = colmap.as_ref().map_or(0, String::len)
+            + facts.as_ref().map_or(0, String::len)
             + safe_terminal
                 .as_ref()
                 .map_or(0, |details| details.len() + 1);
@@ -304,6 +323,9 @@ impl DiagnosticService {
             detail_budget -= 1;
         }
         detail.truncate(detail_budget);
+        if let Some(colmap) = colmap {
+            detail.push_str(&colmap);
+        }
         if let Some(safe_terminal) = safe_terminal {
             detail.push('\n');
             detail.push_str(&safe_terminal);
@@ -601,7 +623,7 @@ mod tests {
                 &[],
                 &[],
                 None,
-                None,
+                Default::default(),
                 None,
                 Some(&facts),
             )
@@ -654,7 +676,10 @@ mod tests {
                 &[],
                 &[],
                 None,
-                Some(logs::FrozenLog { text, truncated }),
+                logs::FailureEvidence {
+                    log: Some(logs::FrozenLog { text, truncated }),
+                    ..Default::default()
+                },
                 None,
                 None,
             )

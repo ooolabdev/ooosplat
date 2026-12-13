@@ -1723,7 +1723,7 @@ impl TaskService {
         error: crate::commands::PipelineCommandError,
         paths: &[PathBuf],
     ) -> crate::commands::PipelineCommandError {
-        self.capture_failure_with_executions(error, paths, &[], None, None, None)
+        self.capture_failure_with_executions(error, paths, &[], None, Default::default(), None)
             .await
     }
 
@@ -1733,7 +1733,7 @@ impl TaskService {
         paths: &[PathBuf],
         executions: &[crate::pipeline::brush_execution::BrushExecutionSnapshot],
         current: Option<usize>,
-        log: Option<crate::diagnostics::logs::FrozenLog>,
+        evidence: crate::diagnostics::logs::FailureEvidence,
         observations: Option<&crate::pipeline::run_observation::RunObservations>,
     ) -> crate::commands::PipelineCommandError {
         if error.code != "cancelled" {
@@ -1752,7 +1752,7 @@ impl TaskService {
                         paths,
                         executions,
                         current,
-                        log,
+                        evidence,
                         error.terminal_save_context.as_deref(),
                         observations,
                     )
@@ -2067,6 +2067,8 @@ impl TaskService {
             )?;
             task.ba_policy_version = saved.ba_policy_version;
             task.planner_enabled = saved.planner_enabled;
+            task.gpu_selection = saved.gpu_selection.clone();
+            task.resolved_hardware = saved.resolved_hardware.clone();
             if let Some(configuration) = saved.configuration.as_ref() {
                 task.configuration = configuration.clone();
             }
@@ -2299,13 +2301,17 @@ impl TaskService {
             .with_camera_grouping_policy_version(task.camera_grouping_policy_version)
             .with_ordinary_image_preparation_version(task.ordinary_image_preparation_version)
             .with_geometry_admission(geometry_admission)
-            .with_gpu_selection(task.gpu_selection.clone().or_else(|| {
-                task.request_parameters
-                    .as_ref()
-                    .and_then(|parameters| parameters.get("gpuSelection"))
-                    .cloned()
-                    .and_then(|value| serde_json::from_value(value).ok())
-            }))
+            .with_gpu_selection(if continuation_state.is_some() {
+                task.gpu_selection.clone()
+            } else {
+                task.gpu_selection.clone().or_else(|| {
+                    task.request_parameters
+                        .as_ref()
+                        .and_then(|parameters| parameters.get("gpuSelection"))
+                        .cloned()
+                        .and_then(|value| serde_json::from_value(value).ok())
+                })
+            })
             .with_generation_policy(if !continuing || task.project_id.is_none() {
                 policy
             } else {
@@ -2872,13 +2878,13 @@ impl TaskService {
                     self.capture_preparation_failure(error, &preparation, &[input])
                         .await
                 } else {
-                    let log = runner.freeze_failure_log(e, error.engine);
+                    let evidence = runner.failure_evidence(e, error.engine);
                     self.capture_failure_with_executions(
                         error,
                         &[input],
                         &executions,
                         current_execution.filter(|_| !e.is_geometry_execution()),
-                        log,
+                        evidence,
                         observations.as_deref(),
                     )
                     .await

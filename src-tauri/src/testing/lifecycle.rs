@@ -585,7 +585,8 @@ pub async fn before_state(path: &Path, state: &PipelineStateFile) -> Result<Vec<
     let Some(scope) = scope(path, None) else {
         return Ok(vec![]);
     };
-    safe_path(&host()?.root, path)?;
+    let harness = host()?;
+    safe_path(&harness.root, path)?;
     let previous = std::fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
@@ -634,6 +635,34 @@ pub async fn before_state(path: &Path, state: &PipelineStateFile) -> Result<Vec<
             && previous.pointer(field) != next.pointer(field)
         {
             add(operation, None, json!({"field":field}));
+        }
+    }
+    if harness
+        .scenario
+        .barriers
+        .iter()
+        .any(|rule| rule.operation == "registeredViews" && rule.boundary == "checkpoint")
+    {
+        // The first reconstruction checkpoint may still be a Bridge seed.
+        let has_adoption = |state: &Value| {
+            state
+                .pointer("/inputs/sourceAdoption")
+                .and_then(Value::as_array)
+                .is_some_and(|sources| !sources.is_empty())
+        };
+        let identity = next
+            .pointer("/artifactManifests/entries/reconstruction/artifactIdentity")
+            .and_then(Value::as_str);
+        if !has_adoption(&previous)
+            && has_adoption(&next)
+            && next.pointer("/reconstructionComplete") == Some(&Value::Bool(true))
+            && identity.is_some_and(|identity| !identity.is_empty())
+        {
+            add(
+                "registeredViews",
+                None,
+                json!({ "artifactIdentity": identity }),
+            );
         }
     }
     let old_sources = previous

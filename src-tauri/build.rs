@@ -1,9 +1,34 @@
 use std::{env, fs, path::PathBuf};
 
-fn main() {
-    let manifest_dir = PathBuf::from(
-        env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set by Cargo"),
-    );
+fn inference_manifest_bytes(manifest_dir: &std::path::Path) -> Vec<u8> {
+    #[cfg(feature = "e2e")]
+    {
+        const ROOT: &str = "OOOSPLAT_E2E_BUNDLED_ENGINES_ROOT";
+        const SHA: &str = "OOOSPLAT_E2E_BUNDLED_MANIFEST_SHA256";
+        println!("cargo:rerun-if-env-changed={ROOT}");
+        println!("cargo:rerun-if-env-changed={SHA}");
+        match (env::var_os(ROOT), env::var_os(SHA)) {
+            (None, None) => {}
+            (Some(root), Some(sha)) => {
+                let root = PathBuf::from(root);
+                assert!(root.is_absolute(), "{ROOT} must be absolute");
+                // The fixture verifies the digest when staging the case. Embed
+                // the same raw bytes for the runtime's exact manifest check.
+                assert!(
+                    sha.to_str().is_some_and(|s| s.len() == 64
+                        && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))),
+                    "{SHA} must be a lowercase SHA-256 digest"
+                );
+                let path = root.join("inference/bundle/resources.json");
+                println!("cargo:rerun-if-changed={}", path.display());
+                let bytes = fs::read(path).expect("failed to read E2E bundled inference manifest");
+                assert!(!bytes.is_empty(), "empty E2E bundled inference manifest");
+                return bytes;
+            }
+            _ => panic!("{ROOT} and {SHA} must be set together"),
+        }
+    }
+
     // Bind the installed manifest to the application that was packaged with
     // it. A development/test build can have no resource pack. The formal
     // beforeBuild hook verifies the complete pack before compiling the app.
@@ -14,15 +39,21 @@ fn main() {
         manifest_dir.join("../engines/inference")
     };
     println!("cargo:rerun-if-changed={}", watch.display());
-    let inference_manifest_bytes = match fs::read(&inference_manifest) {
+    match fs::read(&inference_manifest) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => panic!("failed to read bundled inference manifest: {error}"),
-    };
+    }
+}
+
+fn main() {
+    let manifest_dir = PathBuf::from(
+        env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set by Cargo"),
+    );
     fs::write(
         PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"))
             .join("bundled-inference-manifest.json"),
-        inference_manifest_bytes,
+        inference_manifest_bytes(&manifest_dir),
     )
     .expect("failed to embed inference manifest");
     let endpoint_path = manifest_dir.join("../config/telemetry-endpoint.txt");

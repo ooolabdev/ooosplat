@@ -14,7 +14,8 @@ mod initialization_selection;
 mod mapper_native_smoke;
 mod mapper_outcome;
 pub(crate) use mapper_outcome::{
-    is_recoverable_mapper_geometry_failure, select_reconstruction_model,
+    is_recoverable_mapper_geometry_failure, select_reconstruction_model, select_with_summary,
+    Selection,
 };
 #[cfg(test)]
 mod initialization_recovery_tests;
@@ -233,6 +234,7 @@ pub(crate) async fn run_colmap(
     .map(|_| ())
 }
 
+use crate::diagnostics::colmap::{self as diagnostic, Step};
 use crate::pipeline::mapper_connection::{self, InvocationEvidence, TerminalEvidence};
 
 async fn run_colmap_invocation(
@@ -253,6 +255,7 @@ async fn run_colmap_invocation(
         .first()
         .map(|arg| arg.to_string_lossy().into_owned())
         .unwrap_or_default();
+    diagnostic::invoking(&operation);
     let connection_request =
         crate::pipeline::mapper_connection::AttemptRequest::from_args(&args, working_directory);
     // Collect evidence before the process capture/display limits. This wrapper
@@ -297,6 +300,7 @@ async fn run_colmap_invocation(
         .await?;
     let evidence = evidence.lock().unwrap_or_else(|p| p.into_inner()).clone();
     if output.success {
+        diagnostic::succeeded(&output.termination);
         // Do not touch the database on a normal successful Mapper. Its
         // bounded invocation evidence is resolved only if admission rejects it.
         Ok(connection_request
@@ -561,6 +565,7 @@ async fn recover_mapper_initialization(
     .map_err(|error| SplatError::Process(format!("Mapper output inspection failed: {error}")))
     .and_then(|result| result)
     .map_err(|error| {
+        diagnostic::rejected(Step::SubmodelCheck);
         mapper_outcome::with_previous_geometry_attempts(
             error,
             initial_geometry_failure.iter().cloned().collect(),
@@ -602,6 +607,8 @@ async fn recover_mapper_initialization(
     })
     .and_then(|result| result)
     .map_err(|error| {
+        diagnostic::detach();
+        diagnostic::rejected(Step::MapperInitialization);
         mapper_outcome::with_previous_geometry_attempts(
             error,
             initial_geometry_failure.iter().cloned().collect(),
@@ -648,6 +655,7 @@ async fn recover_mapper_initialization(
     let mut rejected_attempts = initial_geometry_failure.into_iter().collect::<Vec<_>>();
     let mut last_attempt_was_geometry_failure = recovering_empty_geometry_failure;
     for (index, seed) in seeds.seeds.into_iter().enumerate() {
+        diagnostic::detach();
         if cancel.is_cancelled() {
             return Err(SplatError::Cancelled);
         }
@@ -730,6 +738,7 @@ async fn recover_mapper_initialization(
         .map_err(|error| SplatError::Process(format!("Mapper output inspection failed: {error}")))
         .and_then(|result| result)
         .map_err(|error| {
+            diagnostic::rejected(Step::SubmodelCheck);
             mapper_outcome::with_previous_geometry_attempts(error, rejected_attempts.clone())
         })?;
         if let Some(candidate) = candidate {
@@ -755,6 +764,7 @@ async fn recover_mapper_initialization(
             .map_err(|error| SplatError::Process(format!("Mapper model admission failed: {error}")))
             .and_then(|result| result)
             .map_err(|error| {
+                diagnostic::rejected(Step::ModelAdoption);
                 mapper_outcome::with_previous_geometry_attempts(error, rejected_attempts.clone())
             })?;
             if let Some(promoted) = promoted {
@@ -768,9 +778,13 @@ async fn recover_mapper_initialization(
                     ),
                 )
                 .await;
+            } else {
+                // The retained model was produced by another invocation.
+                diagnostic::detach();
             }
         } else {
             // A normal exit without a model is not proof of a rejected pair.
+            diagnostic::detach();
             connections.push(None);
         }
         if best.as_ref().is_some_and(|best| {
@@ -783,6 +797,7 @@ async fn recover_mapper_initialization(
             )
             .await
             .map_err(|error| {
+                diagnostic::rejected(Step::ModelAdoption);
                 mapper_outcome::with_previous_geometry_attempts(error, rejected_attempts)
             });
         }
@@ -802,6 +817,7 @@ async fn recover_mapper_initialization(
                 )),
             );
         }
+        diagnostic::rejected(Step::MapperInitialization);
         return Err(connections.attach(mapper_outcome::with_previous_geometry_attempts(
             SplatError::Process(
                 "COLMAP initialization did not produce a valid sparse model during bounded alternative initializations".into(),
@@ -821,6 +837,7 @@ async fn recover_mapper_initialization(
                 )),
             );
         }
+        diagnostic::rejected(Step::MapperInitialization);
         return Err(connections.attach(mapper_outcome::with_previous_geometry_attempts(
             SplatError::Process(
                 "COLMAP initialization produced invalid camera parameters; bounded alternative initializations did not produce a better valid reconstruction".into(),
@@ -830,7 +847,10 @@ async fn recover_mapper_initialization(
     }
     initialization_selection::save(&output, &best, &cancel)
         .await
-        .map_err(|error| mapper_outcome::with_previous_geometry_attempts(error, rejected_attempts))
+        .map_err(|error| {
+            diagnostic::rejected(Step::ModelAdoption);
+            mapper_outcome::with_previous_geometry_attempts(error, rejected_attempts)
+        })
 }
 
 fn resolved_path(path: &Path, working_directory: &Path) -> Result<PathBuf> {
@@ -1005,7 +1025,7 @@ async fn run_mapper_in_scope(
     // Freeze the chosen schedule and all geometry options for this invocation,
     // including every alternative seed and a possible Caspar -> Ceres retry.
     let ceres_args = without_ba_backends(args.clone());
-    run_mapper_with_ceres_fallback(
+    Box::pin(run_mapper_with_ceres_fallback(
         executable,
         args,
         ceres_args,
@@ -1015,7 +1035,7 @@ async fn run_mapper_in_scope(
         manager,
         observer,
         &selection,
-    )
+    ))
     .await
 }
 
@@ -1868,6 +1888,7 @@ pub async fn extract_reshoot_group(
         ))
     })?;
     if let Err(error) = validation {
+        diagnostic::rejected(Step::FeatureDatabase);
         // The engine log is diagnostic evidence only. A log-write failure
         // must never replace the actual extraction/validation failure.
         let _ = append_log(&log, &format!("[OOOSplat] {error}\n")).await;

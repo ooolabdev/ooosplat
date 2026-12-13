@@ -669,22 +669,20 @@ impl PipelineRunner {
         } else {
             authority.points.len() as u64
         };
-        let resolved = Box::pin(self.prepare_current_splat_budget(
-            paths,
-            &mut state,
-            metadata.quality,
-            model,
-            &dataset,
-            is_erp,
-            resolved,
-            authority.points.len() as u64,
-            initial,
+        let memory = brush::BrushGpuLaunchPolicy::from_hardware_plan(
             acceleration,
-        ))
-        .await?;
+            self.resolved_hardware().as_ref(),
+        )
+        .known_training_memory_mb(acceleration);
+        crate::pipeline::splat_budget::verify_frozen_launch(
+            &state,
+            resolved,
+            memory,
+            initial,
+            Some(authority.points.len() as u64),
+        )?;
         state.brush_training.legacy_dataset_identity = Some(identity);
-        // Freeze the verified replay evidence and the current point budget
-        // before spawning Brush. Other recipe fields remain unchanged.
+        // Freeze the verified replay evidence before spawning Brush.
         manager.write_state(&paths.state, &state).await?;
         super::training_initialization::prepare_saved(
             paths,
@@ -1102,7 +1100,11 @@ impl PipelineRunner {
                 acceleration,
                 self.resolved_hardware().as_ref(),
             );
-            let memory = launch.known_training_memory_mb(acceleration);
+            let memory = if dataset.has_erp {
+                launch.known_training_memory_mb(acceleration)
+            } else {
+                acceleration.usable_gpu_total_memory_mb()
+            };
             let resolution = working.resolution_plan.unwrap_or_else(|| {
                 policy.resolution(
                     metadata.quality,
@@ -1112,36 +1114,37 @@ impl PipelineRunner {
                     false,
                 )
             });
-            let template = if dataset.has_erp {
-                crate::presets::resolve_panorama_training_preset(
-                    metadata.quality,
-                    true,
-                    memory,
-                    dataset.max_edge,
-                    0,
-                )?
-            } else {
-                crate::presets::resolve_brush_training_preset_for_plan(
-                    metadata.quality,
-                    memory,
-                    resolution.working_long_edge(),
-                    initial,
-                    &resolution,
-                )
-            };
-            let resolved = Box::pin(self.prepare_current_splat_budget(
-                paths,
+            self.prepare_fine_splat_budget(
                 &mut working,
                 metadata.quality,
-                &authority,
-                &dataset.path,
+                &dataset.path.join("sparse/0"),
+                &dataset.path.join("images"),
                 dataset.has_erp,
-                template,
-                report.points_3d,
-                initial,
-                acceleration,
-            ))
+                if metadata.quality == Quality::High {
+                    resolution.working_long_edge()
+                } else {
+                    resolution.brush_initial_max_resolution.max(1)
+                },
+            )
             .await?;
+            let resolved = if dataset.has_erp {
+                policy.panorama_training(
+                    metadata.quality,
+                    memory,
+                    dataset.max_edge,
+                    report.points_3d,
+                    initial,
+                )?
+            } else {
+                policy.training(
+                    metadata.quality,
+                    memory,
+                    &resolution,
+                    report.points_3d,
+                    initial,
+                    working.brush_training.fine_splat_budget.as_ref(),
+                )?
+            };
             working
                 .brush_training
                 .initial_resolved
@@ -1222,8 +1225,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn complete_actual_legacy_recipe_preserves_non_point_parameters_with_current_point_budget(
-    ) {
+    async fn complete_actual_legacy_recipe_preserves_cap_and_initialization() {
         for warm in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let (paths, authority) = retained_dataset(root.path());
@@ -1294,6 +1296,8 @@ pub(super) mod tests {
                     registered_reshoot_count: 1,
                 });
             }
+            state.brush_training.initial_resolved = Some(resolved);
+            resolved.preset.max_splats = Some(800);
             state.brush_training.resolved = Some(resolved);
             let acceleration:crate::engines::ColmapAccelerationStatus=serde_json::from_value(serde_json::json!({
                 "backend":"cpu","detectionState":"unavailable","reasonCode":"noNvidiaGpu","reason":"fixture","device":null,
@@ -1317,25 +1321,8 @@ pub(super) mod tests {
             assert!(!error.to_string().contains(UNRESTORABLE_RECIPE), "{error}");
             let retained = manager.read_state(&paths.state).await.unwrap();
             assert_eq!(retained.generation_policy, None);
-            let actual = retained.brush_training.resolved.unwrap();
-            let budget = retained.brush_training.fine_splat_budget.unwrap();
-            assert_eq!(
-                budget.version,
-                crate::pipeline::splat_budget::CURRENT_VERSION
-            );
-            assert_eq!(budget.coefficient, 0.2);
-            assert_eq!(
-                actual.configured_max_splats,
-                Some(budget.requested_max_splats)
-            );
-            assert_eq!(actual.preset.total_steps, resolved.preset.total_steps);
-            assert_eq!(actual.preset.max_resolution, resolved.preset.max_resolution);
-            assert_eq!(actual.preset.densification, resolved.preset.densification);
-            assert_eq!(actual.preset.refine_every, resolved.preset.refine_every);
-            assert!(actual.preset.max_splats.unwrap() <= 1_000_000);
-            if let Some(old_limit) = resolved.preset.max_splats {
-                assert!(actual.preset.max_splats.unwrap() <= old_limit);
-            }
+            assert_eq!(retained.brush_training.resolved, Some(resolved));
+            assert!(retained.brush_training.fine_splat_budget.is_none());
             assert!(retained.brush_training.oom_retry_used);
             assert!(retained.brush_training.legacy_dataset_identity.is_some());
             if warm {
@@ -1413,6 +1400,65 @@ pub(super) mod tests {
             ..Default::default()
         });
         state
+    }
+
+    #[test]
+    fn warm_to_cold_preserves_original_and_reduced_launch_after_restart() {
+        use crate::pipeline::reshoot::{AlgorithmFailure, ModelCondition, ReshootPlan};
+        use crate::pipeline::splat_budget::{self, BudgetInput};
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, authority) = retained_dataset(dir.path());
+        let mut state = legacy_reshoot_state();
+        let recipe = state.reshoot.as_mut().unwrap().recipe.as_mut().unwrap();
+        recipe.options.condition = ModelCondition::Good;
+        recipe.initial = ReshootPlan::resolve(recipe.options.condition, true, true);
+        recipe.actual = recipe.initial;
+        recipe.options.allow_fallback = true;
+        recipe.training_fallbacks = 0;
+        recipe.reconstruction_fallbacks = 0;
+        let budget = splat_budget::calculate_current(
+            &BudgetInput {
+                project: paths.project.clone(),
+                authority,
+                dataset: paths.brush.join("dataset"),
+                has_erp: false,
+                quality: state.preset,
+                max_resolution: 64,
+                proven_opaque: false,
+                external_input: false,
+                memory_mib: Some(2),
+            },
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap();
+        let template =
+            crate::presets::resolve_brush_training_preset(state.preset, true, Some(2), 64, 10);
+        let mut template = template;
+        template.preset.max_resolution = 64;
+        let train = &mut state.brush_training;
+        let initial =
+            splat_budget::apply_current_budget(train, budget, template, Some(2), 10, true).unwrap();
+        train.oom_retry_used = true;
+        train.oom_retry_started = true;
+        train.oom_retry_source_count = Some(100);
+        let mut retry = initial;
+        retry.preset.max_splats = Some(80);
+        train.resolved = Some(retry);
+        splat_budget::record_retry_limit(train, 80).unwrap();
+        assert!(recipe.fallback(AlgorithmFailure::InvalidWarmResult));
+        splat_budget::switch_to_sparse_initialization(&mut state, 1, Some(2)).unwrap();
+        let mut saved: PipelineStateFile =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(saved.brush_training.initial_resolved, Some(initial));
+        assert_eq!(saved.brush_training.resolved, Some(retry));
+        assert_eq!(
+            splat_budget::verify_frozen_launch(&saved, retry, Some(2), 1, Some(1)).unwrap(),
+            80
+        );
+        assert!(saved.brush_training.oom_retry_used && saved.brush_training.oom_retry_started);
+        let recipe = saved.reshoot.as_mut().unwrap().recipe.as_mut().unwrap();
+        assert_eq!(recipe.actual.training, TrainingMode::Cold);
+        assert!(!recipe.fallback(AlgorithmFailure::InvalidWarmResult));
     }
 
     #[test]

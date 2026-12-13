@@ -443,7 +443,7 @@ mod tests {
     fn frame(index: u64) -> PlannedFrame {
         PlannedFrame {
             source_frame_index: index,
-            timestamp_seconds: index as f64,
+            timestamp_seconds: Some(index as f64),
         }
     }
 

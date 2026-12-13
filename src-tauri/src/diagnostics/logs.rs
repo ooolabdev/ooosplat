@@ -1,6 +1,7 @@
 //! Session-local log provenance. These records never cross IPC or enter reports.
 //! A filename/mtime is not evidence that a log belongs to a failed operation.
 use crate::{
+    error::SplatError,
     pipeline::{event::PipelineOperation, PipelineEngine},
     tasks::logs::{diagnostic_tail, register, RegisteredLog},
 };
@@ -15,6 +16,37 @@ const MAX_LOG_LINES: usize = 200;
 pub(crate) struct FrozenLog {
     pub text: String,
     pub truncated: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct FailureEvidence {
+    pub log: Option<FrozenLog>,
+    pub colmap: Option<super::colmap::Summary>,
+}
+
+#[derive(Debug)]
+struct Rejection {
+    run: Uuid,
+    operation: PipelineOperation,
+    error_key: u64,
+    evidence: FailureEvidence,
+}
+
+// A secondary checkpoint error in the same operation is not the rejection.
+// Keep only an in-memory comparison key. An outer I/O diagnostic may be added
+// during propagation without changing the underlying OS error.
+fn error_key(error: &SplatError) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut key = DefaultHasher::new();
+    if let Some(io) = error.io_error() {
+        io.kind().hash(&mut key);
+        io.raw_os_error().hash(&mut key);
+        io.to_string().hash(&mut key);
+    } else {
+        std::mem::discriminant(error).hash(&mut key);
+        error.to_string().hash(&mut key);
+    }
+    key.finish()
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +83,7 @@ impl ExecutionLog {
 #[derive(Debug, Default)]
 pub(crate) struct ExecutionLogs {
     logs: VecDeque<ExecutionLog>,
+    rejection: Option<Rejection>,
 }
 
 impl ExecutionLogs {
@@ -65,6 +98,7 @@ impl ExecutionLogs {
         path: &Path,
         start: u64,
     ) {
+        self.rejection = None;
         let Ok(log) = register(root, path, start) else {
             return;
         };
@@ -104,16 +138,51 @@ impl ExecutionLogs {
         }) {
             if end >= log.log.start {
                 log.end = Some(end);
-                log.termination = Some(termination);
                 // Freeze immediately after the termination row is written.
                 // Later appends, rotations or truncate/regrow cannot change
                 // evidence belonging to this already finished execution.
+                let tail = || {
+                    diagnostic_tail(&log.log, end, MAX_LOG_BYTES, MAX_LOG_LINES)
+                        .map(|(text, truncated)| FrozenLog { text, truncated })
+                };
                 if !success {
-                    log.frozen = diagnostic_tail(&log.log, end, MAX_LOG_BYTES, MAX_LOG_LINES)
-                        .map(|(text, truncated)| FrozenLog { text, truncated });
+                    log.frozen = tail();
+                } else if engine == PipelineEngine::Colmap {
+                    super::colmap::seal(run_id, operation, process_id, &termination, tail);
                 }
+                log.termination = Some(termination);
             }
         }
+    }
+
+    pub fn reject(
+        &mut self,
+        run: Uuid,
+        operation: PipelineOperation,
+        error: &SplatError,
+        evidence: FailureEvidence,
+    ) {
+        self.rejection = Some(Rejection {
+            run,
+            operation,
+            error_key: error_key(error),
+            evidence,
+        });
+    }
+
+    pub fn rejection(
+        &self,
+        run: Uuid,
+        operation: &PipelineOperation,
+        error: &SplatError,
+    ) -> Option<FailureEvidence> {
+        let r = self.rejection.as_ref()?;
+        (r.run == run
+            && r.operation.id == operation.id
+            && r.operation.attempt == operation.attempt
+            && r.operation.source_id == operation.source_id
+            && r.error_key == error_key(error))
+        .then(|| r.evidence.clone())
     }
 
     pub fn for_failure(

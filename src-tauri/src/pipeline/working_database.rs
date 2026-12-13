@@ -97,11 +97,13 @@ impl PipelineRunner {
         let owned_paths = paths.clone();
         let saved = Box::new(state.clone());
         let cancel = self.process_manager.child_token();
+        let recorder = self.artifact_recorder.clone();
+        let run_id = self.execution_run_id;
         let result = self.retry_preparation_step(
             paths, RetryPreparationOperation::RecoverWorkingDatabase,
             "colmap_database", Some("colmap"), async move {
                 crate::presets::spawn_pipeline_blocking(move || {
-                    crate::pipeline::artifacts::recover_working_database(&owned_paths, &saved, &cancel)
+                    recorder.recover_working_database(&owned_paths, &saved, run_id, &cancel)
                 }).await.map_err(|error| SplatError::Process(error.to_string()))?
                     .map_err(|error| {
                         let reason = if error.io_error().is_some_and(|io| io.kind() == std::io::ErrorKind::WouldBlock) {
@@ -615,11 +617,11 @@ mod tests {
             bridge_frames: vec![
                 PlannedFrame {
                     source_frame_index: 7,
-                    timestamp_seconds: 0.7,
+                    timestamp_seconds: Some(0.7),
                 },
                 PlannedFrame {
                     source_frame_index: 17,
-                    timestamp_seconds: 1.7,
+                    timestamp_seconds: Some(1.7),
                 },
             ],
         });

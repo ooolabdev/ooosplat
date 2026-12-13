@@ -27,9 +27,11 @@ const TANGO_SCALE: f64 = 2_462_476.0 * 0.063_362_106;
 const DECODE_LIMIT: u64 = 512 * 1024 * 1024;
 
 mod current;
+#[cfg(test)]
+pub(crate) use current::verify_launch_limit;
 pub(crate) use current::{
     apply_current_budget, calculate_current, memory_protection_enabled, record_retry_limit,
-    verify_launch_limit, verify_saved_launch_limit, BudgetInput,
+    switch_to_sparse_initialization, verify_frozen_launch, BudgetInput,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

@@ -378,7 +378,7 @@ mod tests {
                         &private_paths,
                         &executions,
                         None,
-                        None,
+                        Default::default(),
                         command.terminal_save_context.as_deref(),
                         None,
                     )

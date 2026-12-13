@@ -305,9 +305,18 @@ pub(crate) fn fingerprint_cancellable(
 #[serde(rename_all = "camelCase")]
 pub struct FrameTime {
     pub source_frame_index: u64,
-    pub pts: i64,
-    pub timestamp_seconds: f64,
+    pub pts: Option<i64>,
+    pub timestamp_seconds: Option<f64>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameTiming {
+    ByIndex,
+    Synchronized,
+}
+
+const FRAME_LIMIT: usize = 1_000_000;
+const INVALID_TIMES: &str = "视频帧时间戳不可用、非单调或超出 100 万帧限制";
 
 /// Stream ffprobe records, not an unbounded JSON document. Keep actual decoder
 /// frame indices/PTS (including VFR); never infer capture times from avg FPS.
@@ -315,10 +324,14 @@ pub(crate) async fn read_actual_frame_times(
     ffprobe: &Path,
     input: &Path,
     manager: &ProcessManager,
+    timing: FrameTiming,
 ) -> Result<Vec<FrameTime>> {
-    let times = Arc::new(Mutex::new(Vec::<Option<FrameTime>>::new()));
+    let times = Arc::new(Mutex::new(Vec::<FrameTime>::new()));
     let target = times.clone();
-    let cancellation = manager.clone();
+    let probe = manager
+        .child_process_manager()
+        .with_output_capture_limit(4096);
+    let stop_probe = probe.clone();
     let observer = Arc::new(move |update| {
         if let ProcessUpdate::Line {
             line,
@@ -332,17 +345,17 @@ pub(crate) async fn read_actual_frame_times(
                 return;
             }
             let mut values = target.lock().unwrap();
-            if values.len() >= 1_000_000 {
-                cancellation.cancel();
+            if values.len() >= FRAME_LIMIT {
                 return;
             }
             let index = values.len() as u64;
             values.push(parse_frame_time(&line, index));
+            if values.len() == FRAME_LIMIT {
+                stop_probe.cancel();
+            }
         }
     });
-    let result = manager
-        .clone()
-        .with_output_capture_limit(4096)
+    let result = probe
         .run(ProcessSpec {
             executable: ffprobe.into(),
             args: vec![
@@ -361,41 +374,97 @@ pub(crate) async fn read_actual_frame_times(
             log_path: None,
             observer: Some(observer),
         })
-        .await?;
+        .await;
+    if manager.child_token().is_cancelled() {
+        return Err(SplatError::Cancelled);
+    }
+    if times.lock().unwrap().len() >= FRAME_LIMIT {
+        tracing::warn!(limit = FRAME_LIMIT, "Video frame probe limit reached");
+        return Err(process_error(INVALID_TIMES));
+    }
+    let result = result?;
     if !result.success {
+        tracing::warn!(exit_code = ?result.exit_code, "Video frame probe failed");
         return Err(process_error(result.failure_detail()));
     }
-    let times = std::mem::take(&mut *times.lock().unwrap())
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| process_error("视频帧时间戳不可用、非单调或超出 100 万帧限制"))?;
-    validate_frame_times(&times)?;
+    let mut times = std::mem::take(&mut *times.lock().unwrap());
+    normalize_frame_times(&mut times, timing)?;
     Ok(times)
 }
 
-fn parse_frame_time(line: &str, index: u64) -> Option<FrameTime> {
-    let fields: std::collections::HashMap<_, _> = line
-        .split('|')
-        .filter_map(|part| part.split_once('='))
-        .collect();
-    Some(FrameTime {
+fn parse_frame_time(line: &str, index: u64) -> FrameTime {
+    let mut frame = FrameTime {
         source_frame_index: index,
-        pts: fields.get("best_effort_timestamp")?.parse().ok()?,
-        timestamp_seconds: fields.get("best_effort_timestamp_time")?.parse().ok()?,
-    })
+        pts: None,
+        timestamp_seconds: None,
+    };
+    for (key, value) in line.split('|').filter_map(|part| part.split_once('=')) {
+        match key {
+            "best_effort_timestamp" => frame.pts = value.parse().ok(),
+            "best_effort_timestamp_time" => frame.timestamp_seconds = value.parse().ok(),
+            _ => {}
+        }
+    }
+    frame
+}
+
+/// Compare with the last trusted sample. A hole or regression cannot move the
+/// time origin, shift a later decoder ordinal, or disallow equal VFR times.
+fn normalize_frame_times(times: &mut [FrameTime], timing: FrameTiming) -> Result<()> {
+    if times.is_empty()
+        || times.len() >= FRAME_LIMIT
+        || times
+            .iter()
+            .enumerate()
+            .any(|(i, t)| t.source_frame_index != i as u64)
+    {
+        tracing::warn!(frames = times.len(), "Video frame probe count rejected");
+        return Err(process_error(INVALID_TIMES));
+    }
+    normalize_timestamps(times, timing)
+}
+
+fn normalize_timestamps(times: &mut [FrameTime], timing: FrameTiming) -> Result<()> {
+    let mut previous = None;
+    for frame in times {
+        let trusted = frame
+            .pts
+            .zip(frame.timestamp_seconds)
+            .filter(|&(pts, seconds)| {
+                pts != i64::MIN
+                    && pts != i64::MAX
+                    && seconds.is_finite()
+                    && previous.is_none_or(|(p, t)| pts >= p && seconds >= t)
+            });
+        if let Some(pair) = trusted {
+            previous = Some(pair);
+        } else if timing == FrameTiming::Synchronized {
+            tracing::warn!(
+                index = frame.source_frame_index,
+                "Video frame timestamp rejected"
+            );
+            return Err(process_error(INVALID_TIMES));
+        } else {
+            frame.pts = None;
+            frame.timestamp_seconds = None;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn apply_frame_times(
     plan: &mut FramePlan,
     times: &[FrameTime],
 ) -> Result<Vec<FrameTime>> {
-    validate_frame_times(times)?;
+    if times.is_empty() || times.len() >= FRAME_LIMIT {
+        return Err(process_error(INVALID_TIMES));
+    }
     if plan.selected_frames.is_empty() {
         let count = plan.estimated_frames.min(times.len() as u64).max(1) as usize;
         plan.selected_frames = (0..count)
             .map(|i| PlannedFrame {
                 source_frame_index: (i * times.len() / count) as u64,
-                timestamp_seconds: 0.0,
+                timestamp_seconds: None,
             })
             .collect();
     }
@@ -406,6 +475,7 @@ pub(crate) fn apply_frame_times(
     {
         frame.timestamp_seconds = times
             .get(frame.source_frame_index as usize)
+            .filter(|time| time.source_frame_index == frame.source_frame_index)
             .ok_or_else(|| process_error("视频帧数量与抽帧计划不一致"))?
             .timestamp_seconds;
     }
@@ -430,34 +500,64 @@ pub(crate) fn apply_frame_times(
         .collect())
 }
 
-fn validate_frame_times(times: &[FrameTime]) -> Result<()> {
+/// The index can be sparse for preset sampling. A missing timing sidecar is
+/// optional only for sources whose decoder ordinal is sufficient.
+pub(crate) fn read_frame_index(work: &Path, timing: FrameTiming) -> Result<Vec<FrameTime>> {
+    let file = match File::open(work.join("panorama-frame-times.json")) {
+        Ok(file) => file,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound && timing == FrameTiming::ByIndex =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut times: Vec<FrameTime> = serde_json::from_reader(BufReader::new(file))?;
     if times.is_empty()
-        || times.len() >= 1_000_000
-        || times
-            .iter()
-            .enumerate()
-            .any(|(i, t)| t.source_frame_index != i as u64 || !t.timestamp_seconds.is_finite())
+        || times.len() >= FRAME_LIMIT
         || times
             .windows(2)
-            .any(|p| p[1].timestamp_seconds < p[0].timestamp_seconds)
+            .any(|w| w[0].source_frame_index >= w[1].source_frame_index)
     {
-        return Err(process_error(
-            "视频帧时间戳不可用、非单调或超出 100 万帧限制",
-        ));
+        return Err(process_error("视频帧数量与抽帧计划不一致"));
     }
-    Ok(())
+    normalize_timestamps(&mut times, timing)?;
+    Ok(times)
+}
+
+pub(crate) fn selected_pts(
+    times: &[FrameTime],
+    frame: &PlannedFrame,
+    timing: FrameTiming,
+) -> Result<Option<i64>> {
+    let time = times
+        .binary_search_by_key(&frame.source_frame_index, |t| t.source_frame_index)
+        .ok()
+        .map(|index| &times[index]);
+    let pts = time
+        .filter(|t| t.timestamp_seconds == frame.timestamp_seconds)
+        .and_then(|t| t.pts);
+    if timing == FrameTiming::Synchronized && pts.is_none() {
+        return Err(process_error(INVALID_TIMES));
+    }
+    Ok(pts)
 }
 
 pub(crate) fn bridge_source_frames(
     work: &Path,
     total: u64,
     indices: &[u64],
+    timing: FrameTiming,
 ) -> Result<Vec<PlannedFrame>> {
-    let times: Vec<FrameTime> = serde_json::from_reader(BufReader::new(File::open(
-        work.join("panorama-frame-times.json"),
-    )?))?;
-    validate_frame_times(&times)?;
-    if times.len() as u64 != total {
+    let times = read_frame_index(work, timing)?;
+    if total == 0
+        || total >= FRAME_LIMIT as u64
+        || (!times.is_empty()
+            && (times.len() as u64 != total
+                || times
+                    .last()
+                    .is_none_or(|frame| frame.source_frame_index != total - 1)))
+    {
         return Err(process_error(
             "Panorama bridge source time index is inconsistent",
         ));
@@ -465,13 +565,14 @@ pub(crate) fn bridge_source_frames(
     indices
         .iter()
         .map(|index| {
-            let time = usize::try_from(*index)
-                .ok()
-                .and_then(|index| times.get(index))
-                .ok_or_else(|| process_error("Panorama bridge frame index is out of range"))?;
+            if *index >= total {
+                return Err(process_error("Panorama bridge frame index is out of range"));
+            }
             Ok(PlannedFrame {
                 source_frame_index: *index,
-                timestamp_seconds: time.timestamp_seconds,
+                timestamp_seconds: times
+                    .get(*index as usize)
+                    .and_then(|time| time.timestamp_seconds),
             })
         })
         .collect()
@@ -1066,14 +1167,10 @@ pub fn prepare_training_cache(
         ));
     }
     let poses = read_poses(model)?;
-    let times_path = frames
-        .parent()
-        .unwrap_or(frames)
-        .join("panorama-frame-times.json");
     let times: Vec<FrameTime> = if config.image_sources.is_some() {
         Vec::new()
     } else {
-        serde_json::from_slice(&fs::read(times_path)?)?
+        read_frame_index(frames.parent().unwrap_or(frames), FrameTiming::Synchronized)?
     };
     let by_index: std::collections::HashMap<_, _> =
         times.iter().map(|t| (t.source_frame_index, t)).collect();
@@ -1214,8 +1311,8 @@ pub fn prepare_training_cache(
             }
             mappings.push(FaceMapping {
                 source_frame_index: source_index,
-                timestamp_seconds: time.map(|v| v.timestamp_seconds),
-                pts: time.map(|v| v.pts),
+                timestamp_seconds: time.and_then(|v| v.timestamp_seconds),
+                pts: time.and_then(|v| v.pts),
                 source_image_index: source_image.map(|v| v.source_image_index),
                 source_name: source_image.map(|v| v.source_name.clone()),
                 erp_image_id: pose.id,
@@ -1511,8 +1608,8 @@ mod tests {
         let times: Vec<_> = (0..20)
             .map(|index| FrameTime {
                 source_frame_index: index,
-                pts: 10000 + index as i64 * index as i64,
-                timestamp_seconds: 10. + (index * index) as f64 / 1000.,
+                pts: Some(10000 + index as i64 * index as i64),
+                timestamp_seconds: Some(10. + (index * index) as f64 / 1000.),
             })
             .collect();
         let mut plan = FramePlan {
@@ -1520,7 +1617,7 @@ mod tests {
                 .step_by(2)
                 .map(|index| PlannedFrame {
                     source_frame_index: index,
-                    timestamp_seconds: 0.,
+                    timestamp_seconds: Some(0.),
                 })
                 .collect(),
             candidate_frames: Vec::new(),
@@ -1535,11 +1632,12 @@ mod tests {
             serde_json::to_vec(&mapped).unwrap(),
         )
         .unwrap();
-        let added = bridge_source_frames(work.path(), 20, &[9, 11]).unwrap();
-        assert_eq!(added[0].timestamp_seconds, 10.081);
-        assert_eq!(added[1].timestamp_seconds, 10.121);
-        assert!(bridge_source_frames(work.path(), 19, &[9]).is_err());
-        assert!(bridge_source_frames(work.path(), 20, &[20]).is_err());
+        let strict = FrameTiming::Synchronized;
+        let added = bridge_source_frames(work.path(), 20, &[9, 11], strict).unwrap();
+        assert_eq!(added[0].timestamp_seconds, Some(10.081));
+        assert_eq!(added[1].timestamp_seconds, Some(10.121));
+        assert!(bridge_source_frames(work.path(), 19, &[9], strict).is_err());
+        assert!(bridge_source_frames(work.path(), 20, &[20], strict).is_err());
         let mut corrupt = mapped;
         corrupt[9].source_frame_index = 8;
         fs::write(
@@ -1547,7 +1645,7 @@ mod tests {
             serde_json::to_vec(&corrupt).unwrap(),
         )
         .unwrap();
-        assert!(bridge_source_frames(work.path(), 20, &[9]).is_err());
+        assert!(bridge_source_frames(work.path(), 20, &[9], strict).is_err());
     }
 
     #[test]
@@ -1557,61 +1655,109 @@ mod tests {
             .enumerate()
             .map(|(i, (pts, timestamp_seconds))| FrameTime {
                 source_frame_index: i as u64,
-                pts,
-                timestamp_seconds,
+                pts: Some(pts),
+                timestamp_seconds: Some(timestamp_seconds),
             })
             .collect();
         let mut plan = FramePlan {
             selected_frames: vec![
                 PlannedFrame {
                     source_frame_index: 0,
-                    timestamp_seconds: 0.,
+                    timestamp_seconds: Some(0.),
                 },
                 PlannedFrame {
                     source_frame_index: 2,
-                    timestamp_seconds: 0.,
+                    timestamp_seconds: Some(0.),
                 },
             ],
             candidate_frames: vec![PlannedFrame {
                 source_frame_index: 3,
-                timestamp_seconds: 0.,
+                timestamp_seconds: Some(0.),
             }],
             ..Default::default()
         };
         let mapped = apply_frame_times(&mut plan, &times).unwrap();
-        assert_eq!(plan.selected_frames[1].timestamp_seconds, 10.4);
-        assert_eq!(plan.candidate_frames[0].timestamp_seconds, 11.5);
-        assert_eq!(mapped[0].pts, 1000);
+        assert_eq!(plan.selected_frames[1].timestamp_seconds, Some(10.4));
+        assert_eq!(plan.candidate_frames[0].timestamp_seconds, Some(11.5));
+        assert_eq!(mapped[0].pts, Some(1000));
         assert_eq!(mapped.len(), 3);
         let mut missing = times.clone();
-        missing[1].timestamp_seconds = f64::NAN;
-        assert!(apply_frame_times(&mut plan, &missing).is_err());
+        missing[1].timestamp_seconds = Some(f64::NAN);
+        assert!(normalize_frame_times(&mut missing, FrameTiming::Synchronized).is_err());
         let mut backwards = times;
-        backwards[2].timestamp_seconds = 9.;
-        assert!(apply_frame_times(&mut plan, &backwards).is_err());
+        backwards[2].timestamp_seconds = Some(9.);
+        assert!(normalize_frame_times(&mut backwards, FrameTiming::Synchronized).is_err());
     }
 
     #[test]
     fn frame_time_parser_never_invents_missing_pts() {
-        assert!(parse_frame_time("frame|best_effort_timestamp_time=1.0", 1).is_none());
+        assert!(parse_frame_time("frame|best_effort_timestamp_time=1.0", 1)
+            .pts
+            .is_none());
         assert!(parse_frame_time(
             "frame|best_effort_timestamp=N/A|best_effort_timestamp_time=N/A",
             1
         )
+        .pts
         .is_none());
         let first = parse_frame_time(
             "frame|best_effort_timestamp=10|best_effort_timestamp_time=0.5",
             0,
-        )
-        .unwrap();
+        );
         let second = parse_frame_time(
             "frame|best_effort_timestamp=10|best_effort_timestamp_time=0.5",
             1,
-        )
-        .unwrap();
+        );
         assert_eq!(second.source_frame_index, 1);
         assert_eq!(second.pts, first.pts);
-        validate_frame_times(&[first, second]).unwrap();
+        normalize_frame_times(&mut [first, second], FrameTiming::Synchronized).unwrap();
+    }
+
+    #[test]
+    fn missing_or_regressing_vfr_samples_preserve_ordinals_in_each_clip_and_bridge() {
+        let mut times = [
+            "frame|best_effort_timestamp=500|best_effort_timestamp_time=5",
+            "frame",
+            "frame|best_effort_timestamp=500|best_effort_timestamp_time=5",
+            "frame|best_effort_timestamp=600|best_effort_timestamp_time=NaN",
+            "frame|best_effort_timestamp=400|best_effort_timestamp_time=4",
+            "frame|best_effort_timestamp=450|best_effort_timestamp_time=4.5",
+            "frame|best_effort_timestamp=550|best_effort_timestamp_time=5.5",
+            "frame|best_effort_timestamp=600|best_effort_timestamp_time=inf",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, line)| parse_frame_time(line, i as u64))
+        .collect::<Vec<_>>();
+        let mut next_clip = vec![parse_frame_time(
+            "frame|best_effort_timestamp=123|best_effort_timestamp_time=1.23",
+            0,
+        )];
+        assert!(normalize_frame_times(&mut times.clone(), FrameTiming::Synchronized).is_err());
+        normalize_frame_times(&mut times, FrameTiming::ByIndex).unwrap();
+        normalize_frame_times(&mut next_clip, FrameTiming::ByIndex).unwrap();
+        assert_eq!(next_clip[0].timestamp_seconds, Some(1.23));
+        assert_eq!(times[2].pts, Some(500));
+        assert_eq!(times[6].timestamp_seconds, Some(5.5));
+        for i in [1, 3, 4, 5, 7] {
+            assert_eq!(times[i].source_frame_index, i as u64);
+            assert_eq!((times[i].pts, times[i].timestamp_seconds), (None, None));
+        }
+        let work = tempfile::tempdir().unwrap();
+        fs::write(
+            work.path().join("panorama-frame-times.json"),
+            serde_json::to_vec(&times).unwrap(),
+        )
+        .unwrap();
+        let frames = bridge_source_frames(work.path(), 8, &[1, 6], FrameTiming::ByIndex).unwrap();
+        assert_eq!(frames[0].timestamp_seconds, None);
+        assert_eq!(frames[1].timestamp_seconds, Some(5.5));
+        assert!(bridge_source_frames(work.path(), 8, &[6], FrameTiming::Synchronized).is_err());
+        let old: PlannedFrame =
+            serde_json::from_str(r#"{"sourceFrameIndex":6,"timestampSeconds":5.5}"#).unwrap();
+        assert_eq!(frames[1], old);
+        assert!(serde_json::to_value(&frames[0]).unwrap()["timestampSeconds"].is_null());
+        assert!(normalize_frame_times(&mut [], FrameTiming::ByIndex).is_err());
     }
 
     fn fixture(root: &Path) -> (PathBuf, PathBuf, PathBuf, PanoramaCheckpoint) {
@@ -1633,8 +1779,8 @@ mod tests {
             root.join("panorama-frame-times.json"),
             serde_json::to_vec(&vec![FrameTime {
                 source_frame_index: 0,
-                pts: 100,
-                timestamp_seconds: 0.1,
+                pts: Some(100),
+                timestamp_seconds: Some(0.1),
             }])
             .unwrap(),
         )

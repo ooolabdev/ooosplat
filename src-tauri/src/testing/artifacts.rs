@@ -47,6 +47,9 @@ pub(super) const RESOURCE_FIXTURE: &[u8] = b"E2E simulated resource, never loade
 
 pub(super) fn prepare_inputs(h: &Harness) -> Result<()> {
     std::fs::create_dir_all(h.root.join("fixtures"))?;
+    let preserve_missing_videos = std::env::var_os("OOOSPLAT_E2E_KEEP_MISSING_VIDEOS")
+        .is_some_and(|value| value == "1")
+        && !h.calls.lock().unwrap().is_empty();
     let paths = crate::engines::EnginePaths::from_root(h.root.join("engines"));
     for path in [&paths.ffmpeg, &paths.ffprobe, &paths.colmap, &paths.brush] {
         std::fs::create_dir_all(path.parent().unwrap())?;
@@ -173,7 +176,7 @@ pub(super) fn prepare_inputs(h: &Harness) -> Result<()> {
         let path = safe_path(&h.root, &h.root.join("fixtures").join(&i.name))?;
         std::fs::create_dir_all(path.parent().ok_or_else(|| invalid("fixture parent"))?)?;
         if i.kind == "video" {
-            if !path.exists() {
+            if !preserve_missing_videos && !path.exists() {
                 std::fs::write(
                     path,
                     b"OOOSplat E2E video identity; metadata supplied by process adapter",
@@ -793,6 +796,44 @@ pub(super) fn disconnected_matches(args: &[String]) -> Result<String> {
     sql(db.execute("UPDATE two_view_geometries SET rows=0, data=x'', config=0 WHERE (pair_id/2147483647-1)/3 != (pair_id%2147483647-1)/3", []))?;
     Ok(log)
 }
+
+/// Simulate an exit-zero producer with a single truncated matrix row. The
+/// database itself remains readable so the application's validator must run.
+pub(super) fn truncated_matrix(args: &[String], earlier_group: bool) -> Result<String> {
+    let (log, statement) = match (args.first().map(String::as_str), earlier_group) {
+        (Some("feature_extractor"), false) => (
+            features(args)?,
+            "UPDATE descriptors SET data=x'00' WHERE image_id=(SELECT MAX(image_id) FROM descriptors)",
+        ),
+        // Damage a previous group's row after its own postcheck passed. Only
+        // the later whole-database validation can detect this inconsistency.
+        (Some("feature_extractor"), true) => (
+            features(args)?,
+            "UPDATE descriptors SET data=x'00' WHERE image_id=(SELECT MIN(image_id) FROM descriptors)",
+        ),
+        (Some("exhaustive_matcher"), false) => (
+            matches(args)?,
+            "UPDATE matches SET data=x'00' WHERE pair_id=(SELECT MIN(pair_id) FROM matches)",
+        ),
+        _ => return Err(invalid("unsupported matrix fixture")),
+    };
+    let db = sql(Connection::open(engine::argument(args, "--database_path")?))?;
+    if sql(db.execute(statement, []))? != 1 {
+        return Err(invalid("missing matrix fixture row"));
+    }
+    Ok(format!("{log}E2E truncated matrix fixture\n"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MapperOutput {
+    Normal,
+    RejectedIntrinsics,
+    EmptyThenValid,
+    EmptyOnly,
+    DanglingEmpty,
+    BrokenNonempty,
+}
+
 #[cfg(test)]
 pub(super) fn mapper(args: &[String], registered: Option<usize>) -> Result<String> {
     mapper_impl(
@@ -800,7 +841,7 @@ pub(super) fn mapper(args: &[String], registered: Option<usize>) -> Result<Strin
         registered,
         &std::collections::BTreeMap::new(),
         &lifecycle::Scope::default(),
-        false,
+        MapperOutput::Normal,
     )
 }
 pub(super) fn mapper_scoped(
@@ -815,18 +856,23 @@ pub(super) fn mapper_scoped(
             .map(|f| f.registered_by_source.clone())
             .unwrap_or_default(),
         scope,
-        false,
+        MapperOutput::Normal,
     )
 }
-pub(super) fn mapper_rejected_success(args: &[String], scope: &lifecycle::Scope) -> Result<String> {
-    mapper_impl(args, Some(2), &BTreeMap::new(), scope, true)
+pub(super) fn mapper_fixture(
+    args: &[String],
+    scope: &lifecycle::Scope,
+    output: MapperOutput,
+) -> Result<String> {
+    let registered = (output == MapperOutput::RejectedIntrinsics).then_some(2);
+    mapper_impl(args, registered, &BTreeMap::new(), scope, output)
 }
 fn mapper_impl(
     args: &[String],
     registered: Option<usize>,
     limits: &BTreeMap<String, usize>,
     scope: &lifecycle::Scope,
-    rejected_success: bool,
+    output: MapperOutput,
 ) -> Result<String> {
     let db = sql(Connection::open(engine::argument(args, "--database_path")?))?;
     let mut q = sql(db.prepare("SELECT image_id,name,camera_id FROM images ORDER BY image_id"))?;
@@ -946,7 +992,7 @@ fn mapper_impl(
             }
         }
     }
-    if rejected_success {
+    if output == MapperOutput::RejectedIntrinsics {
         for camera in &mut model.cameras {
             if camera.model_id != 2 || camera.params.len() != 4 {
                 return Err(invalid(
@@ -958,8 +1004,40 @@ fn mapper_impl(
     }
     model.validate()?;
     let out = PathBuf::from(engine::argument(args, "--output_path")?);
-    model.write(&out.join("0"))?;
-    if rejected_success {
+    if matches!(
+        output,
+        MapperOutput::Normal | MapperOutput::RejectedIntrinsics
+    ) {
+        model.write(&out.join("0"))?;
+    } else {
+        // A real successful invocation can leave multiple numbered outputs.
+        // Keep a healthy sibling even when the first model must be rejected.
+        if output != MapperOutput::EmptyOnly {
+            model.write(&out.join("1"))?;
+        }
+        if output != MapperOutput::BrokenNonempty {
+            model.images.truncate(3);
+            model.points.clear();
+            for image in &mut model.images {
+                for observation in &mut image.observations {
+                    observation.point = None;
+                }
+            }
+        }
+        if matches!(
+            output,
+            MapperOutput::DanglingEmpty | MapperOutput::BrokenNonempty
+        ) {
+            let observation = model
+                .images
+                .first_mut()
+                .and_then(|image| image.observations.first_mut())
+                .ok_or_else(|| invalid("missing observation in broken Mapper fixture"))?;
+            observation.point = Some(POINTS as u64 + 1);
+        }
+        model.write(&out.join("0"))?;
+    }
+    if output == MapperOutput::RejectedIntrinsics {
         return Ok("Registering initial image pair #1 and #2\nGlobal bundle adjustment\nDiscarding reconstruction due to bad initial pair\nFinding good initial image pair\nNo good initial image pair found.\n".into());
     }
     Ok(format!(

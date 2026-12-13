@@ -12,6 +12,7 @@ use crate::{
     process::{ProcessManager, ProcessObserver, ProcessSpec},
     video::{
         image_sequence::{validate_binary_mask, validate_colmap_frame_copy},
+        panorama::FrameTiming,
         FramePlan, PlannedFrame,
     },
 };
@@ -172,6 +173,7 @@ pub async fn extract_selected_frames(
         log_path,
         process_manager,
         observer,
+        FrameTiming::ByIndex,
         false,
     )
     .await
@@ -192,6 +194,7 @@ pub(crate) async fn extract_initial_selected_frames(
     log_path: Option<PathBuf>,
     process_manager: &ProcessManager,
     observer: Option<ProcessObserver>,
+    timing: FrameTiming,
 ) -> Result<FrameExtractionResult> {
     extract_selected_frames_with_completeness(
         executable,
@@ -205,6 +208,7 @@ pub(crate) async fn extract_initial_selected_frames(
         log_path,
         process_manager,
         observer,
+        timing,
         true,
     )
     .await
@@ -224,6 +228,7 @@ pub(crate) async fn extract_lossless_selected_frames(
     log_path: Option<PathBuf>,
     manager: &ProcessManager,
     observer: Option<ProcessObserver>,
+    timing: FrameTiming,
     allow_small_shortfall: bool,
 ) -> Result<FrameExtractionResult> {
     let selected = validated_selected_frames(selected)?;
@@ -294,6 +299,7 @@ pub(crate) async fn extract_lossless_selected_frames(
     let result = match result {
         Ok(result) if result.success => result,
         Ok(result) => {
+            tracing::warn!(exit_code = ?result.exit_code, "FFmpeg lossless video decode failed");
             cleanup_frame_stats(&stats, None).await;
             return Err(SplatError::Process(result.failure_detail()));
         }
@@ -305,8 +311,9 @@ pub(crate) async fn extract_lossless_selected_frames(
     let records = read_frame_stats(&stats, selected.len()).await;
     cleanup_frame_stats(&stats, None).await;
     let records = records?;
-    let output_count = image_paths(output, "png").await?.len();
-    let assessment = assess_frame_mapping(
+    let files = image_paths(output).await?;
+    let output_count = files.len();
+    let mut assessment = assess_frame_mapping(
         &selected,
         &records,
         None,
@@ -315,6 +322,7 @@ pub(crate) async fn extract_lossless_selected_frames(
         false,
         allow_small_shortfall,
     );
+    assessment.check_outputs(&selected, &records, timing, &files, "png", &[]);
     let summary = frame_mapping_summary(
         &selected,
         &records,
@@ -323,24 +331,7 @@ pub(crate) async fn extract_lossless_selected_frames(
         last_progress_value(&result.stdout, "drop_frames"),
         &assessment,
     );
-    // ffprobe times are decimal seconds rounded to microseconds; preserve
-    // the decoder ordinal as well as the actual time-base/PTS evidence.
-    let timestamps_valid = records.iter().all(|record| {
-        let expected = selected
-            .binary_search_by_key(&record.source_frame_index, |frame| frame.source_frame_index)
-            .ok()
-            .map(|index| selected[index].timestamp_seconds);
-        let actual = record
-            .input_pts
-            .zip(record.input_time_base.split_once('/'))
-            .and_then(|(pts, (num, den))| {
-                Some(pts as f64 * num.parse::<f64>().ok()? / den.parse::<f64>().ok()?)
-            });
-        expected.zip(actual).is_some_and(|(expected, actual)| {
-            actual.is_finite() && (expected - actual).abs() <= 0.0000011
-        })
-    });
-    let valid = assessment.valid && timestamps_valid;
+    let valid = assessment.valid;
     persist_frame_manifest(
         &manifest,
         &selected,
@@ -388,7 +379,7 @@ pub(crate) async fn extract_lossless_selected_frames(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn extract_selected_frames_with_completeness(
+pub(crate) async fn extract_selected_frames_with_completeness(
     executable: &Path,
     input: &Path,
     output_directory: &Path,
@@ -400,6 +391,7 @@ async fn extract_selected_frames_with_completeness(
     log_path: Option<PathBuf>,
     process_manager: &ProcessManager,
     observer: Option<ProcessObserver>,
+    timing: FrameTiming,
     allow_small_shortfall: bool,
 ) -> Result<FrameExtractionResult> {
     if !input.is_file() {
@@ -431,6 +423,7 @@ async fn extract_selected_frames_with_completeness(
         has_alpha,
         &frame_stats_path,
         mask_stats_path.as_deref(),
+        timing,
     );
     let diagnostic_log = log_path.clone();
     let output = process_manager
@@ -451,6 +444,7 @@ async fn extract_selected_frames_with_completeness(
         }
     };
     if !output.success {
+        tracing::warn!(exit_code = ?output.exit_code, "FFmpeg selected video decode failed");
         let detail = output.failure_detail();
         cleanup_frame_stats(&frame_stats_path, mask_stats_path.as_deref()).await;
         return Err(SplatError::Process(format!(
@@ -474,7 +468,7 @@ async fn extract_selected_frames_with_completeness(
                 &selected_frames,
                 &[],
                 None,
-                image_paths(output_directory, if has_alpha { "png" } else { "jpg" })
+                image_paths(output_directory)
                     .await
                     .map_or(0, |paths| paths.len()),
                 0,
@@ -487,6 +481,9 @@ async fn extract_selected_frames_with_completeness(
             .await;
             append_frame_mapping_log(diagnostic_log.as_deref(), &detail).await;
             cleanup_frame_stats(&frame_stats_path, mask_stats_path.as_deref()).await;
+            if error.io_error().is_some() {
+                return Err(error.with_io_diagnostic("video_operation=read_frame_stats"));
+            }
             return Err(SplatError::Process(detail));
         }
     };
@@ -500,10 +497,10 @@ async fn extract_selected_frames_with_completeness(
                     &selected_frames,
                     &emitted_frames,
                     None,
-                    image_paths(output_directory, "png")
+                    image_paths(output_directory)
                         .await
                         .map_or(0, |paths| paths.len()),
-                    image_paths(mask_directory, "png")
+                    image_paths(mask_directory)
                         .await
                         .map_or(0, |paths| paths.len()),
                     drop_frames,
@@ -515,6 +512,9 @@ async fn extract_selected_frames_with_completeness(
                 .await;
                 append_frame_mapping_log(diagnostic_log.as_deref(), &detail).await;
                 cleanup_frame_stats(&frame_stats_path, mask_stats_path.as_deref()).await;
+                if error.io_error().is_some() {
+                    return Err(error.with_io_diagnostic("video_operation=read_mask_stats"));
+                }
                 return Err(SplatError::Process(detail));
             }
         }
@@ -522,25 +522,27 @@ async fn extract_selected_frames_with_completeness(
         None
     };
     let extension = if has_alpha { "png" } else { "jpg" };
-    let output_frame_count = match image_paths(output_directory, extension).await {
-        Ok(paths) => paths.len(),
+    let files = match image_paths(output_directory).await {
+        Ok(paths) => paths,
         Err(error) => {
             cleanup_frame_stats(&frame_stats_path, mask_stats_path.as_deref()).await;
             return Err(error);
         }
     };
-    let output_mask_count = if has_alpha {
-        match image_paths(mask_directory, "png").await {
-            Ok(paths) => paths.len(),
+    let masks = if has_alpha {
+        match image_paths(mask_directory).await {
+            Ok(paths) => paths,
             Err(error) => {
                 cleanup_frame_stats(&frame_stats_path, mask_stats_path.as_deref()).await;
                 return Err(error);
             }
         }
     } else {
-        0
+        Vec::new()
     };
-    let assessment = assess_frame_mapping(
+    let output_frame_count = files.len();
+    let output_mask_count = masks.len();
+    let mut assessment = assess_frame_mapping(
         &selected_frames,
         &emitted_frames,
         emitted_masks.as_deref(),
@@ -548,6 +550,14 @@ async fn extract_selected_frames_with_completeness(
         output_mask_count,
         has_alpha,
         allow_small_shortfall,
+    );
+    assessment.check_outputs(
+        &selected_frames,
+        &emitted_frames,
+        timing,
+        &files,
+        extension,
+        &masks,
     );
     let summary = frame_mapping_summary(
         &selected_frames,
@@ -598,7 +608,7 @@ async fn extract_selected_frames_with_completeness(
 /// Extracts only Bridge Backfill frames into a temporary directory, then
 /// atomically merges those images into the existing frame set.
 #[allow(clippy::too_many_arguments)]
-pub async fn extract_additional_frames(
+pub(crate) async fn extract_additional_frames(
     executable: &Path,
     input: &Path,
     output_directory: &Path,
@@ -610,6 +620,7 @@ pub async fn extract_additional_frames(
     log_path: Option<PathBuf>,
     process_manager: &ProcessManager,
     observer: Option<ProcessObserver>,
+    timing: FrameTiming,
 ) -> Result<FrameExtractionResult> {
     remove_selected_outputs(
         output_directory,
@@ -624,7 +635,7 @@ pub async fn extract_additional_frames(
     let temporary_frames = temporary.join("frames");
     let temporary_colmap_frames = temporary.join("colmap_frames");
     let temporary_masks = temporary.join("masks");
-    let extraction = extract_selected_frames(
+    let extraction = extract_selected_frames_with_completeness(
         executable,
         input,
         &temporary_frames,
@@ -636,6 +647,8 @@ pub async fn extract_additional_frames(
         log_path,
         process_manager,
         observer,
+        timing,
+        false,
     )
     .await;
     if let Err(error) = extraction {
@@ -703,10 +716,11 @@ fn validated_selected_frames(selected_frames: &[PlannedFrame]) -> Result<Vec<Pla
             "Quality v2 did not select any source frames".into(),
         ));
     }
-    if selected_frames
-        .iter()
-        .any(|frame| !frame.timestamp_seconds.is_finite())
-    {
+    if selected_frames.iter().any(|frame| {
+        frame
+            .timestamp_seconds
+            .is_some_and(|time| !time.is_finite())
+    }) {
         return Err(SplatError::Process(
             "Quality v2 frame plan contains a non-finite timestamp".into(),
         ));
@@ -734,13 +748,10 @@ async fn read_frame_stats(path: &Path, expected_count: usize) -> Result<Vec<Enco
 }
 
 fn parse_frame_stats(path: &Path, expected_count: usize) -> Result<Vec<EncodedFrameMapping>> {
-    let file = std::fs::File::open(path)
-        .map_err(|error| SplatError::Process(format!("cannot open frame statistics: {error}")))?;
+    let file = std::fs::File::open(path)?;
     let mut records = Vec::with_capacity(expected_count.min(16_384));
     for (line_number, line) in BufReader::new(file).split(b'\n').enumerate() {
-        let mut line = line.map_err(|error| {
-            SplatError::Process(format!("cannot read frame statistics: {error}"))
-        })?;
+        let mut line = line?;
         if line.last() == Some(&b'\r') {
             line.pop();
         }
@@ -825,7 +836,7 @@ fn parse_frame_stats(path: &Path, expected_count: usize) -> Result<Vec<EncodedFr
         records.push(EncodedFrameMapping {
             output_sequence,
             source_frame_index,
-            input_pts: (input_pts != i64::MAX).then_some(input_pts),
+            input_pts: (!matches!(input_pts, i64::MIN | i64::MAX)).then_some(input_pts),
             input_time_base: format!("{time_base_numerator}/{time_base_denominator}"),
         });
     }
@@ -838,8 +849,56 @@ struct FrameMappingAssessment {
     sequence_valid: bool,
     emitted_indices_unique: bool,
     alpha_mapping_valid: bool,
+    filenames_valid: bool,
+    timestamps_valid: bool,
     missing: Vec<u64>,
     unexpected: Vec<u64>,
+}
+
+impl FrameMappingAssessment {
+    fn check_outputs(
+        &mut self,
+        selected: &[PlannedFrame],
+        records: &[EncodedFrameMapping],
+        timing: FrameTiming,
+        files: &[PathBuf],
+        extension: &str,
+        masks: &[PathBuf],
+    ) {
+        self.filenames_valid =
+            sequential_names(files, extension) && sequential_names(masks, "png.png");
+        self.timestamps_valid = timing == FrameTiming::ByIndex
+            || records.iter().all(|record| {
+                let expected = selected
+                    .binary_search_by_key(&record.source_frame_index, |frame| {
+                        frame.source_frame_index
+                    })
+                    .ok()
+                    .and_then(|index| selected[index].timestamp_seconds);
+                let actual = record
+                    .input_pts
+                    .zip(record.input_time_base.split_once('/'))
+                    .and_then(|(pts, (num, den))| {
+                        let num = num.parse::<u64>().ok()?;
+                        let den = den.parse::<u64>().ok()?;
+                        (num > 0 && den > 0).then(|| pts as f64 * num as f64 / den as f64)
+                    });
+                // ffprobe decimal seconds are rounded to microseconds.
+                expected
+                    .zip(actual)
+                    .is_some_and(|(a, b)| (a - b).abs() <= 0.0000011)
+            });
+        self.valid &= self.filenames_valid && self.timestamps_valid;
+    }
+}
+
+fn sequential_names(files: &[PathBuf], extension: &str) -> bool {
+    let names = files
+        .iter()
+        .filter_map(|path| path.file_name())
+        .collect::<std::collections::HashSet<_>>();
+    (1..=files.len())
+        .all(|n| names.contains(std::ffi::OsStr::new(&format!("frame_{n:06}.{extension}"))))
 }
 
 fn assess_frame_mapping(
@@ -862,7 +921,10 @@ fn assess_frame_mapping(
     let sequence_valid = emitted_frames
         .iter()
         .enumerate()
-        .all(|(index, frame)| frame.output_sequence == index as u64);
+        .all(|(index, frame)| frame.output_sequence == index as u64)
+        && emitted_frames
+            .windows(2)
+            .all(|w| w[0].source_frame_index < w[1].source_frame_index);
     let emitted_indices_unique = emitted.len() == emitted_frames.len();
     let alpha_mapping_valid = if has_alpha {
         emitted_masks.is_some_and(|masks| masks == emitted_frames)
@@ -891,6 +953,8 @@ fn assess_frame_mapping(
         sequence_valid,
         emitted_indices_unique,
         alpha_mapping_valid,
+        filenames_valid: true,
+        timestamps_valid: true,
         missing,
         unexpected,
     }
@@ -954,7 +1018,7 @@ fn frame_mapping_summary(
         .collect::<BTreeSet<_>>()
         .len();
     format!(
-        "FFmpeg exact frame mapping: planned={}, unique={}, emitted={}, images={}, masks={}, drop_frames={}, sequence_valid={}, emitted_unique={}, alpha_mapping_valid={}, missing={}, unexpected={}",
+        "FFmpeg exact frame mapping: planned={}, unique={}, emitted={}, images={}, masks={}, drop_frames={}, sequence_valid={}, emitted_unique={}, alpha_mapping_valid={}, filenames_valid={}, timestamps_valid={}, missing={}, unexpected={}",
         selected_frames.len(),
         unique_planned_count,
         emitted_frames.len(),
@@ -964,6 +1028,8 @@ fn frame_mapping_summary(
         assessment.sequence_valid,
         assessment.emitted_indices_unique,
         assessment.alpha_mapping_valid,
+        assessment.filenames_valid,
+        assessment.timestamps_valid,
         compact_index_ranges(&assessment.missing),
         compact_index_ranges(&assessment.unexpected),
     )
@@ -1042,7 +1108,7 @@ async fn rename_selected_outputs(
     let extension = if has_alpha { "png" } else { "jpg" };
     rename_frame_outputs(frames, extension, emitted_frames).await?;
     if has_alpha {
-        let mask_paths = image_paths(masks, "png").await?;
+        let mask_paths = image_paths(masks).await?;
         if mask_paths.len() != emitted_frames.len() {
             return Err(SplatError::Process(
                 "Quality v2 alpha mask count mismatch".into(),
@@ -1065,7 +1131,7 @@ async fn rename_frame_outputs(
     extension: &str,
     emitted_frames: &[EncodedFrameMapping],
 ) -> Result<()> {
-    let frame_paths = image_paths(frames, extension).await?;
+    let frame_paths = image_paths(frames).await?;
     if frame_paths.len() != emitted_frames.len() {
         return Err(SplatError::Process(format!(
             "FFmpeg frame mapping contains {} records but {} images were written",
@@ -1141,16 +1207,13 @@ async fn mirror_images(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn image_paths(directory: &Path, extension: &str) -> Result<Vec<PathBuf>> {
+async fn image_paths(directory: &Path) -> Result<Vec<PathBuf>> {
     let mut output = Vec::new();
     let mut entries = tokio::fs::read_dir(directory).await?;
     while let Some(entry) = entries.next_entry().await? {
         let path = entry.path();
-        if path.is_file()
-            && path
-                .extension()
-                .is_some_and(|value| value.eq_ignore_ascii_case(extension))
-        {
+        // Count all generated image formats before validating exact names.
+        if entry.file_type().await?.is_file() && is_pipeline_image(&path) {
             output.push(path);
         }
     }
@@ -1202,6 +1265,7 @@ fn balanced_selection_expression(indices: &[u64]) -> String {
     format!("if(eq(n\\,{pivot})\\,1\\,if(lt(n\\,{pivot})\\,{left}\\,{right}))")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn selected_frame_extraction_args(
     input: &Path,
     output_directory: &Path,
@@ -1210,15 +1274,19 @@ fn selected_frame_extraction_args(
     has_alpha: bool,
     frame_stats_path: &Path,
     mask_stats_path: Option<&Path>,
+    timing: FrameTiming,
 ) -> Vec<OsString> {
     let mut args = vec![
         "-hide_banner".into(),
         "-nostdin".into(),
         "-nostats".into(),
         "-y".into(),
-        "-i".into(),
-        input.as_os_str().to_owned(),
     ];
+    // Synchronized video checks compare stats to absolute ffprobe times.
+    if timing == FrameTiming::Synchronized {
+        args.push("-copyts".into());
+    }
+    args.extend([OsString::from("-i"), input.as_os_str().to_owned()]);
     if has_alpha {
         args.extend([
             "-filter_complex_script".into(),
@@ -1551,7 +1619,7 @@ mod tests {
         let selected = (0..1_000)
             .map(|source_frame_index| PlannedFrame {
                 source_frame_index,
-                timestamp_seconds: source_frame_index as f64 / 30.0,
+                timestamp_seconds: Some(source_frame_index as f64 / 30.0),
             })
             .collect::<Vec<_>>();
         let expression = selection_expression(&selected);
@@ -1569,7 +1637,9 @@ mod tests {
             true,
             Path::new("frames.stats"),
             Some(Path::new("masks.stats")),
+            FrameTiming::ByIndex,
         ));
+        assert!(!args.iter().any(|value| value == "-copyts"));
         assert_eq!(
             args.iter().filter(|value| value.as_str() == "-i").count(),
             1
@@ -1607,11 +1677,11 @@ mod tests {
         let duplicate = [
             PlannedFrame {
                 source_frame_index: 4,
-                timestamp_seconds: 0.1,
+                timestamp_seconds: Some(0.1),
             },
             PlannedFrame {
                 source_frame_index: 4,
-                timestamp_seconds: 0.2,
+                timestamp_seconds: Some(0.2),
             },
         ];
         assert!(validated_selected_frames(&duplicate)
@@ -1620,7 +1690,7 @@ mod tests {
             .contains("duplicate"));
         let invalid = [PlannedFrame {
             source_frame_index: 4,
-            timestamp_seconds: f64::NAN,
+            timestamp_seconds: Some(f64::NAN),
         }];
         assert!(validated_selected_frames(&invalid)
             .unwrap_err()
@@ -1632,6 +1702,12 @@ mod tests {
     fn frame_statistics_keep_source_indices_and_reject_unavailable_mapping() {
         let temporary = tempfile::tempdir().unwrap();
         let stats = temporary.path().join("frames.stats");
+        let missing = parse_frame_stats(&stats, 2).unwrap_err();
+        assert_eq!(
+            missing.io_error().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(missing.io_error().unwrap().raw_os_error().is_some());
         std::fs::write(&stats, "0\t5\t100\t1/1000\n1\t9\t200\t1/1000\n").unwrap();
         assert_eq!(
             parse_frame_stats(&stats, 2).unwrap(),
@@ -1663,11 +1739,11 @@ mod tests {
         let selected = [
             PlannedFrame {
                 source_frame_index: 5,
-                timestamp_seconds: 0.1,
+                timestamp_seconds: Some(0.1),
             },
             PlannedFrame {
                 source_frame_index: 9,
-                timestamp_seconds: 0.3,
+                timestamp_seconds: Some(0.3),
             },
         ];
         let emitted = [EncodedFrameMapping {
@@ -1702,10 +1778,118 @@ mod tests {
     }
 
     #[test]
+    fn synchronized_selection_copies_absolute_pts_for_rgb_and_alpha() {
+        for alpha in [false, true] {
+            let args = args_as_strings(selected_frame_extraction_args(
+                Path::new("clip.mov"),
+                Path::new("frames"),
+                Path::new("masks"),
+                Path::new("selection"),
+                alpha,
+                Path::new("stats"),
+                Some(Path::new("mask-stats")),
+                FrameTiming::Synchronized,
+            ));
+            assert!(args.windows(2).any(|w| w == ["-copyts", "-i"]));
+        }
+    }
+
+    #[test]
+    fn unknown_probe_time_never_replaces_stats_or_weakens_file_and_mask_checks() {
+        let selected = [PlannedFrame {
+            source_frame_index: 8,
+            timestamp_seconds: None,
+        }];
+        let records = [EncodedFrameMapping {
+            output_sequence: 0,
+            source_frame_index: 8,
+            input_pts: Some(4_264_000),
+            input_time_base: "1/1000000".into(),
+        }];
+        let files = [PathBuf::from("frame_000001.png")];
+        let masks = [PathBuf::from("frame_000001.png.png")];
+        let assess = |timing, selected: &[PlannedFrame], files: &[PathBuf], masks: &[PathBuf]| {
+            let mut result = assess_frame_mapping(
+                selected,
+                &records,
+                Some(&records),
+                files.len(),
+                masks.len(),
+                true,
+                false,
+            );
+            result.check_outputs(selected, &records, timing, files, "png", masks);
+            result
+        };
+        assert!(assess(FrameTiming::ByIndex, &selected, &files, &masks).valid);
+        assert!(!assess(FrameTiming::Synchronized, &selected, &files, &masks).valid);
+        assert!(
+            !assess(
+                FrameTiming::ByIndex,
+                &selected,
+                &[PathBuf::from("frame_000002.png")],
+                &masks
+            )
+            .valid
+        );
+        assert!(
+            !assess(
+                FrameTiming::ByIndex,
+                &selected,
+                &files,
+                &[PathBuf::from("frame_000002.png.png")]
+            )
+            .valid
+        );
+        let mut known = selected;
+        known[0].timestamp_seconds = Some(4.264);
+        assert!(assess(FrameTiming::Synchronized, &known, &files, &masks).valid);
+        known[0].timestamp_seconds = Some(4.265);
+        assert!(!assess(FrameTiming::Synchronized, &known, &files, &masks).valid);
+        let mut mismatched = records.clone();
+        mismatched[0].input_pts = None;
+        assert!(!assess_frame_mapping(&known, &records, Some(&mismatched), 1, 1, true, true).valid);
+        assert_eq!(records[0].input_pts, Some(4_264_000));
+    }
+
+    #[test]
+    fn rejects_double_image_count_reversed_or_repeated_source_and_sequence_gaps() {
+        let selected = (0..254)
+            .map(|index| PlannedFrame {
+                source_frame_index: index,
+                timestamp_seconds: None,
+            })
+            .collect::<Vec<_>>();
+        let mut emitted = (0..254)
+            .map(|index| EncodedFrameMapping {
+                output_sequence: index,
+                source_frame_index: index,
+                input_pts: None,
+                input_time_base: "1/1000".into(),
+            })
+            .collect::<Vec<_>>();
+        let valid = |records: &[EncodedFrameMapping], count| {
+            assess_frame_mapping(&selected, records, None, count, 0, false, true).valid
+        };
+        assert!(valid(&emitted, 254));
+        assert!(!valid(&emitted, 508));
+        emitted[1].source_frame_index = 0;
+        assert!(!valid(&emitted, 254));
+        emitted[0].source_frame_index = 1;
+        assert!(!valid(&emitted, 254));
+        emitted[0].source_frame_index = 0;
+        emitted[1].source_frame_index = 1;
+        emitted[1].output_sequence = 2;
+        assert!(!valid(&emitted, 254));
+    }
+
+    #[test]
     fn initial_mapping_allows_only_a_ten_percent_valid_shortfall() {
         for (planned_count, actual_count, accepted) in [
             (100, 90, true),
             (100, 89, false),
+            (300, 285, true),
+            (300, 260, false),
             (30, 27, true),
             (31, 27, true),
             (1, 0, false),
@@ -1713,7 +1897,7 @@ mod tests {
             let selected = (0..planned_count)
                 .map(|i| PlannedFrame {
                     source_frame_index: i * 3,
-                    timestamp_seconds: i as f64,
+                    timestamp_seconds: Some(i as f64),
                 })
                 .collect::<Vec<_>>();
             // Remove frames from the middle, not only the tail.
@@ -1727,7 +1911,7 @@ mod tests {
                 .map(|(i, frame)| EncodedFrameMapping {
                     output_sequence: i as u64,
                     source_frame_index: frame.1.source_frame_index,
-                    input_pts: Some(frame.1.timestamp_seconds as i64),
+                    input_pts: Some(frame.1.timestamp_seconds.unwrap() as i64),
                     input_time_base: "1/1".into(),
                 })
                 .collect::<Vec<_>>();
@@ -1850,6 +2034,17 @@ mod tests {
         assert_eq!(result.frame_count, 1);
         assert_eq!(result.mask_count, 1);
         assert_eq!(result.image_format, FrameImageFormat::Png);
+    }
+
+    #[tokio::test]
+    async fn output_inventory_rejects_extra_images_of_a_different_format() {
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["frame_000001.jpg", "frame_000001.png", "diagnostic.txt"] {
+            std::fs::write(temp.path().join(name), []).unwrap();
+        }
+        let files = image_paths(temp.path()).await.unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(!sequential_names(&files, "jpg"));
     }
 
     #[tokio::test]
@@ -1999,7 +2194,7 @@ mod tests {
         let selected = (0..10)
             .map(|source_frame_index| PlannedFrame {
                 source_frame_index,
-                timestamp_seconds: 5.0 + (source_frame_index / 2) as f64 / 10.0,
+                timestamp_seconds: Some(5.0 + (source_frame_index / 2) as f64 / 10.0),
             })
             .collect::<Vec<_>>();
         let frames = temporary.path().join("frames");
@@ -2043,11 +2238,11 @@ mod tests {
         let missing = [
             PlannedFrame {
                 source_frame_index: 0,
-                timestamp_seconds: 0.0,
+                timestamp_seconds: Some(0.0),
             },
             PlannedFrame {
                 source_frame_index: 10,
-                timestamp_seconds: 0.0,
+                timestamp_seconds: Some(0.0),
             },
         ];
         let error = extract_selected_frames(
@@ -2086,7 +2281,7 @@ mod tests {
         let mut initial = selected.clone();
         initial.push(PlannedFrame {
             source_frame_index: 10,
-            timestamp_seconds: 6.,
+            timestamp_seconds: Some(6.),
         });
         let accepted = extract_initial_selected_frames(
             &executable,
@@ -2100,6 +2295,7 @@ mod tests {
             None,
             &process_manager,
             None,
+            FrameTiming::ByIndex,
         )
         .await
         .unwrap();
@@ -2145,11 +2341,11 @@ mod tests {
         let initial = [
             PlannedFrame {
                 source_frame_index: 0,
-                timestamp_seconds: 0.0,
+                timestamp_seconds: Some(0.0),
             },
             PlannedFrame {
                 source_frame_index: 224,
-                timestamp_seconds: 224.0 / 30.0,
+                timestamp_seconds: Some(224.0 / 30.0),
             },
         ];
         let extracted = extract_selected_frames(
@@ -2170,7 +2366,7 @@ mod tests {
         assert_eq!(extracted.frame_count, 2);
         let bridge = [PlannedFrame {
             source_frame_index: 30,
-            timestamp_seconds: 1.0,
+            timestamp_seconds: Some(1.0),
         }];
         let merged = extract_additional_frames(
             &executable,
@@ -2184,6 +2380,7 @@ mod tests {
             None,
             &process_manager,
             None,
+            FrameTiming::ByIndex,
         )
         .await
         .unwrap();

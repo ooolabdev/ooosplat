@@ -1116,7 +1116,7 @@ fn single_new_source_observation_requires_its_saved_identity_and_ignores_the_see
         candidate_frames: (0..3)
             .map(|source_frame_index| crate::video::PlannedFrame {
                 source_frame_index,
-                timestamp_seconds: source_frame_index as f64 / 30.0,
+                timestamp_seconds: Some(source_frame_index as f64 / 30.0),
             })
             .collect(),
         ..Default::default()

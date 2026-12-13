@@ -427,41 +427,18 @@ fn invalid_camera_parameters(camera: &ColmapCamera) -> Vec<String> {
     details
 }
 
-fn read_count(path: &Path) -> Result<u64> {
-    let mut value = [0; 8];
-    File::open(path)?.read_exact(&mut value)?;
-    Ok(u64::from_le_bytes(value))
-}
-
 pub(super) fn assess_model(
     model: &Path,
     cancel: &CancellationToken,
 ) -> Result<Option<ModelAssessment>> {
     check_cancel(cancel)?;
-    let camera_path = model.join("cameras.bin");
-    match std::fs::symlink_metadata(&camera_path) {
-        Ok(metadata) if !metadata.file_type().is_file() => {
-            return Err(SplatError::InvalidPath(camera_path));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    }
+    let counts = super::mapper_outcome::candidate_counts(model)?;
+    check_cancel(cancel)?;
+    let Some((image_count, points_3d)) = counts.filter(|&(i, p)| i != 0 && p != 0) else {
+        return Ok(None);
+    };
     let cameras = read_cameras(model)?;
     check_cancel(cancel)?;
-    let image_path = model.join("images.bin");
-    let image_count = read_count(&image_path)?;
-    // The existing image reader reserves from the header. Bound that reserve
-    // by the file's minimal per-image record before calling it.
-    if image_count > image_path.metadata()?.len().saturating_sub(8) / 73 {
-        return Err(SplatError::Process(
-            "Invalid COLMAP registered-image count".into(),
-        ));
-    }
-    let points_3d = read_count(&model.join("points3D.bin"))?;
-    if image_count == 0 || points_3d == 0 {
-        return Ok(None);
-    }
     // Normal successful models need only camera parameters and count headers.
     // Do not add another scan of every 2D observation before the shared full
     // model/cache validation. Only an invalid camera requires checking whether

@@ -3824,7 +3824,7 @@ fn write_planner_fixture(
         candidate_frames: (0..selected + 20)
             .map(|index| PlannedFrame {
                 source_frame_index: index,
-                timestamp_seconds: index as f64 / 30.0,
+                timestamp_seconds: Some(index as f64 / 30.0),
             })
             .collect(),
         ..Default::default()

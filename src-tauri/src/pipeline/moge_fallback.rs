@@ -406,7 +406,7 @@ fn verify_frozen_inference_views(
         return Err(invalid("Missing 0.9.0 CPU inference device evidence"));
     }
     if expected.is_none() && frozen_training(state) {
-        input_dataset::verify_moge_rasters(&dataset, None, cancel)?;
+        input_dataset::verify_training_rasters(&dataset, None, cancel)?;
     }
     Ok(())
 }
@@ -472,15 +472,7 @@ pub(super) fn verify_hardware(
     match (state.resolved_hardware.as_ref(), actual) {
         (Some(saved), Some(now))
             if state.gpu_selection.as_ref() == Some(&saved.selection)
-                && saved.selection == now.selection
-                && saved.device_name == now.device_name
-                && saved.device_vendor == now.device_vendor
-                && saved.brush_device == now.brush_device
-                && saved.colmap_gpu_index == now.colmap_gpu_index
-                && saved.colmap_backend == now.colmap_backend
-                && saved.brush_total_memory_mb == now.brush_total_memory_mb
-                && saved.ba_backend == now.ba_backend
-                && saved.selection_confidence == now.selection_confidence =>
+                && saved.same_execution_device(now) =>
         {
             Ok(())
         }
@@ -721,10 +713,17 @@ async fn adapt_budget(
         return Err(stale());
     }
     let quality = state.preset;
+    splat_budget::verify_frozen_launch(
+        state,
+        current,
+        current.detected_total_memory_mb,
+        initial,
+        Some(sparse),
+    )?;
     if let Some(saved) = train.fine_splat_budget.filter(|b| b.current.is_some()) {
         let (paths, authority) = context.ok_or_else(stale)?;
         let protection = saved.current.and_then(|d| d.protection).ok_or_else(stale)?;
-        let old_edge = original.preset.max_resolution;
+        let old_edge = current.preset.max_resolution;
         let memory = protection.memory_mib;
         let input = |dataset: &Dataset, edge| splat_budget::BudgetInput {
             project: paths.project.clone(),
@@ -744,32 +743,7 @@ async fn adapt_budget(
         let token = cancel.clone();
         let measured =
             geo::blocking(move || splat_budget::calculate_current(&old_input, &token)).await?;
-        if saved.sparse_points != sparse
-            || !saved.matches_measurement(measured, quality, old_edge)?
-            || protection.initial_points != initial
-            || original.configured_max_splats != Some(saved.requested_max_splats)
-            || original.preset.max_splats
-                != Some(
-                    saved
-                        .requested_max_splats
-                        .min(protection.hardware_cap.unwrap_or(u32::MAX))
-                        .max(initial as u32),
-                )
-            || splat_budget::verify_saved_launch_limit(train, current, initial, quality)?
-                != protection.effective_max_splats
-            || (!train.oom_retry_used && protection.retry_max_splats.is_some())
-            || (train.oom_retry_used
-                && train.oom_retry_source_count.is_some()
-                && protection.retry_max_splats.is_none())
-        {
-            return Err(stale());
-        }
-        let mut expected = original;
-        expected.preset.max_splats = Some(protection.effective_max_splats);
-        if current != expected
-            || (!train.oom_retry_used
-                && (train.oom_retry_started || train.oom_retry_source_count.is_some()))
-        {
+        if !saved.matches_measurement(measured, quality, old_edge)? {
             return Err(stale());
         }
         if rgb {
@@ -788,7 +762,7 @@ async fn adapt_budget(
                 geo::blocking(move || splat_budget::calculate_current(&new_input, &token)).await?;
             let mut template = original;
             template.preset.max_resolution = edge;
-            let protection_enabled = splat_budget::memory_protection_enabled(state);
+            let protection_enabled = protection.hardware_cap.is_some();
             splat_budget::apply_current_budget(
                 &mut state.brush_training,
                 budget,
@@ -797,6 +771,7 @@ async fn adapt_budget(
                 initial,
                 protection_enabled,
             )?;
+            state.brush_training.initial_resolved = Some(original);
         }
         return Ok(());
     }
@@ -823,43 +798,7 @@ async fn adapt_budget(
                 .training_with_max_resolution(quality, memory, &plan, sparse, initial, budget, edge)
         }
     };
-    if original != recipe(old_edge, old_budget.as_ref())? {
-        return Err(stale());
-    }
-    let expected = if train.oom_retry_used {
-        if !policy.auto_retry_enabled {
-            return Err(stale());
-        }
-        let retry = crate::pipeline::generation_policy::oom_retry_preset(
-            original,
-            train.oom_retry_source_count,
-            initial,
-        );
-        // The ordinary pixel ceiling may already be below the spent retry cap.
-        if train
-            .geometry
-            .as_ref()
-            .is_some_and(|g| g.rgb_fallback.is_some())
-            && train
-                .oom_retry_source_count
-                .and_then(|v| u32::try_from(v).ok())
-                .is_some_and(|n| {
-                    original.preset.max_splats.is_some_and(|cap| {
-                        u64::from(cap) <= u64::from(n) * 4 / 5 && u64::from(cap) >= initial
-                    })
-                })
-        {
-            original
-        } else {
-            retry.ok_or_else(stale)?
-        }
-    } else {
-        if train.oom_retry_started || train.oom_retry_source_count.is_some() {
-            return Err(stale());
-        }
-        original
-    };
-    if current != expected {
+    if current.preset.max_resolution != old_edge {
         return Err(stale());
     }
     if rgb && registered {
@@ -883,7 +822,6 @@ async fn adapt_budget(
             actual.preset.max_splats = Some(cap);
         }
         state.brush_training.fine_splat_budget = budget;
-        state.brush_training.initial_resolved = Some(normal);
         state.brush_training.resolved = Some(actual);
     }
     Ok(())
@@ -1700,7 +1638,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn moge_v3_rgb_fallback_revalidates_historical_cap_then_uses_saved_switch() {
+    async fn moge_v3_rgb_fallback_keeps_historical_cap_and_initial_recipe() {
         use crate::pipeline::generation_policy::{GenerationPolicy, RegisteredTrainingDimensions};
         let temp = tempfile::tempdir().unwrap();
         let (paths, authority) =
@@ -1810,20 +1748,17 @@ mod tests {
             assert_eq!(actual.preset.total_steps, original.preset.total_steps);
             assert_eq!(actual.profile, original.profile);
             assert!(new_budget.requested_max_splats > 976);
-            let expected = if spent_retry {
-                800
-            } else {
-                new_budget.requested_max_splats
-            };
+            let expected = if spent_retry { 800 } else { 976 };
             assert_eq!(actual.preset.max_splats, Some(expected));
-            assert_eq!(evidence.hardware_cap, None);
+            assert_eq!(train.initial_resolved, Some(original));
+            assert_eq!(evidence.hardware_cap, Some(976));
             assert_eq!(evidence.retry_max_splats, spent_retry.then_some(800));
             assert_eq!(evidence.effective_max_splats, expected);
             assert_eq!(train.oom_retry_used, spent_retry);
             assert_eq!(train.oom_retry_started, spent_retry);
             assert_eq!(train.oom_retry_source_count, spent_retry.then_some(1000));
             assert_eq!(
-                splat_budget::verify_launch_limit(&train, actual, memory, initial, quality, false)
+                splat_budget::verify_launch_limit(&train, actual, memory, initial, quality, true)
                     .unwrap(),
                 expected
             );
@@ -1852,10 +1787,10 @@ mod tests {
         let (base, derived) = (views(32), views(64));
         let quality = Quality::Fast;
         let policy = GenerationPolicy {
+            version: 8,
             geometry_assistance_enabled: Some(true),
             ..Default::default()
-        }
-        .for_new_task();
+        };
         let plan = policy.resolution(quality, Some(8192), 64, 48, false);
         let token = CancellationToken::new();
         let budget = measure(&derived, quality, 64, &token)

@@ -4,7 +4,7 @@ import { chmod, readFile, readdir, writeFile, rename, mkdir } from 'node:fs/prom
 import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import ts from 'typescript';
+import { replaceField } from '../fixtures/checkpoint';
 
 // Unlike the ordinary no-engine fixtures, these cases also verify the real
 // installed package identities. A clean no-engine CI checkout has no pack.
@@ -21,22 +21,6 @@ const scenario: Scenario = { name: 'moge-bundled', geometry: true, geometryBundl
 const operations = (s: Snapshot, op: string) => s.calls.filter(c => c.operation === op);
 const json = async (p: string) => JSON.parse(await readFile(p, 'utf8'));
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
-
-// Replace one token in the on-disk fixture. JSON.stringify on the entire
-// document rounds the Rust u128 nanosecond timestamps in its artifact manifests.
-function replaceField(text: string, keys: string[], value: unknown): string {
-  const source = ts.parseJsonText('checkpoint.json', text);
-  const statement = source.statements[0];
-  if (!ts.isExpressionStatement(statement)) throw new Error('Expected a JSON object');
-  let node: ts.Expression = statement.expression;
-  for (const key of keys) {
-    if (!ts.isObjectLiteralExpression(node)) throw new Error('Missing object at ' + key);
-    const property = node.properties.find(p => ts.isPropertyAssignment(p) && ts.isStringLiteral(p.name) && p.name.text === key);
-    if (!property || !ts.isPropertyAssignment(property)) throw new Error('Missing field ' + key);
-    node = property.initializer;
-  }
-  return text.slice(0, node.getStart(source)) + JSON.stringify(value) + text.slice(node.end);
-}
 
 async function oldReleaseCheckpoint(app: NativeApp, before: Snapshot) {
   const root = app.project(before).path;

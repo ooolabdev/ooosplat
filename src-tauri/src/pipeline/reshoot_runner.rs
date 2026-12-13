@@ -1089,7 +1089,7 @@ pub(super) fn normalize_image_with_preparation(
     Ok(name)
 }
 
-fn ensure_masks(
+pub(super) fn ensure_masks(
     images: &Path,
     masks: &Path,
     cancel: &tokio_util::sync::CancellationToken,
@@ -1183,9 +1183,7 @@ fn source_panorama_records(source: &SourceAssets) -> Result<Vec<PanoramaFrameRec
             })
             .collect());
     }
-    let times: Vec<panorama::FrameTime> = serde_json::from_slice(&std::fs::read(
-        source.root.join("work/panorama-frame-times.json"),
-    )?)?;
+    let times = panorama::read_frame_index(&source.root.join("work"), FrameTiming::Synchronized)?;
     let mut records = Vec::new();
     for image in crate::video::list_images(&source.images)? {
         let stem = image
@@ -1211,14 +1209,47 @@ fn source_panorama_records(source: &SourceAssets) -> Result<Vec<PanoramaFrameRec
             source_index: stem,
             source_sha256: config.source_sha256.clone(),
             orientation: None,
-            timestamp_seconds: Some(time.timestamp_seconds),
-            pts: Some(time.pts),
+            timestamp_seconds: time.timestamp_seconds,
+            pts: time.pts,
         });
     }
     Ok(records)
 }
 
 impl PipelineRunner {
+    pub(super) async fn recover_reshoot_video_if_needed(
+        &self,
+        paths: &ProjectPaths,
+        source: &Path,
+        state: &PipelineStateFile,
+    ) -> Result<()> {
+        let Some(checkpoint) = &state.reshoot else {
+            return Ok(());
+        };
+        let Some(recipe) = &checkpoint.recipe else {
+            return Ok(());
+        };
+        if recipe.new_names.is_empty() && !checkpoint.supplemental_frames_complete {
+            return Ok(());
+        }
+        if !checkpoint.supplemental_frames_complete || recipe.new_names.is_empty() {
+            return Err(prepared_recovery::invalid_plan());
+        }
+        for name in &recipe.new_names {
+            for (root, file) in [
+                (&paths.frames, name.clone()),
+                (&paths.colmap_frames, name.clone()),
+                (&paths.masks, format!("{name}.png")),
+            ] {
+                if !root.join(&file).try_exists()? {
+                    tracing::warn!("Missing frozen reshoot video frame or mask");
+                    return Box::pin(self.restore_legacy_video(paths, source, state)).await;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn run_reshoot_v2(
         &self,
         manager: &ProjectManager,
@@ -1320,6 +1351,12 @@ impl PipelineRunner {
                 != Some(&panorama::source_identity(&metadata.source_path)?)
         {
             return Err(changed());
+        }
+        if metadata.input_type == ProjectInputType::Video
+            && !recipe.new_names.is_empty()
+            && (!checkpoint.source_snapshot_complete || !checkpoint.supplemental_frames_complete)
+        {
+            return Err(prepared_recovery::invalid_plan());
         }
         let is_panorama = recipe.options.projection == VideoProjection::Equirectangular;
         self.events
@@ -1569,9 +1606,7 @@ impl PipelineRunner {
                 state.video = prepared.video;
                 state.frames = Some(FrameState::from(&prepared.plan));
                 if let Some(config) = config {
-                    let times: Vec<panorama::FrameTime> = serde_json::from_slice(&std::fs::read(
-                        stage.join("panorama-frame-times.json"),
-                    )?)?;
+                    let times = panorama::read_frame_index(&stage, FrameTiming::Synchronized)?;
                     for image in crate::video::list_images(&stage_frames)? {
                         let index = image
                             .file_stem()
@@ -1600,8 +1635,8 @@ impl PipelineRunner {
                             source_index: index,
                             source_sha256: config.source_sha256.clone(),
                             orientation: None,
-                            timestamp_seconds: Some(t.timestamp_seconds),
-                            pts: Some(t.pts),
+                            timestamp_seconds: t.timestamp_seconds,
+                            pts: t.pts,
                         });
                     }
                     state.panorama = Some(config);
@@ -1809,7 +1844,7 @@ impl PipelineRunner {
                 } else {
                     None
                 };
-                colmap::extract_reshoot_group(
+                let extraction = colmap::extract_reshoot_group(
                     &self.engines.colmap,
                     &database,
                     colmap::ReshootFeatureOptions {
@@ -1840,8 +1875,9 @@ impl PipelineRunner {
                         format!("legacy-reshoot:{}:{index}", recipe.batch_id),
                     )),
                     acceleration.gpu_index(),
-                )
-                .await?;
+                );
+                self.colmap_call(ColmapStep::FeatureExtraction, extraction)
+                    .await?;
                 self.complete_feature_group(
                     PipelineStage::ExtractingFeatures,
                     &feature_progress,
@@ -1874,6 +1910,7 @@ impl PipelineRunner {
                 .await?;
         }
         let model = loop {
+            let mut evidence = ColmapOutput::default();
             let output = paths.colmap.join(
                 if recipe.actual.reconstruction == ReconstructionMode::Full {
                     "sparse-full"
@@ -1899,7 +1936,7 @@ impl PipelineRunner {
                     0.,
                     "正在把补拍画面注册到原相机重建中",
                 );
-                colmap::map_reshoot(
+                let mapping = colmap::map_reshoot(
                     &self.engines.colmap,
                     &database,
                     colmap::ReshootMapperOptions {
@@ -1930,10 +1967,14 @@ impl PipelineRunner {
                         Some(names.len() as u64),
                         ObserverMode::mapper_for_projection(is_panorama),
                     )),
-                )
-                .await?;
+                );
+                (_, evidence) = self
+                    .colmap_call(ColmapStep::MapperInitialization, mapping)
+                    .await?;
             }
-            let (model, _) = best_sparse_model(&paths.frames, &output).await?;
+            let (model, _) = self
+                .checked_reshoot_model(&paths.frames, &output, &mut evidence)
+                .await?;
             let poses = panorama::read_poses(&model)?;
             let added = poses
                 .iter()
@@ -1973,10 +2014,11 @@ impl PipelineRunner {
                         .await?;
                     continue;
                 }
-                return Err(invalid(
-                    "补拍画面没有成功加入原项目。请确保新旧素材有足够重叠。",
-                ));
+                let error = invalid("补拍画面没有成功加入原项目。请确保新旧素材有足够重叠。");
+                self.reject_colmap(ColmapStep::ModelAdoption, evidence, &error);
+                return Err(error);
             }
+            drop(evidence);
             checkpoint.registered_reshoot_count = added as u64;
             checkpoint.incremental_reconstruction_complete = true;
             save_recipe(manager, paths, &mut state, &checkpoint, &recipe).await?;

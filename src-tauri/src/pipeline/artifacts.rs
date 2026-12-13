@@ -37,6 +37,9 @@ const TRAINING_DATASET: &str = "trainingDataset";
 const BRUSH_CANDIDATE: &str = "brushCandidate";
 const MATCHING_SEMANTIC_PREFIX: &str = "artifact-matches-v2:";
 
+#[path = "artifacts/downstream.rs"]
+mod downstream;
+
 pub(super) fn expansion_model_manifest(
     paths: &ProjectPaths,
     upstream: &str,
@@ -81,7 +84,7 @@ pub(super) async fn matches_expansion_model(
     let paths = paths.clone();
     tokio::task::spawn_blocking(move || {
         let current = expansion_model_manifest(&paths, &saved.upstream_identity, &cancel)?;
-        Ok(current.artifact_identity == saved.artifact_identity && current.files == saved.files)
+        downstream::same_model(&saved, &current)
     })
     .await
     .map_err(|e| SplatError::Process(e.to_string()))?
@@ -199,19 +202,42 @@ impl ArtifactRecorder {
         run_id: Option<Uuid>,
         cancel: &CancellationToken,
     ) -> Result<()> {
+        self.record_checked(paths, state, run_id, cancel, &mut None)
+            .await
+    }
+
+    pub(super) async fn record_checked(
+        &self,
+        paths: &ProjectPaths,
+        state: &mut PipelineStateFile,
+        run_id: Option<Uuid>,
+        cancel: &CancellationToken,
+        rejected: &mut Option<ColmapWrite>,
+    ) -> Result<()> {
         check_cancel(cancel)?;
         let paths = paths.clone();
         let captured_state = Box::new(state.clone());
         let cache = self.cache.clone();
         let worker_cancel = cancel.clone();
-        let manifests = crate::presets::spawn_pipeline_blocking(move || {
+        let (result, product) = crate::presets::spawn_pipeline_blocking(move || {
             check_cancel(&worker_cancel)?;
             let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
             cache.bind(&paths, run_id);
-            capture_with_cache(&paths, &captured_state, run_id, &mut cache, &worker_cancel)
+            let mut product = None;
+            let result = capture_with_cache(
+                &paths,
+                &captured_state,
+                run_id,
+                &mut cache,
+                &worker_cancel,
+                &mut product,
+            );
+            Ok::<_, SplatError>((result, product))
         })
         .await
         .map_err(|error| SplatError::Process(format!("Artifact capture failed: {error}")))??;
+        *rejected = product;
+        let manifests = result?;
         check_cancel(cancel)?;
         if super::runner::moge_fallback::protects_base(state) {
             if let Some(original) = state.artifact_manifests.entries.get(TRAINING_DATASET) {
@@ -245,6 +271,10 @@ impl ArtifactRecorder {
         if write == ColmapWrite::Database {
             cache.database = None;
         }
+        if write != ColmapWrite::TrainingDataset {
+            cache.resume_model = None;
+            cache.registered_pixels = None;
+        }
         cache.stages.retain(|stage, _| match write {
             ColmapWrite::Database | ColmapWrite::Reconstruction => *stage == PREPARED,
             ColmapWrite::TrainingDataset => matches!(*stage, PREPARED | RECONSTRUCTION),
@@ -263,10 +293,14 @@ struct CaptureCache {
     owner: Option<(PathBuf, Option<Uuid>)>,
     stages: BTreeMap<&'static str, CachedStage>,
     database: Option<CachedDatabase>,
+    registered_pixels: Option<downstream::RegisteredPixels>,
+    resume_model: Option<String>,
     #[cfg(test)]
     stage_captures: BTreeMap<&'static str, u64>,
     #[cfg(test)]
     database_captures: u64,
+    #[cfg(test)]
+    database_hashes: u64,
 }
 
 struct CachedStage {
@@ -351,24 +385,83 @@ impl CaptureCache {
         &mut self,
         paths: &ProjectPaths,
         cancel: &CancellationToken,
+        hash: bool,
+        recovered: bool,
     ) -> Result<(DatabaseSummary, ArtifactFile)> {
         let path = paths.colmap.join("database.db");
-        let stamp = database_stamps(&path, cancel)?;
-        if let Some(cached) = &self.database {
-            if reliable_stamps(&stamp) && cached.stamp == stamp {
-                return Ok((cached.summary.clone(), cached.file.clone()));
-            }
+        let mut stamp = database_stamps(&path, cancel)?;
+        let cached = self
+            .database
+            .as_ref()
+            .filter(|cached| !recovered && reliable_stamps(&stamp) && cached.stamp == stamp);
+        if let Some(cached) = cached.filter(|c| !hash || c.file.sha256.is_some()) {
+            return Ok((cached.summary.clone(), cached.file.clone()));
         }
-        let summary = validate_database_cancellable(&path, cancel)?;
-        let file = describe_file_cancellable(&paths.project, &path, true, cancel)?;
+
+        // SQLite owns the pending-byte range above 1 GiB under EXCLUSIVE.
+        // After checkpointing, bind the semantic read and any necessary raw
+        // digest to a new shared read transaction, then check the family again.
+        let reader = if recovered {
+            let db = Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(database_error)?;
+            db.busy_timeout(std::time::Duration::ZERO)
+                .map_err(database_error)?;
+            db.execute_batch("BEGIN").map_err(database_error)?;
+            Some(db)
+        } else {
+            None
+        };
+        let summary = if let Some(cached) = cached {
+            cached.summary.clone()
+        } else {
+            let result = match &reader {
+                Some(db) => read_database_summary(db, cancel),
+                None => read_database_summary(&open_immutable_database(&path)?, cancel),
+            };
+            result.map_err(|e| {
+                e.with_io_diagnostic(
+                    "artifact_validation_operation=read_sqlite_summary\npath_role=colmap_database",
+                )
+            })?
+        };
+        let file = describe_file_cancellable(&paths.project, &path, hash, cancel).map_err(|e| {
+            e.with_io_diagnostic(
+                "artifact_validation_operation=describe_database\npath_role=colmap_database",
+            )
+        })?;
+        if let Some(reader) = reader {
+            reader.close().map_err(|(_, e)| database_error(e))?;
+        }
         check_cancel(cancel)?;
-        if database_stamps(&path, cancel)? != stamp {
+        let after = database_stamps(&path, cancel)?;
+        if recovered
+            && after.len() == stamp.len() + 1
+            && after.iter().all(|entry| {
+                stamp.contains(entry)
+                    || (entry.path == paths.colmap.join("database.db-wal")
+                        && entry.length == 0
+                        && !stamp.iter().any(|prior| prior.path == entry.path))
+            })
+        {
+            // A first read of a clean WAL database can create an empty WAL.
+            // Only that addition can be attributed to the reader. Any data,
+            // replacement or modification in the original family is rejected.
+            stamp = after;
+        } else if after != stamp {
             self.database = None;
             return Err(database_in_use("COLMAP database changed during validation"));
         }
         #[cfg(test)]
-        {
+        if cached.is_none() {
             self.database_captures += 1;
+        }
+        #[cfg(test)]
+        if hash {
+            self.database_hashes += 1;
         }
         self.database = Some(CachedDatabase {
             stamp,
@@ -674,10 +767,43 @@ pub(super) enum WorkingDatabaseRecovery {
 /// caller must first resolve publication/candidate fast paths and own the run
 /// lock. RebuildRequired is a request for a durable archive barrier, not
 /// permission to remove individual sidecars or restart against a stale model.
-pub(super) fn recover_working_database(
+#[cfg(test)]
+fn recover_working_database(
     paths: &ProjectPaths,
     state: &PipelineStateFile,
     cancel: &CancellationToken,
+) -> Result<WorkingDatabaseRecovery> {
+    ArtifactRecorder::default().recover_working_database(paths, state, None, cancel)
+}
+
+fn needs_matching_hash(state: &PipelineStateFile) -> bool {
+    state
+        .artifact_manifests
+        .entries
+        .get(MATCHING)
+        .and_then(|saved| saved.semantic_identity.as_deref())
+        .is_none_or(|id| !id.starts_with(MATCHING_SEMANTIC_PREFIX))
+}
+
+impl ArtifactRecorder {
+    pub(super) fn recover_working_database(
+        &self,
+        paths: &ProjectPaths,
+        state: &PipelineStateFile,
+        run_id: Option<Uuid>,
+        cancel: &CancellationToken,
+    ) -> Result<WorkingDatabaseRecovery> {
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.bind(paths, run_id);
+        recover_database_family(paths, state, cancel, &mut cache)
+    }
+}
+
+fn recover_database_family(
+    paths: &ProjectPaths,
+    state: &PipelineStateFile,
+    cancel: &CancellationToken,
+    cache: &mut CaptureCache,
 ) -> Result<WorkingDatabaseRecovery> {
     check_cancel(cancel)?;
     if state
@@ -737,26 +863,31 @@ pub(super) fn recover_working_database(
     for sidecar in existing_sidecars {
         reject_shared_recovery_file(&sidecar)?;
     }
-    // Historical tasks have no semantic manifest. An unchanged main-file hash
-    // may continue through their existing strict validator; changed bytes
-    // cannot be used to manufacture evidence for an old reconstructed model.
-    let before = describe_file_cancellable(&paths.project, &path, true, cancel)?;
+    // Only matching checkpoints predating semantic evidence need raw bytes.
+    let matching_complete = state.matching_complete
+        || state
+            .reshoot
+            .as_ref()
+            .is_some_and(|r| r.incremental_matching_complete);
+    let hash = matching_complete && needs_matching_hash(state);
+    let original = database_file_guard(&path)?;
+    let before = (hash && !state.artifact_manifests.entries.contains_key(MATCHING))
+        .then(|| describe_file_cancellable(&paths.project, &path, true, cancel))
+        .transpose()?;
+    #[cfg(test)]
+    if before.is_some() {
+        cache.database_hashes += 1;
+    }
     let recovered = (|| {
         let connection = super::sqlite_recovery::settle(&path, cancel)?;
-        let summary = read_database_summary(&connection, cancel)?;
-        // Bind the semantic read to bytes while SQLite still owns the lock.
-        // This plain read deliberately does not open Windows change-evidence
-        // handles. A writer after close must not pair a stale summary with new
-        // bytes in the manifest below.
-        let locked_sha256 = hash_file_cancellable(&path, cancel)?;
-        // Close SQLite before filesystem change-evidence handles (Windows).
         connection
             .close()
             .map_err(|(_, error)| database_error(error))?;
-        database_stamps(&path, cancel)?;
-        let file = describe_file_cancellable(&paths.project, &path, true, cancel)?;
-        ensure_recovered_file_identity(&locked_sha256, &file)?;
-        Ok::<_, SplatError>((summary, file))
+        check_cancel(cancel)?;
+        verify_database_file(&original, &path)?;
+        let evidence = cache.database(paths, cancel, hash, true)?;
+        verify_database_file(&original, &path)?;
+        Ok::<_, SplatError>(evidence)
     })();
     let (summary, file) = match recovered {
         Ok(value) => value,
@@ -776,11 +907,6 @@ pub(super) fn recover_working_database(
             }
         }
     }
-    let matching_complete = state.matching_complete
-        || state
-            .reshoot
-            .as_ref()
-            .is_some_and(|value| value.incremental_matching_complete);
     if matching_complete {
         if let Some(saved) = state.artifact_manifests.entries.get(MATCHING) {
             let current = database_manifest_for_file(
@@ -795,7 +921,10 @@ pub(super) fn recover_working_database(
                     reason: "sqlite_recovery_matching_changed",
                 });
             }
-        } else if !same_file_content(&before, &file) {
+        } else if before
+            .as_ref()
+            .is_none_or(|old| !same_file_content(old, &file))
+        {
             return Ok(WorkingDatabaseRecovery::RebuildRequired {
                 reason: "sqlite_recovery_legacy_identity_unproven",
             });
@@ -804,13 +933,36 @@ pub(super) fn recover_working_database(
     Ok(WorkingDatabaseRecovery::Reusable)
 }
 
-fn ensure_recovered_file_identity(locked_sha256: &str, file: &ArtifactFile) -> Result<()> {
-    if file.sha256.as_deref() != Some(locked_sha256) {
+// Keep the original file alive across the exclusive-to-read-only handoff.
+// Deny rename on Windows without interfering with SQLite's own writes.
+fn database_file_guard(path: &Path) -> Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    Ok(options.open(path)?)
+}
+
+fn verify_database_file(original: &File, path: &Path) -> Result<()> {
+    let current = std::fs::symlink_metadata(path)?;
+    let guard = original.metadata()?;
+    #[cfg(unix)]
+    let changed = {
+        use std::os::unix::fs::MetadataExt;
+        (current.dev(), current.ino()) != (guard.dev(), guard.ino())
+    };
+    #[cfg(not(unix))]
+    let changed = current.len() != guard.len() || current.modified()? != guard.modified()?;
+    if changed || !current.file_type().is_file() {
         return Err(database_in_use(
             "COLMAP database changed after SQLite recovery",
         ));
     }
-    Ok(())
+    reject_shared_recovery_file(path)
 }
 
 /// Preserve prepared pixels, recipes, source snapshots and every rescue ledger.
@@ -933,6 +1085,7 @@ pub fn capture_collection_artifacts(
         run_id,
         &mut CaptureCache::default(),
         &CancellationToken::new(),
+        &mut None,
     )
 }
 
@@ -942,6 +1095,7 @@ fn capture_with_cache(
     run_id: Option<Uuid>,
     cache: &mut CaptureCache,
     cancel: &CancellationToken,
+    rejected: &mut Option<ColmapWrite>,
 ) -> Result<ArtifactManifestSet> {
     check_cancel(cancel)?;
     // A rejected cache must be durably archived before any later weak cache
@@ -956,6 +1110,16 @@ fn capture_with_cache(
         });
     };
     let attempt = attempt_label(run_id);
+    if let Some(identity) = &cache.resume_model {
+        let model = downstream::verified_chain(state)?.ok_or_else(untrusted_artifact)?;
+        if &model.artifact_identity != identity {
+            return Err(untrusted_artifact());
+        }
+        let mut entries = state.artifact_manifests.entries.clone();
+        entries.remove(TRAINING_DATASET);
+        entries.remove(BRUSH_CANDIDATE);
+        return capture_training_tail(paths, state, cache, cancel, &attempt, entries);
+    }
     let source_identity = source_identity(state, checkpoint)?;
     let mut entries = BTreeMap::new();
     let mut prepared_identity = None;
@@ -999,7 +1163,9 @@ fn capture_with_cache(
         let prepared = prepared_identity
             .as_deref()
             .ok_or_else(untrusted_artifact)?;
-        let (summary, file) = cache.database(paths, cancel)?;
+        let (summary, file) = cache
+            .database(paths, cancel, true, false)
+            .inspect_err(|_| *rejected = Some(ColmapWrite::Database))?;
         let manifest = database_manifest_for_file(
             file,
             &attempt,
@@ -1016,7 +1182,11 @@ fn capture_with_cache(
     if state.matching_complete {
         let feature = feature_identity.as_deref().ok_or_else(untrusted_artifact)?;
         if database.is_none() {
-            database = Some(cache.database(paths, cancel)?);
+            database = Some(
+                cache
+                    .database(paths, cancel, true, false)
+                    .inspect_err(|_| *rejected = Some(ColmapWrite::Database))?,
+            );
         }
         let (summary, file) = database.as_ref().expect("database was assigned");
         let manifest = database_manifest_for_file(
@@ -1030,7 +1200,6 @@ fn capture_with_cache(
         entries.insert(MATCHING.into(), manifest);
     }
 
-    let mut reconstruction_identity = None;
     if state.reconstruction_complete {
         let upstream = if checkpoint.imported_reconstruction {
             prepared_identity.as_deref()
@@ -1038,42 +1207,88 @@ fn capture_with_cache(
             matching_identity.as_deref()
         }
         .ok_or_else(untrusted_artifact)?;
-        let manifest = cache.stage(
-            RECONSTRUCTION,
-            serde_json::to_vec(&upstream)?,
-            &[paths.colmap.join("authoritative")],
-            cancel,
-            || {
-                capture_reconstruction_cancellable(
-                    paths,
-                    &attempt,
-                    upstream,
-                    database.as_ref().map(|(summary, _)| summary),
-                    cancel,
-                )
-            },
-        )?;
-        reconstruction_identity = Some(manifest.artifact_identity.clone());
+        let manifest = cache
+            .stage(
+                RECONSTRUCTION,
+                serde_json::to_vec(&upstream)?,
+                &[paths.colmap.join("authoritative")],
+                cancel,
+                || {
+                    capture_reconstruction_cancellable(
+                        paths,
+                        &attempt,
+                        upstream,
+                        database.as_ref().map(|(summary, _)| summary),
+                        cancel,
+                    )
+                },
+            )
+            .inspect_err(|_| *rejected = Some(ColmapWrite::Reconstruction))?;
         entries.insert(RECONSTRUCTION.into(), manifest);
     }
+    capture_training_tail(paths, state, cache, cancel, &attempt, entries)
+}
 
+fn training_roots(paths: &ProjectPaths) -> [PathBuf; 4] {
+    let root = paths.brush.join("dataset");
+    [
+        "inputs-dataset.json",
+        "images",
+        "sparse",
+        "foreground_masks",
+    ]
+    .map(|name| root.join(name))
+}
+
+fn capture_training_tail(
+    paths: &ProjectPaths,
+    state: &PipelineStateFile,
+    cache: &mut CaptureCache,
+    cancel: &CancellationToken,
+    attempt: &str,
+    mut entries: BTreeMap<String, ArtifactManifest>,
+) -> Result<ArtifactManifestSet> {
+    let checkpoint = state.inputs.as_ref().ok_or_else(untrusted_artifact)?;
     let mut dataset_identity = None;
     if checkpoint.reference_image.is_some() || state.brush_complete {
-        let upstream = reconstruction_identity
-            .as_deref()
-            .ok_or_else(untrusted_artifact)?;
-        let root = paths.brush.join("dataset");
+        let upstream = entries
+            .get(RECONSTRUCTION)
+            .ok_or_else(untrusted_artifact)?
+            .artifact_identity
+            .as_str();
+        let recheck_pixels = cache.resume_model.is_some()
+            && state
+                .artifact_manifests
+                .entries
+                .contains_key(TRAINING_DATASET);
         let manifest = cache.stage(
             TRAINING_DATASET,
             serde_json::to_vec(&upstream)?,
-            &[
-                root.join("inputs-dataset.json"),
-                root.join("images"),
-                root.join("sparse"),
-            ],
+            &training_roots(paths),
             cancel,
-            || capture_training_dataset_cancellable(paths, &attempt, upstream, cancel),
+            || {
+                let manifest =
+                    capture_training_dataset_cancellable(paths, attempt, upstream, cancel)?;
+                if recheck_pixels {
+                    crate::pipeline::runner::input_dataset::verify_training_rasters(
+                        &paths.brush.join("dataset"),
+                        None,
+                        cancel,
+                    )?;
+                }
+                Ok(manifest)
+            },
         )?;
+        if state.brush_complete
+            && cache.resume_model.is_some()
+            && state
+                .artifact_manifests
+                .entries
+                .get(TRAINING_DATASET)
+                .is_none_or(|saved| !exact_manifest_match(saved, &manifest))
+        {
+            return Err(untrusted_artifact());
+        }
         dataset_identity = Some(manifest.artifact_identity.clone());
         entries.insert(TRAINING_DATASET.into(), manifest);
     }
@@ -1097,7 +1312,7 @@ fn capture_with_cache(
             ))?,
             &[root.join("final.ply.tmp"), root.join("final.ply.tmp.ply")],
             cancel,
-            || capture_candidate_cancellable(paths, state, &attempt, upstream, cancel),
+            || capture_candidate_cancellable(paths, state, attempt, upstream, cancel),
         )?;
         entries.insert(BRUSH_CANDIDATE.into(), manifest);
     }
@@ -1124,19 +1339,44 @@ pub async fn normalize_collection_cancellable(
     run_id: Option<Uuid>,
     cancel: &CancellationToken,
 ) -> Result<bool> {
-    check_cancel(cancel)?;
-    let paths = paths.clone();
-    let mut normalized = Box::new(state.clone());
-    let worker_cancel = cancel.clone();
-    let (normalized, changed) = crate::presets::spawn_pipeline_blocking(move || {
-        let changed = normalize_collection_inner(&paths, &mut normalized, run_id, &worker_cancel)?;
-        Ok::<_, SplatError>((normalized, changed))
-    })
-    .await
-    .map_err(|error| SplatError::Process(format!("Artifact normalization failed: {error}")))??;
-    check_cancel(cancel)?;
-    *state = *normalized;
-    Ok(changed)
+    ArtifactRecorder::default()
+        .normalize_collection(paths, state, run_id, cancel)
+        .await
+}
+
+impl ArtifactRecorder {
+    pub(super) async fn normalize_collection(
+        &self,
+        paths: &ProjectPaths,
+        state: &mut PipelineStateFile,
+        run_id: Option<Uuid>,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        check_cancel(cancel)?;
+        let paths = paths.clone();
+        let mut normalized = Box::new(state.clone());
+        let worker_cancel = cancel.clone();
+        let cache = self.cache.clone();
+        let (normalized, changed) = crate::presets::spawn_pipeline_blocking(move || {
+            let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.bind(&paths, run_id);
+            let changed = normalize_collection_inner(
+                &paths,
+                &mut normalized,
+                run_id,
+                &worker_cancel,
+                &mut cache,
+            )?;
+            Ok::<_, SplatError>((normalized, changed))
+        })
+        .await
+        .map_err(|error| {
+            SplatError::Process(format!("Artifact normalization failed: {error}"))
+        })??;
+        check_cancel(cancel)?;
+        *state = *normalized;
+        Ok(changed)
+    }
 }
 
 /// Prove a publication candidate before touching disposable working databases.
@@ -1244,6 +1484,7 @@ fn normalize_collection_inner(
     state: &mut PipelineStateFile,
     run_id: Option<Uuid>,
     cancel: &CancellationToken,
+    cache: &mut CaptureCache,
 ) -> Result<bool> {
     check_cancel(cancel)?;
     let Some(mut checkpoint) = state.inputs.clone() else {
@@ -1294,6 +1535,10 @@ fn normalize_collection_inner(
             .iter()
             .any(|source| source.mask_preparation.is_some())
             || !checkpoint.mask_bindings.is_empty();
+        super::runner::prepared_recovery::retain_video_plans(
+            &mut checkpoint,
+            state.features_complete || state.reconstruction_complete,
+        )?;
         invalidate_prepared(state, &mut checkpoint);
         if masked_preparation {
             // Do not leave half an explicit foreground set in the next
@@ -1321,28 +1566,20 @@ fn normalize_collection_inner(
         }
     }
 
-    let database = usable_validation(
-        prepared
-            .then(|| validate_database_cancellable(&paths.colmap.join("database.db"), cancel))
-            .transpose(),
-        cancel,
-    )?;
-    // Deep recovery still reads and validates the database on every new run,
-    // but features and matching refer to the same file, so hash it only once.
-    let database_file = usable_validation(
-        database
-            .as_ref()
-            .map(|_| {
-                describe_file_cancellable(
-                    &paths.project,
-                    &paths.colmap.join("database.db"),
-                    true,
+    let (database, database_file) = usable_validation(
+        (prepared && !checkpoint.imported_reconstruction)
+            .then(|| {
+                cache.database(
+                    paths,
                     cancel,
+                    state.matching_complete && needs_matching_hash(state),
+                    false,
                 )
             })
             .transpose(),
         cancel,
-    )?;
+    )?
+    .unzip();
     let prepared_identity = retained
         .entries
         .get(PREPARED)
@@ -1454,12 +1691,13 @@ fn normalize_collection_inner(
         .transpose(),
         cancel,
     )?;
-    let reconstruction = current_reconstruction.as_ref().is_some_and(|current| {
-        previous
-            .entries
-            .get(RECONSTRUCTION)
-            .is_some_and(|saved| exact_manifest_match(saved, current))
-    });
+    let reconstruction = match (
+        previous.entries.get(RECONSTRUCTION),
+        current_reconstruction.as_ref(),
+    ) {
+        (Some(saved), Some(current)) => downstream::same_model(saved, current)?,
+        _ => false,
+    };
     state.reconstruction_complete &= reconstruction;
     if reconstruction {
         retained.entries.insert(
@@ -4775,6 +5013,8 @@ mod tests {
     #[tokio::test]
     async fn cold_persist_journal_does_not_invalidate_saved_sfm() {
         let mut fixture = fixture(false);
+        let recorder = ArtifactRecorder::default();
+        let cancel = CancellationToken::new();
         fixture.state.brush_complete = false;
         std::fs::write(
             fixture.paths.colmap.join("database.db-journal"),
@@ -4782,15 +5022,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            recover_working_database(&fixture.paths, &fixture.state, &CancellationToken::new())
+            recorder
+                .recover_working_database(&fixture.paths, &fixture.state, None, &cancel)
                 .unwrap(),
             WorkingDatabaseRecovery::Reusable
         );
-        normalize_collection(&fixture.paths, &mut fixture.state, None)
+        recorder
+            .normalize_collection(&fixture.paths, &mut fixture.state, None, &cancel)
             .await
             .unwrap();
         assert!(fixture.state.matching_complete && fixture.state.reconstruction_complete);
         assert!(fixture.state.retry_cache_pending.is_empty());
+        let cache = recorder.cache.lock().unwrap();
+        assert_eq!(cache.database_hashes, 0);
+        if reliable_stamps(&cache.database.as_ref().unwrap().stamp) {
+            assert_eq!(cache.database_captures, 1);
+        }
     }
 
     #[test]
@@ -4995,18 +5242,236 @@ mod tests {
         let fixture = fixture(false);
         let path = fixture.paths.colmap.join("database.db");
         let cancel = CancellationToken::new();
-        let locked = hash_file_cancellable(&path, &cancel).unwrap();
+        let original = database_file_guard(&path).unwrap();
+        let mut cache = CaptureCache::default();
+        let (_, old) = cache.database(&fixture.paths, &cancel, true, true).unwrap();
+        drop(original);
         let db = Connection::open(&path).unwrap();
         db.execute_batch("PRAGMA user_version=123").unwrap();
         drop(db);
-        let changed =
-            describe_file_cancellable(&fixture.paths.project, &path, true, &cancel).unwrap();
-        let error = ensure_recovered_file_identity(&locked, &changed).unwrap_err();
+        let (_, changed) = cache
+            .database(&fixture.paths, &cancel, true, false)
+            .unwrap();
+        assert!(!same_file_content(&old, &changed));
+        assert_eq!(cache.database_captures, 2);
+    }
+
+    #[test]
+    #[ignore = "QA only: creates and keeps a dedicated SQLite fixture under TEMP"]
+    fn windows_large_database_production_recovery() {
+        let mib: u32 = std::env::var("OOOSPLAT_QA_DB_MIB")
+            .expect("set dedicated fixture size")
+            .parse()
+            .unwrap();
+        assert!((1..=2048).contains(&mib));
+        let root = tempfile::Builder::new()
+            .prefix("p103-sqlite-")
+            .tempdir()
+            .unwrap()
+            .keep();
+        let paths = ProjectPaths::existing(Uuid::new_v4(), root.join("project"));
+        std::fs::create_dir_all(&paths.colmap).unwrap();
+        let path = paths.colmap.join("database.db");
+        eprintln!("QA SQLite fixture {}", root.display());
+        create_database(&path);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=PERSIST; CREATE TABLE padding(data BLOB); BEGIN")
+            .unwrap();
+        for _ in 0..mib {
+            db.execute("INSERT INTO padding VALUES(zeroblob(1048576))", [])
+                .unwrap();
+        }
+        db.execute_batch("COMMIT; PRAGMA user_version=3").unwrap();
+        db.close().unwrap();
+        let journal = paths.colmap.join("database.db-journal");
+        let bytes = std::fs::metadata(&path).unwrap().len();
+        let length = std::fs::metadata(&journal).unwrap().len();
+        assert!(length > 0 && journal_is_cold(&journal, length).unwrap());
+        assert!(bytes >= u64::from(mib) * 1024 * 1024);
+        let cancel = CancellationToken::new();
+        let mut state = PipelineStateFile::created(Quality::Balanced);
+        // Exercise the pre-manifest case requiring both a byte comparison
+        // and semantic validation, including SQLite's pending byte.
+        state.matching_complete = true;
+        let recorder = ArtifactRecorder::default();
+        let started = std::time::Instant::now();
         assert_eq!(
-            error.io_error().unwrap().kind(),
-            std::io::ErrorKind::WouldBlock
+            recorder
+                .recover_working_database(&paths, &state, None, &cancel)
+                .unwrap(),
+            WorkingDatabaseRecovery::Reusable
         );
-        assert!(!invalid_artifact_error(&error));
+        let elapsed = started.elapsed();
+        let mut cache = recorder.cache.lock().unwrap();
+        let (_, file) = cache.database(&paths, &cancel, true, false).unwrap();
+        assert!(file.sha256.is_some());
+        eprintln!("bytes={bytes} recovery={elapsed:?} repeated_validation={:?} semantic_reads={} full_hashes={} sha256={:?}",
+            started.elapsed() - elapsed, cache.database_captures, cache.database_hashes, file.sha256);
+    }
+
+    #[tokio::test]
+    async fn training_resume_uses_registered_images_then_independent_pixels_through_publication() {
+        let mut f = fixture(false);
+        let cancel = CancellationToken::new();
+        let authority = f.paths.colmap.join("authoritative");
+        let root = f.paths.brush.join("dataset");
+        let model = read_model(&authority).unwrap();
+        model.write(&authority).unwrap();
+        model.write(&root.join("sparse/0")).unwrap();
+        let checkpoint = f.state.inputs.as_mut().unwrap();
+        checkpoint.reference_image = None;
+        checkpoint.execution_plan = Some(crate::pipeline::execution_plan::ExecutionPlan::normal());
+        checkpoint
+            .source_adoption
+            .push(crate::pipeline::inputs::SourceAdoption {
+                source_id: "source".into(),
+                planned_frames: 1,
+                prepared_frames: 1,
+                registered_frames: 1,
+                adopted: true,
+                omitted_reason: None,
+            });
+        f.state.generation_policy = Some(Default::default());
+        f.state.brush_complete = false;
+        let recorder = ArtifactRecorder::default();
+        recorder
+            .record(&f.paths, &mut f.state, None, &cancel)
+            .await
+            .unwrap();
+        recorder
+            .seal_registered_views(
+                &f.paths,
+                &mut f.state,
+                vec!["normal.png".into()],
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        let digest = recorder
+            .registered_pixels(
+                vec![("normal.png".into(), f.paths.frames.join("normal.png"))],
+                &cancel,
+                None,
+            )
+            .unwrap();
+        std::fs::rename(
+            f.paths.colmap.join("database.db"),
+            f.paths.work.join("held.db"),
+        )
+        .unwrap();
+        let recorder = ArtifactRecorder::default();
+        let ready = recorder
+            .resume_training(&f.paths, &f.state, None, cancel.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready.model, authority);
+        assert!(ready.dataset.is_none());
+        let key = serde_json::to_string(&(
+            "content-bound-dataset-v1",
+            3,
+            downstream::binary_identity(&f.state.artifact_manifests.entries[RECONSTRUCTION])
+                .unwrap(),
+            &digest,
+            ["normal.png"],
+            f.state.preset,
+            crate::video::panorama::CONVERSION_VERSION,
+            true,
+        ))
+        .unwrap();
+        let sign = root.join("inputs-dataset.json");
+        let mut signature: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&sign).unwrap()).unwrap();
+        signature[0] = serde_json::json!(key);
+        signature[1]["derivation_version"] = serde_json::json!(3);
+        std::fs::write(&sign, serde_json::to_vec(&signature).unwrap()).unwrap();
+        f.state.inputs.as_mut().unwrap().reference_image = Some("normal.png".into());
+        f.state.brush_training.dataset_identity = Some(key);
+        recorder
+            .record(&f.paths, &mut f.state, None, &cancel)
+            .await
+            .unwrap();
+        std::fs::rename(&authority, f.paths.work.join("held-model")).unwrap();
+        std::fs::rename(&f.paths.frames, f.paths.work.join("held-frames")).unwrap();
+        let recorder = ArtifactRecorder::default();
+        let ready = recorder
+            .resume_training(&f.paths, &f.state, None, cancel.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ready.dataset.is_some());
+        assert_eq!(ready.report.points_3d, 1);
+        f.state.brush_complete = true;
+        recorder
+            .record(&f.paths, &mut f.state, None, &cancel)
+            .await
+            .unwrap();
+        assert!(f
+            .state
+            .artifact_manifests
+            .entries
+            .contains_key(BRUSH_CANDIDATE));
+        assert_eq!(recorder.capture_counts().1, 0);
+        let image = root.join("images/normal.png");
+        let mut bytes = std::fs::read(&image).unwrap();
+        let date = image.metadata().unwrap().modified().unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&image, bytes).unwrap();
+        File::options()
+            .write(true)
+            .open(image)
+            .unwrap()
+            .set_modified(date)
+            .unwrap();
+        assert!(recorder
+            .record(&f.paths, &mut f.state, None, &cancel)
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn registered_pixels_reject_equal_length_replacement_even_with_restored_time() {
+        let f = fixture(false);
+        let path = f.paths.frames.join("normal.png");
+        let recorder = ArtifactRecorder::default();
+        let cancel = CancellationToken::new();
+        let digest = || {
+            recorder
+                .registered_pixels(vec![("normal.png".into(), path.clone())], &cancel, None)
+                .unwrap()
+        };
+        let mut pixels = image::open(&path).unwrap().to_rgb8();
+        let write = |pixels: &image::RgbImage| {
+            use image::ImageEncoder;
+            let mut output = Vec::new();
+            image::codecs::png::PngEncoder::new_with_quality(
+                &mut output,
+                image::codecs::png::CompressionType::Uncompressed,
+                image::codecs::png::FilterType::NoFilter,
+            )
+            .write_image(
+                pixels.as_raw(),
+                pixels.width(),
+                pixels.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+            std::fs::write(&path, output).unwrap();
+        };
+        write(&pixels);
+        let original = digest();
+        let meta = path.metadata().unwrap();
+        pixels.get_pixel_mut(0, 0)[0] ^= 1;
+        write(&pixels);
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(meta.modified().unwrap())
+            .unwrap();
+        assert_eq!(path.metadata().unwrap().len(), meta.len());
+        assert_eq!(image::image_dimensions(&path).unwrap(), pixels.dimensions());
+        assert_ne!(digest(), original);
     }
 
     #[tokio::test]

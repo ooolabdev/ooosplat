@@ -125,6 +125,26 @@ pub struct ResolvedHardwarePlan {
 }
 
 impl ResolvedHardwarePlan {
+    /// Display summaries can change independently of the selected adapter.
+    pub(crate) fn same_execution_device(&self, now: &Self) -> bool {
+        self.same_training_device(now)
+            && self.brush_device == now.brush_device
+            && self.colmap_gpu_index == now.colmap_gpu_index
+            && self.colmap_backend == now.colmap_backend
+            && self.ba_backend == now.ba_backend
+    }
+
+    pub(crate) fn same_training_device(&self, now: &Self) -> bool {
+        !self.selection.local_device_id.is_empty()
+            && self.selection == now.selection
+            && self.device_name == now.device_name
+            && self.device_vendor == now.device_vendor
+            && (self.brush_device == now.brush_device
+                || self.selection_confidence == SelectionConfidence::PciIdentity)
+            && self.brush_total_memory_mb == now.brush_total_memory_mb
+            && self.selection_confidence == now.selection_confidence
+    }
+
     pub fn brush_environment(&self) -> (OsString, OsString) {
         (
             OsString::from("CUBECL_WGPU_DEFAULT_DEVICE"),

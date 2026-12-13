@@ -4,11 +4,13 @@ import { mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import net from 'node:net';
 import path from 'node:path';
+import { stageBundledResources } from './bundled-resources';
 
 export interface Media {
   name: string; kind: 'images' | 'video'; count?: number; width?: number; height?: number;
   portrait?: boolean; alpha?: boolean; transparent?: boolean; erp?: boolean; fps?: number;
   duration?: number; timestamps?: number[]; reportedFrameCount?: number; missingFrames?: number[]; jpeg?: boolean; mismatchedDimensions?: boolean;
+  probeTimestampOverrides?: Record<number, { kind: 'unavailable' | 'missing' } | { kind: 'seconds'; seconds: number }>;
 }
 export interface Scenario {
   name: string; inputs: Media[]; allowedOperations?: string[]; multipleGpus?: boolean; cpuColmap?: boolean; sharedJsonReaders?: boolean;
@@ -17,7 +19,10 @@ export interface Scenario {
   sogSh3Fixture?: boolean;
   assistanceUnavailable?: boolean;
   startupWhileChecking?: boolean;
-  faults?: { operation: string; occurrence: number; outcome: 'success' | 'geometry' | 'mapper_bad_pair' | 'mapper_rejected_success' | 'disconnected_matches' | 'oom' | 'oom_unknown' | 'oom_legacy' | 'export' | 'crash' | 'io' | 'zero' | 'webgpu_incompatible' | 'geometry_incompatible' | 'geometry_oom' | 'dxc' | 'queue_oom' | 'fail_fast' | 'native_failed' | 'io_then_incompatible'; gate?: string; registered?: number; task?: number; source?: string; registeredBySource?: Record<string, number> }[];
+  faults?: { operation: string; occurrence: number; outcome: 'success' | 'geometry' | 'mapper_bad_pair' | 'mapper_rejected_success'
+    | 'mapper_empty_then_valid' | 'mapper_empty_only' | 'mapper_dangling_empty' | 'mapper_broken_nonempty'
+    | 'truncated_matrix' | 'damaged_prior_group'
+    | 'disconnected_matches' | 'oom' | 'oom_unknown' | 'oom_legacy' | 'export' | 'crash' | 'io' | 'zero' | 'webgpu_incompatible' | 'geometry_incompatible' | 'geometry_oom' | 'dxc' | 'queue_oom' | 'fail_fast' | 'native_failed' | 'io_then_incompatible'; gate?: string; registered?: number; task?: number; source?: string; registeredBySource?: Record<string, number> }[];
   barriers?: BarrierRule[];
   lateEvent?: { id: string; task: number; operation: string };
 }
@@ -80,13 +85,15 @@ export class NativeApp {
   page!: Page;
   private output = '';
   private readonly configuredAssistance = new Set<string>();
-  constructor(public root: string, private token: string, private playwright: typeof import('@playwright/test').chromium, private geometryAvailable = false) {}
+  constructor(public root: string, private token: string, private playwright: typeof import('@playwright/test').chromium,
+    private geometryAvailable = false, private keepMissingVideos = false) {}
   async start(waitForAssistance = true) {
     const port = await freePort();
     this.process = spawn(e2eExecutable('ooo-splat-e2e'), [], {
       cwd: workspace, windowsHide: true, env: {
         ...process.env, OOOSPLAT_E2E_ROOT: this.root, OOOSPLAT_E2E_TOKEN: this.token,
         OOOSPLAT_E2E_CDP_PORT: String(port),
+        OOOSPLAT_E2E_KEEP_MISSING_VIDEOS: this.keepMissingVideos ? '1' : '0',
         TEMP: path.join(this.root, 'temp'), TMP: path.join(this.root, 'temp'),
         WEBVIEW2_USER_DATA_FOLDER: path.join(this.root, 'webview'),
         WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --remote-debugging-address=127.0.0.1 --disable-background-networking`,
@@ -277,17 +284,23 @@ export class NativeApp {
     this.process = null;
   }
 }
-export const test = base.extend<{ app: NativeApp; scenario: Scenario }>({
+export const test = base.extend<{ app: NativeApp; scenario: Scenario; keepMissingVideos: boolean }>({
   scenario: [{ name: 'ordinary', inputs: [{ name: 'photos', kind: 'images' }] }, { option: true }],
-  app: async ({ playwright, scenario }, use, info) => {
+  keepMissingVideos: [false, { option: true }],
+  app: async ({ playwright, scenario, keepMissingVideos }, use, info) => {
     test.skip(process.platform !== 'win32', 'Native E2E requires Windows WebView2');
     const token = randomUUID();
     const root = path.join(workspace, '.cache/e2e/runs', `${info.workerIndex}-${token}`);
     await mkdir(path.join(root, 'temp'), { recursive: true });
     await writeFile(path.join(root, '.owner'), token);
+    const bundledRoot = process.env.OOOSPLAT_E2E_BUNDLED_ENGINES_ROOT;
+    if (scenario.geometryBundled && bundledRoot) {
+      const identity = await stageBundledResources(root, bundledRoot, process.env.OOOSPLAT_E2E_BUNDLED_MANIFEST_SHA256);
+      await info.attach('bundled-resource-selection', { body: JSON.stringify({ root, ...identity }), contentType: 'application/json' });
+    }
     const { assistanceUnavailable, startupWhileChecking, ...nativeScenario } = scenario;
     await writeFile(path.join(root, 'scenario.json'), JSON.stringify({ ...nativeScenario, allowedOperations: scenario.allowedOperations ?? (scenario.geometry ? [...operations, 'brush:help', 'inference:predict', 'inference:check-predict', ...(scenario.geometryBundled ? ['inference:probe', 'inference:check-probe'] : []), 'colmap:image_undistorter', ...(scenario.geometryCompute ? ['geometry:free_space', 'geometry:votes', 'geometry:check-pair'] : [])] : operations) }, null, 2));
-    const app = new NativeApp(root, token, playwright.chromium, Boolean(scenario.geometry && !assistanceUnavailable));
+    const app = new NativeApp(root, token, playwright.chromium, Boolean(scenario.geometry && !assistanceUnavailable), keepMissingVideos);
     try {
       await app.start(!startupWhileChecking);
       await use(app);

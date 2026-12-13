@@ -12,7 +12,7 @@ use crate::video::panorama;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Dataset {
+pub(in crate::pipeline) struct Dataset {
     pub path: PathBuf,
     pub has_erp: bool,
     pub max_edge: u32,
@@ -88,7 +88,7 @@ fn registered_pixel_identity(
     registered_pixel_identity_observed(pixels, cancel, None)
 }
 
-fn registered_pixel_identity_observed(
+pub(in crate::pipeline) fn registered_pixel_identity_observed(
     mut pixels: Vec<(String, PathBuf)>,
     cancel: &tokio_util::sync::CancellationToken,
     observer: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
@@ -129,6 +129,88 @@ fn model_pixel_identity(
     registered_pixel_identity_observed(pixels, cancel, None)
 }
 
+/// The signed dataset key records the registered input bytes. Native copies
+/// use that same digest; derived rasters need their own output digest.
+pub(in crate::pipeline) fn verified_training_views(
+    root: &Path,
+    state: &PipelineStateFile,
+    model_identity: &str,
+    source_pixels: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<Option<Dataset>> {
+    let (key, mut dataset): (String, Dataset) =
+        serde_json::from_slice(&std::fs::read(root.join("inputs-dataset.json"))?)?;
+    let Ok(fields) = serde_json::from_str::<serde_json::Value>(&key) else {
+        return Ok(None);
+    };
+    if fields[0] != "content-bound-dataset-v1"
+        || dataset.has_erp
+        || dataset.derivation_version != DATASET_DERIVATION_VERSION
+        || fields[1] != DATASET_DERIVATION_VERSION
+        || fields[6] != panorama::CONVERSION_VERSION
+        || !fields[7].is_boolean()
+    {
+        return Ok(None);
+    }
+    let checkpoint = state
+        .inputs
+        .as_ref()
+        .ok_or_else(|| SplatError::Process("Missing input checkpoint".into()))?;
+    let input = fields[3]
+        .as_str()
+        .filter(|v| v.len() == 64)
+        .ok_or_else(|| SplatError::Process("Missing training dataset identity".into()))?;
+    let order = checkpoint
+        .sources
+        .iter()
+        .flat_map(|s| &s.names)
+        .collect::<Vec<_>>();
+    if fields[2] != model_identity
+        || source_pixels.is_some_and(|saved| saved != input)
+        || fields[4] != serde_json::to_value(order)?
+        || fields[5] != serde_json::to_value(state.preset)?
+        || checkpoint.reference_image.as_ref() != Some(&dataset.reference)
+        || state
+            .brush_training
+            .dataset_identity
+            .as_ref()
+            .is_some_and(|saved| saved != &key)
+        || checkpoint.mask_bindings.is_empty() != dataset.mask_training.is_none()
+    {
+        return Err(SplatError::Process(
+            "Saved training recipe is incompatible with the regenerated training dataset".into(),
+        ));
+    }
+    if let Some(masks) = &dataset.mask_training {
+        if !masks.excluded.is_empty() || !masks.legacy_source_names.is_empty() {
+            return Ok(None);
+        }
+        let mut views = std::collections::BTreeMap::new();
+        for source in &checkpoint.sources {
+            if let Some(receipt) = &source.mask_preparation {
+                if checkpoint.mask_bindings.get(&source.id) != Some(&receipt.binding) {
+                    return Err(SplatError::Process(material_masks::IDENTITY_ERROR.into()));
+                }
+                views.extend(receipt.views.clone());
+            }
+        }
+        if masks.source_views != views || dataset.output_pixel_identity.is_none() {
+            return Err(SplatError::Process(material_masks::IDENTITY_ERROR.into()));
+        }
+    }
+    let model_root = root.join("sparse/0");
+    let training = read_model(&model_root)?;
+    dataset.verify_undistortion_repair(&model_root, cancel)?;
+    if model_pixel_identity(&training, &root.join("images"), cancel)?
+        != dataset.output_pixel_identity.as_deref().unwrap_or(input)
+    {
+        return Ok(None);
+    }
+    dataset.registered_dimensions = registered_training_dimensions(&training, &training)?;
+    dataset.path = root.to_owned();
+    Ok(Some(dataset))
+}
+
 /// Old native datasets copied or linked the registered frames. Their saved
 /// content key therefore proves both sets of pixels, even on a filesystem
 /// where a file can be replaced without changing its length or timestamp.
@@ -139,10 +221,10 @@ pub(super) fn verify_moge_base_pixels(
     let root = paths.brush.join("dataset");
     let authority = read_model(&paths.colmap.join("authoritative"))?;
     let source = model_pixel_identity(&authority, &paths.frames, cancel)?;
-    verify_moge_rasters(&root, Some(&source), cancel)
+    verify_training_rasters(&root, Some(&source), cancel)
 }
 
-pub(super) fn verify_moge_rasters(
+pub(in crate::pipeline) fn verify_training_rasters(
     root: &Path,
     actual_source: Option<&str>,
     cancel: &tokio_util::sync::CancellationToken,
@@ -952,8 +1034,9 @@ impl PipelineRunner {
             .collect::<Vec<_>>();
         let cancel = self.process_manager.child_token();
         let progress = verification.clone();
+        let recorder = self.artifact_recorder.clone();
         let content_identity = crate::presets::spawn_pipeline_blocking(move || {
-            registered_pixel_identity_observed(
+            recorder.registered_pixels(
                 pixels,
                 &cancel,
                 Some(&|current, total| progress.update(current, total)),
@@ -984,7 +1067,10 @@ impl PipelineRunner {
         let signature_bytes = match tokio::fs::read(&signature).await {
             Ok(bytes) => Some(bytes),
             Err(e) if reuse_only => return Err(e.into()),
-            Err(_) => None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(SplatError::Io(error).with_io_diagnostic(
+                "training_preparation_operation=read_dataset_signature\npath_role=training_dataset\nio_substep=read",
+            )),
         };
         if let Some(bytes) = signature_bytes {
             if let Ok((previous, mut dataset)) = serde_json::from_slice::<(String, Dataset)>(&bytes)
@@ -1100,8 +1186,10 @@ impl PipelineRunner {
                             })
                         {
                             let dimensions = registered_training_dimensions(&authority, &model)?;
-                            let pixels_match = if reuse == DatasetReuse::FirstMogeBinding
-                                || mask_training.is_some()
+                            let pixels_match = if previous == key
+                                && (reuse == DatasetReuse::FirstMogeBinding
+                                    || reuse == DatasetReuse::Normal
+                                    || mask_training.is_some())
                             {
                                 let images = root.join("images");
                                 let cancel = self.process_manager.child_token();

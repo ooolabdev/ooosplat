@@ -20,6 +20,9 @@ use tokio::io::AsyncReadExt;
 
 #[path = "application_activity.rs"]
 pub(super) mod application_activity;
+#[path = "colmap_diagnostics.rs"]
+mod colmap_diagnostics;
+use crate::diagnostics::colmap::{Output as ColmapOutput, Step as ColmapStep};
 #[cfg(test)]
 #[path = "continuation_reliability_tests.rs"]
 mod continuation_reliability_tests;
@@ -34,7 +37,7 @@ mod feature_progress_tests;
 #[path = "geometry_runner.rs"]
 mod geometry_runner;
 #[path = "input_dataset.rs"]
-mod input_dataset;
+pub(super) mod input_dataset;
 #[path = "inputs_runner.rs"]
 mod inputs_runner;
 pub(crate) use inputs_runner::recorded_collection_alpha_channel;
@@ -50,7 +53,7 @@ mod masked_preparation;
 #[path = "moge_fallback.rs"]
 pub(super) mod moge_fallback;
 #[path = "prepared_recovery.rs"]
-mod prepared_recovery;
+pub(super) mod prepared_recovery;
 #[cfg(test)]
 #[path = "recovery_8016f801.rs"]
 mod recovery_8016f801;
@@ -129,6 +132,7 @@ use crate::{
             prepare_scanned_image_sequence_with_preparation,
             validate_image_sequence_with_preparation,
         },
+        panorama::FrameTiming,
         scaled_video_dimensions, scan_image_sequence, validate_prepared_image_names,
         validate_prepared_image_sequence, validate_reshoot_image_sequence, video_can_scale_to,
         FramePlan, FrameSelectionStrategy, ImagePreparationObserver, ImagePreparationPhase,
@@ -769,20 +773,43 @@ impl PipelineRunner {
         paths: &ProjectPaths,
         state: &mut PipelineStateFile,
     ) -> Result<()> {
+        self.record_checked_artifacts(paths, state, None).await
+    }
+
+    async fn record_checked_artifacts(
+        &self,
+        paths: &ProjectPaths,
+        state: &mut PipelineStateFile,
+        check: Option<(ColmapStep, ColmapOutput)>,
+    ) -> Result<()> {
+        use super::artifacts::ColmapWrite;
         let activity = self.observed_activity("正在保存生成检查点");
+        let mut rejected = None;
         let result = self
             .artifact_recorder
-            .record(
+            .record_checked(
                 paths,
                 state,
                 self.execution_run_id,
                 &self.process_manager.child_token(),
+                &mut rejected,
             )
             .await;
         if result.is_ok() {
             activity.finish();
         }
         result.map_err(|error| {
+            if let Some((step, output)) = check {
+                if matches!(
+                    (step, rejected),
+                    (
+                        ColmapStep::FeatureDatabase | ColmapStep::MatchingDatabase,
+                        Some(ColmapWrite::Database)
+                    ) | (ColmapStep::ModelAdoption, Some(ColmapWrite::Reconstruction))
+                ) {
+                    self.reject_colmap(step, output, &error);
+                }
+            }
             error.with_io_diagnostic(
                 "artifact_operation=validate_and_capture\npath_role=work_artifacts",
             )
@@ -883,7 +910,26 @@ impl PipelineRunner {
     }
 
     pub(crate) fn save_hardware_plan(&self, state: &mut PipelineStateFile) -> Result<()> {
+        if let Some(saved) = &state.resolved_hardware {
+            if state.gpu_selection.as_ref() != Some(&saved.selection)
+                || !self
+                    .resolved_hardware()
+                    .is_some_and(|actual| saved.same_training_device(&actual))
+            {
+                return Err(SplatError::Process(
+                    "Saved training device does not match the selected device".into(),
+                ));
+            }
+            return Ok(());
+        }
         if let Some(plan) = self.resolved_hardware() {
+            if state
+                .gpu_selection
+                .as_ref()
+                .is_some_and(|selection| selection != &plan.selection)
+            {
+                return Err(SplatError::Process("GPU_SELECTION_CHANGED".into()));
+            }
             let admission = state
                 .brush_training
                 .capability_route
@@ -1668,6 +1714,11 @@ impl PipelineRunner {
             {
                 None
             }
+            _ if engine == Some(PipelineEngine::Colmap)
+                && !matches!(error, SplatError::Cancelled) =>
+            {
+                return self.colmap_rejection(error)?.log;
+            }
             _ => return None,
         };
         let operation = self
@@ -1698,6 +1749,14 @@ impl PipelineRunner {
     pub async fn verify_pipeline_engines(
         &self,
     ) -> Result<crate::engines::ColmapAccelerationStatus> {
+        self.verify_engines_for_selection(self.gpu_selection.as_ref())
+            .await
+    }
+
+    async fn verify_engines_for_selection(
+        &self,
+        selection: Option<&crate::engines::gpu_selection::GpuSelection>,
+    ) -> Result<crate::engines::ColmapAccelerationStatus> {
         let statuses = self.engines.check_all_for_task().await;
         for required in [
             EngineKind::Ffmpeg,
@@ -1726,7 +1785,7 @@ impl PipelineRunner {
             .find(|status| status.kind == EngineKind::Colmap)
             .and_then(|status| status.acceleration)
             .ok_or_else(|| SplatError::UnsupportedEngine("无法确定 COLMAP 自动加速状态".into()))?;
-        let (acceleration, hardware) = if let Some(selection) = self.gpu_selection.as_ref() {
+        let (acceleration, hardware) = if let Some(selection) = selection {
             let (hardware, acceleration) =
                 crate::engines::gpu_selection::resolve(&self.engines, selection, automatic).await?;
             (acceleration, Some(hardware))
@@ -1771,7 +1830,7 @@ impl PipelineRunner {
             target_dimensions,
             panorama,
             frame_removal_fps,
-            false,
+            None,
         ))
         .await
     }
@@ -1790,7 +1849,7 @@ impl PipelineRunner {
         target_dimensions: Option<(u32, u32)>,
         panorama: bool,
         frame_removal_fps: Option<f64>,
-        mask_lossless: bool,
+        mask_timing: Option<FrameTiming>,
     ) -> Result<PreparedFrames> {
         self.authorize_external_path(input)?;
         self.events
@@ -1832,18 +1891,20 @@ impl PipelineRunner {
                 Ok(UniformRatioFrameSelection.create_plan(video, &quality.preset()))
             }
         };
-        let mut plan = build_plan(&video)?;
-        self.record_material_frame_plan(
-            quality,
-            &video,
-            &plan,
-            self.reshoot_options.is_some(),
-            frame_removal_fps,
-        );
-        // Exact frame timing is shared by ordinary and ERP videos. It does not
-        // imply a projection change; only `panorama` selects the ERP path.
-        if mask_lossless || panorama || self.policy().is_some_and(|p| p.version >= 4) {
-            target_dimensions.ok_or_else(|| SplatError::Process("抽帧缺少目标尺寸".into()))?;
+        let timing = if panorama {
+            FrameTiming::Synchronized
+        } else {
+            mask_timing.unwrap_or(FrameTiming::ByIndex)
+        };
+        let mut plan;
+        if planner_enabled
+            || panorama
+            || mask_timing.is_some()
+            || self.policy().is_some_and(|p| p.version >= 4)
+        {
+            if panorama || mask_timing.is_some() || self.policy().is_some_and(|p| p.version >= 4) {
+                target_dimensions.ok_or_else(|| SplatError::Process("抽帧缺少目标尺寸".into()))?;
+            }
             self.events
                 .panorama_phase
                 .store(if panorama { 4 } else { 8 }, Ordering::Relaxed);
@@ -1863,32 +1924,17 @@ impl PipelineRunner {
                 &self.engines.ffprobe,
                 input,
                 &self.process_manager,
+                timing,
             )
             .await?;
-            // Metadata is an estimate, not an integrity obligation. This
-            // initial plan has not been adopted, so reuse the same policy over
-            // the actual frame range without another decode or extraction.
-            let actual_total = actual_times.len() as u64;
-            if video.total_frames != actual_total {
-                video.total_frames = actual_total;
-                plan = build_plan(&video)?;
-            }
+            // Only the initial selection is planned here. Count actual decoder
+            // records before allocating a plan from potentially stale metadata.
+            video.total_frames = actual_times.len() as u64;
+            plan = build_plan(&video)?;
             let times = crate::video::panorama::apply_frame_times(&mut plan, &actual_times)?;
             self.events
                 .panorama_phase
                 .store(u64::from(panorama), Ordering::Relaxed);
-            if let Some(total) = plan.bridge_source_frames {
-                video.total_frames = total;
-            }
-            // The real PTS table can refine counts and the effective sampling
-            // plan. Observe the final plan, not only its earlier estimate.
-            self.record_material_frame_plan(
-                quality,
-                &video,
-                &plan,
-                self.reshoot_options.is_some(),
-                frame_removal_fps,
-            );
             self.events.stage(
                 PipelineStage::ExtractingFrames,
                 0.0,
@@ -1906,7 +1952,16 @@ impl PipelineRunner {
                 serde_json::to_vec_pretty(&times)?,
             )
             .await?;
+        } else {
+            plan = build_plan(&video)?;
         }
+        self.record_material_frame_plan(
+            quality,
+            &video,
+            &plan,
+            self.reshoot_options.is_some(),
+            frame_removal_fps,
+        );
         self.events.stage(
             PipelineStage::PlanningFrames,
             1.0,
@@ -1922,7 +1977,7 @@ impl PipelineRunner {
         self.events.stage(
             PipelineStage::ExtractingFrames,
             0.0,
-            if video.has_alpha && !mask_lossless {
+            if video.has_alpha && mask_timing.is_none() {
                 "FFmpeg 正在同步提取透明 PNG 画面与 COLMAP Mask"
             } else {
                 "FFmpeg 开始提取画面"
@@ -1943,7 +1998,7 @@ impl PipelineRunner {
             Some(plan.estimated_frames),
             ObserverMode::Ffmpeg,
         );
-        let extraction = if mask_lossless {
+        let extraction = if mask_timing.is_some() {
             crate::engines::ffmpeg::extract_lossless_selected_frames(
                 &self.engines.ffmpeg,
                 input,
@@ -1954,6 +2009,7 @@ impl PipelineRunner {
                 logs.map(|path| path.join("ffmpeg.log")),
                 &self.process_manager,
                 Some(observer),
+                timing,
                 true,
             )
             .await?
@@ -1970,6 +2026,7 @@ impl PipelineRunner {
                 logs.map(|path| path.join("ffmpeg.log")),
                 &self.process_manager,
                 Some(observer),
+                timing,
             )
             .await?
         } else {
@@ -3637,6 +3694,7 @@ impl PipelineRunner {
                 )
                 .await;
         }
+        validate_work_order_recipe(&state, metadata.quality)?;
         Box::pin(self.check_saved_moge_output(&paths, &state)).await?;
         let preserve_moge_base = moge_fallback::protects_base(&state);
         let unbound_probe_resume = moge_fallback::awaiting_first_probe_binding(&state)
@@ -3669,8 +3727,12 @@ impl PipelineRunner {
         }
         let preserve_moge_device =
             preserve_moge_base || (unbound_probe_resume && state.resolved_hardware.is_some());
-        let early_acceleration = if preserve_moge_device && acceleration.is_none() {
-            let detected = self.verify_pipeline_engines().await?;
+        let bound_device = state.resolved_hardware.is_some() || state.gpu_selection.is_some();
+        let early_acceleration = if (preserve_moge_device || bound_device) && acceleration.is_none()
+        {
+            let detected = self
+                .verify_engines_for_selection(state.gpu_selection.as_ref())
+                .await?;
             self.events.acceleration(detected.clone());
             Some(detected)
         } else {
@@ -3679,17 +3741,33 @@ impl PipelineRunner {
         if unbound_probe_resume && preserve_moge_device {
             moge_fallback::verify_hardware(&state, self.resolved_hardware().as_ref())?;
         }
+        if bound_device && !preserve_moge_device {
+            if state.resolved_hardware.is_none()
+                && (state.features_complete
+                    || state.matching_complete
+                    || state.reconstruction_complete
+                    || state.brush_training.resolved.is_some())
+            {
+                return Err(SplatError::Process(
+                    legacy_work_order::UNRESTORABLE_RECIPE.into(),
+                ));
+            }
+            if state.resolved_hardware.is_some() {
+                self.save_hardware_plan(&mut state)?;
+            }
+        }
         let verified_moge_base = if preserve_moge_base {
             // Run the ordinary upstream validation once on a copy. Rejected
             // inputs must never reach its archive/rebuild paths for this recipe.
             let mut verified = state.clone();
-            crate::pipeline::artifacts::normalize_collection_cancellable(
-                &paths,
-                &mut verified,
-                self.execution_run_id,
-                &self.process_manager.child_token(),
-            )
-            .await?;
+            self.artifact_recorder
+                .normalize_collection(
+                    &paths,
+                    &mut verified,
+                    self.execution_run_id,
+                    &self.process_manager.child_token(),
+                )
+                .await?;
             if !verified.reconstruction_complete
                 || !verified.retry_cache_pending.is_empty()
                 || verified.artifact_manifests.entries.get("trainingDataset")
@@ -3753,26 +3831,49 @@ impl PipelineRunner {
             self.reconcile_collection_bridge(&project_manager, &paths, &mut state)
                 .await?;
         }
-        self.recover_work_order_database(&project_manager, &paths, &mut state)
-            .await?;
-        self.reconcile_legacy_focal_cache(&project_manager, &paths, &mut state)
-            .await?;
         let normalization_activity = self.observed_activity("正在检查可复用结果");
-        let artifacts_changed = if let Some(changed) = verified_moge_base {
+        let resume = self
+            .artifact_recorder
+            .resume_training(
+                &paths,
+                &state,
+                self.execution_run_id,
+                self.process_manager.child_token(),
+            )
+            .await?;
+        if resume.is_none() && verified_moge_base.is_none() {
+            self.recover_work_order_database(&project_manager, &paths, &mut state)
+                .await?;
+            self.reconcile_legacy_focal_cache(&project_manager, &paths, &mut state)
+                .await?;
+        }
+        let artifacts_changed = if let Some(verified) = resume.as_ref() {
+            verified.retain_validated(&mut state)
+        } else if let Some(changed) = verified_moge_base {
             changed
         } else if state.inputs.is_some() {
-            crate::pipeline::artifacts::normalize_collection_cancellable(
-                &paths,
-                &mut state,
-                self.execution_run_id,
-                &self.process_manager.child_token(),
-            )
-            .await?
+            self.artifact_recorder
+                .normalize_collection(
+                    &paths,
+                    &mut state,
+                    self.execution_run_id,
+                    &self.process_manager.child_token(),
+                )
+                .await?
         } else if state
             .reshoot
             .as_ref()
             .is_some_and(|value| value.recipe.is_some())
         {
+            if state.input_type == ProjectInputType::Video {
+                Box::pin(self.recover_reshoot_video_if_needed(
+                    &paths,
+                    &metadata.source_path,
+                    &state,
+                ))
+                .await
+                .map_err(prepared_recovery::recovery_error)?;
+            }
             let owned_paths = paths.clone();
             let mut normalized = Box::new(state.clone());
             let cancel = self.process_manager.child_token();
@@ -3795,7 +3896,7 @@ impl PipelineRunner {
             changed
         } else {
             let before = serde_json::to_vec(&state)?;
-            normalize_checkpoints(&paths, &mut state).await?;
+            normalize_checkpoints(self, &paths, &metadata.source_path, &mut state).await?;
             before != serde_json::to_vec(&state)?
         };
         normalization_activity.finish();
@@ -3862,7 +3963,9 @@ impl PipelineRunner {
         let acceleration = match acceleration.or(early_acceleration.as_ref()) {
             Some(value) => value,
             None => {
-                detected = self.verify_pipeline_engines().await?;
+                detected = self
+                    .verify_engines_for_selection(state.gpu_selection.as_ref())
+                    .await?;
                 self.events.acceleration(detected.clone());
                 &detected
             }
@@ -3870,6 +3973,15 @@ impl PipelineRunner {
         let previous_hardware = state.resolved_hardware.clone();
         if !preserve_moge_device {
             self.save_hardware_plan(&mut state)?;
+            if !state.reconstruction_complete
+                && previous_hardware.as_ref().is_some_and(|saved| {
+                    !self
+                        .resolved_hardware()
+                        .is_some_and(|actual| saved.same_execution_device(&actual))
+                })
+            {
+                return Err(SplatError::Process("GPU_SELECTION_CHANGED".into()));
+            }
         }
         if state.resolved_hardware != previous_hardware {
             project_manager.write_state(&paths.state, &state).await?;
@@ -3910,7 +4022,22 @@ impl PipelineRunner {
         project_manager
             .write_metadata(&paths.metadata, metadata)
             .await?;
-        let result = if state.inputs.is_some() {
+        let result = if let Some(resume) = resume {
+            let warning = state
+                .inputs
+                .as_ref()
+                .and_then(crate::pipeline::inputs::source_adoption_warning);
+            Box::pin(self.run_inputs_with_reconstruction(
+                &project_manager,
+                &paths,
+                metadata,
+                state,
+                acceleration,
+                Some((resume.model, resume.report, warning)),
+                resume.dataset,
+            ))
+            .await
+        } else if state.inputs.is_some() {
             Box::pin(self.run_inputs(&project_manager, &paths, metadata, state, acceleration)).await
         } else if metadata.reshoot.is_some() {
             Box::pin(self.run_incremental_reshoot_project(
@@ -3974,6 +4101,7 @@ impl PipelineRunner {
                 policy.version < 4 || policy.validate().is_err()
             })
             || checkpoint.source_snapshot_complete
+            || !recipe.new_names.is_empty()
             || checkpoint.supplemental_frames_complete
             || checkpoint.supplemental_features_complete
             || checkpoint.incremental_matching_complete
@@ -4174,6 +4302,14 @@ impl PipelineRunner {
                 Some(resolved.mode),
             )
         };
+        if metadata.input_type == ProjectInputType::Video
+            && state.reshoot.as_ref().is_some_and(|checkpoint| {
+                checkpoint.supplemental_frames_complete
+                    && checkpoint.colmap_input_version != Some(COLMAP_INPUT_VERSION)
+            })
+        {
+            return Err(prepared_recovery::invalid_plan());
+        }
         archive_incompatible_colmap_input_cache(paths, &state).await?;
         if !source_database.is_file()
             || std::fs::metadata(&source_database).map_or(true, |value| value.len() == 0)
@@ -4234,6 +4370,11 @@ impl PipelineRunner {
             || !base_database_valid
             || !model_snapshot_matches(&source_model_files, &base_model)
         {
+            if metadata.input_type == ProjectInputType::Video
+                && checkpoint.supplemental_frames_complete
+            {
+                return Err(prepared_recovery::invalid_plan());
+            }
             self.events.stage(
                 PipelineStage::ExtractingFrames,
                 0.0,
@@ -4286,6 +4427,9 @@ impl PipelineRunner {
                 )
                 .is_err())
         {
+            if metadata.input_type == ProjectInputType::Video {
+                return Err(prepared_recovery::invalid_plan());
+            }
             checkpoint.supplemental_frames_complete = false;
             checkpoint.supplemental_features_complete = false;
             checkpoint.incremental_matching_complete = false;
@@ -4575,6 +4719,7 @@ impl PipelineRunner {
             checkpoint.incremental_reconstruction_complete = false;
             state.brush_complete = false;
         }
+        let mut output = ColmapOutput::default();
         if !checkpoint.incremental_reconstruction_complete {
             let base = base_model.clone();
             let original_names =
@@ -4595,7 +4740,7 @@ impl PipelineRunner {
                 0.0,
                 "正在把补拍画面注册到原相机重建中",
             );
-            colmap::map_incremental_with_policy(
+            let mapping = colmap::map_incremental_with_policy(
                 &self.engines.colmap,
                 &database,
                 Path::new("../colmap_frames"),
@@ -4615,15 +4760,19 @@ impl PipelineRunner {
                     Some(mapper_names.len() as u64),
                     ObserverMode::Mapper,
                 )),
-            )
-            .await?;
+            );
+            (_, output) = self
+                .colmap_call(ColmapStep::MapperInitialization, mapping)
+                .await?;
             checkpoint.incremental_reconstruction_complete = true;
             state.stage = PipelineStage::Reconstructing;
             state.reshoot = Some(checkpoint.clone());
             project_manager.write_state(&paths.state, &state).await?;
         }
 
-        let (model, report) = best_sparse_model(&paths.frames, &sparse).await?;
+        let (model, report) = self
+            .checked_reshoot_model(&paths.frames, &sparse, &mut output)
+            .await?;
         // Incremental Mapper does not enable two-view tracks or bridge backfill.
         self.record_reconstruction_metrics(&report, acceleration, false, true);
         let model_copy = model.clone();
@@ -4635,8 +4784,11 @@ impl PipelineRunner {
                 .filter(|image| image.name.starts_with("reshoot_"))
                 .count() as u64;
         if registered_reshoot_count == 0 {
-            return Err(SplatError::Process("补拍画面没有成功加入原项目。请使用同一设备和镜头重新拍摄，并确保新画面与原画面有足够重叠。".into()));
+            let error = SplatError::Process("补拍画面没有成功加入原项目。请使用同一设备和镜头重新拍摄，并确保新画面与原画面有足够重叠。".into());
+            self.reject_colmap(ColmapStep::ModelAdoption, output, &error);
+            return Err(error);
         }
+        drop(output);
         checkpoint.registered_reshoot_count = registered_reshoot_count;
         state.reconstruction_complete = true;
         state.reshoot = Some(checkpoint.clone());
@@ -4820,7 +4972,7 @@ impl PipelineRunner {
         }
         archive_incompatible_colmap_input_cache(paths, &state).await?;
         recover_interrupted_publish(paths, &state).await?;
-        normalize_checkpoints(paths, &mut state).await?;
+        normalize_checkpoints(self, paths, &metadata.source_path, &mut state).await?;
         project_manager.write_state(&paths.state, &state).await?;
         let uses_current_resolution_policy = state.planner_enabled
             && state.resolution_policy_version == Some(PLANNER_RESOLUTION_POLICY_VERSION);
@@ -5179,6 +5331,7 @@ impl PipelineRunner {
                 prepared.has_alpha,
             )
         };
+        let mut output = ColmapOutput::default();
         if state.reconstruction_complete {
             self.events
                 .stage(PipelineStage::Reconstructing, 1.0, "已复用相机重建检查点");
@@ -5186,7 +5339,7 @@ impl PipelineRunner {
             reset_directory(&sparse).await?;
             self.events
                 .stage(PipelineStage::Reconstructing, 0.0, "正在增量重建相机轨迹");
-            colmap::map_visual(
+            let mapping = colmap::map_visual(
                 &self.engines.colmap,
                 &database,
                 colmap_images,
@@ -5207,8 +5360,10 @@ impl PipelineRunner {
                     Some(prepared.extracted_frames),
                     ObserverMode::mapper_for_projection(state.panorama.is_some()),
                 )),
-            )
-            .await?;
+            );
+            (_, output) = self
+                .colmap_call(ColmapStep::MapperInitialization, mapping)
+                .await?;
             state.stage = PipelineStage::Reconstructing;
             state.reconstruction_complete = true;
             project_manager.write_state(&paths.state, &state).await?;
@@ -5221,14 +5376,21 @@ impl PipelineRunner {
             0.0,
             "正在核验注册率和三维点",
         );
+        if let Some((run, validation)) = self.diagnostic_operation() {
+            output.handoff(run, validation);
+        }
         let initial_input_images = state
             .frames
             .as_ref()
             .map(|frames| frames.initial_extracted_frames)
             .filter(|count| *count > 0)
             .unwrap_or(prepared.extracted_frames);
-        let (initial_model, initial_report) =
-            best_sparse_model_with_input_count(&sparse, initial_input_images).await?;
+        let (initial_model, initial_report) = self.require_colmap_model(
+            &mut output,
+            sparse_selection(&sparse, initial_input_images).await,
+            NO_SPARSE_MODEL,
+        )?;
+        drop(output);
         self.record_reconstruction_metrics(
             &initial_report,
             acceleration,
@@ -5410,6 +5572,21 @@ impl PipelineRunner {
             self.resolved_hardware().as_ref(),
         );
         let memory = launch.known_training_memory_mb(acceleration);
+        if let Some(saved) = state.brush_training.resolved {
+            super::splat_budget::verify_frozen_launch(state, saved, memory, initial, Some(sparse))?;
+            return Ok(saved);
+        }
+        if !state
+            .generation_policy
+            .is_some_and(|policy| policy.uses_joint_splat_budget())
+            || state.brush_training.initial_resolved.is_some()
+            || state.brush_training.fine_splat_budget.is_some()
+            || state.brush_training.oom_retry_used
+        {
+            return Err(SplatError::Process(
+                legacy_work_order::UNRESTORABLE_RECIPE.into(),
+            ));
+        }
         let input = super::splat_budget::BudgetInput {
             project: paths.project.clone(),
             authority: authority.to_owned(),
@@ -5464,7 +5641,6 @@ impl PipelineRunner {
         Ok(resolved)
     }
 
-    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     async fn prepare_fine_splat_budget(
         &self,
@@ -5700,13 +5876,12 @@ impl PipelineRunner {
         );
         let launch_memory = gpu_launch_policy.known_training_memory_mb(acceleration);
         let protection_enabled = super::splat_budget::memory_protection_enabled(state);
-        let launch_limit = super::splat_budget::verify_launch_limit(
-            &state.brush_training,
+        let launch_limit = super::splat_budget::verify_frozen_launch(
+            state,
             resolved,
             launch_memory,
             initial_sfm_points,
-            quality,
-            protection_enabled,
+            None,
         )?;
         let check_candidate_limit = |candidate: PathBuf, limit: u32| -> Result<PathBuf> {
             // Invalid/partial files are still classified by the existing full
@@ -5864,13 +6039,12 @@ impl PipelineRunner {
                 if let Err(check_error) =
                     super::splat_budget::record_retry_limit(&mut state.brush_training, retry_limit)
                         .and_then(|()| {
-                            super::splat_budget::verify_launch_limit(
-                                &state.brush_training,
+                            super::splat_budget::verify_frozen_launch(
+                                state,
                                 downgraded,
                                 launch_memory,
                                 initial_sfm_points,
-                                quality,
-                                protection_enabled,
+                                None,
                             )
                         })
                 {
@@ -6144,12 +6318,15 @@ impl PipelineRunner {
 
         validate_manual_bridge_plan(&prepared.plan, &bridge_plan)?;
         let work = paths.work.clone();
-        let panorama = state.panorama.is_some();
+        let timing = if state.panorama.is_some() {
+            FrameTiming::Synchronized
+        } else {
+            FrameTiming::ByIndex
+        };
         let plan = prepared.plan.clone();
         let indices = bridge_plan.selected_frame_indices.clone();
-        let fps = prepared.video.as_ref().map(|v| v.fps);
         let additional = crate::presets::spawn_pipeline_blocking(move || {
-            resolve_bridge_frames(&work, panorama, &plan, &indices, fps)
+            resolve_bridge_frames(&work, timing, &plan, &indices)
         })
         .await
         .map_err(|e| SplatError::Process(e.to_string()))??;
@@ -6363,6 +6540,11 @@ impl PipelineRunner {
                 Some(additional.len() as u64),
                 ObserverMode::Ffmpeg,
             )),
+            if state.panorama.is_some() {
+                FrameTiming::Synchronized
+            } else {
+                FrameTiming::ByIndex
+            },
         )
         .await?;
         for frame in additional {
@@ -6498,7 +6680,7 @@ impl PipelineRunner {
         let input_model = initial_model
             .strip_prefix(&paths.colmap)
             .unwrap_or(initial_model);
-        let mapped = colmap::map_visual(
+        let mapping = colmap::map_visual(
             &self.engines.colmap,
             database,
             colmap_images,
@@ -6519,22 +6701,25 @@ impl PipelineRunner {
                 Some(prepared.extracted_frames),
                 ObserverMode::mapper_for_projection(state.panorama.is_some()),
             )),
-        )
-        .await;
-        if let Err(error) = mapped {
-            return if colmap::is_recoverable_mapper_geometry_failure(&error) {
-                Ok(LegacyBridgeAttempt::GeometryRejected(error))
-            } else {
-                Err(error)
-            };
-        }
+        );
+        let (_, output) = match self
+            .colmap_call(ColmapStep::MapperInitialization, mapping)
+            .await
+        {
+            Ok(result) => result,
+            Err(error) if colmap::is_recoverable_mapper_geometry_failure(&error) => {
+                return Ok(LegacyBridgeAttempt::GeometryRejected(error));
+            }
+            Err(error) => return Err(error),
+        };
         let sparse = bridge_sparse.clone();
         let count = prepared.extracted_frames;
         let candidate = crate::presets::spawn_pipeline_blocking(move || {
             colmap::select_reconstruction_model(&sparse, count)
         })
         .await
-        .map_err(|error| SplatError::Process(error.to_string()))??;
+        .map_err(|error| SplatError::Process(error.to_string()))?
+        .inspect_err(|error| self.reject_colmap(ColmapStep::SubmodelCheck, output, error))?;
         let Some((model, report)) = candidate else {
             return Ok(LegacyBridgeAttempt::GeometryRejected(SplatError::Process(
                 "COLMAP did not produce a usable sparse model".into(),
@@ -6783,6 +6968,9 @@ impl PipelineRunner {
                         events.bound_operation.as_ref(),
                     );
                     if engine == PipelineEngine::Colmap {
+                        if let (Some(run), Some(op)) = (run_id, events.bound_operation.as_ref()) {
+                            crate::diagnostics::colmap::started(run, op, process_id);
+                        }
                         mode.invalidate_colmap_artifacts(&artifact_recorder);
                     }
                     let mut tracker = runtime
@@ -7712,6 +7900,88 @@ async fn count_image_files(directory: &Path) -> Result<u64> {
     .map_err(|error| SplatError::Process(format!("无法统计输入画面：{error}")))?
 }
 
+/// Check the durable decisions before recovery can move any of their inputs.
+/// Published work and verified publication candidates need no training recipe.
+fn validate_work_order_recipe(state: &PipelineStateFile, quality: Quality) -> Result<()> {
+    use crate::pipeline::execution_plan::ExecutionPlan;
+    let invalid = || SplatError::Process(legacy_work_order::UNRESTORABLE_RECIPE.into());
+    let train = &state.brush_training;
+    let policy = state.generation_policy;
+    if state.preset != quality
+        || (policy
+            .is_some_and(|p| p.uses_registered_training_resolution() || train.resolved.is_none())
+            && state.configuration.is_none())
+        || (train.resolved.is_none()
+            && (train.initial_resolved.is_some()
+                || train.fine_splat_budget.is_some()
+                || train.oom_retry_used
+                || train.oom_retry_started
+                || train.oom_retry_source_count.is_some()))
+    {
+        return Err(invalid());
+    }
+    train.alpha_mode(state.reshoot.is_some())?;
+    let Some(inputs) = &state.inputs else {
+        return Ok(());
+    };
+    let policy = policy.ok_or_else(invalid)?;
+    if let Some(actual) = train.resolved {
+        if train.initial_resolved.is_none()
+            || state.resolution_plan.is_none()
+            || inputs.execution_plan.is_none()
+            || (train.dataset_identity.is_none()
+                && !state
+                    .artifact_manifests
+                    .entries
+                    .contains_key("trainingDataset"))
+        {
+            return Err(invalid());
+        }
+        if let Some(saved) = train.fine_splat_budget.and_then(|b| b.current) {
+            let p = saved.protection.ok_or_else(invalid)?;
+            super::splat_budget::verify_frozen_launch(
+                state,
+                actual,
+                p.memory_mib,
+                p.initial_points,
+                None,
+            )?;
+        } else if policy.uses_joint_splat_budget() {
+            return Err(invalid());
+        }
+    }
+    if let Some(plan) = &inputs.execution_plan {
+        let expected = match (&state.reshoot, &plan.source_model) {
+            (Some(reshoot), Some(model)) => {
+                let recipe = reshoot.recipe.as_ref().ok_or_else(invalid)?;
+                if recipe.reconstruction_fallbacks > 1
+                    || recipe.training_fallbacks > 1
+                    || (recipe.training_fallbacks != 0
+                        && recipe.actual.training != super::reshoot::TrainingMode::Cold)
+                    || reshoot
+                        .snapshot_v3_identity
+                        .as_ref()
+                        .is_some_and(|identity| identity != &model.sha256)
+                {
+                    return Err(invalid());
+                }
+                ExecutionPlan::reshoot(recipe, model.clone())
+            }
+            (None, Some(model)) if inputs.imported_reconstruction => {
+                ExecutionPlan::imported(model.clone())
+            }
+            (None, None) if !inputs.imported_reconstruction || !inputs.prepared => {
+                ExecutionPlan::normal()
+            }
+            _ => return Err(invalid()),
+        };
+        if *plan != expected {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 fn validate_legacy_v1_preparation_policy(version: Option<u32>) -> Result<()> {
     // V1 has no per-source preparation manifest. It can preserve its saved
     // legacy pixels, but cannot claim that copied historical inputs follow a
@@ -8438,10 +8708,35 @@ fn reusable_cache_validation<T>(result: Result<T>) -> Result<Option<T>> {
     )
 }
 
-async fn normalize_checkpoints(paths: &ProjectPaths, state: &mut PipelineStateFile) -> Result<()> {
-    let frames_complete = prepared_frames_from_checkpoint(paths, state)
+async fn normalize_checkpoints(
+    runner: &PipelineRunner,
+    paths: &ProjectPaths,
+    source: &Path,
+    state: &mut PipelineStateFile,
+) -> Result<()> {
+    let mut frames_complete = prepared_frames_from_checkpoint(paths, state)
         .await?
         .is_some();
+    if !frames_complete
+        && state.input_type == ProjectInputType::Video
+        && state.reshoot.is_none()
+        && (state.features_complete
+            || state.reconstruction_complete
+            || state.frames.as_ref().is_some_and(|frames| {
+                frames.extracted_frames.is_some_and(|n| n > 0) || !frames.selected_frames.is_empty()
+            }))
+    {
+        Box::pin(runner.restore_legacy_video(paths, source, state))
+            .await
+            .map_err(prepared_recovery::recovery_error)?;
+        if prepared_frames_from_checkpoint(paths, state)
+            .await?
+            .is_none()
+        {
+            return Err(prepared_recovery::invalid_plan());
+        }
+        frames_complete = true;
+    }
     if !frames_complete {
         state.video = None;
         state.image_sequence = None;
@@ -8504,6 +8799,24 @@ async fn prepared_frames_from_checkpoint(
                 return Ok(None);
             };
             let has_alpha = frames.has_alpha || video.has_alpha;
+            if !plan.selected_frames.is_empty() {
+                let extension = if has_alpha { "png" } else { "jpg" };
+                let expected = plan
+                    .selected_frames
+                    .iter()
+                    .map(|frame| format!("frame_{:010}.{extension}", frame.source_frame_index))
+                    .collect::<HashSet<_>>();
+                if expected.len() != plan.selected_frames.len()
+                    || expected.len() as u64 != extracted_frames
+                {
+                    return Ok(None);
+                }
+                for name in expected {
+                    if !paths.frames.join(name).try_exists()? {
+                        return Ok(None);
+                    }
+                }
+            }
             let Some(extraction) = reusable_cache_validation(
                 validate_extraction(&paths.frames, &paths.colmap_frames, &paths.masks, has_alpha)
                     .await,
@@ -9027,18 +9340,24 @@ async fn best_sparse_model_with_input_count(
     sparse: &Path,
     input_images: u64,
 ) -> Result<(PathBuf, ReconstructionReport)> {
+    sparse_selection(sparse, input_images)
+        .await?
+        .model
+        .ok_or_else(|| SplatError::Process(NO_SPARSE_MODEL.into()))
+}
+
+const NO_SPARSE_MODEL: &str = "COLMAP did not produce a usable sparse model";
+
+async fn sparse_selection(sparse: &Path, input_images: u64) -> Result<colmap::Selection> {
     let sparse = sparse.to_path_buf();
     crate::presets::spawn_pipeline_blocking(move || {
-        best_sparse_model_with_input_count_blocking(&sparse, input_images)
+        colmap::select_with_summary(&sparse, input_images)
     })
     .await
     .map_err(|error| SplatError::Process(format!("Sparse model validation task failed: {error}")))?
 }
 
-fn best_sparse_model_blocking(
-    frames: &Path,
-    sparse: &Path,
-) -> Result<(PathBuf, ReconstructionReport)> {
+fn sparse_input_count(frames: &Path) -> Result<u64> {
     let mut input_images = 0;
     for entry in std::fs::read_dir(frames)? {
         let entry = entry?;
@@ -9051,16 +9370,17 @@ fn best_sparse_model_blocking(
             input_images += 1;
         }
     }
-    colmap::select_reconstruction_model(sparse, input_images)?
-        .ok_or_else(|| SplatError::Process("COLMAP 未生成完整的稀疏模型".into()))
+    Ok(input_images)
 }
 
-fn best_sparse_model_with_input_count_blocking(
+const NO_RESHOOT_MODEL: &str = "COLMAP 未生成完整的稀疏模型";
+
+fn best_sparse_model_blocking(
+    frames: &Path,
     sparse: &Path,
-    input_images: u64,
 ) -> Result<(PathBuf, ReconstructionReport)> {
-    colmap::select_reconstruction_model(sparse, input_images)?
-        .ok_or_else(|| SplatError::Process("COLMAP did not produce a usable sparse model".into()))
+    colmap::select_reconstruction_model(sparse, sparse_input_count(frames)?)?
+        .ok_or_else(|| SplatError::Process(NO_RESHOOT_MODEL.into()))
 }
 
 fn relative_model_path(paths: &ProjectPaths, model: &Path) -> String {
@@ -9165,40 +9485,27 @@ fn validate_manual_bridge_plan(
 
 fn resolve_bridge_frames(
     work: &Path,
-    panorama: bool,
+    timing: FrameTiming,
     plan: &FramePlan,
     indices: &[u64],
-    fps: Option<f64>,
 ) -> Result<Vec<crate::video::PlannedFrame>> {
     if let Some(total) = plan.bridge_source_frames {
-        if indices.iter().any(|index| *index >= total) {
-            return Err(SplatError::Process(
-                "Bridge frame index is out of range".into(),
-            ));
-        }
-        if panorama {
-            return crate::video::panorama::bridge_source_frames(work, total, indices);
-        }
-        let fps = fps
-            .filter(|fps| fps.is_finite() && *fps > 0.)
-            .ok_or_else(|| SplatError::Process("Invalid bridge source frame rate".into()))?;
-        return Ok(indices
-            .iter()
-            .map(|index| crate::video::PlannedFrame {
-                source_frame_index: *index,
-                timestamp_seconds: *index as f64 / fps,
-            })
-            .collect());
+        return crate::video::panorama::bridge_source_frames(work, total, indices, timing);
     }
-    Ok(indices
+    indices
         .iter()
-        .filter_map(|index| {
+        .map(|index| {
             plan.candidate_frames
                 .iter()
                 .find(|frame| frame.source_frame_index == *index)
+                .filter(|frame| {
+                    timing == FrameTiming::ByIndex
+                        || frame.timestamp_seconds.is_some_and(f64::is_finite)
+                })
                 .cloned()
+                .ok_or_else(|| SplatError::Process("Bridge frame index is out of range".into()))
         })
-        .collect())
+        .collect()
 }
 
 fn oriented_video_dimensions(video: &VideoInfo) -> (u32, u32) {
@@ -9379,6 +9686,24 @@ mod tests {
             device_summary: "fixture".into(),
             selection_confidence: SelectionConfidence::UniqueModel,
         };
+        let mut pinned = hardware.clone();
+        pinned.selection.selection_confidence = SelectionConfidence::PciIdentity;
+        pinned.selection_confidence = SelectionConfidence::PciIdentity;
+        let mut state = PipelineStateFile::created(Quality::Fast);
+        state.gpu_selection = Some(pinned.selection.clone());
+        *runner.resolved_hardware.lock().unwrap() = Some(pinned.clone());
+        runner.save_hardware_plan(&mut state).unwrap();
+        let mut reordered = pinned.clone();
+        reordered.device_summary = "new label".into();
+        reordered.colmap_gpu_index = Some(0);
+        reordered.brush_device = "DiscreteGpu(0)".into();
+        assert!(!pinned.same_execution_device(&reordered));
+        *runner.resolved_hardware.lock().unwrap() = Some(reordered.clone());
+        runner.save_hardware_plan(&mut state).unwrap();
+        reordered.selection.local_device_id = "other-card".into();
+        *runner.resolved_hardware.lock().unwrap() = Some(reordered);
+        assert!(runner.save_hardware_plan(&mut state).is_err());
+        assert_eq!(state.resolved_hardware, Some(pinned));
         *runner.resolved_hardware.lock().unwrap() = Some(hardware);
         let quality = Quality::Fast;
         let template = crate::presets::resolve_brush_training_preset(quality, true, Some(2), 64, 1);
@@ -9427,12 +9752,33 @@ mod tests {
                 .unwrap(),
                 expected
             );
-            // An over-cap warm initialization is refused only for the
-            // automatically protected task.
+            // A frozen launch does not need either model for another measurement.
+            let missing = paths.project.join("unavailable");
+            assert_eq!(
+                runner
+                    .prepare_current_splat_budget(
+                        &paths,
+                        &mut state,
+                        quality,
+                        &missing,
+                        &missing,
+                        false,
+                        template,
+                        1,
+                        1,
+                        &acceleration,
+                    )
+                    .await
+                    .unwrap(),
+                actual
+            );
+            // Only a fresh, unbound recipe may resolve another initial count.
+            let mut fresh = PipelineStateFile::created(quality);
+            fresh.generation_policy = state.generation_policy;
             let next = runner
                 .prepare_current_splat_budget(
                     &paths,
-                    &mut state,
+                    &mut fresh,
                     quality,
                     &authority,
                     &dataset,
@@ -9445,7 +9791,7 @@ mod tests {
                 .await;
             if enabled {
                 assert!(next.is_err());
-                assert_eq!(state.brush_training.resolved, Some(actual));
+                assert!(fresh.brush_training.resolved.is_none());
             } else {
                 assert_eq!(next.unwrap().preset.max_splats, Some(10_000));
             }
@@ -9694,7 +10040,7 @@ mod tests {
             .step_by(2)
             .map(|source_frame_index| PlannedFrame {
                 source_frame_index,
-                timestamp_seconds: 5. + source_frame_index as f64 / video.fps,
+                timestamp_seconds: Some(5. + source_frame_index as f64 / video.fps),
             })
             .collect::<Vec<_>>();
         let mut plan = FramePlan {
@@ -9720,7 +10066,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             actual
         );
-        assert_eq!(plan.selected_frames[1].timestamp_seconds, 5.4);
+        assert_eq!(plan.selected_frames[1].timestamp_seconds, Some(5.4));
         assert_eq!(plan.rescue_max_frames, 54);
         assert!(plan.rescue_max_frames <= original_maximum);
         assert!(adopt_initial_video_frames(&mut plan, &video, &[999]).is_err());
@@ -9807,7 +10153,7 @@ mod tests {
                 .step_by(10)
                 .map(|index| PlannedFrame {
                     source_frame_index: index,
-                    timestamp_seconds: index as f64 / 30.,
+                    timestamp_seconds: Some(index as f64 / 30.),
                 })
                 .collect(),
             ..Default::default()
@@ -9817,15 +10163,16 @@ mod tests {
         validate_manual_bridge_plan(&plan, &bridge).unwrap();
         let added = resolve_bridge_frames(
             Path::new("unused"),
-            false,
+            FrameTiming::ByIndex,
             &plan,
             &bridge.selected_frame_indices,
-            Some(30.),
         )
         .unwrap();
         assert_eq!(added.len(), 2);
+        assert!(added.iter().all(|frame| frame.timestamp_seconds.is_none()));
         assert!(
-            resolve_bridge_frames(Path::new("unused"), false, &plan, &[1000], Some(30.)).is_err()
+            resolve_bridge_frames(Path::new("unused"), FrameTiming::ByIndex, &plan, &[1000])
+                .is_err()
         );
         let mut saved = FrameState::from(&plan);
         saved.selected_frames.extend(added);
@@ -10008,12 +10355,16 @@ mod tests {
             .collect();
             let bridge = plan_bridge_backfill(&prepared.plan, &registered, 2);
             validate_manual_bridge_plan(&prepared.plan, &bridge).unwrap();
+            let timing = if panorama {
+                FrameTiming::Synchronized
+            } else {
+                FrameTiming::ByIndex
+            };
             let added = resolve_bridge_frames(
                 &work,
-                panorama,
+                timing,
                 &prepared.plan,
                 &bridge.selected_frame_indices,
-                prepared.video.as_ref().map(|v| v.fps),
             )
             .unwrap();
             assert!(!added.is_empty());
@@ -10023,10 +10374,10 @@ mod tests {
                     &std::fs::read(work.join("panorama-frame-times.json")).unwrap(),
                 )
                 .unwrap();
-                assert!(times[0].timestamp_seconds >= 5.);
-                assert!(times
-                    .windows(2)
-                    .any(|p| p[1].timestamp_seconds - p[0].timestamp_seconds > 0.1));
+                assert!(times[0].timestamp_seconds.unwrap() >= 5.);
+                assert!(times.windows(2).any(|p| p[1].timestamp_seconds.unwrap()
+                    - p[0].timestamp_seconds.unwrap()
+                    > 0.1));
                 for frame in &added {
                     assert_eq!(
                         frame.timestamp_seconds,
@@ -10047,7 +10398,8 @@ mod tests {
                 Some((128, 64)),
                 None,
                 &cancelled,
-                None
+                None,
+                timing,
             )
             .await
             .is_err());
@@ -10070,6 +10422,7 @@ mod tests {
                 Some(work.join("bridge.log")),
                 &manager,
                 None,
+                timing,
             )
             .await
             .unwrap();
@@ -12375,7 +12728,11 @@ mod tests {
         state.features_complete = true;
         state.matching_complete = true;
 
-        normalize_checkpoints(&paths, &mut state).await.unwrap();
+        let runner =
+            PipelineRunner::new(EnginePaths::from_root(temporary.path().to_owned()), |_| {});
+        normalize_checkpoints(&runner, &paths, Path::new("unused"), &mut state)
+            .await
+            .unwrap();
 
         assert!(!state.features_complete);
         assert!(!state.matching_complete);

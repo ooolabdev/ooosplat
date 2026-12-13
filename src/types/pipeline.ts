@@ -47,7 +47,7 @@ export interface ImageSequenceInfo {
   hasAlpha: boolean;
   requiresLargeSequenceConfirmation: boolean;
 }
-export interface PlannedFrame { sourceFrameIndex: number; timestampSeconds: number; }
+export interface PlannedFrame { sourceFrameIndex: number; timestampSeconds: number | null; }
 export interface FramePlan {
   retentionRatio: number;
   samplingFps: number;

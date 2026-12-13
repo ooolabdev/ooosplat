@@ -570,7 +570,21 @@ pub async fn execute(
                 stderr = "Finding good initial image pair\nRegistering initial image pair #1 and #2\nGlobal bundle adjustment\nDiscarding reconstruction due to bad initial pair\nFailed to create any sparse model\n".into();
                 String::new()
             },
-            "mapper_rejected_success" if engine == "colmap" && operation == "mapper" => artifacts::mapper_rejected_success(&args, &scope)?,
+            _ if engine == "colmap" && operation == "mapper" && outcome.starts_with("mapper_") => {
+                use artifacts::MapperOutput;
+                let fixture = match outcome {
+                    "mapper_rejected_success" => MapperOutput::RejectedIntrinsics,
+                    "mapper_empty_then_valid" => MapperOutput::EmptyThenValid,
+                    "mapper_empty_only" => MapperOutput::EmptyOnly,
+                    "mapper_dangling_empty" => MapperOutput::DanglingEmpty,
+                    "mapper_broken_nonempty" => MapperOutput::BrokenNonempty,
+                    _ => return Err(invalid(format!("unknown Mapper fixture {outcome}"))),
+                };
+                artifacts::mapper_fixture(&args, &scope, fixture)?
+            },
+            "truncated_matrix" | "damaged_prior_group" if engine == "colmap" => {
+                artifacts::truncated_matrix(&args, outcome == "damaged_prior_group")?
+            },
             "disconnected_matches" if engine == "colmap" && matches!(operation.as_str(), "sequential_matcher" | "exhaustive_matcher") => artifacts::disconnected_matches(&args)?,
             "oom" | "oom_unknown" | "oom_legacy" if engine=="brush" && operation=="train" => {
                 code=1; stderr="GPU out of memory: failed to allocate device memory\n".into();
@@ -730,17 +744,7 @@ fn success(
                 )?;
                 let count = (i.fps * i.duration).round() as usize;
                 if op == "timestamps" {
-                    return Ok((0..count)
-                        .map(|n| {
-                            format!(
-                                "frame|best_effort_timestamp={}|best_effort_timestamp_time={:.12}\n",
-                                (i.timestamps.get(n).copied().unwrap_or(n as f64 / i.fps)
-                                    * 1_000_000.)
-                                    .round() as i64,
-                                i.timestamps.get(n).copied().unwrap_or(n as f64 / i.fps)
-                            )
-                        })
-                        .collect());
+                    return probe_frame_rows(i, count);
                 }
                 Ok(json!({"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":i.width,"height":i.height,"time_base":"1/1000000","r_frame_rate":format!("{}/1000",(i.fps*1000.).round()),"avg_frame_rate":format!("{}/1000",(i.fps*1000.).round()),"duration":i.duration.to_string(),"nb_frames":i.reported_frame_count.unwrap_or(count as u64).to_string(),"pix_fmt":if i.alpha{"rgba"}else{"yuv420p"},"side_data_list":if i.erp{vec![json!({"side_data_type":"Spherical Mapping","projection":"equirectangular"})]}else{vec![]}}],"format":{"duration":i.duration.to_string(),"format_name":"mov,mp4"}}).to_string())
             }
@@ -756,6 +760,39 @@ fn success(
         }
     })
 }
+
+fn probe_frame_rows(input: &InputFixture, count: usize) -> Result<String> {
+    if input
+        .probe_timestamp_overrides
+        .keys()
+        .any(|&index| index >= count)
+    {
+        return Err(invalid(
+            "probe timestamp override is outside the declared source",
+        ));
+    }
+    Ok((0..count)
+        .map(|index| {
+            let seconds = match input.probe_timestamp_overrides.get(&index) {
+                Some(ProbeTimestampOverride::Unavailable) => {
+                    return "frame|best_effort_timestamp=N/A|best_effort_timestamp_time=N/A\n"
+                        .into();
+                }
+                // Keep the section marker so this frame retains its ordinal.
+                Some(ProbeTimestampOverride::Missing) => return "frame\n".into(),
+                Some(ProbeTimestampOverride::Seconds { seconds }) => *seconds,
+                None => input
+                    .timestamps
+                    .get(index)
+                    .copied()
+                    .unwrap_or(index as f64 / input.fps),
+            };
+            let pts = (seconds * 1_000_000.).round() as i64;
+            format!("frame|best_effort_timestamp={pts}|best_effort_timestamp_time={seconds:.12}\n")
+        })
+        .collect())
+}
+
 fn environment_device_name(environment: &[(OsString, OsString)]) -> Result<String> {
     let device = environment
         .iter()
@@ -888,6 +925,34 @@ fn extract_scoped(h: &Harness, args: &[String], scope: &lifecycle::Scope) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_timestamp_overrides_preserve_decoder_ordinals() {
+        let input: InputFixture = serde_json::from_value(json!({
+            "name": "clip.mp4", "kind": "video", "fps": 5, "duration": 1,
+            "timestamps": [2.0, 2.2, 2.4, 2.6, 2.8],
+            "probeTimestampOverrides": {
+                "1": {"kind": "unavailable"},
+                "2": {"kind": "missing"},
+                "3": {"kind": "seconds", "seconds": 1.5}
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            probe_frame_rows(&input, 5)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "frame|best_effort_timestamp=2000000|best_effort_timestamp_time=2.000000000000",
+                "frame|best_effort_timestamp=N/A|best_effort_timestamp_time=N/A",
+                "frame",
+                "frame|best_effort_timestamp=1500000|best_effort_timestamp_time=1.500000000000",
+                "frame|best_effort_timestamp=2800000|best_effort_timestamp_time=2.800000000000",
+            ]
+        );
+        assert!(probe_frame_rows(&input, 3).is_err());
+    }
 
     #[test]
     fn adapter_rejects_unknown_duplicate_and_missing_arguments() {

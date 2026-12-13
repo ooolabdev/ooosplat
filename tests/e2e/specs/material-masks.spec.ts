@@ -214,6 +214,30 @@ for (const shifted of [false,true]) {
   });
 }
 
+test.describe('incomplete external video mask timestamps', () => {
+  test.use({ scenario: { name: 'video-mask-incomplete-probe-timestamps', inputs: [
+    { name: 'source.mp4', kind: 'video', fps: 30, duration: 1, width: 40, height: 32 },
+    { name: 'foreground.mov', kind: 'video', fps: 30, duration: 1, width: 40, height: 32, alpha: true, transparent: true,
+      probeTimestampOverrides: { 11: { kind: 'unavailable' } } },
+  ] } });
+
+  test('rejects an external video mask with unavailable frame timing', async ({ app }) => {
+    await app.chooseInputs([0]);
+    await selectMask(app, '前景遮罩', 1, false);
+    await app.quality('fast');
+    await app.generate();
+    const snapshot = await app.waitTerminal('failed');
+    const probes = snapshot.calls.filter(call => call.engine === 'ffprobe' && call.operation === 'timestamps');
+    expect(probes.map(call => `${path.basename(call.args.at(-1)!)}:${call.outcome}`).sort()).toEqual([
+      'foreground.mov:success', 'source.mp4:success',
+    ]);
+    expect(app.task(snapshot).error).toMatchObject({ failed_stage: 'extractingFrames' });
+    const extractions = snapshot.calls.filter(call => call.engine === 'ffmpeg' && call.operation === 'extract');
+    expect(extractions.map(call => path.basename(call.args[call.args.indexOf('-i') + 1]))).not.toContain('foreground.mov');
+    expect(snapshot.calls.filter(call => ['feature_extractor', 'mapper', 'train'].includes(call.operation))).toHaveLength(0);
+  });
+});
+
 test.describe('frozen video mask Bridge',()=>{
   const times=Array.from({length:150},(_,i)=>i/30);
   test.use({scenario:{name:'foreground-mask-bridge',inputs:[

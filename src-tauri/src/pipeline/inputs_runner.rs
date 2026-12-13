@@ -156,6 +156,16 @@ async fn bind_training_input(state: &mut PipelineStateFile, base: &Path) -> Resu
             "Saved MoGe base identity cannot be rebound".into(),
         ));
     }
+    if state
+        .brush_training
+        .dataset_identity
+        .as_ref()
+        .is_some_and(|saved| saved != &id)
+    {
+        return Err(SplatError::Process(
+            "Saved training recipe is incompatible with the regenerated training dataset".into(),
+        ));
+    }
     state.brush_training.dataset_identity = Some(id);
     Ok(())
 }
@@ -615,7 +625,6 @@ pub(super) struct FrozenReshootSource {
     foreground_masks: PathBuf,
     database: PathBuf,
     model: PathBuf,
-    source_ply: Option<PathBuf>,
 }
 
 impl PipelineRunner {
@@ -1020,6 +1029,30 @@ impl PipelineRunner {
             reshoot.snapshot_v3_identity = Some(manifest.content_identity.clone());
             reshoot.snapshot_v3_ready = true;
             if let Some(recipe) = reshoot.recipe.as_mut() {
+                let hash = manifest.source_ply.as_ref().map(|ply| &ply.sha256);
+                if recipe
+                    .init_sha256
+                    .as_ref()
+                    .is_some_and(|saved| Some(saved) != hash)
+                    || recipe
+                        .init_georeference
+                        .as_ref()
+                        .is_some_and(|saved| saved != &manifest.coordinate_frame_id)
+                    || (recipe.actual.training == crate::pipeline::reshoot::TrainingMode::Warm
+                        && (state.brush_training.resolved.is_some()
+                            || state
+                                .inputs
+                                .as_ref()
+                                .is_some_and(|inputs| inputs.execution_plan.is_some()))
+                        && (hash.is_none()
+                            || recipe.init_sha256.is_none()
+                            || recipe.init_georeference.is_none()))
+                {
+                    return Err(SplatError::Process(
+                        "Warm reshoot initialization no longer matches its immutable snapshot"
+                            .into(),
+                    ));
+                }
                 recipe.init_georeference = Some(manifest.coordinate_frame_id.clone());
                 recipe.init_sha256 = manifest.source_ply.as_ref().map(|ply| ply.sha256.clone());
                 if manifest.source_ply.is_none()
@@ -1044,7 +1077,6 @@ impl PipelineRunner {
             foreground_masks: snapshot_root.join("foreground_masks"),
             database: snapshot_root.join("colmap/database.db"),
             model: snapshot_root.join("colmap/sparse"),
-            source_ply,
             manifest,
             context,
         })
@@ -1225,6 +1257,7 @@ impl PipelineRunner {
             state,
             acceleration,
             None,
+            None,
         ))
         .await
     }
@@ -1251,12 +1284,13 @@ impl PipelineRunner {
             state,
             acceleration,
             Some((model, report, warning)),
+            None,
         ))
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_inputs_with_reconstruction(
+    pub(super) async fn run_inputs_with_reconstruction(
         &self,
         manager: &ProjectManager,
         paths: &ProjectPaths,
@@ -1264,6 +1298,7 @@ impl PipelineRunner {
         mut state: PipelineStateFile,
         acceleration: &crate::engines::ColmapAccelerationStatus,
         mut reconstruction: Option<(PathBuf, ReconstructionReport, Option<String>)>,
+        mut training_dataset: Option<super::input_dataset::Dataset>,
     ) -> Result<PipelineResult> {
         let mut checkpoint = state
             .inputs
@@ -1285,10 +1320,6 @@ impl PipelineRunner {
                     .as_mut()
                     .and_then(|value| value.recipe.as_mut())
                     .ok_or_else(|| SplatError::Process("Missing reshoot recipe".into()))?;
-                if frozen.source_ply.is_none() {
-                    recipe.initial.training = crate::pipeline::reshoot::TrainingMode::Cold;
-                    recipe.actual.training = crate::pipeline::reshoot::TrainingMode::Cold;
-                }
                 checkpoint.execution_plan =
                     Some(crate::pipeline::execution_plan::ExecutionPlan::reshoot(
                         recipe,
@@ -1320,7 +1351,6 @@ impl PipelineRunner {
             }
         }
         use crate::pipeline::work_order::{next_action, GenerationAction, Readiness};
-        let mut training_dataset: Option<super::input_dataset::Dataset> = None;
         let mut rebuilt_work = false;
         let preserve_moge_base = super::moge_fallback::protects_base(&state);
         // The final model is immutable across prepare/train in this call.
@@ -1658,10 +1688,6 @@ impl PipelineRunner {
                                                 .map(|camera| camera.id)
                                                 .collect(),
                                         };
-                                    if frozen.source_ply.is_none() {
-                                        r.actual.training =
-                                            crate::pipeline::reshoot::TrainingMode::Cold;
-                                    }
                                     checkpoint.execution_plan = Some(
                                         crate::pipeline::execution_plan::ExecutionPlan::reshoot(
                                             r, seed_model,
@@ -1676,11 +1702,26 @@ impl PipelineRunner {
                                 if let Some(saved) = checkpoint.sources.iter().find(|s| {
                                     s.id == item.id
                                         && item.identity.as_deref() == Some(&s.identity)
+                                        && !s.names.is_empty()
+                                        && s.video.is_some()
+                                            == matches!(item.source, InputSource::Video { .. })
                                         && s.names.iter().all(|n| {
                                             paths.frames.join(n).is_file()
                                                 && paths.colmap_frames.join(n).is_file()
+                                                && (s.mask_preparation.is_some()
+                                                    || !s
+                                                        .video
+                                                        .as_ref()
+                                                        .is_some_and(|v| v.has_alpha)
+                                                    || paths
+                                                        .masks
+                                                        .join(format!("{n}.png"))
+                                                        .is_file())
                                         })
                                 }) {
+                                    if saved.video.is_some() {
+                                        super::masked_preparation::saved_video_timing(item, saved)?;
+                                    }
                                     if crate::pipeline::feature_input::saved_masks_match(
                                         &paths.masks,
                                         saved,
@@ -1715,22 +1756,28 @@ impl PipelineRunner {
                                 if let Some(saved) = checkpoint
                                     .recovery_sources
                                     .iter()
-                                    .find(|source| source.id == item.id && source.video.is_some())
+                                    .chain(&checkpoint.sources)
+                                    .find(|source| {
+                                        source.id == item.id
+                                            && matches!(item.source, InputSource::Video { .. })
+                                    })
                                     .cloned()
                                 {
-                                    if let Some(receipt) = &saved.mask_preparation {
-                                        if checkpoint.mask_bindings.get(&item.id)
-                                            != Some(&receipt.binding)
-                                        {
-                                            return Err(SplatError::Process(
-                                                crate::pipeline::material_masks::IDENTITY_ERROR
-                                                    .into(),
-                                            ));
-                                        }
+                                    if checkpoint.mask_bindings.get(&item.id)
+                                        != saved
+                                            .mask_preparation
+                                            .as_ref()
+                                            .map(|receipt| &receipt.binding)
+                                    {
+                                        return Err(SplatError::Process(
+                                            crate::pipeline::material_masks::IDENTITY_ERROR.into(),
+                                        ));
                                     }
-                                    let source = self
-                                        .restore_frozen_video_source(paths, item, &saved)
-                                        .await?;
+                                    let source = Box::pin(
+                                        self.restore_frozen_video_source(paths, item, &saved),
+                                    )
+                                    .await
+                                    .map_err(prepared_recovery::recovery_error)?;
                                     checkpoint.sources.retain(|source| source.id != item.id);
                                     checkpoint.sources.push(source);
                                     state.inputs = Some(checkpoint.clone());
@@ -1902,6 +1949,8 @@ impl PipelineRunner {
                                     frames.extracted_frames = Some(prepared.extracted_frames);
                                     frames.initial_extracted_frames = prepared.extracted_frames;
                                     frames.has_alpha = prepared.has_alpha;
+                                    frames.mask_count = Some(prepared.mask_count);
+                                    frames.image_format = Some(prepared.image_format.clone());
                                     if item.frame_removal_fps.is_some()
                                         || policy.frame_sampling_fps.is_some()
                                         || policy.frame_sampling_ratio.is_some()
@@ -1913,17 +1962,9 @@ impl PipelineRunner {
                                                 total.saturating_sub(prepared.extracted_frames),
                                             ));
                                     }
-                                    let times: Vec<crate::video::panorama::FrameTime> =
-                                        if mask_receipt.is_some() || erp || policy.version >= 4 {
-                                            serde_json::from_slice(
-                                                &tokio::fs::read(
-                                                    batch.join("panorama-frame-times.json"),
-                                                )
-                                                .await?,
-                                            )?
-                                        } else {
-                                            vec![]
-                                        };
+                                    let timing = super::masked_preparation::video_timing(item, erp);
+                                    let times =
+                                        crate::video::panorama::read_frame_index(&batch, timing)?;
                                     let files = crate::video::list_images(&batch.join("frames"))?;
                                     let selected_by_index = prepared
                                         .plan
@@ -2004,10 +2045,6 @@ impl PipelineRunner {
                                                 .await?;
                                             }
                                         }
-                                        let time = times
-                                            .binary_search_by_key(&index, |t| t.source_frame_index)
-                                            .ok()
-                                            .map(|position| &times[position]);
                                         source.panorama_records.push(PanoramaFrameRecord {
                                             prepared_name: name.clone(),
                                             batch_id: item.id.clone(),
@@ -2019,8 +2056,10 @@ impl PipelineRunner {
                                             source_sha256: String::new(),
                                             orientation: Some(1),
                                             source_index: planned.source_frame_index,
-                                            timestamp_seconds: Some(planned.timestamp_seconds),
-                                            pts: time.map(|t| t.pts),
+                                            timestamp_seconds: planned.timestamp_seconds,
+                                            pts: crate::video::panorama::selected_pts(
+                                                &times, planned, timing,
+                                            )?,
                                         });
                                         source.names.push(name);
                                     }
@@ -2279,27 +2318,36 @@ impl PipelineRunner {
                         brush::require_foreground_cli(&self.engines.brush, &self.process_manager)
                             .await?;
                     }
-                    self.collection_features(
+                    Box::pin(self.collection_features(
                         manager,
                         paths,
                         &mut state,
                         &mut checkpoint,
                         acceleration,
-                    )
+                    ))
                     .await?;
                 }
                 GenerationAction::MatchImages => {
-                    self.collection_matches(
+                    let (_, output) = self
+                        .colmap_call(
+                            ColmapStep::Matching,
+                            self.collection_matches(
+                                paths,
+                                &checkpoint,
+                                metadata.quality,
+                                acceleration,
+                                checkpoint.expanded_matching,
+                                None,
+                            ),
+                        )
+                        .await?;
+                    state.matching_complete = true;
+                    self.record_checked_artifacts(
                         paths,
-                        &checkpoint,
-                        metadata.quality,
-                        acceleration,
-                        checkpoint.expanded_matching,
-                        None,
+                        &mut state,
+                        Some((ColmapStep::MatchingDatabase, output)),
                     )
                     .await?;
-                    state.matching_complete = true;
-                    self.record_collection_artifacts(paths, &mut state).await?;
                     manager.write_state(&paths.state, &state).await?;
                 }
                 GenerationAction::Reconstruct => {
@@ -2309,18 +2357,27 @@ impl PipelineRunner {
                         loop {
                             let base = paths.colmap.join("base-model");
                             let incremental = execution_plan_is_incremental(&checkpoint);
-                            let transparent = self
-                                .collection_mapper(
-                                    paths,
-                                    &checkpoint,
-                                    &state,
-                                    incremental.then_some(base.as_path()),
-                                    acceleration,
+                            let (transparent, mut output) = self
+                                .colmap_call(
+                                    ColmapStep::MapperInitialization,
+                                    self.collection_mapper(
+                                        paths,
+                                        &checkpoint,
+                                        &state,
+                                        incremental.then_some(base.as_path()),
+                                        acceleration,
+                                    ),
                                 )
                                 .await?;
                             state.actual_transparency = Some(transparent);
-                            let (selected, _) =
-                                best_model(&sparse_attempt(paths, &state), names.len() as u64)?;
+                            let (selected, _) = self.require_colmap_model(
+                                &mut output,
+                                colmap::select_with_summary(
+                                    &sparse_attempt(paths, &state),
+                                    names.len() as u64,
+                                ),
+                                NO_COLLECTION_MODEL,
+                            )?;
                             let mismatch =
                                 incremental && !collection_coordinates_match(&base, &selected)?;
                             if mismatch {
@@ -2353,16 +2410,30 @@ impl PipelineRunner {
                                     );
                                     continue;
                                 }
-                                return Err(SplatError::Process(
-                                    "补拍画面未能注册到同一场景".into(),
-                                ));
+                                let error =
+                                    SplatError::Process("补拍画面未能注册到同一场景".into());
+                                self.reject_colmap(ColmapStep::ModelAdoption, output, &error);
+                                return Err(error);
                             }
                             // The first model is a bridge seed. Cross-source expansion
                             // and reshoot fallback are evaluated only after the single
                             // bounded Bridge round.
-                            read_model(&selected)?.write(&authority)?;
+                            read_model(&selected)
+                                .and_then(|model| model.write(&authority))
+                                .inspect_err(|error| {
+                                    self.reject_colmap(
+                                        ColmapStep::ModelAdoption,
+                                        std::mem::take(&mut output),
+                                        error,
+                                    );
+                                })?;
                             state.reconstruction_complete = true;
-                            self.record_collection_artifacts(paths, &mut state).await?;
+                            self.record_checked_artifacts(
+                                paths,
+                                &mut state,
+                                Some((ColmapStep::ModelAdoption, output)),
+                            )
+                            .await?;
                             manager.write_state(&paths.state, &state).await?;
                             break;
                         }
@@ -2374,14 +2445,14 @@ impl PipelineRunner {
                         .as_ref()
                         .is_none_or(|plan| plan.bridge.enabled && plan.bridge.max_joint_rounds > 0);
                     if bridge_enabled && !checkpoint.imported_reconstruction {
-                        self.collection_bridge(
+                        Box::pin(self.collection_bridge(
                             manager,
                             paths,
                             &mut state,
                             &mut checkpoint,
                             metadata.quality,
                             acceleration,
-                        )
+                        ))
                         .await?;
                         names = checkpoint
                             .sources
@@ -2390,14 +2461,14 @@ impl PipelineRunner {
                             .collect();
                     }
                     if !checkpoint.imported_reconstruction {
-                        self.collection_reconcile_after_bridge(
+                        Box::pin(self.collection_reconcile_after_bridge(
                             manager,
                             paths,
                             &mut state,
                             &mut checkpoint,
                             metadata.quality,
                             acceleration,
-                        )
+                        ))
                         .await?;
                     }
                     let effective_model = self
@@ -2498,6 +2569,18 @@ impl PipelineRunner {
                     // training fails/cancels later. Do not defer it until a successful dataset.
                     state.inputs = Some(checkpoint.clone());
                     state.stage = PipelineStage::ValidatingReconstruction;
+                    self.artifact_recorder
+                        .seal_registered_views(
+                            paths,
+                            &mut state,
+                            model
+                                .images
+                                .iter()
+                                .map(|image| image.pose.name.clone())
+                                .collect(),
+                            self.process_manager.child_token(),
+                        )
+                        .await?;
                     manager.write_state(&paths.state, &state).await?;
                     manager.write_metadata(&paths.metadata, metadata).await?;
                     // This is the final effective model after the normal
@@ -2629,11 +2712,16 @@ impl PipelineRunner {
                     };
                     let dataset = geometry_dataset.as_ref().unwrap_or(base_dataset);
                     let registered_resolution = policy.uses_registered_training_resolution();
-                    let memory = brush::BrushGpuLaunchPolicy::from_hardware_plan(
+                    let launch_memory = brush::BrushGpuLaunchPolicy::from_hardware_plan(
                         acceleration,
                         self.resolved_hardware().as_ref(),
                     )
                     .known_training_memory_mb(acceleration);
+                    let memory = if policy.uses_joint_splat_budget() {
+                        launch_memory
+                    } else {
+                        acceleration.usable_gpu_total_memory_mb()
+                    };
                     let base_edge = if registered_resolution {
                         base_dataset.registered_dimensions.max_edge()?
                     } else {
@@ -2653,13 +2741,9 @@ impl PipelineRunner {
                         .map_or(planned_max_resolution, |r| r.preset.max_resolution);
                     if registered_resolution
                         && !state.brush_complete
-                        && [
-                            state.brush_training.resolved,
-                            state.brush_training.initial_resolved,
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .any(|recipe| recipe.preset.max_resolution != planned_max_resolution)
+                        && state.brush_training.resolved.is_some_and(|recipe| {
+                            recipe.preset.max_resolution != planned_max_resolution
+                        })
                     {
                         return Err(SplatError::Process(
                             "Saved training resolution differs from the validated training views"
@@ -2883,32 +2967,79 @@ impl PipelineRunner {
                         let had_saved_budget = state.brush_training.fine_splat_budget.is_some();
                         let max_resolution = saved_resolved
                             .map_or(planned_max_resolution, |r| r.preset.max_resolution);
-                        let template = if let Some(saved) = saved_resolved {
-                            saved
-                        } else if dataset.has_erp {
-                            crate::presets::resolve_panorama_training_preset(
-                                metadata.quality,
-                                true,
-                                memory,
-                                max_resolution,
-                                0,
-                            )?
-                        } else {
-                            let mut recipe = crate::presets::resolve_brush_training_preset_for_plan(
-                                metadata.quality,
-                                memory,
-                                resolution.working_long_edge(),
+                        let resolved = if let Some(saved) = saved_resolved {
+                            if saved.panorama.is_some() != dataset.has_erp {
+                                return Err(SplatError::Process(
+                                    "Saved training recipe is incompatible with the regenerated training dataset".into()
+                                ));
+                            }
+                            crate::pipeline::splat_budget::verify_frozen_launch(
+                                &state,
+                                saved,
+                                launch_memory,
                                 initial,
-                                &resolution,
-                            );
-                            recipe.preset.max_resolution = max_resolution;
-                            recipe
-                        };
-                        // Already validated candidates retain their historical recipe;
-                        // every actual training launch adopts the current point rules.
-                        let resolved = if state.brush_complete {
-                            template
+                                Some(report.points_3d),
+                            )?;
+                            saved
+                        } else if !policy.uses_joint_splat_budget() {
+                            let budget_dataset = if registered_resolution {
+                                dataset
+                            } else {
+                                base_dataset
+                            };
+                            self.prepare_fine_splat_budget(
+                                &mut state,
+                                metadata.quality,
+                                &budget_dataset.path.join("sparse/0"),
+                                &budget_dataset.path.join("images"),
+                                dataset.has_erp,
+                                if registered_resolution {
+                                    max_resolution
+                                } else {
+                                    resolution.working_long_edge()
+                                },
+                            )
+                            .await?;
+                            if dataset.has_erp {
+                                policy.panorama_training(
+                                    metadata.quality,
+                                    memory,
+                                    max_resolution,
+                                    report.points_3d,
+                                    initial,
+                                )?
+                            } else {
+                                policy.training_with_max_resolution(
+                                    metadata.quality,
+                                    memory,
+                                    &resolution,
+                                    report.points_3d,
+                                    initial,
+                                    state.brush_training.fine_splat_budget.as_ref(),
+                                    max_resolution,
+                                )?
+                            }
                         } else {
+                            let template = if dataset.has_erp {
+                                crate::presets::resolve_panorama_training_preset(
+                                    metadata.quality,
+                                    true,
+                                    memory,
+                                    max_resolution,
+                                    0,
+                                )?
+                            } else {
+                                let mut recipe =
+                                    crate::presets::resolve_brush_training_preset_for_plan(
+                                        metadata.quality,
+                                        memory,
+                                        resolution.working_long_edge(),
+                                        initial,
+                                        &resolution,
+                                    );
+                                recipe.preset.max_resolution = max_resolution;
+                                recipe
+                            };
                             Box::pin(self.prepare_current_splat_budget(
                                 paths,
                                 &mut state,
@@ -3129,7 +3260,14 @@ impl PipelineRunner {
                                 }
                                 previous_training_failure = Some(error);
                                 state.brush_complete = false;
-                                state.brush_training.resolved = None;
+                                crate::pipeline::splat_budget::switch_to_sparse_initialization(
+                                    &mut state,
+                                    report.points_3d,
+                                    launch_memory,
+                                )?;
+                                if let Some(inputs) = &mut state.inputs {
+                                    inputs.init_sh_degree = None;
+                                }
                                 // The dataset is unchanged by a Warm -> Cold
                                 // switch; retain its identity for safe isolation.
                                 state.validated_output = None;
@@ -3417,6 +3555,10 @@ impl PipelineRunner {
                 ));
             }
         }
+        // A shared database produced by several groups cannot identify the
+        // writer of a bad row. In that case keep only the validation step.
+        let single_group = display_groups.len() == 1;
+        let mut output = ColmapOutput::default();
         let feature_progress = FeatureProgressScope::new(display_groups);
         for (si, (s, grouping)) in c.sources.iter_mut().zip(groupings).enumerate() {
             if s.id == "__source" {
@@ -3473,7 +3615,7 @@ impl PipelineRunner {
                         "Prepared feature masks have changed".into(),
                     ));
                 }
-                colmap::extract_reshoot_group(
+                let extraction = colmap::extract_reshoot_group(
                     &self.engines.colmap,
                     &db,
                     colmap::ReshootFeatureOptions {
@@ -3494,8 +3636,15 @@ impl PipelineRunner {
                         format!("collection:{}:{gi}", s.id),
                     )),
                     accel.gpu_index(),
-                )
-                .await?;
+                );
+                // The extractor first verifies only this group's rows. That
+                // check has a unique producer even in a shared database.
+                let (_, group_output) = self
+                    .colmap_call(ColmapStep::FeatureExtraction, extraction)
+                    .await?;
+                if single_group {
+                    output = group_output;
+                }
                 self.complete_feature_group(
                     PipelineStage::ExtractingFeatures,
                     &feature_progress,
@@ -3503,30 +3652,43 @@ impl PipelineRunner {
                 );
             }
         }
-        let connection =
-            rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(|e| SplatError::Process(e.to_string()))?;
-        for source in &mut c.sources {
-            let mut cameras = std::collections::BTreeSet::new();
-            for name in &source.names {
-                let camera: u32 = connection
-                    .query_row(
-                        "SELECT camera_id FROM images WHERE name=?1",
-                        [name],
-                        |row| row.get(0),
-                    )
-                    .map_err(|e| SplatError::Process(e.to_string()))?;
-                cameras.insert(camera);
+        let cameras = (|| -> Result<()> {
+            let connection = rusqlite::Connection::open_with_flags(
+                &db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .map_err(|e| SplatError::Process(e.to_string()))?;
+            for source in &mut c.sources {
+                let mut cameras = std::collections::BTreeSet::new();
+                for name in &source.names {
+                    let camera: u32 = connection
+                        .query_row(
+                            "SELECT camera_id FROM images WHERE name=?1",
+                            [name],
+                            |row| row.get(0),
+                        )
+                        .map_err(|e| SplatError::Process(e.to_string()))?;
+                    cameras.insert(camera);
+                }
+                source.camera_ids = cameras.into_iter().collect();
             }
-            source.camera_ids = cameras.into_iter().collect();
-        }
-        // Finish our own reader before taking exclusive change evidence for
-        // the database. The recorder must distinguish an external writer from
-        // a connection retained across this await.
-        drop(connection);
+            // Finish our own reader before taking exclusive change evidence for
+            // the database. The recorder must distinguish an external writer from
+            // a connection retained across this await.
+            drop(connection);
+            Ok(())
+        })();
+        cameras.inspect_err(|error| {
+            self.reject_colmap(
+                ColmapStep::FeatureDatabase,
+                std::mem::take(&mut output),
+                error,
+            )
+        })?;
         state.inputs = Some(c.clone());
         state.features_complete = true;
-        self.record_collection_artifacts(paths, state).await?;
+        self.record_checked_artifacts(paths, state, Some((ColmapStep::FeatureDatabase, output)))
+            .await?;
         manager.write_state(&paths.state, state).await?;
         self.complete_feature_progress(PipelineStage::ExtractingFeatures, &feature_progress);
         Ok(())
@@ -3928,17 +4090,24 @@ impl PipelineRunner {
         loop {
             if std::mem::take(&mut rerun_mapper) {
                 let incremental = execution_plan_is_incremental(checkpoint);
-                let transparent = self
-                    .collection_mapper(
-                        paths,
-                        checkpoint,
-                        state,
-                        incremental.then_some(base.as_path()),
-                        acceleration,
+                let (transparent, mut output) = self
+                    .colmap_call(
+                        ColmapStep::MapperInitialization,
+                        self.collection_mapper(
+                            paths,
+                            checkpoint,
+                            state,
+                            incremental.then_some(base.as_path()),
+                            acceleration,
+                        ),
                     )
                     .await?;
                 state.actual_transparency = Some(transparent);
-                let (selected, _) = best_model(&sparse_attempt(paths, state), input_count)?;
+                let (selected, _) = self.require_colmap_model(
+                    &mut output,
+                    colmap::select_with_summary(&sparse_attempt(paths, state), input_count),
+                    NO_COLLECTION_MODEL,
+                )?;
                 if incremental && !collection_coordinates_match(&base, &selected)? {
                     let fallback = apply_execution_plan_fallback(
                         state,
@@ -3956,14 +4125,29 @@ impl PipelineRunner {
                         rerun_mapper = true;
                         continue;
                     }
-                    return Err(SplatError::Process(
+                    let error = SplatError::Process(
                         "Reshoot reconstruction changed the frozen source coordinate frame".into(),
-                    ));
+                    );
+                    self.reject_colmap(ColmapStep::ModelAdoption, output, &error);
+                    return Err(error);
                 }
-                read_model(&selected)?.write(&authority)?;
+                read_model(&selected)
+                    .and_then(|model| model.write(&authority))
+                    .inspect_err(|error| {
+                        self.reject_colmap(
+                            ColmapStep::ModelAdoption,
+                            std::mem::take(&mut output),
+                            error,
+                        );
+                    })?;
                 state.reconstruction_complete = true;
                 state.inputs = Some(checkpoint.clone());
-                self.record_collection_artifacts(paths, state).await?;
+                self.record_checked_artifacts(
+                    paths,
+                    state,
+                    Some((ColmapStep::ModelAdoption, output)),
+                )
+                .await?;
                 manager.write_state(&paths.state, state).await?;
             }
 
@@ -4051,8 +4235,18 @@ impl PipelineRunner {
                 state.inputs = Some(checkpoint.clone());
                 self.record_collection_artifacts(paths, state).await?;
                 manager.write_state(&paths.state, state).await?;
-                let change = self
-                    .collection_matches(paths, checkpoint, quality, acceleration, true, delta)
+                let (change, output) = self
+                    .colmap_call(
+                        ColmapStep::Matching,
+                        self.collection_matches(
+                            paths,
+                            checkpoint,
+                            quality,
+                            acceleration,
+                            true,
+                            delta,
+                        ),
+                    )
                     .await?;
                 rerun_mapper = change.needs_mapper() || !previous.0;
                 if !rerun_mapper {
@@ -4080,7 +4274,12 @@ impl PipelineRunner {
                 state.matching_complete = true;
                 state.stage = PipelineStage::Reconstructing;
                 state.inputs = Some(checkpoint.clone());
-                self.record_collection_artifacts(paths, state).await?;
+                self.record_checked_artifacts(
+                    paths,
+                    state,
+                    Some((ColmapStep::MatchingDatabase, output)),
+                )
+                .await?;
                 manager.write_state(&paths.state, state).await?;
                 use crate::pipeline::run_observation::{Expansion, Fact};
                 let decision = if !rerun_mapper {
@@ -4335,7 +4534,11 @@ fn apply_execution_plan_fallback(
         .as_ref()
         .and_then(|inputs| inputs.execution_plan.as_ref())
         .is_some_and(|plan| plan.fallback.allow_algorithm_fallback);
-    if !allowed {
+    if !allowed
+        || state
+            .generation_policy
+            .is_some_and(|policy| !policy.auto_retry_enabled)
+    {
         return false;
     }
     let Some(mut next_recipe) = state
@@ -4426,9 +4629,12 @@ fn collection_coordinates_match(base: &Path, updated: &Path) -> Result<bool> {
     Ok(true)
 }
 
+const NO_COLLECTION_MODEL: &str = "稀疏重建没有可用的注册图像或三维点";
+
+#[cfg(test)]
 fn best_model(root: &Path, count: u64) -> Result<(PathBuf, ReconstructionReport)> {
     colmap::select_reconstruction_model(root, count)?
-        .ok_or_else(|| SplatError::Process("稀疏重建没有可用的注册图像或三维点".into()))
+        .ok_or_else(|| SplatError::Process(NO_COLLECTION_MODEL.into()))
 }
 fn source_requires_feature_masks(source: &SourceCheckpoint) -> bool {
     // Old frame checkpoints can default an absent Alpha field to false. A

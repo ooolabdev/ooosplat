@@ -19,6 +19,45 @@ fn changed() -> SplatError {
     SplatError::Process(masks::IDENTITY_ERROR.into())
 }
 
+pub(super) fn video_timing(item: &MaterialInput, panorama: bool) -> FrameTiming {
+    let external_video = item.masks.as_deref().is_some_and(|roles| {
+        [&roles.background, &roles.foreground]
+            .into_iter()
+            .any(|role| {
+                matches!(
+                    role,
+                    Some(MaskSource::External {
+                        source: InputSource::Video { .. },
+                        ..
+                    })
+                )
+            })
+    });
+    if panorama || external_video {
+        FrameTiming::Synchronized
+    } else {
+        FrameTiming::ByIndex
+    }
+}
+
+pub(super) fn saved_video_timing(
+    item: &MaterialInput,
+    source: &crate::pipeline::inputs::SourceCheckpoint,
+) -> Result<FrameTiming> {
+    let video = source.video.as_ref().ok_or_else(pairing)?;
+    let explicit = item
+        .masks
+        .as_deref()
+        .is_some_and(|roles| !roles.is_legacy_equivalent(video.has_alpha));
+    if explicit != source.mask_preparation.is_some() {
+        return Err(pairing());
+    }
+    Ok(video_timing(
+        item,
+        source.projection == crate::video::panorama::VideoProjection::Equirectangular,
+    ))
+}
+
 pub(super) fn explicit_masks<'a>(
     item: &'a MaterialInput,
     analysis: &crate::pipeline::inputs::MaterialAnalysis,
@@ -142,7 +181,11 @@ fn aligned_video_frames(
                 .get(frame.source_frame_index as usize)
                 .ok_or_else(timeline)?;
             if actual.source_frame_index != frame.source_frame_index
-                || (actual.timestamp_seconds - frame.timestamp_seconds).abs() > 0.0000011
+                || actual.pts.is_none()
+                || !actual
+                    .timestamp_seconds
+                    .zip(frame.timestamp_seconds)
+                    .is_some_and(|(a, b)| (a - b).abs() <= 0.0000011)
             {
                 return Err(timeline());
             }
@@ -187,6 +230,7 @@ impl PipelineRunner {
                     &self.engines.ffprobe,
                     path,
                     &self.process_manager,
+                    FrameTiming::Synchronized,
                 )
                 .await?;
                 let selected = aligned_video_frames(selected, &times, video.total_frames)?;
@@ -200,6 +244,7 @@ impl PipelineRunner {
                     Some(logs.join("ffmpeg-mask.log")),
                     &self.process_manager,
                     None,
+                    FrameTiming::Synchronized,
                     false,
                 )
                 .await?;
@@ -344,7 +389,7 @@ impl PipelineRunner {
                 Some(dimensions),
                 erp,
                 item.frame_removal_fps,
-                true,
+                Some(video_timing(item, erp)),
             ))
             .await?;
             // The actual source selection and its PTS, not the original
@@ -400,6 +445,7 @@ impl PipelineRunner {
         output: &Path,
         target: (u32, u32),
         binding: &str,
+        timing: FrameTiming,
     ) -> Result<PreparedMaskSet> {
         self.authorize_external_inputs(&crate::pipeline::inputs::GenerationInputs::Materials {
             items: vec![item.clone()],
@@ -420,6 +466,7 @@ impl PipelineRunner {
                 Some(paths.logs.join("ffmpeg-mask.log")),
                 &self.process_manager,
                 None,
+                timing,
                 false,
             )
             .await?;
@@ -488,25 +535,27 @@ mod tests {
     fn video_roles_require_the_same_actual_index_and_timestamp() {
         let selected = [PlannedFrame {
             source_frame_index: 1,
-            timestamp_seconds: 0.12,
+            timestamp_seconds: Some(0.12),
         }];
         let mut times = vec![
             FrameTime {
                 source_frame_index: 0,
-                pts: 0,
-                timestamp_seconds: 0.0,
+                pts: Some(0),
+                timestamp_seconds: Some(0.0),
             },
             FrameTime {
                 source_frame_index: 1,
-                pts: 120,
-                timestamp_seconds: 0.12,
+                pts: Some(120),
+                timestamp_seconds: Some(0.12),
             },
         ];
         assert_eq!(
             aligned_video_frames(&selected, &times, 2).unwrap(),
             selected
         );
-        times[1].timestamp_seconds = 0.121;
+        times[1].timestamp_seconds = Some(0.121);
+        assert!(aligned_video_frames(&selected, &times, 2).is_err());
+        times[1].timestamp_seconds = None;
         assert!(aligned_video_frames(&selected, &times, 2).is_err());
         assert!(aligned_video_frames(&selected, &times, 3).is_err());
     }

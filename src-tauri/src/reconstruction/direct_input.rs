@@ -196,9 +196,33 @@ fn parse<T: std::str::FromStr>(s: &str) -> Result<T> {
     s.parse().map_err(|_| invalid())
 }
 pub fn read_model(path: &Path) -> Result<Model> {
+    read_checked_model(path, Model::validate)
+}
+
+/// Only unselected, internal Mapper output can be discarded as unusable.
+/// Prove both counts and every record/reference, even in the nonempty table.
+pub(crate) fn validate_empty_mapper_candidate(
+    path: &Path,
+    registered_images: u64,
+    points_3d: u64,
+) -> Result<()> {
+    read_checked_model(path, |model| {
+        if (registered_images != 0 && points_3d != 0)
+            || model.images.len() as u64 != registered_images
+            || model.points.len() as u64 != points_3d
+        {
+            return Err(invalid());
+        }
+        check_camera_table_length(path, model)?;
+        model.validate_records(false)
+    })?;
+    Ok(())
+}
+
+fn read_checked_model(path: &Path, validate: impl FnOnce(&Model) -> Result<()>) -> Result<Model> {
     let (binary, text) = model_formats(path)?;
     let model = read_model_format(path, binary)?;
-    model.validate()?;
+    validate(&model)?;
     if binary && text {
         let other = read_model_format(path, false)?;
         if !same_model(&model, &other, false) {
@@ -206,6 +230,20 @@ pub fn read_model(path: &Path) -> Result<Model> {
         }
     }
     Ok(model)
+}
+
+// The camera-only reader historically doesn't consume trailing bytes. Do not
+// authorize a repair or skip a candidate in a damaged representation.
+fn check_camera_table_length(path: &Path, model: &Model) -> Result<()> {
+    let camera_bytes = 8 + model
+        .cameras
+        .iter()
+        .map(|c| 24 + c.params.len() as u64 * 8)
+        .sum::<u64>();
+    if std::fs::metadata(path.join("cameras.bin"))?.len() != camera_bytes {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 /// Evidence of coordinate loss, not a new point set or a successful calibration.
@@ -266,16 +304,7 @@ pub(crate) fn read_undistorted_training_model(
     }
     source.validate()?;
     if binary {
-        // The camera-only reader historically doesn't consume trailing
-        // bytes; never authorize a repair in a damaged representation.
-        let camera_bytes = 8 + model
-            .cameras
-            .iter()
-            .map(|c| 24 + c.params.len() as u64 * 8)
-            .sum::<u64>();
-        if std::fs::metadata(path.join("cameras.bin"))?.len() != camera_bytes {
-            return Err(invalid());
-        }
+        check_camera_table_length(path, &model)?;
     }
     validate_undistorted_derivation(source, &model)?;
     if let Some(other) = other.as_ref() {
@@ -746,6 +775,10 @@ impl Model {
         if self.images.is_empty() || self.points.is_empty() {
             return Err(invalid_model("empty model"));
         }
+        self.validate_records(allow_non_finite_observations)
+    }
+
+    fn validate_records(&self, allow_non_finite_observations: bool) -> Result<()> {
         let cameras = self
             .cameras
             .iter()

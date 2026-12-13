@@ -252,12 +252,12 @@ impl PipelineRunner {
                 if selection.initial_registration_ratio < bridge_trigger_ratio()
                     && !selection.selected_frame_indices.is_empty()
                 {
+                    let timing = bridge_timing(&c.request, &c.mask_bindings, s)?;
                     s.bridge_frames = resolve_bridge_frames(
                         &paths.work.join(format!("inputs/{batch_index:04}")),
-                        true,
+                        timing,
                         &plan,
                         &selection.selected_frame_indices,
-                        s.video.as_ref().map(|v| v.fps),
                     )?;
                     selected_bridge_frames += s.bridge_frames.len();
                 } else {
@@ -401,6 +401,17 @@ impl PipelineRunner {
                     .map(|(prefix, _)| prefix)
                     .ok_or_else(|| SplatError::Process("Invalid video frame namespace".into()))?;
                 let output = attempt.join(format!("source-{index:04}"));
+                let timing = bridge_timing(&c.request, &c.mask_bindings, s)?;
+                validate_bridge_indices(s)?;
+                let times = crate::video::panorama::read_frame_index(
+                    &paths.work.join(format!("inputs/{batch_index:04}")),
+                    timing,
+                )?;
+                let bridge_pts = s
+                    .bridge_frames
+                    .iter()
+                    .map(|frame| crate::video::panorama::selected_pts(&times, frame, timing))
+                    .collect::<Result<Vec<_>>>()?;
                 let (extracted_frames, has_alpha, mut mask_receipt) =
                     if let Some(receipt) = &s.mask_preparation {
                         let rebuilt = Box::pin(self.prepare_masked_video_frozen(
@@ -411,6 +422,7 @@ impl PipelineRunner {
                             &output,
                             (dimensions.width, dimensions.height),
                             &receipt.binding,
+                            timing,
                         ))
                         .await?;
                         (
@@ -419,41 +431,39 @@ impl PipelineRunner {
                             Some(rebuilt),
                         )
                     } else {
-                        let extracted = crate::engines::ffmpeg::extract_selected_frames(
-                            &self.engines.ffmpeg,
-                            input.source.path(),
-                            &output.join("frames"),
-                            &output.join("colmap_frames"),
-                            &output.join("masks"),
-                            &s.bridge_frames,
-                            video.has_alpha,
-                            Some((dimensions.width, dimensions.height)),
-                            Some(paths.logs.join("joint-bridge-frames.log")),
-                            &self.process_manager,
-                            Some(self.process_observer(
-                                PipelineStage::ExtractingFrames,
-                                PipelineEngine::Ffmpeg,
-                                Some(s.bridge_frames.len() as u64),
-                                ObserverMode::Ffmpeg,
-                            )),
-                        )
-                        .await?;
+                        let extracted =
+                            crate::engines::ffmpeg::extract_selected_frames_with_completeness(
+                                &self.engines.ffmpeg,
+                                input.source.path(),
+                                &output.join("frames"),
+                                &output.join("colmap_frames"),
+                                &output.join("masks"),
+                                &s.bridge_frames,
+                                video.has_alpha,
+                                Some((dimensions.width, dimensions.height)),
+                                Some(paths.logs.join("joint-bridge-frames.log")),
+                                &self.process_manager,
+                                Some(self.process_observer(
+                                    PipelineStage::ExtractingFrames,
+                                    PipelineEngine::Ffmpeg,
+                                    Some(s.bridge_frames.len() as u64),
+                                    ObserverMode::Ffmpeg,
+                                )),
+                                timing,
+                                false,
+                            )
+                            .await?;
                         (extracted.frame_count, extracted.has_alpha, None)
                     };
                 if extracted_frames != s.bridge_frames.len() as u64 {
                     return Err(SplatError::Process("Incomplete bridge extraction".into()));
                 }
                 extracted_count = extracted_count.saturating_add(extracted_frames);
-                let times: Vec<crate::video::panorama::FrameTime> = serde_json::from_slice(
-                    &tokio::fs::read(
-                        paths
-                            .work
-                            .join(format!("inputs/{batch_index:04}/panorama-frame-times.json")),
-                    )
-                    .await?,
-                )?;
+                if input.source.identity()? != s.identity {
+                    return Err(SplatError::Process("INPUT_CHANGED".into()));
+                }
                 let mut new_names = vec![];
-                for frame in &s.bridge_frames {
+                for (frame, pts) in s.bridge_frames.iter().zip(bridge_pts) {
                     let extension = if has_alpha || mask_receipt.is_some() {
                         "png"
                     } else {
@@ -505,11 +515,8 @@ impl PipelineRunner {
                         source_sha256: String::new(),
                         orientation: Some(1),
                         source_index: frame.source_frame_index,
-                        timestamp_seconds: Some(frame.timestamp_seconds),
-                        pts: times
-                            .iter()
-                            .find(|t| t.source_frame_index == frame.source_frame_index)
-                            .map(|t| t.pts),
+                        timestamp_seconds: frame.timestamp_seconds,
+                        pts,
                     });
                     new_names.push(name.clone());
                     additions.push(name);
@@ -566,9 +573,10 @@ impl PipelineRunner {
                     self.process_manager.child_token(),
                 )
                 .await?;
-                colmap::extract_reshoot_group(
+                let database = p.colmap.join("database.db");
+                let extraction = colmap::extract_reshoot_group(
                     &self.engines.colmap,
-                    &p.colmap.join("database.db"),
+                    &database,
                     colmap::ReshootFeatureOptions {
                         images: &p.colmap_frames,
                         list: &feature_list,
@@ -587,8 +595,9 @@ impl PipelineRunner {
                         format!("joint-bridge:{}", s.id),
                     )),
                     accel.gpu_index(),
-                )
-                .await?;
+                );
+                self.colmap_call(ColmapStep::FeatureExtraction, extraction)
+                    .await?;
                 self.complete_feature_group(
                     PipelineStage::ExtractingFeatures,
                     &feature_progress,
@@ -613,8 +622,12 @@ impl PipelineRunner {
                     }
                 }
                 s.names = ordered.iter().map(|(_, name)| (*name).clone()).collect();
+                let mask_count = video_mask_count(s);
                 if let Some(frames) = s.frames.as_mut() {
                     frames.extracted_frames = Some(s.names.len() as u64);
+                    if frames.mask_count.is_some() {
+                        frames.mask_count = Some(mask_count);
+                    }
                 }
             }
             pairs.flush()?;
@@ -634,11 +647,14 @@ impl PipelineRunner {
                 accel.gpu_index(),
             )
             .await?;
-            let transparent = match self
-                .collection_mapper(&p, &updated, state, Some(&authority), accel)
+            let (transparent, output) = match self
+                .colmap_call(
+                    ColmapStep::MapperInitialization,
+                    self.collection_mapper(&p, &updated, state, Some(&authority), accel),
+                )
                 .await
             {
-                Ok(transparent) => transparent,
+                Ok(result) => result,
                 Err(error) if colmap::is_recoverable_mapper_geometry_failure(&error) => {
                     return Ok(JointBridgeAttempt::Rejected(error));
                 }
@@ -646,8 +662,11 @@ impl PipelineRunner {
             };
             state.actual_transparency = Some(transparent);
             let count = updated.sources.iter().map(|s| s.names.len() as u64).sum();
-            let Some((candidate, report)) =
-                bridge_candidate(sparse_attempt(&p, state), count).await?
+            let Some((candidate, report)) = bridge_candidate(sparse_attempt(&p, state), count)
+                .await
+                .inspect_err(|error| {
+                    self.reject_colmap(ColmapStep::SubmodelCheck, output, error)
+                })?
             else {
                 return Ok(JointBridgeAttempt::Rejected(SplatError::Process(
                     "Bridge produced no usable sparse model".into(),
@@ -827,6 +846,61 @@ fn observe_joint_selection(
     }
 }
 
+fn bridge_timing(
+    request: &GenerationInputs,
+    bindings: &std::collections::BTreeMap<String, String>,
+    source: &SourceCheckpoint,
+) -> Result<FrameTiming> {
+    let GenerationInputs::Materials { items } = request else {
+        return Err(SplatError::Process("Missing bridge source".into()));
+    };
+    let item = items
+        .iter()
+        .find(|item| item.id == source.id)
+        .ok_or_else(|| SplatError::Process("Missing bridge source".into()))?;
+    if bindings.get(&source.id) != source.mask_preparation.as_ref().map(|r| &r.binding) {
+        return Err(SplatError::Process(
+            crate::pipeline::material_masks::IDENTITY_ERROR.into(),
+        ));
+    }
+    masked_preparation::saved_video_timing(item, source)
+}
+
+fn video_mask_count(source: &SourceCheckpoint) -> u64 {
+    if let Some(receipt) = &source.mask_preparation {
+        receipt
+            .views
+            .values()
+            .filter(|v| v.feature_sha256.is_some())
+            .count() as u64
+    } else if source.video.as_ref().is_some_and(|v| v.has_alpha) {
+        source.names.len() as u64
+    } else {
+        0
+    }
+}
+
+fn validate_bridge_indices(source: &SourceCheckpoint) -> Result<()> {
+    let video = source
+        .video
+        .as_ref()
+        .ok_or_else(prepared_recovery::invalid_plan)?;
+    let mut used = source
+        .panorama_records
+        .iter()
+        .map(|r| r.source_index)
+        .collect::<HashSet<_>>();
+    if used.len() != source.names.len()
+        || source.panorama_records.len() != source.names.len()
+        || source.bridge_frames.iter().any(|frame| {
+            frame.source_frame_index >= video.total_frames || !used.insert(frame.source_frame_index)
+        })
+    {
+        return Err(prepared_recovery::invalid_plan());
+    }
+    Ok(())
+}
+
 fn material_batch_index(request: &GenerationInputs, source_id: &str) -> Result<usize> {
     match request {
         GenerationInputs::Materials { items } => items
@@ -930,6 +1004,12 @@ fn validate_pending_publication(
         }
         if let (Some(expected), Some(actual)) = (&before.frames, unchanged.frames.as_mut()) {
             actual.extracted_frames = expected.extracted_frames;
+            if !before.bridge_frames.is_empty() && expected.mask_count.is_some() {
+                if actual.mask_count != Some(video_mask_count(after)) {
+                    return Err(invalid());
+                }
+                actual.mask_count = expected.mask_count;
+            }
         }
         if serde_json::to_value(&unchanged)? != serde_json::to_value(before)? {
             return Err(invalid());
@@ -992,6 +1072,13 @@ fn validate_pending_publication(
             return Err(invalid());
         }
         let new_records = &after.panorama_records[before.panorama_records.len()..];
+        let synchronized = if before.bridge_frames.is_empty() {
+            false
+        } else {
+            validate_bridge_indices(before)?;
+            bridge_timing(&current.request, &current.mask_bindings, before)?
+                == FrameTiming::Synchronized
+        };
         for (frame, record) in before.bridge_frames.iter().zip(new_records) {
             let stem = Path::new(&record.prepared_name)
                 .file_stem()
@@ -1005,8 +1092,13 @@ fn validate_pending_publication(
             let expected_name = format!("{prefix}frame_{:010}", frame.source_frame_index);
             if record.batch_id != before.id
                 || record.source_index != frame.source_frame_index
-                || record.timestamp_seconds != Some(frame.timestamp_seconds)
-                || !frame.timestamp_seconds.is_finite()
+                || record.timestamp_seconds != frame.timestamp_seconds
+                || frame
+                    .timestamp_seconds
+                    .is_some_and(|time| !time.is_finite())
+                || (synchronized
+                    && (frame.timestamp_seconds.is_none()
+                        || matches!(record.pts, None | Some(i64::MIN | i64::MAX))))
                 || !source_additions.contains(&record.prepared_name)
                 || stem != Some(expected_name.as_str())
             {
@@ -1424,11 +1516,11 @@ mod tests {
         frames.selected_frames = vec![
             crate::video::PlannedFrame {
                 source_frame_index: 0,
-                timestamp_seconds: 0.0,
+                timestamp_seconds: Some(0.0),
             },
             crate::video::PlannedFrame {
                 source_frame_index: 1,
-                timestamp_seconds: 1.0,
+                timestamp_seconds: Some(1.0),
             },
         ];
         frames.rescue_max_frames = 2;
@@ -1781,7 +1873,7 @@ mod tests {
                 initial_extracted_frames: 1,
                 selected_frames: vec![crate::video::PlannedFrame {
                     source_frame_index: 0,
-                    timestamp_seconds: 0.,
+                    timestamp_seconds: Some(0.),
                 }],
                 rescue_max_frames: 2,
                 has_alpha: true,
@@ -1791,7 +1883,7 @@ mod tests {
             adopted: 0,
             bridge_frames: vec![crate::video::PlannedFrame {
                 source_frame_index: 1,
-                timestamp_seconds: 1.,
+                timestamp_seconds: Some(1.),
             }],
         });
         let mut completed = checkpoint.clone();
@@ -1882,6 +1974,60 @@ mod tests {
                 .unwrap(),
             original
         );
+    }
+
+    #[test]
+    fn pending_ordinary_bridge_can_publish_unknown_time_without_missing_alpha_evidence() {
+        let (_root, paths, mut state, mut pending) = recovery_fixture();
+        let current = state.inputs.as_mut().unwrap();
+        current.sources[0].bridge_frames[0].timestamp_seconds = None;
+        let source = &mut pending.checkpoint.sources[0];
+        source.bridge_frames[0].timestamp_seconds = None;
+        source.panorama_records[1].timestamp_seconds = None;
+        source.panorama_records[1].pts = None;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        validate_pending_publication(&paths, current, &pending, &cancel).unwrap();
+        current.sources[0].projection = VideoProjection::Equirectangular;
+        pending.checkpoint.sources[0].projection = VideoProjection::Equirectangular;
+        assert!(validate_pending_publication(&paths, current, &pending, &cancel).is_err());
+    }
+
+    #[test]
+    fn pending_bridge_validates_alpha_count_and_rejects_reused_indices_or_unbound_roles() {
+        let (_root, paths, mut state, mut pending) = recovery_fixture();
+        let current = state.inputs.as_mut().unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        current.sources[0].frames.as_mut().unwrap().mask_count = Some(1);
+        pending.checkpoint.sources[0]
+            .frames
+            .as_mut()
+            .unwrap()
+            .mask_count = Some(2);
+        validate_pending_publication(&paths, current, &pending, &cancel).unwrap();
+        pending.checkpoint.sources[0]
+            .frames
+            .as_mut()
+            .unwrap()
+            .mask_count = Some(1);
+        assert!(validate_pending_publication(&paths, current, &pending, &cancel).is_err());
+        let source = &mut current.sources[0];
+        for index in [0, 2] {
+            source.bridge_frames[0].source_frame_index = index;
+            assert!(validate_bridge_indices(source).is_err());
+        }
+        let GenerationInputs::Materials { items } = &mut current.request else {
+            unreachable!()
+        };
+        items[0].masks = Some(Box::new(crate::pipeline::material_masks::MaterialMasks {
+            background: None,
+            foreground: Some(crate::pipeline::material_masks::MaskSource::External {
+                source: InputSource::Video {
+                    path: "mask.mov".into(),
+                },
+                identity: None,
+            }),
+        }));
+        assert!(bridge_timing(&current.request, &current.mask_bindings, source).is_err());
     }
 
     #[test]

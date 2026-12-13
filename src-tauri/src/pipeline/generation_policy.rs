@@ -162,6 +162,12 @@ impl GenerationPolicy {
         self.version >= 8
     }
 
+    /// Select a formula only until the first training checkpoint is bound.
+    /// Some v8 work orders already launched with a recorded v3 budget.
+    pub(crate) const fn uses_joint_splat_budget(self) -> bool {
+        self.version >= 9
+    }
+
     /// Resolve the single Brush load limit without letting a panoramic face
     /// shrink ordinary images, or letting a full-resolution photograph bypass
     /// the configured Fast/Balanced limit. The input is the actual final
