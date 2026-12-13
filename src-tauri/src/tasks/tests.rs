@@ -562,6 +562,74 @@ async fn camera_grouping_policy_survives_interrupted_creation_without_upgrading_
     }
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn mcp_unbound_continuation_selects_only_when_execution_is_needed() {
+    for (publish, explicit) in [(false, false), (false, true), (true, false)] {
+        let (root, service, task) = fixture().await;
+        let service = service.with_invocation_access(
+            crate::pipeline::access::InvocationAccess::restricted(vec![root.path().to_owned()]),
+        );
+        let last = notification_run(&service, task.task_id);
+        let project = root.path().join("unbound");
+        std::fs::create_dir(&project).unwrap();
+        let mut state = crate::project::PipelineStateFile::created(task.quality);
+        state.brush_complete = publish;
+        state.generation_policy = task.generation_policy;
+        state.configuration = Some(task.configuration.clone());
+        atomic_write_json(&project.join("state.json"), &state)
+            .await
+            .unwrap();
+        {
+            let mut records = service.records();
+            let saved = records.tasks.get_mut(&task.task_id).unwrap();
+            saved.project_id = Some(Uuid::new_v4());
+            saved.project_path = Some(project);
+            saved.status = TaskStatus::Failed;
+        }
+        persist_bound_project_metadata(&service, task.task_id).await;
+        let engines = EnginePaths::from_root(root.path().join("missing-engines"));
+        if explicit {
+            let gpu = crate::engines::gpu_selection::inventory(&engines, false)
+                .await
+                .unwrap()
+                .devices[0]
+                .selection();
+            service
+                .set_gpu_selection(task.task_id, gpu.clone(), &engines)
+                .await
+                .unwrap();
+            let other = crate::engines::gpu_selection::GpuSelection {
+                local_device_id: "different".into(),
+                ..gpu
+            };
+            assert_eq!(
+                service
+                    .set_gpu_selection(task.task_id, other, &engines)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "GPU_SELECTION_CHANGED"
+            );
+        }
+        *service.executor.lock().unwrap() = Some(Arc::new(|_, _| {
+            Box::pin(async { Err(crate::error::SplatError::Cancelled) })
+        }));
+        service
+            .continue_identified(task.task_id, last, engines, None)
+            .await
+            .unwrap();
+        let stopped = service.wait(task.task_id).await.unwrap();
+        assert_eq!(
+            stopped
+                .gpu_selection
+                .as_ref()
+                .map(|g| g.local_device_id.as_str()),
+            (!publish).then_some("test-gpu")
+        );
+    }
+}
+
 #[tokio::test]
 async fn continuation_uses_authoritative_camera_policy_without_changing_saved_features_or_recipe() {
     for version in [

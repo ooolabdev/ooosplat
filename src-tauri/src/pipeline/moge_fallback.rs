@@ -16,6 +16,10 @@ use tokio_util::sync::CancellationToken;
 // release (installer SHA-256 ace5fce2ff390caaa753daacb21e64f65707a123b7271769de292e03b86c0eef).
 const WINDOWS_090: &str = "e91c7b7952ede67be7ecd9fd5c85e11d9163162fee7a3d6d6b807bf74243c981";
 const WINDOWS_090_BRUSH: &str = "799cafcfc6b5fa8181520194977326c6a71c3bba927625830b87be31b2a373e7";
+// Exact bytes shipped inside the Windows x64 0.9.1 installer. A rebuilt
+// worker with an otherwise identical normalized resource lock is not a source.
+const WINDOWS_091: &str = "44eec2986ccc0fb41f46e1aaaa2adfa0cf46bee4467209c2a63a637c6231fa85";
+const WINDOWS_091_BRUSH: &str = "e82018b4c4075117b7222ad48e7ff837bb386ae9966b785e1cc7b88dfcf62ab4";
 // Sorted, compact JSON of that embedded manifest with only worker.sha256 removed.
 const WINDOWS_090_LOCK: &str = "0f7287a9408617d386604c0d8701b759495d206f75a24e9eb1f7af3753616852";
 const MAPS: &[&str] = &["depths", "normals", "free-space", "depth-calibration.json"];
@@ -110,6 +114,31 @@ fn original_windows_090(g: &GeometryCheckpoint) -> bool {
         && g.brush_sha256.as_deref() == Some(WINDOWS_090_BRUSH)
 }
 
+fn windows_source(g: &GeometryCheckpoint) -> Option<&'static str> {
+    if original_windows_090(g) {
+        Some(WINDOWS_090)
+    } else if g.resource_sha256.as_deref() == Some(WINDOWS_091)
+        && g.brush_sha256.as_deref() == Some(WINDOWS_091_BRUSH)
+    {
+        Some(WINDOWS_091)
+    } else {
+        None
+    }
+}
+
+pub(in crate::pipeline) async fn verified_early_route(
+    route: &geo::capability::Route,
+    brush: &Path,
+    actual: &str,
+    target: &str,
+) -> Result<bool> {
+    Ok(route.resource_sha256 == WINDOWS_091
+        && actual == WINDOWS_091_BRUSH
+        && verified_current_windows_target(brush, actual)
+            .await?
+            .is_some_and(|t| t.resource_sha256 == target))
+}
+
 pub(in crate::pipeline) struct WindowsUpgradeTarget {
     manifest: PathBuf,
     resource_sha256: String,
@@ -124,7 +153,7 @@ pub(in crate::pipeline) async fn verified_windows_upgrade_target(
     brush: &Path,
     actual_brush: &str,
 ) -> Result<Option<WindowsUpgradeTarget>> {
-    if !original_windows_090(g) {
+    if windows_source(g).is_none() {
         return Ok(None);
     }
     verified_current_windows_target(brush, actual_brush).await
@@ -267,8 +296,20 @@ async fn verify_original_windows_device(
     g: &GeometryCheckpoint,
     token: &CancellationToken,
 ) -> Result<Option<(String, u32)>> {
-    let wrong = || invalid("Cannot verify the original 0.9.0 geometry pack, device and recipe");
+    let wrong = || invalid("Cannot verify the original Windows geometry pack, device and recipe");
     let saved_hw = state.resolved_hardware.as_ref().ok_or_else(wrong)?;
+    let release_091 = windows_source(g) == Some(WINDOWS_091);
+    if release_091
+        && g.effective.needs_calibration()
+        && g.compute_backend.is_none()
+        && !g.bundle_upgrade.as_ref().is_some_and(|previous| {
+            previous.from == WINDOWS_090
+                && previous.to == WINDOWS_091
+                && previous.isolation.complete
+        })
+    {
+        return Err(wrong());
+    }
     match g.device {
         ooo_splat_inference::Device::WebGpu { index }
             if g.expected_adapter.as_ref() == Some(&saved_hw.device_name)
@@ -278,27 +319,83 @@ async fn verify_original_windows_device(
                     != crate::engines::gpu_selection::SelectionConfidence::Ordered =>
         {
             let name = saved_hw.device_name.clone();
-            let (paths, cancel, adapter) = (paths.clone(), token.clone(), name.clone());
-            geo::blocking(move || verify_previous_adapter(&paths, &adapter, index, &cancel))
-                .await?;
+            // 0.9.1 moved qualification to a disposable preflight. Its
+            // checkpoint plus the real request (validated before isolation)
+            // replace the 0.9.0 project-local adapter probe.
+            if !release_091 {
+                let (paths, cancel, adapter) = (paths.clone(), token.clone(), name.clone());
+                geo::blocking(move || verify_previous_adapter(&paths, &adapter, index, &cancel))
+                    .await?;
+            }
             Ok(Some((name, index)))
         }
         ooo_splat_inference::Device::Cpu
             if g.expected_adapter.is_none()
-                && matches!(
-                    g.reason.as_deref(),
-                    Some(
-                        "webgpu_adapter_unconfirmed"
-                            | "webgpu_adapter_unavailable"
-                            | "webgpu_no_gpu_compute"
-                            | "webgpu_unsupported_operator"
-                    )
-                ) =>
+                && ((release_091
+                    && g.reason.as_deref().is_none_or(|s| {
+                        s.starts_with("webgpu_") || s.starts_with("moge_probe_")
+                    }))
+                    || matches!(
+                        g.reason.as_deref(),
+                        Some(
+                            "webgpu_adapter_unconfirmed"
+                                | "webgpu_adapter_unavailable"
+                                | "webgpu_no_gpu_compute"
+                                | "webgpu_unsupported_operator"
+                        )
+                    )) =>
         {
             Ok(None)
         }
         _ => Err(wrong()),
     }
+}
+
+/// 0.9.1 froze the route before constructing the first inference request.
+/// An absent request can only describe this gap if there is nothing to
+/// adopt, including in the staging area of an interrupted bundle migration.
+fn verify_no_inference_artifacts(
+    project: &Path,
+    g: &GeometryCheckpoint,
+    plan: &crate::engines::gpu_selection::ResolvedHardwarePlan,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let mut roots = vec![(
+        PathBuf::from("work"),
+        PathBuf::from("work/brush/geometry/dataset"),
+    )];
+    if let Some(pending) = g.bundle_upgrade.as_ref().filter(|u| !u.isolation.complete) {
+        let archive =
+            Path::new("work/geometry-archive").join(pending.isolation.archive_id.to_string());
+        roots.push((archive.clone(), archive));
+    }
+    let wrong = || invalid("Missing matching 0.9.1 inference request");
+    for (root, dataset) in roots {
+        for name in MAPS {
+            cancelled(cancel)?;
+            if geo::owned(project, &dataset.join(name))?.try_exists()? {
+                return Err(wrong());
+            }
+        }
+        for name in ["geometry-inference", "geometry-compute"] {
+            let dir = geo::owned(project, &root.join(name))?;
+            if !dir.try_exists()? {
+                continue;
+            }
+            for entry in std::fs::read_dir(&dir)? {
+                cancelled(cancel)?;
+                let file = entry?.file_name();
+                if name != "geometry-compute" || file != "device-binding.json" {
+                    return Err(wrong());
+                }
+                crate::pipeline::geometry_compute::verify_saved_binding(
+                    &geo::owned(&dir, Path::new(&file))?,
+                    plan,
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A request written before launching the old worker binds every transformed
@@ -394,6 +491,23 @@ fn verify_frozen_inference_views(
             "Saved MoGe request has lost its frozen training recipe",
         ));
     }
+    if windows_source(g) == Some(WINDOWS_091) && !matched_device {
+        if expected.is_some()
+            || g.prepared.is_some()
+            || g.raw.is_some()
+            || state.brush_training.oom_retry_used
+            || state.brush_training.oom_retry_started
+            || state.brush_training.oom_retry_source_count.is_some()
+        {
+            return Err(invalid("Missing matching 0.9.1 inference request"));
+        }
+        check_no_output(paths, state)?;
+        let plan = state
+            .resolved_hardware
+            .as_ref()
+            .ok_or_else(|| invalid("Missing saved MoGe device"))?;
+        verify_no_inference_artifacts(&paths.project, g, plan, cancel)?;
+    }
     if !matched_device
         && g.resource_sha256.as_deref() == Some(WINDOWS_090)
         && g.device == inference::Device::Cpu
@@ -440,14 +554,15 @@ pub(in crate::pipeline) fn protects_base(state: &PipelineStateFile) -> bool {
         g.rgb_fallback.is_some()
             || (g.active()
                 && g.prepared.is_some()
-                && g.resource_sha256.as_deref() == Some(WINDOWS_090)
+                && matches!(
+                    g.resource_sha256.as_deref(),
+                    Some(WINDOWS_090 | WINDOWS_091)
+                )
                 && state
                     .generation_policy
                     .and_then(|p| p.geometry_assistance_enabled)
                     == Some(true))
-            || (g.prepared.is_none()
-                && (g.bundle_upgrade.is_some()
-                    || g.resource_sha256.as_deref() == Some(WINDOWS_090)))
+            || (g.prepared.is_none() && (g.bundle_upgrade.is_some() || windows_source(g).is_some()))
     }) {
         return true;
     }
@@ -472,7 +587,10 @@ pub(super) fn verify_hardware(
     match (state.resolved_hardware.as_ref(), actual) {
         (Some(saved), Some(now))
             if state.gpu_selection.as_ref() == Some(&saved.selection)
-                && saved.same_execution_device(now) =>
+                && (saved.same_execution_device(now)
+                    || (cfg!(windows)
+                        && state.reconstruction_complete
+                        && saved.same_training_device(now))) =>
         {
             Ok(())
         }
@@ -480,8 +598,7 @@ pub(super) fn verify_hardware(
         (None, None)
             if state.gpu_selection.is_none()
                 && state.brush_training.geometry.as_deref().is_none_or(|g| {
-                    g.device == ooo_splat_inference::Device::Cpu
-                        && g.resource_sha256.as_deref() != Some(WINDOWS_090)
+                    g.device == ooo_splat_inference::Device::Cpu && windows_source(g).is_none()
                 }) =>
         {
             Ok(())
@@ -876,13 +993,18 @@ impl PipelineRunner {
                 {
                     return Err(invalid("Saved MoGe Brush identity changed"));
                 }
-                if g.active() && g.prepared.is_some() {
-                    // Full maps keep their historical provenance, but not at
-                    // the expense of the saved physical-device binding.
-                    verify_original_windows_device(paths, state, g, &token).await?;
-                }
             } else {
                 verify_rebound_windows_identity(g, &self.engines.brush, &actual_brush).await?;
+            }
+            if g.active()
+                && g.prepared.is_some()
+                && windows_source(g).is_some()
+                && (windows_source(g) == Some(WINDOWS_091)
+                    || g.brush_sha256.as_deref() != Some(actual_brush.as_str()))
+            {
+                // A worker-only upgrade leaves the same Brush executable.
+                // Prepared data still has to bind the frozen physical route.
+                verify_original_windows_device(paths, state, g, &token).await?;
             }
             if let Some(name) = &g.expected_adapter {
                 if !matches!(g.device, ooo_splat_inference::Device::WebGpu { .. })
@@ -1035,7 +1157,7 @@ impl PipelineRunner {
             geo::blocking(move || verify_frozen_inference_views(&paths, &original, &cancel))
                 .await?;
         }
-        if g.is_some_and(|g| g.active() && g.prepared.is_none() && original_windows_090(g)) {
+        if g.is_some_and(|g| g.active() && g.prepared.is_none() && windows_source(g).is_some()) {
             if let Some(failure) =
                 Box::pin(self.upgrade_moge_bundle(manager, paths, state, &base)).await?
             {
@@ -1300,6 +1422,13 @@ impl PipelineRunner {
         }
         check_no_output(paths, state)?;
         if let Some(saved) = &g.prepared {
+            if current.is_some()
+                && geo::bundled_resources(&self.engines.brush)
+                && windows_source(g).is_none()
+                && g.resource_sha256.as_deref() != Some(WINDOWS_090)
+            {
+                return Err(invalid("Unrecognized saved geometry pack"));
+            }
             saved
                 .verify_async(
                     &paths.project,
@@ -1347,8 +1476,8 @@ impl PipelineRunner {
             return Ok(None);
         }
         let wrong = || invalid("Cannot verify the original 0.9.0 geometry pack, device and recipe");
-        if !original_windows_090(g)
-            || g.resource_manifest.is_none()
+        let from = windows_source(g).ok_or_else(wrong)?;
+        if g.resource_manifest.is_none()
             || requested_mode(state, g)? != g.effective
             || g.rgb_fallback.is_some()
         {
@@ -1367,59 +1496,78 @@ impl PipelineRunner {
         geo::verify_pack(&current, &to, &token).await?;
         let base_identity = verify_base(paths, state, &base.path, &token).await?;
         let mut next = state.clone();
-        let (isolation, qualification) = if let Some(upgrade) = &g.bundle_upgrade {
-            if upgrade.from != WINDOWS_090
-                || upgrade.to != to
-                || upgrade.isolation.complete
-                || upgrade.isolation.base_identity != base_identity
-                || !matches_base(state, &upgrade.isolation)
-                || upgrade_recipe_identity(state, &upgrade.qualification, &to)?
-                    != upgrade.isolation.pending_recipe_identity
-            {
-                return Err(wrong());
-            }
-            (upgrade.isolation.clone(), upgrade.qualification.clone())
-        } else {
-            let qualification = if let Some((name, index)) = &gpu {
-                // The Dawn ordinal belongs to the probe, independently of the
-                // Brush/COLMAP ordinals. Never search for a replacement card.
-                Some(
-                    geo::qualify_saved_adapter(
-                        &current,
-                        &target.resources,
-                        name,
-                        *index,
-                        &self.process_manager,
-                        &paths.logs,
-                    )
-                    .await?,
-                )
+        let previous = g.bundle_upgrade.as_ref().filter(|u| u.isolation.complete);
+        if previous.is_some_and(|u| {
+            from != WINDOWS_091
+                || u.from != WINDOWS_090
+                || u.to != WINDOWS_091
+                || !matches_base(state, &u.isolation)
+        }) {
+            return Err(wrong());
+        }
+        let (isolation, qualification) =
+            if let Some(upgrade) = g.bundle_upgrade.as_ref().filter(|u| !u.isolation.complete) {
+                if upgrade.from != from
+                    || upgrade.to != to
+                    || upgrade.isolation.complete
+                    || upgrade.isolation.base_identity != base_identity
+                    || !matches_base(state, &upgrade.isolation)
+                    || upgrade_recipe_identity(state, &upgrade.qualification, &to)?
+                        != upgrade.isolation.pending_recipe_identity
+                {
+                    return Err(wrong());
+                }
+                (upgrade.isolation.clone(), upgrade.qualification.clone())
             } else {
-                None
+                let qualification = if let Some((name, index)) = &gpu {
+                    // Try the old ordinal first, then only the same physical GPU.
+                    Some(
+                        geo::qualify_bundled_adapter(
+                            &current,
+                            &target.resources,
+                            name,
+                            crate::engines::gpu_selection::selected_device(
+                                &self.engines,
+                                &self.resolved_hardware().ok_or_else(wrong)?,
+                            )
+                            .await
+                            .and_then(|d| d.physical)
+                            .as_ref(),
+                            Some(*index),
+                            &self.process_manager,
+                            &paths.logs,
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(8),
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
+                let mut isolation = new_isolation(state, base_identity)?;
+                isolation.pending_recipe_identity =
+                    upgrade_recipe_identity(state, &qualification, &to)?;
+                next.brush_training
+                    .geometry
+                    .as_mut()
+                    .unwrap()
+                    .bundle_upgrade = Some(geo::BundleUpgrade {
+                    from: from.into(),
+                    to: to.clone(),
+                    isolation: isolation.clone(),
+                    qualification: qualification.clone(),
+                });
+                cancelled(&token)?;
+                manager
+                    .write_state_for_training(&paths.state, &next)
+                    .await?;
+                *state = next;
+                (isolation, qualification)
             };
-            let mut isolation = new_isolation(state, base_identity)?;
-            isolation.pending_recipe_identity =
-                upgrade_recipe_identity(state, &qualification, &to)?;
-            next.brush_training
-                .geometry
-                .as_mut()
-                .unwrap()
-                .bundle_upgrade = Some(geo::BundleUpgrade {
-                from: WINDOWS_090.into(),
-                to: to.clone(),
-                isolation: isolation.clone(),
-                qualification: qualification.clone(),
-            });
-            cancelled(&token)?;
-            manager
-                .write_state_for_training(&paths.state, &next)
-                .await?;
-            *state = next;
-            (isolation, qualification)
-        };
         if !match (&gpu, &qualification) {
             (None, None) => true,
-            (Some((_, expected)), Some(geo::ProbeResult::Qualified(index))) => expected == index,
+            (Some(_), Some(geo::ProbeResult::Qualified(index))) => {
+                *index < geo::PROBE_ADAPTER_LIMIT
+            }
             (Some(_), Some(geo::ProbeResult::Cpu(_) | geo::ProbeResult::Isolated(_))) => true,
             _ => false,
         } {
@@ -1432,7 +1580,7 @@ impl PipelineRunner {
             None,
             "mogeBundleUpgrade",
             "checkpoint",
-            serde_json::json!({"archiveId":isolation.archive_id,"from":WINDOWS_090,"to":to}),
+            serde_json::json!({"archiveId":isolation.archive_id,"from":from,"to":to}),
         )
         .await?;
         let mut next = state.clone();
@@ -1472,6 +1620,110 @@ impl PipelineRunner {
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    fn windows_091_state() -> PipelineStateFile {
+        use crate::engines::{gpu_selection::*, ColmapBackend};
+        let mut state = PipelineStateFile::created(Quality::Fast);
+        let selection = GpuSelection {
+            local_device_id: "saved-slot".into(),
+            device_kind: BrushDeviceKind::DiscreteGpu,
+            selection_confidence: SelectionConfidence::PciIdentity,
+        };
+        state.gpu_selection = Some(selection.clone());
+        state.resolved_hardware = Some(ResolvedHardwarePlan {
+            selection,
+            device_name: "A".into(),
+            device_vendor: "NVIDIA".into(),
+            brush_device: "DiscreteGpu(1)".into(),
+            brush_total_memory_mb: Some(8192),
+            colmap_backend: ColmapBackend::Gpu,
+            colmap_gpu_index: Some(0),
+            ba_backend: BaBackendPlan::CasparEligible,
+            device_summary: String::new(),
+            selection_confidence: SelectionConfidence::PciIdentity,
+        });
+        let mut g = geo::rgb_checkpoint(None, false);
+        g.effective = GeometryConfig::default();
+        g.resource_sha256 = Some(WINDOWS_091.into());
+        g.brush_sha256 = Some(WINDOWS_091_BRUSH.into());
+        g.device = ooo_splat_inference::Device::WebGpu { index: 1 };
+        g.expected_adapter = Some("A".into());
+        g.compute_backend = Some(geo::capability::ComputeBackend::Webgpu);
+        state.brush_training.geometry = Some(g);
+        state
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_completed_reconstruction_can_ignore_hidden_cuda_on_the_same_card() {
+        let mut state = windows_091_state();
+        let mut now = state.resolved_hardware.clone().unwrap();
+        now.colmap_backend = crate::engines::ColmapBackend::Cpu;
+        now.colmap_gpu_index = None;
+        now.ba_backend = crate::engines::gpu_selection::BaBackendPlan::Ceres;
+        assert!(verify_hardware(&state, Some(&now)).is_err());
+        state.reconstruction_complete = true;
+        verify_hardware(&state, Some(&now)).unwrap();
+        now.selection.local_device_id = "other-slot".into();
+        assert!(verify_hardware(&state, Some(&now)).is_err());
+    }
+
+    #[test]
+    fn windows_091_before_first_request_requires_proven_rasters_and_no_orphan_artifacts() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _) = super::super::legacy_work_order::tests::retained_dataset(temp.path());
+        let dataset = paths.brush.join("geometry/dataset");
+        let base = paths.brush.join("dataset");
+        let token = CancellationToken::new();
+        let mut state = windows_091_state();
+        let frozen =
+            crate::presets::resolve_brush_training_preset(Quality::Fast, true, Some(8192), 64, 1);
+        state.brush_training.initial_resolved = Some(frozen);
+        state.brush_training.resolved = Some(frozen);
+        std::fs::create_dir_all(dataset.join("images")).unwrap();
+        let model =
+            crate::reconstruction::direct_input::read_model(&base.join("sparse/0")).unwrap();
+        model.write(&dataset.join("sparse/0")).unwrap();
+        let mut images = vec![];
+        for name in ["normal.png", "second.png"] {
+            let path = dataset.join("images").join(name);
+            std::fs::copy(base.join("images").join(name), &path).unwrap();
+            images.push((name.to_string(), path));
+        }
+        let pixels =
+            input_dataset::registered_pixel_identity_observed(images, &token, None).unwrap();
+        let key = serde_json::json!(["content-bound-dataset-v1", 0, 0, pixels]).to_string();
+        let data = serde_json::json!({"path":dataset,"has_erp":false,"max_edge":64,"reference":"normal.png"});
+        std::fs::write(
+            dataset.join("inputs-dataset.json"),
+            serde_json::to_vec(&(key, data)).unwrap(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(paths.work.join("geometry-inference")).unwrap();
+        verify_frozen_inference_views(&paths, &state, &token).unwrap();
+        let orphan = paths.work.join("geometry-inference/maps/unknown/depth.png");
+        std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+        std::fs::write(&orphan, b"unclaimed").unwrap();
+        assert!(verify_frozen_inference_views(&paths, &state, &token).is_err());
+        assert_eq!(std::fs::read(&orphan).unwrap(), b"unclaimed");
+        for path in [
+            "work/brush/geometry/dataset/normals/image.png",
+            "work/geometry-compute/job/receipt.json",
+            "work/geometry-inference/request-invalid.json",
+        ] {
+            let other = tempfile::tempdir().unwrap();
+            let orphan = other.path().join(path);
+            std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+            std::fs::write(orphan, b"unclaimed").unwrap();
+            assert!(verify_no_inference_artifacts(
+                other.path(),
+                state.brush_training.geometry.as_ref().unwrap(),
+                state.resolved_hardware.as_ref().unwrap(),
+                &token
+            )
+            .is_err());
+        }
+    }
 
     #[tokio::test]
     async fn rgb_isolation_archives_geometry_short_workspaces_without_touching_base() {
@@ -1513,6 +1765,24 @@ mod tests {
             .unwrap(),
             b"preserve"
         );
+    }
+
+    #[test]
+    fn official_windows_091_is_an_exact_source_and_not_a_normalized_rebuild() {
+        let old = include_bytes!("../../../tests/fixtures/moge/windows-0.9.1-resources.json");
+        assert_eq!(format!("{:x}", Sha256::digest(old)), WINDOWS_091);
+        assert!(windows_upgrade_lock(old, WINDOWS_091_BRUSH).unwrap());
+        let value: serde_json::Value = serde_json::from_slice(old).unwrap();
+        assert_eq!(
+            value["worker"]["sha256"],
+            "13893d68b9ca102fbb79c70ca6d5a29bc2c8816d18747002aef2d6044e4f0f79"
+        );
+        let mut checkpoint = geo::rgb_checkpoint(None, false);
+        checkpoint.resource_sha256 = Some(WINDOWS_091.into());
+        checkpoint.brush_sha256 = Some(WINDOWS_091_BRUSH.into());
+        assert_eq!(windows_source(&checkpoint), Some(WINDOWS_091));
+        checkpoint.resource_sha256 = Some("6b9b2147".repeat(8));
+        assert_eq!(windows_source(&checkpoint), None);
     }
 
     #[test]

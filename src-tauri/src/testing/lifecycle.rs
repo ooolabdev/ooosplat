@@ -808,7 +808,7 @@ mod tests {
         PROCESS_WRITER.with(|slot| assert!(slot.borrow().is_none()));
     }
     fn harness(root: &Path) -> Harness {
-        Harness {root:root.into(),scenario:serde_json::from_value(json!({"name":"ledger","inputs":[{"name":"photos","kind":"images"}],"allowedOperations":["brush:train"],"barriers":[{"id":"once","operation":"training","boundary":"partial","task":1}]})).unwrap(),calls:Mutex::default(),released:Mutex::default(),pending:Mutex::default(),changed:Notify::new(),lifecycle:Lifecycle::default(),deferred:Mutex::default()}
+        Harness {root:root.into(),scenario:serde_json::from_value(json!({"name":"ledger","inputs":[{"name":"photos","kind":"images"}],"allowedOperations":["brush:train"],"barriers":[{"id":"once","operation":"training","boundary":"partial","task":1}]})).unwrap(),adapters:Vec::new(),calls:Mutex::default(),released:Mutex::default(),pending:Mutex::default(),changed:Notify::new(),lifecycle:Lifecycle::default(),deferred:Mutex::default()}
     }
     #[test]
     fn durable_hit_rejects_foreign_release_and_is_not_replayed_after_restart() {

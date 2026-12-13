@@ -848,16 +848,24 @@ async fn check_colmap_uncached(
         Some(false) => format!("{family_label}；{}", acceleration.reason),
         None => format!("三个必需命令可启动；{family_label}；未明确报告 CUDA 构建状态"),
     };
-    let ba = super::colmap_ba::select(path, acceleration.gpu_index()).await;
+    // The automatic Windows inventory contains management row numbers, not
+    // CUDA ordinals. Only select_for_mapper has both the actual binding and
+    // the database statistics required to justify an execution probe.
+    let mut detail = detail;
     let detail = if !locked_build && cfg!(feature = "local-colmap") {
-        format!(
-            "{detail}；本地开发模式接受能力兼容的非锁定 COLMAP；{}",
-            ba.detail
-        )
+        detail.push_str("；本地开发模式接受能力兼容的非锁定 COLMAP");
+        detail
     } else if !locked_build {
         "COLMAP 版本/commit 不匹配；请安装锁定的 COLMAP 4.2.1 引擎包".into()
     } else {
+        detail
+    };
+    #[cfg(not(windows))]
+    let detail = if locked_build || cfg!(feature = "local-colmap") {
+        let ba = super::colmap_ba::select(path, acceleration.gpu_index()).await;
         format!("{detail}；{}", ba.detail)
+    } else {
+        detail
     };
     (
         EngineStatus {
@@ -1364,11 +1372,12 @@ pub(crate) struct LocalGpuIdentity {
     pub uuid: Option<String>,
 }
 
-pub(crate) async fn diagnostic_gpu_identities() -> Vec<LocalGpuIdentity> {
-    probe_gpu_identities().await.unwrap_or_default()
+pub(crate) async fn gpu_inventory_snapshot() -> (Vec<GpuDeviceInfo>, Vec<LocalGpuIdentity>) {
+    probe_gpu_inventory().await.unwrap_or_default()
 }
 
-async fn probe_gpu_identities() -> std::result::Result<Vec<LocalGpuIdentity>, ProbeError> {
+async fn probe_gpu_inventory(
+) -> std::result::Result<(Vec<GpuDeviceInfo>, Vec<LocalGpuIdentity>), ProbeError> {
     let candidate = nvidia_smi_candidates()
         .into_iter()
         .find(|candidate| candidate.is_file())
@@ -1377,7 +1386,9 @@ async fn probe_gpu_identities() -> std::result::Result<Vec<LocalGpuIdentity>, Pr
     let run = manager.run(ProcessSpec {
         executable: candidate,
         args: vec![
-            OsString::from("--query-gpu=index,name,pci.bus_id,uuid"),
+            OsString::from(
+                "--query-gpu=index,name,driver_version,compute_cap,memory.total,pci.bus_id,uuid",
+            ),
             OsString::from("--format=csv,noheader,nounits"),
         ],
         working_directory: None,
@@ -1394,7 +1405,27 @@ async fn probe_gpu_identities() -> std::result::Result<Vec<LocalGpuIdentity>, Pr
             return Err(ProbeError::Timeout);
         }
     };
-    parse_nvidia_smi_identity_csv(&result.stdout)
+    // Management indices identify rows only. Neither the PCI address nor UUID
+    // is included in the normal (diagnostic) GPU query or its log.
+    let mut public = String::new();
+    let mut private = String::new();
+    for line in result.stdout.lines().filter(|line| !line.trim().is_empty()) {
+        let fields = line.split(',').collect::<Vec<_>>();
+        if fields.len() < 7 {
+            return Err(ProbeError::InvalidOutput);
+        }
+        let end = fields.len();
+        public.push_str(&fields[..end - 2].join(","));
+        public.push('\n');
+        private.push_str(&fields[..end - 5].join(","));
+        private.push(',');
+        private.push_str(&fields[end - 2..].join(","));
+        private.push('\n');
+    }
+    Ok((
+        parse_nvidia_smi_csv(&public)?,
+        parse_nvidia_smi_identity_csv(&private)?,
+    ))
 }
 
 fn parse_nvidia_smi_identity_csv(

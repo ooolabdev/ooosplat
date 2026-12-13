@@ -69,9 +69,21 @@ impl Runtime {
             resources.verify_asset(root, asset)?;
         }
         let runtime = resources.verify_asset(root, &resources.runtime)?;
+        // request.device remains the frozen map identity even after Dawn
+        // reorders adapters. Only the validated local binding changes.
+        let device = match (&request.webgpu_binding, request.device) {
+            (None, device) => device,
+            #[cfg(windows)]
+            (Some(binding), Device::WebGpu { .. }) if binding.adapter_index < 16 => {
+                Device::WebGpu {
+                    index: binding.adapter_index,
+                }
+            }
+            _ => return Err(error("Unexpected execution binding")),
+        };
         let trace = NativeTrace {
             job: request.job_id.clone(),
-            device: request.device,
+            device,
             probe,
         };
         let backend = webgpu::initialize(request, resources, root, &runtime, &trace)?;
@@ -85,7 +97,7 @@ impl Runtime {
             _ => {}
         }
         Ok(Self {
-            device: request.device,
+            device,
             webgpu: backend,
             trace,
         })
@@ -165,7 +177,16 @@ pub fn run(path: &Path) -> Result<()> {
         return Err(error("Inference output must be separate from inputs"));
     }
     let runtime = Runtime::new(&request, &resources, false)?;
-    let result = run_model(&request, &graphs, &input_root, &output_root, &runtime);
+    #[cfg(windows)]
+    let qualification = if runtime.webgpu.is_some() {
+        probe::run(&request, &runtime).map(|_| ())
+    } else {
+        Ok(())
+    };
+    #[cfg(not(windows))]
+    let qualification: Result<()> = Ok(());
+    let result = qualification
+        .and_then(|()| run_model(&request, &graphs, &input_root, &output_root, &runtime));
     finish(runtime, result)
 }
 
@@ -175,7 +196,7 @@ pub fn run(path: &Path) -> Result<()> {
 pub fn probe_webgpu(path: &Path) -> Result<()> {
     let request = read_request(path)?;
     let resources = Resources::read(&request.resource_manifest)?;
-    let Device::WebGpu { index } = request.device else {
+    let Device::WebGpu { .. } = request.device else {
         return Err(error("Invalid WebGPU probe device"));
     };
     if !resources.bundled
@@ -185,7 +206,7 @@ pub fn probe_webgpu(path: &Path) -> Result<()> {
     {
         return Err(error("Invalid bundled WebGPU probe request"));
     }
-    let expected = resources
+    resources
         .expected_adapter(&request)?
         .ok_or(GpuCompatibility::AdapterUnconfirmed)?;
     std::fs::create_dir_all(&request.output_root)?;
@@ -197,23 +218,19 @@ pub fn probe_webgpu(path: &Path) -> Result<()> {
             == Some("D3D12");
     let runtime = Runtime::new(&request, &resources, d3d12)?;
     let result = probe::run(&request, &runtime);
-    finish(runtime, result)?;
-    println!(
-        "{}",
-        serde_json::json!({"version": PROTOCOL_VERSION, "jobId": request.job_id,
-        "event": "adapterQualified", "index": index, "adapter": expected})
-    );
+    let receipt = finish(runtime, result)?;
+    println!("{receipt}");
     io::stdout().flush()?;
     Ok(())
 }
 
-fn finish(runtime: Runtime, result: Result<()>) -> Result<()> {
+fn finish<T>(runtime: Runtime, result: Result<T>) -> Result<T> {
     // Release every session before unregistering the plugin (particularly on
     // Windows, where waiting for DLL_PROCESS_DETACH can race Dawn teardown).
     if let Some(backend) = runtime.webgpu {
         if let Err(shutdown) = backend.close() {
             return match result {
-                Ok(()) => Err(shutdown),
+                Ok(_) => Err(shutdown),
                 // An unsafe teardown is operational, even if the original
                 // issue would otherwise permit a fresh CPU process.
                 Err(cause) => Err(error(format!(
@@ -262,11 +279,23 @@ fn run_model(
                         return Err(error("Inference source changed"));
                     }
                     let start = std::time::Instant::now();
+                    #[cfg(windows)]
+                    let before = runtime
+                        .webgpu
+                        .as_ref()
+                        .map(|b| b.before_model())
+                        .transpose()?
+                        .flatten();
                     let maps = model
                         .predict(&source, image.camera, *normals, &runtime.trace)
                         .map_err(|e| webgpu::execution_error(request.device, e))?;
                     if let Some(backend) = &runtime.webgpu {
-                        backend.verify_execution(&mut model.session, &request.job_id)?;
+                        backend.verify_execution(
+                            &mut model.session,
+                            &request.job_id,
+                            #[cfg(windows)]
+                            before,
+                        )?;
                     }
                     eprintln!("moge_prediction_ms={}", start.elapsed().as_millis());
                     if sha256(&source)? != image.sha256 {

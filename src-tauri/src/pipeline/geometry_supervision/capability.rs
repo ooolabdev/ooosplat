@@ -12,7 +12,7 @@ use inference::{
 };
 use std::{
     fs,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -31,6 +31,7 @@ pub enum ComputeBackend {
 pub enum Issue {
     Resources,
     Device,
+    Unconfirmed,
     Capacity,
     Start,
     Output,
@@ -52,6 +53,8 @@ pub enum Status {
 pub struct View {
     pub state: Status,
     pub reason: Option<Issue>,
+    pub inference: Option<ComputeBackend>,
+    pub compute: Option<ComputeBackend>,
 }
 
 /// One startup qualification supplies both material modes. The actual route
@@ -95,6 +98,7 @@ impl Issue {
         match self {
             Self::Resources => "Model resource verification failed",
             Self::Device => "Assistance computation could not run on this device",
+            Self::Unconfirmed => "Could not verify the selected GPU. Check again.",
             Self::Capacity => "Insufficient compute resources right now",
             Self::Start => "Assistance computation could not start",
             Self::Output => "Test calculation produced an invalid result",
@@ -169,6 +173,12 @@ impl View {
                 Self {
                     state,
                     reason: None,
+                    inference: Some(if gpu {
+                        ComputeBackend::Webgpu
+                    } else {
+                        ComputeBackend::Cpu
+                    }),
+                    compute: route.compute,
                 }
             }
             Err(reason) => Self {
@@ -178,16 +188,53 @@ impl View {
                     Status::Unavailable
                 },
                 reason: Some(*reason),
+                inference: None,
+                compute: None,
             },
         }
     }
 }
 
 struct Entry {
+    at: Instant,
     selected: GpuDeviceOption,
     identity: AdmissionIdentity,
     sha256: String,
     report: Report,
+}
+
+impl Report {
+    fn reusable(&self, age: Duration) -> Report {
+        let mut report = self.clone();
+        let recent = age < Duration::from_secs(30);
+        let discard = |e: &Issue| !recent || *e != Issue::Timeout;
+        if report
+            .inference
+            .as_ref()
+            .is_some_and(|r| r.as_ref().is_err_and(discard))
+        {
+            report.inference = None;
+        }
+        if report
+            .compute
+            .as_ref()
+            .is_some_and(|r| r.as_ref().is_err_and(discard))
+        {
+            report.compute = None;
+        }
+        report
+    }
+}
+
+pub(super) fn qualified_index(selected: &GpuDeviceOption, sha: &str) -> Option<u32> {
+    let entries = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let e = entries
+        .iter()
+        .find(|e| e.selected == *selected && e.sha256 == sha)?;
+    match e.report.inference.as_ref()?.as_ref().ok()?.device {
+        Device::WebGpu { index } => Some(index),
+        _ => None,
+    }
 }
 
 struct CheckedReport {
@@ -272,7 +319,7 @@ pub(in crate::pipeline) fn invalidate(selection: &GpuSelection) {
     cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|entry| entry.selected.selection() != *selection);
+        .retain(|entry| !entry.selected.matches_selection(selection));
 }
 
 struct ActiveGuard;
@@ -308,7 +355,7 @@ pub(crate) async fn check_selection(
     execution_lock_path: Option<&Path>,
     preview: bool,
 ) -> std::result::Result<Route, Issue> {
-    check_selection_report(
+    let mut route = check_selection_report(
         engines,
         selection,
         normals_only,
@@ -317,7 +364,10 @@ pub(crate) async fn check_selection(
         preview,
     )
     .await?
-    .route(normals_only)
+    .route(normals_only)?;
+    // Cache by the canonical physical device. Keep the task's frozen ID.
+    route.selection = selection.clone();
+    Ok(route)
 }
 
 pub(crate) async fn check_selection_views(
@@ -350,15 +400,26 @@ async fn check_selection_report(
     preview: bool,
 ) -> std::result::Result<CheckedReport, Issue> {
     let deadline = tokio::time::Instant::now() + DEADLINE;
+    if preview
+        && active()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|a| a.preview && (refresh || a.selection != *selection))
+    {
+        cancel_preview();
+    }
+    let epoch = EPOCH.load(Ordering::Acquire);
+    // The desktop refreshes the inventory first. Reuse that exact snapshot
+    // instead of launching a second Brush and driver enumeration on refresh.
     let inventory = tokio::time::timeout_at(deadline, gpu_selection::inventory(engines, false))
         .await
         .map_err(|_| Issue::Timeout)?
-        .map_err(|_| Issue::Device)?;
-    let selected = inventory
-        .devices
-        .iter()
-        .find(|d| d.selection() == *selection)
-        .ok_or(Issue::Device)?;
+        .map_err(|_| Issue::Unconfirmed)?;
+    if preview && epoch != EPOCH.load(Ordering::Acquire) {
+        return Err(Issue::Start);
+    }
+    let selected = inventory.find(selection).ok_or(Issue::Unconfirmed)?;
     let root = crate::project::catalog::app_data_root().map_err(|_| Issue::Start)?;
     Box::pin(check_report(
         engines,
@@ -411,6 +472,14 @@ async fn check_report(
     let manifest = manifest.canonicalize().map_err(|_| Issue::Resources)?;
     let identity = admission_identity(&manifest, &engines.brush).map_err(|_| Issue::Resources)?;
     let sha = inference::sha256(&manifest).map_err(|_| Issue::Resources)?;
+    if refresh {
+        if let Some(checks) = MODEL_HEALTH_CACHE.get() {
+            checks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .refresh_failure(&identity);
+        }
+    }
     let mut report = {
         let mut entries = cache().lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|e| e.identity == identity);
@@ -418,14 +487,15 @@ async fn check_report(
             entries.retain(|e| e.selected.selection() != selected.selection());
         }
         if let Some(entry) = entries.iter().find(|e| e.selected == *selected) {
-            if entry.report.complete(normals_only) {
+            let reused = entry.report.reusable(entry.at.elapsed());
+            if reused.complete(normals_only) {
                 return Ok(CheckedReport {
                     selected: selected.clone(),
                     sha256: entry.sha256.clone(),
-                    report: entry.report.clone(),
+                    report: reused,
                 });
             }
-            entry.report.clone()
+            reused
         } else {
             Report::default()
         }
@@ -442,7 +512,7 @@ async fn check_report(
         .tempdir_in(temp_root)
         .map_err(|_| Issue::Start)?;
     let root = temp.path().canonicalize().map_err(|_| Issue::Start)?;
-    let process = ProcessManager::new();
+    let process = ProcessManager::new().short_probe();
     let cancel = process.child_token();
     *active().lock().unwrap_or_else(|e| e.into_inner()) = Some(Active {
         preview,
@@ -466,6 +536,7 @@ async fn check_report(
                     selected,
                     &root,
                     &process,
+                    deadline,
                 ))
                 .await,
             );
@@ -483,6 +554,12 @@ async fn check_report(
                     selected,
                     &root,
                     &process,
+                    deadline,
+                    report.inference.as_ref().is_some_and(|r| {
+                        r.as_ref().is_ok_and(|route| {
+                            route.device == Device::Cpu && route.reason.is_some()
+                        })
+                    }),
                 ))
                 .await,
             );
@@ -490,7 +567,7 @@ async fn check_report(
     };
     let timed_out = {
         tokio::pin!(worker);
-        if tokio::time::timeout_at(deadline, &mut worker)
+        if tokio::time::timeout_at(deadline + DEADLINE, &mut worker)
             .await
             .is_err()
         {
@@ -503,7 +580,8 @@ async fn check_report(
             false
         }
     };
-    if !timed_out && cancel.is_cancelled() {
+    if (!timed_out && cancel.is_cancelled()) || (preview && EPOCH.load(Ordering::Acquire) != epoch)
+    {
         return Err(Issue::Start);
     }
     if timed_out {
@@ -521,6 +599,7 @@ async fn check_report(
     let mut entries = cache().lock().unwrap_or_else(|e| e.into_inner());
     entries.retain(|e| e.selected.selection() != selected.selection());
     entries.push(Entry {
+        at: Instant::now(),
         selected: selected.clone(),
         identity,
         sha256: sha.clone(),
@@ -542,10 +621,12 @@ async fn check_inference(
     selected: &GpuDeviceOption,
     root: &Path,
     process: &ProcessManager,
+    deadline: tokio::time::Instant,
 ) -> std::result::Result<InferenceRoute, Issue> {
     let started = Instant::now();
     let cancel = process.child_token();
     let health = tokio::select! {
+        _ = tokio::time::sleep_until(deadline) => return Err(Issue::Timeout),
         _ = cancel.cancelled() => return Err(Issue::Start),
         value = check_model_health(brush) => value,
     };
@@ -560,18 +641,33 @@ async fn check_inference(
             .await
             .map_err(|_| Issue::Resources)?;
     }
-    verify_geometry_cli(brush, process, None)
-        .await
-        .map_err(|_| Issue::Resources)?;
+    let cli = process.short_probe();
+    before(&cli, deadline, async {
+        verify_geometry_cli(brush, &cli, None)
+            .await
+            .map_err(|_| Issue::Resources)
+    })
+    .await?;
     timing("static and Brush verification", started);
     let started = Instant::now();
     let mut gpu = None;
-    let mut cpu_reason = None;
+    let mut cpu_reason = (selected.selection_confidence == SelectionConfidence::Ordered
+        && cfg!(windows))
+    .then(|| "webgpu_adapter_unconfirmed".to_owned());
     if selected.selection_confidence != SelectionConfidence::Ordered {
         if let Some(pack) = resources.webgpu.as_ref() {
             if resources.bundled && pack.auto_bind {
-                match qualify_bundled_adapter(manifest, resources, &selected.name, process, root)
-                    .await
+                match qualify_bundled_adapter(
+                    manifest,
+                    resources,
+                    &selected.name,
+                    selected.physical.as_ref(),
+                    None,
+                    process,
+                    root,
+                    deadline - Duration::from_secs(2),
+                )
+                .await
                 {
                     Ok(ProbeResult::Qualified(index)) => {
                         gpu = Some(InferenceRoute {
@@ -587,7 +683,11 @@ async fn check_inference(
                     }
                     Err(error) => {
                         tracing::debug!(detail = %error, "Geometry capability adapter could not start");
-                        cpu_reason = Some("webgpu_preflight_failed".into());
+                        return Err(if cancel.is_cancelled() {
+                            Issue::Start
+                        } else {
+                            Issue::Resources
+                        });
                     }
                 }
             } else if !resources.bundled {
@@ -608,19 +708,20 @@ async fn check_inference(
     timing("adapter qualification", started);
     if let Some(gpu) = gpu {
         if !cancel.is_cancelled() {
-            match run_image(
-                manifest,
-                resources,
-                sha,
-                &gpu,
-                &selected.name,
-                root,
-                process,
+            let child = process.short_probe();
+            match before(
+                &child,
+                deadline,
+                run_image(manifest, resources, sha, &gpu, selected, root, &child),
             )
             .await
             {
                 Ok(()) => return Ok(gpu),
+                Err(Issue::Resources) => return Err(Issue::Resources),
                 Err(issue) => {
+                    verify_pack(manifest, sha, &cancel)
+                        .await
+                        .map_err(|_| Issue::Resources)?;
                     cpu_reason = Some(format!("webgpu_preflight_{issue:?}").to_ascii_lowercase())
                 }
             }
@@ -634,17 +735,42 @@ async fn check_inference(
         expected_adapter: None,
         reason: cpu_reason,
     };
-    run_image(
-        manifest,
-        resources,
-        sha,
-        &cpu,
-        &selected.name,
-        root,
-        process,
+    let end = if cpu.reason.is_some() {
+        (tokio::time::Instant::now() + DEADLINE).min(deadline + DEADLINE)
+    } else {
+        deadline
+    };
+    tracing::info!(reason=?cpu.reason,"Checking MoGe CPU route");
+    let child = process.short_probe();
+    before(
+        &child,
+        end,
+        run_image(manifest, resources, sha, &cpu, selected, root, &child),
     )
     .await?;
     Ok(cpu)
+}
+
+async fn before<T>(
+    child: &ProcessManager,
+    end: tokio::time::Instant,
+    work: impl std::future::Future<Output = std::result::Result<T, Issue>>,
+) -> std::result::Result<T, Issue> {
+    if child.child_token().is_cancelled() {
+        return Err(Issue::Start);
+    }
+    if tokio::time::Instant::now() >= end {
+        return Err(Issue::Timeout);
+    }
+    tokio::pin!(work);
+    match tokio::time::timeout_at(end, &mut work).await {
+        Ok(result) => result,
+        Err(_) => {
+            child.cancel();
+            let _ = work.await;
+            Err(Issue::Timeout)
+        }
+    }
 }
 
 fn timing(stage: &str, started: Instant) {
@@ -659,7 +785,7 @@ async fn run_image(
     resources: &inference::Resources,
     sha: &str,
     route: &InferenceRoute,
-    selected_name: &str,
+    selected: &GpuDeviceOption,
     root: &Path,
     process: &ProcessManager,
 ) -> std::result::Result<(), Issue> {
@@ -697,6 +823,12 @@ async fn run_image(
         model_id: inference::MOGE2_MODEL_ID.into(),
         device: route.device,
         expected_adapter: route.expected_adapter.clone(),
+        webgpu_binding: match route.device {
+            Device::WebGpu { index } if resources.bundled => {
+                selected.physical.as_ref().map(|p| p.binding(index))
+            }
+            _ => None,
+        },
         input_root: input,
         output_root: directory.join("output"),
         model: ModelRequest::Moge2 {
@@ -717,35 +849,8 @@ async fn run_image(
         .and_then(|p| pack_root.join(&p.plugin.path).parent().map(Path::to_owned));
     let environment =
         inference_environment(&runtime, plugin, resources.bundled).map_err(|_| Issue::Start)?;
-    let verified = Arc::new(AtomicBool::new(false));
-    let observer: ProcessObserver = {
-        let (verified, job, name) = (
-            verified.clone(),
-            request.job_id.clone(),
-            selected_name.to_owned(),
-        );
-        Arc::new(move |event| {
-            if let ProcessUpdate::Line {
-                stream: ProcessStream::Stdout,
-                line,
-            } = event
-            {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                    if v["version"] == inference::PROTOCOL_VERSION
-                        && v["event"] == "backendVerified"
-                        && v["jobId"] == job
-                        && v["provider"] == "WebGPU"
-                        && v["adapter"]
-                            .as_str()
-                            .is_some_and(|a| a.eq_ignore_ascii_case(&name))
-                        && v["gpuComputeNodes"].as_u64().is_some_and(|n| n > 0)
-                    {
-                        verified.store(true, Ordering::Release);
-                    }
-                }
-            }
-        })
-    };
+    let evidence = Arc::new(Mutex::new(Evidence::for_model(&selected.name)));
+    let observer = Evidence::observer(&evidence, &request, false, None);
     let output = process
         .run_with_environment(
             ProcessSpec {
@@ -758,7 +863,17 @@ async fn run_image(
             &environment,
         )
         .await
-        .map_err(|_| Issue::Start)?;
+        .map_err(|error| {
+            if matches!(error, SplatError::Io(_)) {
+                Issue::Resources
+            } else {
+                Issue::Start
+            }
+        })?;
+    let evidence = evidence.lock().unwrap_or_else(|e| e.into_inner());
+    if evidence.operational_error() {
+        return Err(Issue::Resources);
+    }
     if !output.success {
         tracing::debug!(detail = %output.failure_detail(), "Geometry model capability failed");
         let detail = output.failure_detail().to_ascii_lowercase();
@@ -772,7 +887,7 @@ async fn run_image(
             },
         );
     }
-    if !matches!(route.device, Device::Cpu) && !verified.load(Ordering::Acquire) {
+    if !matches!(route.device, Device::Cpu) && !evidence.model_verified() {
         return Err(Issue::Output);
     }
     let receipt = inference::read_receipt(&request, &image, true)
@@ -800,6 +915,8 @@ async fn check_compute(
     selected: &GpuDeviceOption,
     root: &Path,
     process: &ProcessManager,
+    deadline: tokio::time::Instant,
+    rescuing: bool,
 ) -> std::result::Result<ComputeBackend, Issue> {
     let fixture = root.join("compute");
     let (views, votes) = compute_fixture(&fixture).map_err(|_| Issue::Start)?;
@@ -809,14 +926,29 @@ async fn check_compute(
             && a.backend == "Vulkan"
             && job::supports_views(resources.geometry_compute_protocol, true, true)
     });
-    if let Some(adapter) = adapter {
-        if run_compute(
-            manifest, resources, sha, &fixture, &views, &votes, adapter, true, process,
+    let attempted = adapter.is_some();
+    if let Some(adapter) = adapter.filter(|_| tokio::time::Instant::now() < deadline) {
+        let child = process.short_probe();
+        match before(
+            &child,
+            deadline,
+            run_compute(
+                manifest, resources, sha, &fixture, &views, &votes, adapter, true, &child,
+            ),
         )
         .await
-        .is_ok()
         {
-            return Ok(ComputeBackend::Webgpu);
+            Ok(_) => return Ok(ComputeBackend::Webgpu),
+            Err(Issue::Resources | Issue::Start) => return Err(Issue::Resources),
+            Err(issue) => {
+                tracing::info!(?issue, "Checking reference geometry after GPU failure");
+                if cancel.is_cancelled() {
+                    return Err(Issue::Start);
+                }
+                verify_pack(manifest, sha, &cancel)
+                    .await
+                    .map_err(|_| Issue::Resources)?;
+            }
         }
     }
     if cancel.is_cancelled() {
@@ -830,11 +962,29 @@ async fn check_compute(
         device_id: 0,
         pci_bus_id: None,
     };
-    run_compute(
-        manifest, resources, sha, &fixture, &views, &votes, cpu, false, process,
+    let child = process.short_probe();
+    let end = compute_cpu_deadline(deadline, attempted, rescuing);
+    before(
+        &child,
+        end,
+        run_compute(
+            manifest, resources, sha, &fixture, &views, &votes, cpu, false, &child,
+        ),
     )
     .await?;
     Ok(ComputeBackend::Cpu)
+}
+
+fn compute_cpu_deadline(
+    deadline: tokio::time::Instant,
+    had_gpu: bool,
+    rescuing: bool,
+) -> tokio::time::Instant {
+    if had_gpu || rescuing {
+        deadline + DEADLINE
+    } else {
+        deadline
+    }
 }
 
 fn compute_fixture(root: &Path) -> inference::Result<(Vec<ComputeView>, Operation)> {
@@ -959,6 +1109,8 @@ async fn run_compute(
         requests.push((request, path));
     }
     if gpu {
+        let evidence = Arc::new(Mutex::new(Evidence::default()));
+        let events = evidence.clone();
         let output = process
             .run(ProcessSpec {
                 executable: manifest
@@ -972,10 +1124,30 @@ async fn run_compute(
                 ],
                 working_directory: Some(root.to_owned()),
                 log_path: Some(root.join("compute.log")),
-                observer: None,
+                observer: Some(Arc::new(move |event| {
+                    if let ProcessUpdate::Line {
+                        stream: ProcessStream::Stderr,
+                        ..
+                    } = event
+                    {
+                        events.lock().unwrap_or_else(|e| e.into_inner()).observe(
+                            &event,
+                            "",
+                            Device::Cpu,
+                            false,
+                        );
+                    }
+                })),
             })
             .await
             .map_err(|_| Issue::Start)?;
+        if evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .operational_error()
+        {
+            return Err(Issue::Resources);
+        }
         if !output.success {
             tracing::debug!(detail = %output.failure_detail(), "Geometry kernel capability failed");
             return Err(Issue::Device);
@@ -1034,9 +1206,66 @@ async fn run_compute(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn cpu_rescue_after_moge_timeout_uses_only_the_remaining_extra_budget() {
+        let now = tokio::time::Instant::now();
+        let ordinary = now - Duration::from_secs(1);
+        for has_adapter in [false, true] {
+            assert_eq!(
+                compute_cpu_deadline(ordinary, has_adapter, true),
+                now + Duration::from_secs(9)
+            );
+        }
+        assert_eq!(compute_cpu_deadline(ordinary, false, false), ordinary);
+        let child = ProcessManager::new().short_probe();
+        let forbidden = || async { panic!("must not poll an expired or cancelled operation") };
+        assert_eq!(
+            before::<()>(&child, ordinary, forbidden()).await,
+            Err(Issue::Timeout)
+        );
+        child.cancel();
+        assert_eq!(
+            before::<()>(&child, now + DEADLINE, forbidden()).await,
+            Err(Issue::Start)
+        );
+    }
+
+    #[test]
+    fn only_timeout_is_cached_briefly_and_valid_inference_survives_compute_retry() {
+        for issue in [
+            Issue::Timeout,
+            Issue::Start,
+            Issue::Capacity,
+            Issue::Resources,
+        ] {
+            let saved = Report {
+                inference: Some(Ok(InferenceRoute {
+                    device: Device::Cpu,
+                    expected_adapter: None,
+                    reason: None,
+                })),
+                compute: Some(Err(issue)),
+            };
+            assert_eq!(
+                saved.reusable(Duration::from_secs(29)).complete(false),
+                issue == Issue::Timeout
+            );
+            let retry = saved.reusable(Duration::from_secs(30));
+            assert!(retry.complete(true));
+            assert!(!retry.complete(false));
+            assert_eq!(
+                Report::failed(issue)
+                    .reusable(Duration::ZERO)
+                    .complete(true),
+                issue == Issue::Timeout
+            );
+        }
+    }
+
     #[test]
     fn alpha_admission_does_not_require_free_space_or_vote_compute() {
         let selected = GpuDeviceOption {
+            legacy_ids: vec![],
             local_device_id: "fixture".into(),
             name: "Fixture GPU".into(),
             vendor: "fixture".into(),
@@ -1051,6 +1280,7 @@ mod tests {
             selection_confidence: SelectionConfidence::UniqueModel,
             duplicate_model: false,
             geometry_adapter: None,
+            physical: None,
         };
         let mut report = Report {
             inference: Some(Ok(InferenceRoute {
@@ -1136,13 +1366,40 @@ mod tests {
     #[ignore = "Requires the locked local inference pack and an idle native GPU"]
     async fn native_complete_capability_and_cache_latency() {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let engines = EnginePaths::from_root(workspace.join("engines"));
-        let lock_path = crate::tasks::TaskService::desktop_execution_lock().unwrap();
+        let (engines, root, lock_path) = match (
+            std::env::var_os("OOOSPLAT_P106_TEST_ENGINES"),
+            std::env::var_os("OOOSPLAT_P106_TEST_ROOT"),
+        ) {
+            (Some(engines), Some(root)) => {
+                let engines = PathBuf::from(engines).canonicalize().unwrap();
+                let root = PathBuf::from(root);
+                assert!(root.is_absolute());
+                let manifest =
+                    PathBuf::from(std::env::var_os("OOOSPLAT_INFERENCE_RESOURCES").unwrap());
+                assert_eq!(
+                    manifest.canonicalize().unwrap(),
+                    engines
+                        .join("inference/bundle/resources.json")
+                        .canonicalize()
+                        .unwrap()
+                );
+                (
+                    EnginePaths::from_root(engines),
+                    root.clone(),
+                    root.join("generation.lock"),
+                )
+            }
+            (None, None) => (
+                EnginePaths::from_root(workspace.join("engines")),
+                workspace.join(".cache/p091-native-capability"),
+                crate::tasks::TaskService::desktop_execution_lock().unwrap(),
+            ),
+            _ => panic!("Specify both private test roots"),
+        };
         let _lock = preview_lock(&lock_path)
             .expect("native capability check requires an idle generation lock");
         let inventory = gpu_selection::inventory(&engines, true).await.unwrap();
         let selected = inventory.devices.iter().find(|d| d.recommended).unwrap();
-        let root = workspace.join(".cache/p091-native-capability");
         let started = Instant::now();
         let gpu = check_report(
             &engines,
@@ -1186,6 +1443,23 @@ mod tests {
         assert_eq!(gpu.compute, cached.compute);
         println!("cached_ms={}", started.elapsed().as_millis());
         assert!(started.elapsed() < Duration::from_millis(100));
+        let started = Instant::now();
+        let refreshed = check_report(
+            &engines,
+            selected,
+            false,
+            true,
+            None,
+            false,
+            &root,
+            tokio::time::Instant::now() + DEADLINE,
+        )
+        .await
+        .unwrap()
+        .route(false)
+        .unwrap();
+        assert_eq!(gpu, refreshed);
+        println!("refreshed_ms={}", started.elapsed().as_millis());
         // Exercise the same conservative CPU-only route used by unconfirmed
         // or unsupported adapters, still using the real locked worker/model.
         let mut cpu_selected = selected.clone();

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LanguageProvider } from "../i18n";
 import { DEFAULT_APPEARANCE, loadAppearance, useAppearance, type Appearance } from "../app/appearance";
 import { SettingsDialog } from "./SettingsDialog";
+import { getGpuSettings } from "../lib/backend";
 
 vi.mock("../lib/backend", async importOriginal => ({
   ...await importOriginal<typeof import("../lib/backend")>(),
@@ -43,6 +44,21 @@ describe("SettingsDialog", () => {
     window.localStorage.clear();
     delete document.documentElement.dataset.theme;
     vi.unstubAllGlobals();
+  });
+
+  it("waits for an explicit retry after GPU inventory failure",async()=>{
+    const container=document.createElement("div");
+    document.body.appendChild(container);
+    const root=createRoot(container);
+    mounted.push({root,container});
+    const probe=vi.mocked(getGpuSettings).mockClear().mockRejectedValueOnce(new Error("temporarily busy"));
+    await act(async()=>root.render(<LanguageProvider><TestSettings/></LanguageProvider>));
+    await act(async()=>container.querySelector<HTMLButtonElement>("#settings-tab-hardware")!.click());
+    expect(container.textContent).toContain("temporarily busy");
+    expect(probe).toHaveBeenCalledTimes(1);
+    await act(async()=>container.querySelector<HTMLButtonElement>(".hardware-check-again")!.click());
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain("Test GPU");
   });
 
   it("opens on interface settings and toggles runtime monitoring", async () => {

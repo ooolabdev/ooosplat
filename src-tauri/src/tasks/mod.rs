@@ -1022,9 +1022,69 @@ impl TaskService {
         &self,
         id: Uuid,
         selection: crate::engines::gpu_selection::GpuSelection,
+        engines: &EnginePaths,
     ) -> Result<()> {
         let _gate = self.gate.lock().await;
         self.load_locked().await?;
+        let task = self
+            .records()
+            .tasks
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| ServiceError::new("TASK_NOT_FOUND", "Task does not exist"))?;
+        if task.status.active() {
+            return Err(ServiceError::new("TASK_BUSY", "Task is already running"));
+        }
+        let conflict = || {
+            ServiceError::new(
+                "GPU_SELECTION_CHANGED",
+                "The task already has a different GPU binding",
+            )
+        };
+        if let Some(root) = task
+            .project_path
+            .as_ref()
+            .filter(|_| task.project_id.is_some())
+        {
+            let bytes = read_durable_json_bytes(root.join("state.json")).await?;
+            let saved: crate::project::PipelineStateFile = serde_json::from_slice(&bytes)?;
+            if let Some(original) = saved
+                .gpu_selection
+                .as_ref()
+                .or_else(|| saved.resolved_hardware.as_ref().map(|h| &h.selection))
+            {
+                return if crate::engines::gpu_selection::equivalent(engines, original, &selection)
+                    .await?
+                {
+                    Ok(())
+                } else {
+                    Err(conflict())
+                };
+            }
+        }
+        if let Some(original) = task
+            .gpu_selection
+            .as_ref()
+            .or_else(|| task.resolved_hardware.as_ref().map(|h| &h.selection))
+        {
+            return if crate::engines::gpu_selection::equivalent(engines, original, &selection)
+                .await?
+            {
+                Ok(())
+            } else {
+                Err(conflict())
+            };
+        }
+        let inventory = crate::engines::gpu_selection::inventory(engines, true).await?;
+        let selection = inventory
+            .find(&selection)
+            .ok_or_else(|| {
+                ServiceError::new(
+                    "GPU_SELECTION_UNAVAILABLE",
+                    "The selected GPU is unavailable",
+                )
+            })?
+            .selection();
         {
             let mut records = self.records();
             let task = records
@@ -1052,6 +1112,7 @@ impl TaskService {
         &self,
         project: Uuid,
         selection: crate::engines::gpu_selection::GpuSelection,
+        engines: &EnginePaths,
     ) -> Result<()> {
         self.initialize().await?;
         let id = self
@@ -1062,7 +1123,7 @@ impl TaskService {
             .max_by_key(|task| task.updated_at)
             .map(|task| task.task_id)
             .ok_or_else(|| ServiceError::new("TASK_NOT_FOUND", "Task does not exist"))?;
-        self.set_gpu_selection(id, selection).await
+        self.set_gpu_selection(id, selection, engines).await
     }
     pub async fn running(&self) -> Result<Option<TaskRecord>> {
         self.initialize().await?;
@@ -2067,8 +2128,34 @@ impl TaskService {
             )?;
             task.ba_policy_version = saved.ba_policy_version;
             task.planner_enabled = saved.planner_enabled;
-            task.gpu_selection = saved.gpu_selection.clone();
+            // A validated first selection can predate its first durable
+            // project checkpoint. A bound project remains authoritative.
+            task.gpu_selection = saved
+                .gpu_selection
+                .clone()
+                .or_else(|| {
+                    saved
+                        .resolved_hardware
+                        .as_ref()
+                        .map(|h| h.selection.clone())
+                })
+                .or(task.gpu_selection);
             task.resolved_hardware = saved.resolved_hardware.clone();
+            // An old unbound MCP task still needs the same first-choice
+            // confirmation as a new one. Defer if publication may finish
+            // without engines. The runner enforces selection on any rebuild.
+            if cfg!(windows)
+                && self.invocation_access.is_some()
+                && task.gpu_selection.is_none()
+                && !saved.brush_complete
+                && saved.validated_output.is_none()
+                && !root
+                    .join("work")
+                    .join(crate::pipeline::publication::TRANSACTION_FILE_NAME)
+                    .try_exists()?
+            {
+                task.gpu_selection = Some(crate::mcp::first_task_gpu(&engines).await?);
+            }
             if let Some(configuration) = saved.configuration.as_ref() {
                 task.configuration = configuration.clone();
             }

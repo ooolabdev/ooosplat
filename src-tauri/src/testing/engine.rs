@@ -3,8 +3,14 @@ use crate::process::{
     ProcessObserver, ProcessOutput, ProcessSpec, ProcessStream, ProcessTermination, ProcessUpdate,
 };
 use sha2::{Digest, Sha256};
+use std::time::{Duration, Instant};
 use std::{ffi::OsString, io::Write};
 use tokio_util::sync::CancellationToken;
+
+fn clock_ms() -> u64 {
+    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    START.elapsed().as_millis() as u64
+}
 
 pub(super) fn argument<'a>(args: &'a [String], key: &str) -> Result<&'a str> {
     args.iter()
@@ -252,10 +258,10 @@ pub async fn execute(
         return Err(SplatError::Cancelled);
     }
     let (engine, operation) = operation(&spec)?;
-    let device_name = if engine == "brush" && operation == "train" {
-        environment_device_name(environment)?
+    let brush_adapter = if engine == "brush" && operation == "train" {
+        Some(environment_device(h, environment)?)
     } else {
-        String::new()
+        None
     };
     let args = spec
         .args
@@ -454,6 +460,15 @@ pub async fn execute(
             } else {
                 None
             },
+            gpu_proof: Vec::new(),
+            started_at_ms: (engine == "inference"
+                && operation.starts_with("check-")
+                && h.scenario
+                    .faults
+                    .iter()
+                    .any(|fault| fault.cpu_preflight_ms.is_some()))
+            .then(clock_ms),
+            finished_at_ms: None,
         });
         save_evidence(&h.root.join("invocations.json"), &*calls)?;
         (sequence, fault)
@@ -523,6 +538,15 @@ pub async fn execute(
         None
     };
     let result=async {
+        if let Some(millis) = fault.as_ref().and_then(|fault| fault.cpu_preflight_ms) {
+            let cpu = h.calls.lock().unwrap()[sequence - 1].capability_request.as_ref()
+                .is_some_and(|request| request["device"]["kind"] == "cpu");
+            if !cpu { return Err(invalid("timed capability fixture requires actual CPU inference")); }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(millis)) => {},
+                _ = cancel.cancelled() => return Err(SplatError::Cancelled),
+            }
+        }
         if let Some(gate)=fault.as_ref().and_then(|f|f.gate.as_ref()) {
             h.pending.lock().unwrap().insert(gate.clone());
             loop {
@@ -601,12 +625,13 @@ pub async fn execute(
                 safe_path(&h.root,&path)?;artifacts::gaussian(&path,0)?;String::new()
             },
             "crash"=>{code = 0xC0000005_u32 as i32;stderr="engine process terminated abnormally\n".into();String::new()},
-            "success"=>success(h,&engine,stage,&args,fault.as_ref(),(&scope,gaussian_tag),&device_name)?,
+            "success"=>success(h,&engine,stage,&args,fault.as_ref(),(&scope,gaussian_tag))?,
             _=>return Err(invalid(format!("unknown fault outcome {outcome}"))),
         };
         lifecycle::at_scope(scope.clone(), &format!("{engine}:{operation}"), "written", json!({"sequence":sequence})).await?;
-        if engine=="brush" && outcome!="success" {
-            stdout=format!("Created wgpu compute server on device AdapterInfo {{ name: \"{device_name}\" }}\n{stdout}");
+        if let Some(adapter) = brush_adapter {
+            stdout=format!("Created wgpu compute server on device AdapterInfo {{ name: {:?}, vendor: {}, device: {}, device_type: {}, driver: \"E2E fixture\", backend: Vulkan, device_pci_bus_id: {:?} }}\n{stdout}",
+                adapter.name, adapter.vendor_id, adapter.device_id, adapter.device_kind(), adapter.pci_bus_id.as_deref().unwrap_or_default());
         }
         for (stream,text)in [(ProcessStream::Stdout,&stdout),(ProcessStream::Stderr,&stderr)] {
             if let Some(file)=&mut log {file.write_all(text.as_bytes())?;}
@@ -630,7 +655,12 @@ pub async fn execute(
     };
     {
         let mut calls = h.calls.lock().unwrap();
-        calls[sequence - 1].outcome = status.into();
+        let invocation = &mut calls[sequence - 1];
+        invocation.outcome = status.into();
+        invocation.finished_at_ms = invocation.started_at_ms.map(|_| clock_ms());
+        if let Ok(output) = &result {
+            invocation.gpu_proof = observed_gpus(h, &engine, &args, brush_adapter, output)?;
+        }
         save_evidence(&h.root.join("invocations.json"), &*calls)?;
     }
     if let Some(mut file) = log {
@@ -671,7 +701,6 @@ fn success(
     args: &[String],
     fault: Option<&Fault>,
     initialization: (&lifecycle::Scope, u32),
-    device_name: &str,
 ) -> Result<String> {
     lifecycle::with_process_writer(initialization.0, || {
         let (scope, gaussian_tag) = initialization;
@@ -732,10 +761,9 @@ fn success(
                 safe_path(&h.root, &output)?;
                 let points = if h.scenario.sog_sh3_fixture { 8192 } else { 64 };
                 artifacts::gaussian_tagged(&output, points, gaussian_tag)?;
-                let device = device_name;
                 // Deliberately differs from the published PLY: publication
                 // must count the validated file, not borrow a progress-log count.
-                Ok(format!("Created wgpu compute server on device AdapterInfo {{ name: \"{device}\", vendor: 4318 }}\nInitial splats initialized in 1ms: 64\nRefine iter {}, 128 splats.\n",argument(args,"--total-train-iters")?))
+                Ok(format!("Initial splats initialized in 1ms: 64\nRefine iter {}, 128 splats.\n",argument(args,"--total-train-iters")?))
             }
             ("ffprobe", "probe" | "timestamps") => {
                 let i = fixture(
@@ -793,16 +821,84 @@ fn probe_frame_rows(input: &InputFixture, count: usize) -> Result<String> {
         .collect())
 }
 
-fn environment_device_name(environment: &[(OsString, OsString)]) -> Result<String> {
+fn environment_device<'a>(
+    h: &'a Harness,
+    environment: &[(OsString, OsString)],
+) -> Result<&'a gpu::Adapter> {
     let device = environment
         .iter()
         .find(|(key, _)| key == "CUBECL_WGPU_DEFAULT_DEVICE")
-        .and_then(|(_, value)| value.to_str());
-    match device {
-        Some("DiscreteGpu(0)") => Ok("E2E GPU 0".into()),
-        Some("DiscreteGpu(1)") => Ok("E2E GPU 1".into()),
-        _ => Err(invalid("missing or undeclared Brush device binding")),
+        .and_then(|(_, value)| value.to_str())
+        .ok_or_else(|| invalid("missing Brush device binding"))?;
+    h.adapters
+        .iter()
+        .find(|adapter| adapter.cubecl_device().as_deref() == Some(device))
+        .ok_or_else(|| invalid("undeclared Brush device binding"))
+}
+
+fn observed_gpus(
+    h: &Harness,
+    engine: &str,
+    args: &[String],
+    brush_adapter: Option<&gpu::Adapter>,
+    output: &ProcessOutput,
+) -> Result<Vec<serde_json::Value>> {
+    let mut proofs: Vec<serde_json::Value> = output
+        .stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| {
+            matches!(
+                event["event"].as_str(),
+                Some("adapterQualified" | "backendVerified" | "geometryAdapterObserved")
+            )
+        })
+        .collect();
+    if let Some(adapter) = brush_adapter {
+        proofs.push(json!({"event":"brushAdapterObserved","adapter":adapter.name,"adapterPciBusId":adapter.pci_bus_id,
+            "vendorId":adapter.vendor_id,"deviceId":adapter.device_id,"backend":"Vulkan"}));
     }
+    if engine == "colmap" {
+        let index = [
+            "--FeatureExtraction.gpu_index",
+            "--FeatureMatching.gpu_index",
+            "--Mapper.ba_global_gpu_index",
+        ]
+        .into_iter()
+        .find_map(|flag| argument(args, flag).ok());
+        if let Some(index) = index {
+            let index = index.parse::<u32>().map_err(invalid)?;
+            let adapter = h
+                .adapters
+                .iter()
+                .find(|adapter| adapter.cuda_index == Some(index))
+                .ok_or_else(|| invalid("undeclared COLMAP CUDA ordinal"))?;
+            proofs.push(json!({"event":"colmapAdapterObserved","index":index,"adapter":adapter.name,
+                "adapterPciBusId":adapter.pci_bus_id,"vendorId":adapter.vendor_id,"deviceId":adapter.device_id}));
+        }
+    }
+    if engine == "inference" {
+        let prefix = "WebGPU EP selected physical adapter index ";
+        for header in output
+            .stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix(prefix))
+        {
+            let (index, count) = header
+                .split_once(" of ")
+                .ok_or_else(|| invalid("invalid simulated Dawn banner"))?;
+            let index = index.parse::<u32>().map_err(invalid)?;
+            let count = count.parse::<u32>().map_err(invalid)?;
+            let adapter = h
+                .adapters
+                .iter()
+                .find(|adapter| adapter.dawn_index == Some(index))
+                .ok_or_else(|| invalid("undeclared simulated Dawn ordinal"))?;
+            proofs.push(json!({"event":"dawnAdapterObserved","index":index,"count":count,"adapter":adapter.name,
+                "adapterPciBusId":adapter.pci_bus_id}));
+        }
+    }
+    Ok(proofs)
 }
 #[cfg(test)]
 fn extract(h: &Harness, args: &[String]) -> Result<String> {
@@ -972,7 +1068,13 @@ mod tests {
     #[test]
     fn source_identity_is_full_path_and_extraction_never_invents_missing_frames() {
         let dir = tempfile::tempdir().unwrap();
-        let h=Harness{root:dir.path().into(),scenario:serde_json::from_value(json!({"name":"bounds","inputs":[{"name":"one/clip.mp4","kind":"video","fps":30},{"name":"two/clip.mp4","kind":"video","fps":60}],"allowedOperations":["ffmpeg:extract"]})).unwrap(),calls:Mutex::default(),released:Mutex::default(),pending:Mutex::default(),changed:Notify::new(),lifecycle:lifecycle::Lifecycle::default(),deferred:Mutex::default()};
+        let h = harness(
+            dir.path(),
+            json!({"name":"bounds","inputs":[
+            {"name":"one/clip.mp4","kind":"video","fps":30},
+            {"name":"two/clip.mp4","kind":"video","fps":60}
+        ],"allowedOperations":["ffmpeg:extract"]}),
+        );
         let input = h.root.join("fixtures/two/clip.mp4");
         assert_eq!(fixture(&h, &input.display().to_string()).unwrap().fps, 60.);
         let script = h.root.join("select.txt");
@@ -997,21 +1099,52 @@ mod tests {
     }
     #[test]
     fn device_binding_is_not_invented_or_borrowed_from_a_previous_call() {
-        assert!(environment_device_name(&[]).is_err());
-        assert!(environment_device_name(&[(
-            "CUBECL_WGPU_DEFAULT_DEVICE".into(),
-            "DiscreteGpu(9)".into()
-        )])
-        .is_err());
-        assert_eq!(
-            environment_device_name(&[(
-                "CUBECL_WGPU_DEFAULT_DEVICE".into(),
-                "DiscreteGpu(1)".into()
-            )])
-            .unwrap(),
-            "E2E GPU 1"
+        let dir = tempfile::tempdir().unwrap();
+        let h = harness(
+            dir.path(),
+            json!({
+                "name":"device-binding","inputs":[{"name":"photos","kind":"images"}],
+                "allowedOperations":["brush:train"],"gpuAdapters":[
+                    {"id":"second","name":"E2E GPU 1","kind":"discreteGpu","brushIndex":1,
+                        "pciBusId":"0000:02:00.0","vendorId":4318,"deviceId":2},
+                    {"id":"first","name":"E2E GPU 0","kind":"discreteGpu","brushIndex":0,
+                        "pciBusId":"0000:01:00.0","vendorId":4318,"deviceId":1,"recommended":true}
+                ]
+            }),
         );
+        assert!(environment_device(&h, &[]).is_err());
+        assert!(environment_device(
+            &h,
+            &[("CUBECL_WGPU_DEFAULT_DEVICE".into(), "DiscreteGpu(9)".into(),)]
+        )
+        .is_err());
+        let selected = environment_device(
+            &h,
+            &[("CUBECL_WGPU_DEFAULT_DEVICE".into(), "DiscreteGpu(1)".into())],
+        )
+        .unwrap();
+        assert_eq!(selected.name, "E2E GPU 1");
+        assert_eq!(selected.pci_bus_id.as_deref(), Some("0000:02:00.0"));
+        assert_eq!(selected.device_id, 2);
+        assert!(environment_device(&h, &[]).is_err());
     }
+
+    fn harness(root: &Path, fixture: serde_json::Value) -> Harness {
+        let scenario = serde_json::from_value(fixture).unwrap();
+        let adapters = gpu::adapters(&scenario, false).unwrap();
+        Harness {
+            root: root.into(),
+            scenario,
+            adapters,
+            calls: Mutex::default(),
+            released: Mutex::default(),
+            pending: Mutex::default(),
+            changed: Notify::new(),
+            lifecycle: lifecycle::Lifecycle::default(),
+            deferred: Mutex::default(),
+        }
+    }
+
     #[test]
     fn unknown_executable_has_no_real_process_fallback() {
         let spec = ProcessSpec {

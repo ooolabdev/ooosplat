@@ -32,7 +32,7 @@ test.describe('device capability cache',()=>{
     await expect(menu).toHaveCount(0);
     const first = await app.page.locator('.project-row[data-draft-id][aria-pressed=true]').getAttribute('data-draft-id');
     await app.selectGpu('e2e-gpu-1');
-    await expect(status(app)).toContainText('部分计算使用 CPU，生成可能更慢');
+    await expect(status(app)).toContainText('深度与法线使用 CPU，生成速度较慢');
     await app.setGeometryAssistance(true);
     await expect(status(app).locator('.acceleration-status').first()).toContainText('E2E GPU 1');
     const before = await app.snapshot();
@@ -45,7 +45,7 @@ test.describe('device capability cache',()=>{
     await app.page.locator(`.project-row[data-draft-id="${first}"]`).click();
     await expect(selector(app)).toHaveAttribute('data-device-id','e2e-gpu-1');
     await expect(toggle(app)).toHaveAttribute('aria-checked','true');
-    await expect(status(app)).toContainText('部分计算使用 CPU，生成可能更慢');
+    await expect(status(app)).toContainText('深度与法线使用 CPU，生成速度较慢');
     expect((await app.snapshot()).calls.filter(c=>c.operation.startsWith('check-')))
       .toEqual(before.calls.filter(c=>c.operation.startsWith('check-')));
     await app.quality('fast'); await app.generate();
@@ -114,7 +114,7 @@ test.describe('preflight backend selection',()=>{
   ]}});
   test('qualifies the CPU geometry reference once, then never retries GPU computation in the task',async({app})=>{
     await app.chooseInputs();
-    await expect(status(app)).toContainText('部分计算使用 CPU，生成可能更慢');
+    await expect(status(app)).toContainText('浮点抑制使用 CPU，生成可能更慢');
     await app.setGeometryAssistance(true);
     await app.generate();const done=await app.waitTerminal();
     expect(app.project(done).state.brushTraining.geometry.computeBackend).toBe('cpu');
@@ -144,16 +144,31 @@ test.describe('preflight unavailable',()=>{
 
 test.describe('preflight timeout',()=>{
   test.use({scenario:{...base,name:'capability-timeout',assistanceUnavailable:true,faults:[
-    {operation:'inference:check-predict',occurrence:1,outcome:'success',gate:'stalled-preflight'},
+    {operation:'inference:check-predict',occurrence:1,outcome:'success',gate:'stalled-gpu-preflight'},
+    {operation:'inference:check-predict',occurrence:2,outcome:'success',gate:'stalled-cpu-preflight'},
   ]}});
   test('ends a stalled worker within the shared deadline and leaves normal generation usable',async({app})=>{
-    await app.chooseInputs();
+    await expect.poll(async()=> (await app.snapshot()).pending).toContain('stalled-gpu-preflight');
+    await app.chooseInputs([0],false);
+    await expect.poll(async()=> (await app.snapshot()).pending).toContain('stalled-cpu-preflight');
+    const fallback = await app.snapshot();
+    expect(fallback.calls.filter(c=>c.operation==='check-predict').map(c=>[c.capabilityRequest.device.kind,c.outcome]))
+      .toEqual([['webgpu','cancelled'],['cpu','running']]);
+    expect(fallback.pending).not.toContain('stalled-gpu-preflight');
     await expect(status(app)).toContainText('深度与法线辅助检测超时');
     await expect(toggle(app)).toBeDisabled();
+    await expect(toggle(app)).toHaveAttribute('aria-checked','false');
     const before=await app.snapshot();
-    expect(before.pending).not.toContain('stalled-preflight');
-    expect(before.calls.filter(c=>c.operation==='check-predict').map(c=>c.outcome)).toEqual(['cancelled']);
-    await app.generate(); const done=await app.waitTerminal();
+    expect(before.pending).not.toContain('stalled-gpu-preflight');
+    expect(before.pending).not.toContain('stalled-cpu-preflight');
+    expect(before.calls.filter(c=>c.operation==='check-predict').map(c=>[c.capabilityRequest.device.kind,c.outcome]))
+      .toEqual([['webgpu','cancelled'],['cpu','cancelled']]);
+    await expect(app.page.getByRole('button',{name:'开始生成',exact:true})).toBeEnabled();
+    await app.generate(false); const done=await app.waitTerminal();
+    expect(done.calls.filter(c=>c.operation==='predict')).toHaveLength(0);
+    expect(done.calls.filter(c=>c.operation==='train'&&c.scope?.taskId===app.taskId)).toHaveLength(1);
+    expect(done.pending).not.toContain('stalled-gpu-preflight');
+    expect(done.pending).not.toContain('stalled-cpu-preflight');
     expect(app.project(done).state.generationPolicy.geometryAssistanceEnabled).toBe(false);
   });
 });

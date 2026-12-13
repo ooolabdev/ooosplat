@@ -717,6 +717,28 @@ describe("App preview workspace", () => {
     expect(container.querySelector('.detail-error')).toBeNull();
   });
 
+  it('retains requested assistance for queue admission while qualification is pending and pauses on failure', async () => {
+    await act(async () => container.querySelector<HTMLButtonElement>('.geometry-assistance-switch')!.click());
+    mocks.checkGeometryCapabilities.mockImplementationOnce(() => new Promise(() => undefined));
+    await act(async () => root.render(<LanguageProvider><App key="queued-capability" /></LanguageProvider>));
+    await flush();
+    mocks.selectVideo.mockResolvedValueOnce('E:/queue.mp4');
+    mocks.probeAndPlan.mockResolvedValueOnce({inputType:'video',video:{duration:60,width:1920,height:1080,fps:30,totalFrames:1800,hasAlpha:false},
+      projectionDetection:{sourceIdentity:'queue',confirmedErp:false,requiresChoice:false,supportedErp:false,reason:'',previewJpeg:[]},
+      imageSequence:null,plan:{estimatedFrames:480}});
+    await act(async () => container.querySelector<HTMLButtonElement>('.material-input-menu button:first-child')!.click());
+    await flush();
+    await act(async () => container.querySelector<HTMLButtonElement>('.queue-toggle')!.click());
+    await flush();
+    expect(container.querySelector('.queue-toggle')?.getAttribute('aria-checked')).toBe('true');
+    mocks.startInputsPipeline.mockRejectedValueOnce({code:'GEOMETRY_UNAVAILABLE'});
+    await act(async () => container.querySelector<HTMLButtonElement>('.primary-action')!.click());
+    await flush();
+    expect(mocks.startInputsPipeline.mock.calls.at(-1)?.[4]).toMatchObject({geometryAssistanceEnabled:true});
+    expect(container.querySelector('.queue-toggle')?.getAttribute('aria-checked')).toBe('false');
+    expect(container.querySelector('.detail-error')?.textContent).toContain('深度与法线辅助暂不可用');
+  });
+
   it('keeps normal generation available while the requested assistance capability is unavailable', async () => {
     await act(async () => container.querySelector<HTMLButtonElement>('.geometry-assistance-switch')!.click()); await flush();
     expect(container.querySelector('.geometry-assistance-switch')?.getAttribute('aria-checked')).toBe('true');

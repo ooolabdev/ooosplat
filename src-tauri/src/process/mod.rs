@@ -321,6 +321,24 @@ impl ProcessOutput {
         } else {
             self.stderr.trim()
         };
+        let safe;
+        let source = if source.contains("AdapterInfo {")
+            || source.contains("adapterPciBusId")
+            || source.contains("device_pci_bus_id")
+        {
+            safe = source
+                .lines()
+                .filter(|line| {
+                    !["AdapterInfo {", "adapterPciBusId", "device_pci_bus_id"]
+                        .iter()
+                        .any(|key| line.contains(key))
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            safe.as_str()
+        } else {
+            source
+        };
         let mut tail = source.chars().rev().take(MAX_CHARS).collect::<Vec<_>>();
         tail.reverse();
         tail.into_iter().collect()
@@ -329,6 +347,7 @@ impl ProcessOutput {
 
 #[derive(Clone, Default)]
 pub struct ProcessManager {
+    short_probe: bool,
     output_capture_limit: Option<usize>,
     complete_stdout_limit: Option<usize>,
     lifecycle: Option<ProcessObserver>,
@@ -355,6 +374,7 @@ impl Drop for ActiveRunGuard {
 impl ProcessManager {
     pub fn new() -> Self {
         Self {
+            short_probe: false,
             output_capture_limit: None,
             complete_stdout_limit: None,
             cancellation: CancellationToken::new(),
@@ -417,6 +437,13 @@ impl ProcessManager {
         Self {
             cancellation: self.child_token(),
             ..self.clone()
+        }
+    }
+
+    pub(crate) fn short_probe(&self) -> Self {
+        Self {
+            short_probe: true,
+            ..self.child_process_manager()
         }
     }
 
@@ -592,20 +619,25 @@ impl ProcessManager {
         let resource_task = spec
             .observer
             .clone()
+            .filter(|_| !self.short_probe)
             .map(|observer| resources::spawn(process_id, observer));
-        let heartbeat_task = spec.observer.clone().map(|observer| {
-            let finished = finished.clone();
-            tokio::spawn(async move {
-                while !finished.load(Ordering::Relaxed) {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    if !finished.load(Ordering::Relaxed) {
-                        observer(ProcessUpdate::Heartbeat {
-                            elapsed_ms: started.elapsed().as_millis() as u64,
-                        });
+        let heartbeat_task = spec
+            .observer
+            .clone()
+            .filter(|_| !self.short_probe)
+            .map(|observer| {
+                let finished = finished.clone();
+                tokio::spawn(async move {
+                    while !finished.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        if !finished.load(Ordering::Relaxed) {
+                            observer(ProcessUpdate::Heartbeat {
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                            });
+                        }
                     }
-                }
-            })
-        });
+                })
+            });
 
         let mut stream_handles = vec![stdout_task.abort_handle(), stderr_task.abort_handle()];
         if let Some(task) = &heartbeat_task {
@@ -641,6 +673,9 @@ impl ProcessManager {
                 drop(resource_task);
                 stdout_task.abort();
                 stderr_task.abort();
+                if self.short_probe {
+                    let _=tokio::join!(stdout_task,stderr_task);
+                }
                 if let Some(task) = heartbeat_task { task.abort(); }
                 if let Some(log_path) = &spec.log_path {
                     let note = async {
@@ -658,6 +693,9 @@ impl ProcessManager {
             }
         };
         finished.store(true, Ordering::Relaxed);
+        if let Some(task) = &heartbeat_task {
+            task.abort();
+        }
         if let Some(task) = resource_task {
             task.stop().await;
         }
@@ -665,12 +703,31 @@ impl ProcessManager {
             let _ = task.await;
         }
 
-        let stdout = stdout_task
-            .await
-            .map_err(|error| SplatError::Process(error.to_string()))??;
-        let stderr = stderr_task
-            .await
-            .map_err(|error| SplatError::Process(error.to_string()))??;
+        // A worker can exit while a descendant still owns either pipe. Keep
+        // cancellation live until both EOFs, without truncating normal output.
+        let stdout_abort = stdout_task.abort_handle();
+        let stderr_abort = stderr_task.abort_handle();
+        let drain = async { tokio::join!(stdout_task, stderr_task) };
+        tokio::pin!(drain);
+        let (stdout, stderr) = tokio::select! {
+            streams=&mut drain=>streams,
+            _=self.cancellation.cancelled(), if self.short_probe=>{
+                #[cfg(windows)]
+                job.terminate();
+                #[cfg(unix)]
+                let _=signal_process_group(process_id,libc::SIGKILL);
+                // Keep the same pinned join across cancellation: one reader
+                // may have reached EOF while the other pipe was inherited.
+                if tokio::time::timeout(Duration::from_millis(200),&mut drain).await.is_err(){
+                    stdout_abort.abort();
+                    stderr_abort.abort();
+                    let _=drain.await;
+                }
+                return Err(SplatError::Cancelled);
+            }
+        };
+        let stdout = stdout.map_err(|error| SplatError::Process(error.to_string()))??;
+        let stderr = stderr.map_err(|error| SplatError::Process(error.to_string()))??;
         // A requested cancellation may race with wait() becoming ready. Do not
         // turn our own process termination into a crash/failure diagnostic.
         if self.cancellation.is_cancelled() {
@@ -1309,6 +1366,64 @@ mod tests {
             .unwrap();
         assert!(output.success);
         assert!(output.stdout.contains("resumed"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn short_probe_cancels_inherited_pipes_after_parent_exit() {
+        let manager = ProcessManager::new();
+        let probe = manager.short_probe();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let observer: ProcessObserver = Arc::new(move |update| {
+            if let ProcessUpdate::Line { line, .. } = update {
+                if line.contains("probe-ready") {
+                    let _ = tx.send(());
+                }
+            }
+        });
+        let cmd = ProcessSpec {
+            executable: system_executable("cmd.exe"),
+            args: vec![
+                "/D".into(),
+                "/C".into(),
+                "start /B ping -n 16 127.0.0.1 & echo probe-ready".into(),
+            ],
+            working_directory: None,
+            log_path: None,
+            observer: Some(observer),
+        };
+        let child = probe.clone();
+        let run = tokio::spawn(async move { child.run(cmd).await });
+        tokio::time::timeout(Duration::from_secs(4), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        probe.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(3), run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Err(SplatError::Cancelled)), "{result:?}");
+        assert!(!manager.child_token().is_cancelled());
+        assert!(!manager.has_active_processes());
+        let (executable, args) = structured_output_command(0, false);
+        let normal = manager
+            .short_probe()
+            .run(ProcessSpec {
+                executable,
+                args,
+                working_directory: None,
+                log_path: None,
+                observer: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            normal.success
+                && normal.stdout.contains("0123456789")
+                && normal.stderr.contains("diagnostic-tail")
+        );
     }
 
     #[cfg(windows)]

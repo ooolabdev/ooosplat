@@ -20,6 +20,13 @@ pub(super) fn geometry_compute(h: &Harness, args: &[String]) -> Result<String> {
     if !h.scenario.geometry_compute {
         return Err(invalid("undeclared geometry compute worker"));
     }
+    let device = h
+        .adapters
+        .iter()
+        .filter(|adapter| adapter.cubecl_device().is_some())
+        .map(gpu::Adapter::geometry_binding)
+        .find(|binding| *binding == request.device)
+        .ok_or_else(|| invalid("unknown simulated Vulkan binding"))?;
     let mut messages = String::new();
     let mut stats = job::Stats::default();
     let output=job::execute_reference_observed(&request,&tokio_util::sync::CancellationToken::new(),|a,b| {
@@ -27,7 +34,7 @@ pub(super) fn geometry_compute(h: &Harness, args: &[String]) -> Result<String> {
     }, &mut stats).map_err(invalid)?;
     request
         .seal(
-            request.device.name.clone(),
+            device.name.clone(),
             output,
             job::Stats {
                 // External GPU execution is simulated, but the actual
@@ -40,6 +47,12 @@ pub(super) fn geometry_compute(h: &Harness, args: &[String]) -> Result<String> {
             },
         )
         .map_err(invalid)?;
+    messages.push_str(&format!(
+        "{}\n",
+        json!({"event":"geometryAdapterObserved","jobId":request.job_id,"adapter":device.name,
+            "backend":device.backend,"adapterPciBusId":device.pci_bus_id,"vendorId":device.vendor_id,
+            "deviceId":device.device_id})
+    ));
     Ok(messages)
 }
 pub(super) const BRUSH_FIXTURE: &[u8] = b"E2E placeholder, never executable";
@@ -296,19 +309,39 @@ pub(super) fn undistort(args: &[String]) -> Result<String> {
     Ok("Undistortion fixture complete\n".into())
 }
 
-fn bundled_adapter(h: &Harness, index: u32) -> Option<String> {
-    (index < if h.scenario.multiple_gpus { 2 } else { 1 }).then(|| format!("E2E GPU {index}"))
+fn dawn_device<'a>(
+    h: &'a Harness,
+    request: &ooo_splat_inference::Request,
+) -> Option<(u32, &'a gpu::Adapter)> {
+    let ooo_splat_inference::Device::WebGpu { index } = request.device else {
+        return None;
+    };
+    // The saved recipe may retain an older Dawn index. The bound execution
+    // index addresses the adapter in this run's independent inventory.
+    let index = request
+        .webgpu_binding
+        .as_ref()
+        .map_or(index, |binding| binding.adapter_index);
+    h.adapters
+        .iter()
+        .find(|adapter| adapter.dawn_index == Some(index))
+        .map(|adapter| (index, adapter))
 }
 
 pub(super) fn matches_fixture_gpu(h: &Harness, request: &ooo_splat_inference::Request) -> bool {
-    let ooo_splat_inference::Device::WebGpu { index } = request.device else {
+    let Some((_, adapter)) = dawn_device(h, request) else {
         return false;
     };
+    if let Some(binding) = &request.webgpu_binding {
+        return adapter.pci_bus_id.as_ref() == Some(&binding.pci_bus_id)
+            && adapter.vendor_id == binding.vendor_id
+            && adapter.device_id == binding.device_id
+            && request.expected_adapter.as_deref() == Some(adapter.name.as_str());
+    }
     if h.scenario.geometry_bundled {
-        bundled_adapter(h, index)
-            .is_some_and(|name| request.expected_adapter.as_deref() == Some(&name))
+        request.expected_adapter.as_deref() == Some(adapter.name.as_str())
     } else {
-        h.scenario.geometry_webgpu && index == 3 && request.expected_adapter.is_none()
+        h.scenario.geometry_webgpu && request.expected_adapter.is_none()
     }
 }
 
@@ -325,10 +358,10 @@ pub(super) fn probe_adapter(
     let request: inference::Request = serde_json::from_slice(&std::fs::read(path)?)?;
     let manifest = safe_path(&h.root, &request.resource_manifest)?;
     let resources = inference::Resources::read(&manifest).map_err(invalid)?;
-    let inference::Device::WebGpu { index } = request.device else {
+    let inference::Device::WebGpu { .. } = request.device else {
         return Err(invalid("invalid probe device"));
     };
-    let expected = resources
+    resources
         .expected_adapter(&request)
         .map_err(invalid)?
         .ok_or_else(|| invalid("missing probe target"))?;
@@ -353,17 +386,28 @@ pub(super) fn probe_adapter(
         + &event("device", "enter")
         + &event("device", "returned")
         + &event("session", "enter");
-    if !matches_fixture_gpu(h, &request) {
-        let reason = if bundled_adapter(h, index).is_some() {
-            format!("WebGPU EP selected physical adapter index {index} of 2\n")
-                + r#"{"event":"webgpuIncompatible","reason":"adapter_unconfirmed"}"#
-        } else {
-            r#"{"event":"webgpuIncompatible","reason":"adapter_unavailable"}"#.into()
-        };
+    let count = h.adapters.iter().filter(|a| a.dawn_index.is_some()).count();
+    let Some((index, actual)) = dawn_device(h, &request) else {
+        return Ok((
+            inference::GPU_INCOMPATIBLE_EXIT,
+            stdout + &event("session", "failed"),
+            format!(
+                "WebGPU adapter index is out of range; Dawn enumerated {count} adapter(s)\n{}",
+                r#"{"event":"webgpuIncompatible","reason":"adapter_unavailable"}"#
+            ),
+        ));
+    };
+    let selection = format!("WebGPU EP selected physical adapter index {index} of {count}\n");
+    let outcome = if outcome == "success" {
+        actual.probe_failure.as_deref().unwrap_or(outcome)
+    } else {
+        outcome
+    };
+    if outcome == "success" && !matches_fixture_gpu(h, &request) {
         return Ok((
             inference::GPU_INCOMPATIBLE_EXIT,
             stdout + &event("session", "returned"),
-            reason,
+            selection + r#"{"event":"webgpuIncompatible","reason":"adapter_unconfirmed"}"#,
         ));
     }
     let (code, stderr) = match outcome {
@@ -383,13 +427,14 @@ pub(super) fn probe_adapter(
             stdout += &event("matMul", "returned");
             stdout += &format!(
                 "{}\n",
-                json!({"version":1,"jobId":request.job_id,"event":"adapterQualified","adapter":expected,"index":index})
+                json!({"version":1,"jobId":request.job_id,"event":"adapterQualified","adapter":actual.name,"index":index,
+                    "adapterPciBusId":actual.pci_bus_id,"bindingEvidence":"processNode","gpuComputeNodes":1,"provider":"WebGPU"})
             );
             (0, "")
         }
         _ => return Err(invalid("unexpected probe scenario or physical adapter")),
     };
-    Ok((code, stdout, stderr.into()))
+    Ok((code, stdout, selection + stderr))
 }
 
 pub(super) fn geometry_maps(h: &Harness, args: &[String]) -> Result<String> {
@@ -571,8 +616,14 @@ pub(super) fn geometry_maps(h: &Harness, args: &[String]) -> Result<String> {
             },
         )?;
     }
-    let backend = matches!(request.device, inference::Device::WebGpu{..}).then(||
-        format!("{}\n", serde_json::json!({"version":1,"jobId":request.job_id,"event":"backendVerified","provider":"WebGPU","gpuComputeNodes":1,"adapter":request.expected_adapter.as_deref().unwrap_or("E2E GPU 0")})));
+    let backend = dawn_device(h, &request).map(|(index, actual)| {
+        format!(
+            "{}\n",
+            json!({"version":1,"jobId":request.job_id,"event":"backendVerified","provider":"WebGPU",
+                "gpuComputeNodes":1,"adapter":actual.name,"index":index,"adapterPciBusId":actual.pci_bus_id,
+                "bindingEvidence":"processNode"})
+        )
+    });
     Ok(backend
         .into_iter()
         .chain((1..=images.len()).map(|current| {

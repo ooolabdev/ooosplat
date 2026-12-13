@@ -171,6 +171,23 @@ pub fn sanitize(text: &str, private: &[String]) -> String {
 pub(super) fn report_text(text: &str, private: &[String]) -> String {
     let mut output = String::new();
     for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        if [
+            "adapterinfo {",
+            "adapterqualified",
+            "backendverified",
+            "pcibusid",
+            "pci_bus_id",
+            "bindingevidence",
+            "adapterluid",
+            "deviceuuid",
+            "webgpubinding",
+        ]
+        .iter()
+        .any(|key| lower.contains(key))
+        {
+            continue;
+        }
         let json = line.find('{').and_then(|i| {
             let raw = &line[i..];
             (raw.contains("\"event\"") && raw.len() <= 16 * 1024)

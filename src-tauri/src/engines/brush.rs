@@ -195,6 +195,8 @@ pub(crate) const GEOMETRY_CLI_FLAGS: &[&str] = &[
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrushGpuLaunchPolicy {
+    pub(crate) physical: Option<ooo_splat_inference::PhysicalAdapter>,
+    pub(crate) allow_missing_pci: bool,
     expected_device_name: Option<String>,
     force_first_discrete_gpu: bool,
     explicit_cubecl_device: Option<String>,
@@ -233,6 +235,8 @@ impl BrushGpuLaunchPolicy {
             return Self::from_acceleration(acceleration);
         };
         Self {
+            physical: None,
+            allow_missing_pci: false,
             expected_device_name: Some(hardware.device_name.clone()),
             force_first_discrete_gpu: false,
             explicit_cubecl_device: Some(hardware.brush_device.clone()),
@@ -281,6 +285,8 @@ impl BrushGpuLaunchPolicy {
         };
 
         Self {
+            physical: None,
+            allow_missing_pci: false,
             expected_device_name: if unambiguous_single_nvidia {
                 selected.map(|device| device.name.clone())
             } else {
@@ -619,7 +625,14 @@ pub async fn train(
         .map(str::to_owned);
     let device_mismatch = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
     let live_mismatch = device_mismatch.clone();
-    let cancellation = manager.clone();
+    let physical = options.gpu_launch_policy.physical.clone();
+    let cubecl = options.gpu_launch_policy.explicit_cubecl_device.clone();
+    let allow_missing_pci = options.gpu_launch_policy.allow_missing_pci;
+    if cfg!(windows) && cubecl.is_some() && physical.is_none() {
+        return Err(SplatError::Process("GPU_SELECTION_UNAVAILABLE".into()));
+    }
+    let run = manager.child_process_manager();
+    let cancellation = run.clone();
     let cap = options.preset.max_splats;
     let is_retry = options.oom_retry;
     let geometry_mode = options
@@ -645,23 +658,38 @@ pub async fn train(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .observe_brush_line(*stream, line);
-            if let Some(name) = observed_wgpu_device(line) {
+            if line.contains("Created wgpu compute server on device AdapterInfo") {
+                let name = observed_wgpu_device(line).unwrap_or_default();
                 *live_device.lock().unwrap_or_else(|p| p.into_inner()) = Some(name.clone());
                 if let Some(expected) = expected_device.as_deref() {
-                    if !same_device_name(expected, &name) {
+                    if !same_device_name(expected, &name)
+                        || physical.as_ref().is_some_and(|gpu| {
+                            !super::gpu_selection::brush_matches(
+                                line,
+                                gpu,
+                                cubecl.as_deref().unwrap_or_default(),
+                                allow_missing_pci,
+                            )
+                        })
+                    {
                         *live_mismatch.lock().unwrap_or_else(|p| p.into_inner()) = Some(name);
                         // Stop before the expensive training loop. The custom
                         // mismatch below takes precedence over Cancelled.
                         cancellation.cancel();
+                    } else {
+                        tracing::info!(adapter=%name, physical_binding=physical.is_some(),"Brush compute server verified");
                     }
                 }
+            }
+            if line.contains("AdapterInfo {") {
+                return;
             }
         }
         if let Some(observer) = &observer {
             observer(update);
         }
     });
-    let output_result = manager
+    let output_result = run
         .run_with_environment(
             ProcessSpec {
                 executable: executable.to_path_buf(),
@@ -673,6 +701,9 @@ pub async fn train(
             &environment,
         )
         .await;
+    if manager.child_token().is_cancelled() {
+        return Err(SplatError::Cancelled);
+    }
     if let Some(observed) = device_mismatch
         .lock()
         .unwrap_or_else(|p| p.into_inner())

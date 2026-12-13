@@ -143,21 +143,13 @@ pub async fn hardware_settings_for_inventory(
         .hardware
         .default_gpu
         .as_ref()
-        .and_then(|selection| {
-            inventory.devices.iter().find(|device| {
-                device.local_device_id == selection.local_device_id
-                    && device.device_kind == selection.device_kind
-            })
-        })
+        .and_then(|selection| inventory.find(selection))
         .map(|device| device.selection());
-    let invalid = (settings.hardware.default_gpu.is_some() && normalized_default.is_none())
-        || (!settings.hardware.ask_on_multiple_gpus && normalized_default.is_none());
-    if invalid {
-        settings.hardware = HardwareSettings::default();
-        save_settings_unlocked(&settings).await?;
+    if normalized_default.is_none() {
+        // A partial/temporary inventory must never rewrite the user's default.
+        settings.hardware.ask_on_multiple_gpus = true;
     } else if settings.hardware.default_gpu != normalized_default {
         settings.hardware.default_gpu = normalized_default;
-        save_settings_unlocked(&settings).await?;
     }
     Ok(settings.hardware)
 }

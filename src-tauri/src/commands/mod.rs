@@ -1738,10 +1738,7 @@ pub async fn set_gpu_settings(
         crate::engines::gpu_selection::preview_accelerations(&paths, &inventory).await;
     let mut hardware = hardware;
     if let Some(selection) = hardware.default_gpu.as_ref() {
-        let available = inventory.devices.iter().find(|device| {
-            device.local_device_id == selection.local_device_id
-                && device.device_kind == selection.device_kind
-        });
+        let available = inventory.find(selection);
         let Some(device) = available else {
             return Err(SplatError::Process("GPU_SELECTION_UNAVAILABLE".into()));
         };
@@ -2036,7 +2033,9 @@ pub async fn start_gui_task(
         ));
     }
     if let Some(selection) = gpu_selection {
-        state.set_gpu_selection(task_id, selection).await?;
+        state
+            .set_gpu_selection(task_id, selection, &paths_for_app(&app))
+            .await?;
     }
     if let Some(failed_run) = retry_failed_run_id {
         return state
@@ -2119,7 +2118,7 @@ pub async fn resume_gui_task(
     let telemetry = Some(telemetry.inner().clone());
     if let Some(selection) = gpu_selection {
         state
-            .set_project_gpu_selection(project_id, selection)
+            .set_project_gpu_selection(project_id, selection, &engines)
             .await?;
     }
     if let Some(expected_run) = expected_run_id {

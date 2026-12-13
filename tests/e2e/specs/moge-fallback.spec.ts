@@ -4,12 +4,12 @@ import { chmod, readFile, readdir, writeFile, rename, mkdir } from 'node:fs/prom
 import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { replaceField } from '../fixtures/checkpoint';
+import { omitRequestField, replaceField } from '../fixtures/checkpoint';
 
 // Unlike the ordinary no-engine fixtures, these cases also verify the real
 // installed package identities. A clean no-engine CI checkout has no pack.
 // An explicitly requested package suite must not succeed by skipping it.
-const hasPack = existsSync(path.resolve('engines/inference/bundle/resources.json'));
+const hasPack = existsSync(path.resolve(process.env.OOOSPLAT_E2E_BUNDLED_ENGINES_ROOT ?? 'engines', 'inference/bundle/resources.json'));
 if (process.env.OOOSPLAT_E2E_REQUIRE_BUNDLE === '1' && !hasPack) {
   throw new Error('MoGe packaged-resource E2E requires a prepared and verified local inference bundle.');
 }
@@ -21,32 +21,45 @@ const scenario: Scenario = { name: 'moge-bundled', geometry: true, geometryBundl
 const operations = (s: Snapshot, op: string) => s.calls.filter(c => c.operation === op);
 const json = async (p: string) => JSON.parse(await readFile(p, 'utf8'));
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const historical = {
+  '0.9.0': { manifest: 'e91c7b7952ede67be7ecd9fd5c85e11d9163162fee7a3d6d6b807bf74243c981',
+    brush: '799cafcfc6b5fa8181520194977326c6a71c3bba927625830b87be31b2a373e7' },
+  '0.9.1': { manifest: '44eec2986ccc0fb41f46e1aaaa2adfa0cf46bee4467209c2a63a637c6231fa85',
+    brush: 'e82018b4c4075117b7222ad48e7ff837bb386ae9966b785e1cc7b88dfcf62ab4' },
+} as const;
 
-async function oldReleaseCheckpoint(app: NativeApp, before: Snapshot) {
+async function oldReleaseCheckpoint(app: NativeApp, before: Snapshot, release: keyof typeof historical = '0.9.0', untrusted = false) {
   const root = app.project(before).path;
   const file = path.join(root, 'state.json');
   const state = await readFile(file, 'utf8');
   const geometry = JSON.parse(state).brushTraining.geometry;
-  const oldBytes = await readFile(path.resolve('tests/fixtures/moge/windows-0.9.0-resources.json'));
+  const official = await readFile(path.resolve(`tests/fixtures/moge/windows-${release}-resources.json`));
+  expect(sha256(official)).toBe(historical[release].manifest);
+  // The independently built earlier QA worker is deliberately untrusted as a
+  // historical source, despite the rest of the 0.9.1 manifest being identical.
+  const oldBytes = untrusted ? Buffer.from(replaceField(official.toString('utf8'), ['worker', 'sha256'],
+    '06a1122fbf41b02ca5b5e98a71dd682b16899258a703f473486376e96bd49929')) : official;
   const oldHash = sha256(oldBytes);
-  expect(oldHash).toBe('e91c7b7952ede67be7ecd9fd5c85e11d9163162fee7a3d6d6b807bf74243c981');
+  if (untrusted) expect(oldHash).toBe('6b9b214782507665d0a35a993dfa608868b693723f97809afa2a372872df82ef');
   const installed = await readFile(geometry.resourceManifest);
   expect(sha256(installed)).toBe(geometry.resourceSha256);
   const oldPack = JSON.parse(oldBytes.toString()), pack = JSON.parse(installed.toString());
   const oldBrush = oldPack.brushSha256 as string, newBrush = pack.brushSha256 as string;
-  expect(oldBrush).toBe('799cafcfc6b5fa8181520194977326c6a71c3bba927625830b87be31b2a373e7');
-  expect(newBrush).not.toBe(oldBrush);
+  expect(oldBrush).toBe(historical[release].brush);
+  expect(newBrush).toBe(historical['0.9.1'].brush);
+  if (release === '0.9.0') expect(newBrush).not.toBe(oldBrush);
+  else expect(newBrush).toBe(oldBrush);
   expect(geometry.brushSha256).toBe(newBrush);
   expect(sha256(await readFile(path.join(app.root, 'engines/brush/brush_app.exe')))).toBe(newBrush);
   expect(pack.worker.sha256).not.toBe(oldPack.worker.sha256);
   expect({ ...pack, brushSha256: oldBrush, worker: { ...pack.worker, sha256: oldPack.worker.sha256 } }).toEqual(oldPack);
-  // Model a 0.9.0 checkpoint in the isolated test project, including the
-  // request associated with its logged qualification. The installed pack
+  // Model historical checkpoint and request formats in this isolated project.
+  // The installed pack
   // and the project's real COLMAP and training manifests keep their bytes.
   for (const call of operations(before, 'predict')) {
     const request = await readFile(call.args[1], 'utf8');
     expect(JSON.parse(request).resourceSha256).toBe(geometry.resourceSha256);
-    await writeFile(call.args[1], replaceField(request, ['resourceSha256'], oldHash));
+    await writeFile(call.args[1], omitRequestField(replaceField(request, ['resourceSha256'], oldHash), 'webgpuBinding'));
   }
   // Reconstruct the historical on-disk probe evidence from the successful,
   // recorded isolated capability request. The current preflight's owned
@@ -56,14 +69,17 @@ async function oldReleaseCheckpoint(app: NativeApp, before: Snapshot) {
   expect(probe).toBeDefined();
   const probeDir = path.join(root, 'logs/geometry-adapter-probe');
   await mkdir(probeDir, { recursive:true });
-  await writeFile(path.join(probeDir, `${probe.jobId}.json`), JSON.stringify({ ...probe, resourceSha256: oldHash }));
+  await writeFile(path.join(probeDir, `${probe.jobId}.json`), omitRequestField(JSON.stringify({ ...probe, resourceSha256: oldHash }), 'webgpuBinding'));
   await writeFile(path.join(root, 'logs/geometry-adapter-probe.log'), JSON.stringify({
     event:'adapterQualified', version:1, jobId:probe.jobId, adapter:probe.expectedAdapter, index:probe.device.index,
   })+'\n');
-  const saved = replaceField(
+  let saved = replaceField(
     replaceField(state, ['brushTraining','geometry','resourceSha256'], oldHash),
     ['brushTraining','geometry','brushSha256'], oldBrush,
   );
+  if (release === '0.9.1' && JSON.parse(saved).brushTraining.capabilityRoute) {
+    saved = replaceField(saved, ['brushTraining', 'capabilityRoute', 'resourceSha256'], oldHash);
+  }
   await writeFile(file, saved);
   return { root, file, saved, oldHash, currentHash: geometry.resourceSha256, oldBrush, newBrush };
 }
@@ -194,10 +210,12 @@ test.describe('RGB decision persistence', () => {
 
 test.describe('unfinished release cache', () => {
   test.use({ scenario: { ...scenario, faults: [{ operation: 'inference:predict', occurrence: 1, outcome: 'success', gate: 'before-maps' }] } });
-  test('migrates only the official old identity and keeps its frozen recipe', async ({ app }) => {
+  for (const release of ['0.9.0', '0.9.1'] as const) test(release === '0.9.0'
+    ? 'migrates only the official old identity and keeps its frozen recipe'
+    : 'migrates the official 0.9.1 pending inference without changing its frozen recipe', async ({ app }) => {
     await start(app); await expect.poll(async () => (await app.snapshot()).pending).toContain('before-maps');
     await app.cancelTask(); const before = await app.waitTerminal('cancelled'); await app.stop();
-    const { root, saved, oldHash, currentHash, oldBrush, newBrush } = await oldReleaseCheckpoint(app, before);
+    const { root, saved, oldHash, currentHash, oldBrush, newBrush } = await oldReleaseCheckpoint(app, before, release);
     const train = JSON.parse(saved).brushTraining;
     expect(train.geometry.brushSha256).toBe(oldBrush);
     const fragment = 'incomplete-map.tmp';
@@ -219,6 +237,21 @@ test.describe('unfinished release cache', () => {
     expect(operations(s,'probe')).toHaveLength(1);
     expect(operations(s,'predict')).toHaveLength(2);
     expect(app.task(s).result.warning ?? '').not.toContain(warning);
+  });
+
+  test('rejects a privately rebuilt 0.9.1 worker as a historical bundle source', async ({ app }) => {
+    await start(app); await expect.poll(async () => (await app.snapshot()).pending).toContain('before-maps');
+    await app.cancelTask(); const before = await app.waitTerminal('cancelled'); await app.stop();
+    const { root, file, oldHash } = await oldReleaseCheckpoint(app, before, '0.9.1', true);
+    const request = operations(before, 'predict')[0].args[1];
+    const bytes = await readFile(request);
+    await app.start(); await app.continueTask(); const refused = await app.waitTerminal('failed');
+    expect(JSON.stringify(app.task(refused).error)).toContain('unrecognized release identity');
+    expect(app.task(refused).result).toBeNull();
+    for (const op of ['mapper', 'probe', 'predict', 'train']) expect(operations(refused, op)).toEqual(operations(before, op));
+    expect((await json(file)).brushTraining.geometry.resourceSha256).toBe(oldHash);
+    expect(await readdir(path.join(root, 'work'))).not.toContain('geometry-archive');
+    expect(await readFile(request)).toEqual(bytes);
   });
 
   test('rejects changed devices, recipe, base and missing reconstruction evidence before rebinding or moving data', async ({ app }) => {
@@ -401,17 +434,24 @@ test.describe('complete normals cache', () => {
   });
 });
 
-test.describe('complete official old cache with a consumed retry', () => {
+for (const release of ['0.9.0', '0.9.1'] as const) test.describe(release === '0.9.0'
+  ? 'complete official old cache with a consumed retry'
+  : 'complete official 0.9.1 cache on the same card without CUDA', () => {
   test.use({ scenario: { ...scenario, inputs: [{ ...scenario.inputs[0], width: 256, height: 256 }], faults: [
     { operation: 'brush:train', occurrence: 1, outcome: 'oom' },
     { operation: 'brush:train', occurrence: 2, outcome: 'success', gate: 'prepared-retry' },
     { operation: 'brush:train', occurrence: 3, outcome: 'success', gate: 'after-rebind' },
-  ] } });
-  test('reuses the original maps and reduced recipe across the official Brush upgrade', async ({ app }) => {
+  ], ...(release === '0.9.1' ? { gpuAdaptersAfterRestart: [{
+    id: 'e2e-gpu-0', name: 'E2E GPU 0', vendorId: 0x10de, deviceId: 1, kind: 'discreteGpu' as const,
+    pciBusId: '0000:01:00.0', brushIndex: 0, dawnIndex: 0, preferredDawnIndex: 0, recommended: true,
+  }] } : {}) } });
+  test(release === '0.9.0'
+    ? 'reuses the original maps and reduced recipe across the official Brush upgrade'
+    : 'reuses verified 0.9.1 maps and the spent OOM allowance after CUDA becomes unavailable', async ({ app }) => {
     await app.chooseInputs(); await app.setGeometryAssistance(true); await app.quality('fast'); await app.generate();
     await expect.poll(async () => (await app.snapshot()).pending).toContain('prepared-retry');
     await app.cancelTask(); const before = await app.waitTerminal('cancelled'); await app.stop();
-    const { root, saved, oldHash, currentHash, oldBrush, newBrush } = await oldReleaseCheckpoint(app, before);
+    const { root, saved, oldHash, currentHash, oldBrush, newBrush } = await oldReleaseCheckpoint(app, before, release);
     const original = JSON.parse(saved), train = original.brushTraining, old = train.geometry;
     expect(old.brushSha256).toBe(oldBrush);
     expect(train.oomRetryUsed).toBe(true);
@@ -424,7 +464,14 @@ test.describe('complete official old cache with a consumed retry', () => {
     const request = operations(before,'predict')[0].args[1];
     const requestBytes = await readFile(request);
     const fileHashes = old.prepared.files as Record<string,string>;
-    await app.start(); await app.continueTask();
+    await app.start();
+    if (release === '0.9.1') {
+      const hardware = await app.page.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke('get_gpu_settings', { refresh: false }));
+      expect(hardware.inventory.devices).toEqual([expect.objectContaining({ localDeviceId: 'e2e-gpu-0',
+        name: 'E2E GPU 0', colmapCompatible: false })]);
+      expect(original.resolvedHardware.colmapGpuIndex).toBe(0);
+    }
+    await app.continueTask();
     await expect.poll(async () => (await app.snapshot()).pending).toContain('after-rebind');
     const rebound = app.project(await app.snapshot()).state.brushTraining;
     expect(rebound.geometry).toMatchObject({ brushSha256: newBrush, resourceSha256: oldHash, prepared: old.prepared });
@@ -452,6 +499,12 @@ test.describe('complete official old cache with a consumed retry', () => {
     expect(state.resolvedHardware).toEqual(original.resolvedHardware);
     for (const op of ['mapper','probe','predict']) expect(operations(done,op)).toEqual(operations(before,op));
     expect(operations(done,'train')).toHaveLength(4);
+    if (release === '0.9.1') {
+      expect(done.calls.filter(c => c.engine === 'colmap')).toEqual(before.calls.filter(c => c.engine === 'colmap'));
+      expect(operations(done,'train').at(-1)!.gpuProof).toContainEqual(expect.objectContaining({
+        event: 'brushAdapterObserved', adapterPciBusId: '0000:01:00.0', adapter: 'E2E GPU 0',
+      }));
+    }
     expect(flags(operations(done,'train').at(-1)!.args)).toEqual(flags(operations(before,'train').at(-1)!.args));
     expect(operations(done,'train').at(-1)!.datasetInitFiles).toEqual(operations(before,'train').at(-1)!.datasetInitFiles);
     expect(await readFile(request)).toEqual(requestBytes);

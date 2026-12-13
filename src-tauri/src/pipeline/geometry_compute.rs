@@ -28,6 +28,7 @@ use supervision::{capability::ComputeBackend, MogeFailure, MogeFailureKind};
 
 #[derive(Clone, Default)]
 pub(crate) struct Context {
+    pub(super) selected: Option<gpu_selection::GpuDeviceOption>,
     pub(super) policy: Option<inference::geometry_schedule::Policy>,
     pub(super) resource_manifest: Option<PathBuf>,
     pub(super) backend: Option<ComputeBackend>,
@@ -52,6 +53,16 @@ impl SavedBinding {
             && self.adapter.kind == format!("{:?}", plan.selection.device_kind)
     }
 }
+pub(super) fn verify_saved_binding(path: &Path, plan: &ResolvedHardwarePlan) -> Result<()> {
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() <= 8192
+        && serde_json::from_reader::<_, SavedBinding>(file)?.matches(plan)
+    {
+        return Ok(());
+    }
+    Err(geometry::invalid("Unrecognized saved geometry binding"))
+}
+
 impl Context {
     pub async fn resolve(
         engines: &EnginePaths,
@@ -65,7 +76,8 @@ impl Context {
                 ..Self::default()
             };
         };
-        let mut adapter = gpu_selection::geometry_adapter(engines, &plan).await;
+        let selected = gpu_selection::selected_device(engines, &plan).await;
+        let mut adapter = selected.as_ref().and_then(|d| d.geometry_adapter.clone());
         // Publish-only continuation deliberately skips Brush/COLMAP probing.
         // Preserve the private binding from the original run instead of
         // requiring those engines again. The worker re-enumerates and verifies
@@ -104,6 +116,7 @@ impl Context {
             policy: None,
             resource_manifest,
             backend: None,
+            selected,
             selection: Some(plan.selection.clone()),
             adapter,
             memory_mb: if plan.selection_confidence == gpu_selection::SelectionConfidence::Ordered {

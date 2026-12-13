@@ -53,10 +53,21 @@ pub(super) struct Evidence {
     dxc: bool,
     factory: bool,
     selected: bool,
+    pub(super) count: Option<u32>,
+    binding: Option<inference::WebGpuBinding>,
+    expected: Option<String>,
+    dispatched: bool,
     qualified: Option<String>,
 }
 
 impl Evidence {
+    pub(super) fn for_model(name: &str) -> Self {
+        Self {
+            expected: Some(name.to_owned()),
+            ..Default::default()
+        }
+    }
+
     pub(super) fn for_probe(d3d12: bool) -> Self {
         Self {
             unstaged_probe: !d3d12,
@@ -99,6 +110,13 @@ impl Evidence {
                     "identity mismatch",
                     "source changed",
                     "resource manifest",
+                    "geometryiofailure",
+                    "resource hash",
+                    "resource identity",
+                    "asset hash",
+                    "asset digest",
+                    "unexpected eof",
+                    "failed to write",
                     "hash mismatch",
                     "sha256 mismatch",
                     "checksum mismatch",
@@ -110,7 +128,7 @@ impl Evidence {
                 .iter()
                 .any(|needle| s.contains(needle))
             {
-                self.operational = Some(line.chars().take(2048).collect());
+                self.operational = Some(redacted_failure_line(line));
             }
             if self.memory.is_none()
                 && [
@@ -127,7 +145,7 @@ impl Evidence {
                 .iter()
                 .any(|needle| s.contains(needle))
             {
-                self.memory = Some(line.chars().take(2048).collect());
+                self.memory = Some(redacted_failure_line(line));
             }
             self.queue_oom |= s.contains("createcommandqueue")
                 && (s.contains("e_outofmemory") || s.contains("0x8007000e"));
@@ -136,10 +154,60 @@ impl Evidence {
             self.factory |= s.contains("devicefactory")
                 && (s.contains("e_nointerface") || s.contains("0x80004002"));
             if let inference::Device::WebGpu { index } = device {
-                self.selected |= line.contains(&format!(
-                    "WebGPU EP selected physical adapter index {index} of "
-                ));
+                if let Some(count) = s
+                    .split_once("is out of range; dawn enumerated ")
+                    .and_then(|(_, tail)| tail.split_whitespace().next()?.parse::<u32>().ok())
+                {
+                    if index >= count && self.count.is_none_or(|n| n == count) && !self.selected {
+                        self.count = Some(count);
+                    } else {
+                        self.invalid = true;
+                    }
+                }
+                if let Some((_, tail)) =
+                    line.split_once("WebGPU EP selected physical adapter index ")
+                {
+                    let record = tail.split_once(" of ").and_then(|(slot, end)| {
+                        Some((
+                            slot.parse::<u32>().ok()?,
+                            end.split(|c: char| !c.is_ascii_digit())
+                                .next()?
+                                .parse::<u32>()
+                                .ok()?,
+                        ))
+                    });
+                    match record {
+                        Some((slot, count))
+                            if slot == index
+                                && index < count
+                                && self.count.is_none_or(|n| n == count) =>
+                        {
+                            self.selected = true;
+                            self.count = Some(count);
+                        }
+                        _ => self.invalid = true,
+                    }
+                }
             }
+            return;
+        }
+        if !probe && line.contains("backendVerified") {
+            let valid = serde_json::from_str::<serde_json::Value>(line).is_ok_and(|m| {
+                matches!(device, inference::Device::WebGpu { .. })
+                    && m["event"] == "backendVerified"
+                    && m["provider"] == "WebGPU"
+                    && m["version"] == inference::PROTOCOL_VERSION
+                    && m["jobId"] == job
+                    && m["gpuComputeNodes"].as_u64().is_some_and(|n| n > 0)
+                    && self.expected.as_ref().is_none_or(|name| {
+                        m["adapter"]
+                            .as_str()
+                            .is_some_and(|got| crate::engines::gpu_selection::same_model(got, name))
+                    })
+                    && self.matches_binding(&m)
+            });
+            self.invalid |= !valid || self.dispatched || self.failed;
+            self.dispatched = valid;
             return;
         }
         if probe && line.contains("adapterQualified") {
@@ -151,9 +219,10 @@ impl Evidence {
                 (m["event"] == "adapterQualified"
                     && m["version"] == inference::PROTOCOL_VERSION
                     && m["jobId"] == job
-                    && m["index"] == index)
-                    .then(|| m["adapter"].as_str())
-                    .flatten()
+                    && m["index"] == index
+                    && self.matches_binding(m))
+                .then(|| m["adapter"].as_str())
+                .flatten()
             });
             match name.filter(|n| !n.is_empty() && n.len() <= 160) {
                 Some(name)
@@ -186,7 +255,12 @@ impl Evidence {
         if !probe {
             // Actual inference emits a single failure marker only. Per-image
             // enter/return events are reserved for the bounded adapter probe.
-            if !self.failed && msg.phase == NativePhase::Failed && msg.stage != NativeStage::MatMul
+            if !self.failed
+                && msg.phase == NativePhase::Failed
+                && (msg.stage != NativeStage::MatMul
+                    || (self.binding.is_some()
+                        && !self.dispatched
+                        && matches!(device, inference::Device::WebGpu { .. })))
             {
                 self.failed = true;
             } else {
@@ -215,11 +289,35 @@ impl Evidence {
         }
     }
 
+    fn matches_binding(&self, m: &serde_json::Value) -> bool {
+        self.binding.as_ref().is_none_or(|b| {
+            m["bindingEvidence"] == "processNode"
+                && m["index"] == b.adapter_index
+                && m["adapterPciBusId"]
+                    .as_str()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&b.pci_bus_id))
+                && m["gpuComputeNodes"].as_u64().is_some_and(|n| n > 0)
+        })
+    }
+
+    pub(super) fn model_verified(&self) -> bool {
+        self.dispatched && !self.invalid && !self.failed && self.operational.is_none()
+    }
+
+    pub(super) fn operational_error(&self) -> bool {
+        self.operational.is_some()
+    }
+
     pub(super) fn qualified(&self, name: &str) -> bool {
         !self.invalid
             && !self.failed
             && self.open.is_none()
-            && self.qualified.as_deref() == Some(name)
+            && self.operational.is_none()
+            && (self.binding.is_none() || self.selected)
+            && self
+                .qualified
+                .as_deref()
+                .is_some_and(|observed| crate::engines::gpu_selection::same_model(name, observed))
     }
 
     pub(super) fn observer(
@@ -228,12 +326,25 @@ impl Evidence {
         probe: bool,
         inner: Option<ProcessObserver>,
     ) -> ProcessObserver {
-        let (shared, job, device) = (shared.clone(), request.job_id.clone(), request.device);
+        let device = execution_device(request);
+        let (shared, job) = (shared.clone(), request.job_id.clone());
+        {
+            let mut evidence = shared.lock().unwrap_or_else(|e| e.into_inner());
+            evidence.binding = request.webgpu_binding.clone();
+            if request.expected_adapter.is_some() {
+                evidence.expected = request.expected_adapter.clone();
+            }
+        }
         Arc::new(move |update| {
-            shared
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .observe(&update, &job, device, probe);
+            {
+                let mut evidence = shared.lock().unwrap_or_else(|p| p.into_inner());
+                evidence.observe(&update, &job, device, probe);
+                if matches!(&update,ProcessUpdate::Line{line,..} if line.contains("backendVerified"))
+                    && !evidence.model_verified()
+                {
+                    return;
+                }
+            }
             if let Some(inner) = &inner {
                 inner(update);
             }
@@ -335,11 +446,143 @@ impl Evidence {
     }
 }
 
+pub(super) fn execution_device(request: &inference::Request) -> inference::Device {
+    request
+        .webgpu_binding
+        .as_ref()
+        .map_or(request.device, |b| inference::Device::WebGpu {
+            index: b.adapter_index,
+        })
+}
+
+fn redacted_failure_line(line: &str) -> String {
+    if line.contains("adapterPciBusId")
+        || line.contains("webgpuBinding")
+        || line.contains("AdapterInfo {")
+    {
+        "GPU worker failed".into()
+    } else {
+        line.chars().take(2048).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::process::{ProcessOutput, ProcessTermination};
     const GPU: inference::Device = inference::Device::WebGpu { index: 2 };
+
+    #[test]
+    fn selected_index_and_out_of_range_both_bound_the_search() {
+        let mut e = Evidence::for_probe(true);
+        observe(
+            &mut e,
+            ProcessStream::Stderr,
+            "adapterIndex 2 is out of range; Dawn enumerated 2 adapters",
+        );
+        assert_eq!(e.count, Some(2));
+        assert!(!e.qualified("A"));
+        let mut e = Evidence::for_probe(true);
+        observe(
+            &mut e,
+            ProcessStream::Stderr,
+            "WebGPU EP selected physical adapter index 2 of 3",
+        );
+        assert_eq!(e.count, Some(3));
+        observe(
+            &mut e,
+            ProcessStream::Stderr,
+            "WebGPU EP selected physical adapter index 2 of 4",
+        );
+        assert!(e.invalid);
+    }
+
+    #[test]
+    fn adapter_proof_cannot_replace_model_dispatch_or_bind_another_worker() {
+        let adapter = inference::PhysicalAdapter {
+            pci_bus_id: "0000:01:00.0".into(),
+            ..Default::default()
+        };
+        let receipt = serde_json::json!({"version":inference::PROTOCOL_VERSION, "event":"backendVerified",
+            "jobId":"this-job","provider":"WebGPU","adapter":"A","bindingEvidence":"processNode",
+            "adapterPciBusId":adapter.pci_bus_id,"index":2,"gpuComputeNodes":17});
+        let model = |value: &serde_json::Value| {
+            let mut e = Evidence::for_model("A");
+            e.binding = Some(adapter.binding(2));
+            e.observe(
+                &ProcessUpdate::Line {
+                    stream: ProcessStream::Stdout,
+                    line: value.to_string(),
+                },
+                "this-job",
+                GPU,
+                false,
+            );
+            e.model_verified()
+        };
+        let mut qualification = receipt.clone();
+        qualification["event"] = "adapterQualified".into();
+        assert!(!model(&qualification));
+        let mut probe = Evidence {
+            binding: Some(adapter.binding(2)),
+            next: 4,
+            ..Default::default()
+        };
+        observe(
+            &mut probe,
+            ProcessStream::Stderr,
+            "WebGPU EP selected physical adapter index 2 of 3",
+        );
+        observe(
+            &mut probe,
+            ProcessStream::Stdout,
+            &qualification.to_string(),
+        );
+        assert!(probe.qualified("A"));
+        assert!(!probe.model_verified());
+        assert!(model(&receipt));
+        for (field, wrong) in [
+            ("jobId", "other".into()),
+            ("index", 3.into()),
+            ("gpuComputeNodes", 0.into()),
+            ("adapterPciBusId", "0000:02:00.0".into()),
+            ("adapter", "B".into()),
+            ("bindingEvidence", "memory".into()),
+        ] {
+            let mut changed = receipt.clone();
+            changed[field] = wrong;
+            assert!(!model(&changed), "{field}");
+        }
+    }
+
+    #[test]
+    fn formal_synthetic_failure_is_bound_to_the_executing_slot_and_job() {
+        let binding = inference::PhysicalAdapter::default().binding(2);
+        let marker = serde_json::json!({"event":"mogeNative","version":inference::PROTOCOL_VERSION,
+            "jobId":"bound","device":GPU,"stage":NativeStage::MatMul,"phase":NativePhase::Failed});
+        for (job, device, bound, valid) in [
+            ("bound", GPU, true, true),
+            ("other", GPU, true, false),
+            ("bound", inference::Device::WebGpu { index: 0 }, true, false),
+            ("bound", GPU, false, false),
+        ] {
+            let mut e = Evidence {
+                binding: bound.then_some(binding.clone()),
+                ..Default::default()
+            };
+            e.observe(
+                &ProcessUpdate::Line {
+                    stream: ProcessStream::Stdout,
+                    line: marker.to_string(),
+                },
+                job,
+                device,
+                false,
+            );
+            assert_eq!(e.failed && !e.invalid, valid);
+            assert!(!e.model_verified());
+        }
+    }
     fn output(code: u32) -> ProcessOutput {
         ProcessOutput {
             success: false,

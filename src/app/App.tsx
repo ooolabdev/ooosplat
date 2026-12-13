@@ -739,8 +739,11 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     return answers;
   }
 
+  // Queued drafts may target a different card from the visible preview.
+  // The generation admission call waits for that card and stops the queue on failure.
   const policyForStart = (draft: TaskDraft, gpu: GpuSelection) => draftGenerationPolicy({
-    ...draft, geometryAssistanceEnabled: Boolean(draft.geometryAssistanceEnabled && hardware.readyFor(draft, gpu)),
+    ...draft, geometryAssistanceEnabled: Boolean(draft.geometryAssistanceEnabled
+      && (autoRunNextRef.current || hardware.readyFor(draft, gpu))),
   });
   const chooseDraftDevice = (selection: GpuSelection) => {
     if (!selectedDraft || selectedDraft.running || runGateBusy) return;
@@ -752,17 +755,18 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     // Never require a new hardware probe merely to reconcile a saved
     // publication. The backend validates the actual saved route if it needs
     // to run engines, and no replacement device is supplied here.
-    if (frozen || (saved && selectedDevice(hardware.hardware, saved))) return { ready: true };
+    if (frozen || saved) return { ready: true };
     const selected = continuationSelections[key];
     if (selectedDevice(hardware.hardware, selected)) return { ready: true, selection: selected };
-    if (!saved && hardware.hardware?.inventory.devices.length === 1) {
-      return { ready: true, selection: deviceSelection(hardware.hardware.inventory.devices[0]) };
+    if (!selected && hardware.hardware?.inventory.devices.length === 1) {
+      const device = defaultDevice(hardware.hardware);
+      if (device) return { ready: true, selection: deviceSelection(device) };
     }
     return { ready: false };
   }
 
   const resumeChoice = resumeContext ? continuationGpu(resumeContext.key, resumeContext.saved, resumeContext.frozen) : { ready: true };
-  const needsResumeChoice = Boolean(resumeContext && !resumeContext.frozen && !selectedDevice(hardware.hardware, resumeContext.saved));
+  const needsResumeChoice = Boolean(resumeContext && !resumeContext.frozen && !resumeContext.saved);
   useEffect(() => {
     if (!resumeContext || !needsResumeChoice || resumeContext.saved || continuationSelections[resumeContext.key]) return;
     const device = defaultDevice(hardware.hardware);

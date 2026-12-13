@@ -16,12 +16,14 @@ use crate::error::{Result, SplatError};
 use super::{
     health::{
         check_colmap_acceleration, check_colmap_acceleration_cached, colmap_health_key,
-        diagnostic_gpu_devices, diagnostic_gpu_identities, file_probe_stamp, ColmapHealthKey,
-        FileProbeStamp, LocalGpuIdentity,
+        file_probe_stamp, gpu_inventory_snapshot, ColmapHealthKey, FileProbeStamp,
+        LocalGpuIdentity,
     },
     AccelerationReasonCode, ColmapAccelerationStatus, ColmapBackend, EnginePaths,
     GpuDetectionState, GpuDeviceInfo,
 };
+
+mod native;
 
 const INVENTORY_TTL: Duration = Duration::from_secs(10 * 60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -79,9 +81,20 @@ pub struct GpuDeviceOption {
     // Native identity is used only between the task and isolated compute worker.
     #[serde(skip)]
     pub(crate) geometry_adapter: Option<ooo_splat_inference::geometry_job::AdapterBinding>,
+    #[serde(skip)]
+    pub(crate) physical: Option<ooo_splat_inference::PhysicalAdapter>,
+    // Prior releases hashed the same board without UUID (twins) or
+    // without PCI (some Vulkan drivers). Never alias a model/order hash.
+    #[serde(skip)]
+    pub(crate) legacy_ids: Vec<String>,
 }
 
 impl GpuDeviceOption {
+    pub fn matches_selection(&self, saved: &GpuSelection) -> bool {
+        self.device_kind == saved.device_kind
+            && (self.local_device_id == saved.local_device_id
+                || self.legacy_ids.contains(&saved.local_device_id))
+    }
     pub fn selection(&self) -> GpuSelection {
         GpuSelection {
             local_device_id: self.local_device_id.clone(),
@@ -100,6 +113,66 @@ impl GpuDeviceOption {
 pub struct GpuInventory {
     pub devices: Vec<GpuDeviceOption>,
     pub recommended_device_id: Option<String>,
+}
+
+impl GpuInventory {
+    pub(crate) fn find(&self, selection: &GpuSelection) -> Option<&GpuDeviceOption> {
+        let mut matches = self
+            .devices
+            .iter()
+            .filter(|d| d.matches_selection(selection));
+        let device = matches.next()?;
+        matches.next().is_none().then_some(device)
+    }
+
+    pub(crate) fn same_physical(&self, saved: &GpuSelection, requested: &GpuSelection) -> bool {
+        self.find(saved)
+            .zip(self.find(requested))
+            .is_some_and(|(a, b)| std::ptr::eq(a, b) && a.physical.is_some())
+    }
+
+    pub(crate) fn first_selection(
+        &self,
+        settings: &crate::project::catalog::HardwareSettings,
+    ) -> Option<GpuSelection> {
+        if let Some(default) = &settings.default_gpu {
+            let selected = self.find(default)?;
+            return (!settings.ask_on_multiple_gpus || self.devices.len() == 1)
+                .then(|| selected.selection());
+        }
+        match self.devices.as_slice() {
+            [single] => Some(single.selection()),
+            _ => None,
+        }
+    }
+
+    pub(crate) async fn configured_selection(&self) -> Result<Option<GpuSelection>> {
+        #[cfg(test)]
+        if let [only] = self.devices.as_slice() {
+            if only.local_device_id == "test-gpu" {
+                return Ok(Some(only.selection()));
+            }
+        }
+        if !cfg!(windows) && self.devices.len() == 1 {
+            return Ok(Some(self.devices[0].selection()));
+        }
+        let settings = crate::project::catalog::hardware_settings_for_inventory(self).await?;
+        Ok(self.first_selection(&settings))
+    }
+}
+
+pub(crate) async fn equivalent(
+    paths: &EnginePaths,
+    bound: &GpuSelection,
+    requested: &GpuSelection,
+) -> Result<bool> {
+    if bound == requested {
+        return Ok(true);
+    }
+    Ok(cfg!(windows)
+        && inventory(paths, true)
+            .await?
+            .same_physical(bound, requested))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,8 +201,11 @@ impl ResolvedHardwarePlan {
     /// Display summaries can change independently of the selected adapter.
     pub(crate) fn same_execution_device(&self, now: &Self) -> bool {
         self.same_training_device(now)
-            && self.brush_device == now.brush_device
-            && self.colmap_gpu_index == now.colmap_gpu_index
+            && ((self.brush_device == now.brush_device
+                && self.colmap_gpu_index == now.colmap_gpu_index)
+                || (cfg!(windows)
+                    && now.selection_confidence == SelectionConfidence::PciIdentity
+                    && self.colmap_gpu_index.is_some() == now.colmap_gpu_index.is_some()))
             && self.colmap_backend == now.colmap_backend
             && self.ba_backend == now.ba_backend
     }
@@ -139,10 +215,13 @@ impl ResolvedHardwarePlan {
             && self.selection == now.selection
             && self.device_name == now.device_name
             && self.device_vendor == now.device_vendor
-            && (self.brush_device == now.brush_device
-                || self.selection_confidence == SelectionConfidence::PciIdentity)
             && self.brush_total_memory_mb == now.brush_total_memory_mb
-            && self.selection_confidence == now.selection_confidence
+            // resolve() retains the frozen selection only after a unique
+            // physical match. A newly proven PCI address can upgrade a
+            // previous UniqueModel classification even after reordering.
+            && ((self.selection_confidence == now.selection_confidence
+                && (self.brush_device == now.brush_device || now.selection_confidence==SelectionConfidence::PciIdentity))
+                || (cfg!(windows) && now.selection_confidence==SelectionConfidence::PciIdentity))
     }
 
     pub fn brush_environment(&self) -> (OsString, OsString) {
@@ -213,10 +292,19 @@ async fn inventory_with_verified_acceleration(
             }
         }
     }
-    let (adapters, nvidia, nvidia_identities, automatic) = tokio::join!(
+    let (adapters, (nvidia, nvidia_identities), topology, automatic) = tokio::join!(
         probe_brush_adapters(&paths.brush),
-        diagnostic_gpu_devices(),
-        diagnostic_gpu_identities(),
+        gpu_inventory_snapshot(),
+        async {
+            #[cfg(windows)]
+            {
+                native::detect().await
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        },
         async {
             match verified {
                 Some(status) => status.clone(),
@@ -225,7 +313,16 @@ async fn inventory_with_verified_acceleration(
             }
         }
     );
-    let value = build_inventory(adapters?, nvidia, nvidia_identities, &automatic);
+    let value = join_inventory(
+        adapters?,
+        nvidia,
+        nvidia_identities,
+        &automatic,
+        topology.as_ref(),
+    );
+    if value.devices.is_empty() {
+        return Err(SplatError::Process("GPU_SELECTION_UNAVAILABLE".into()));
+    }
     if key == inventory_key(paths) {
         *guard = Some((Instant::now(), key, value.clone()));
     }
@@ -249,6 +346,8 @@ fn test_inventory() -> GpuInventory {
         selection_confidence: SelectionConfidence::UniqueModel,
         duplicate_model: false,
         geometry_adapter: None,
+        physical: None,
+        legacy_ids: vec![],
     };
     GpuInventory {
         recommended_device_id: Some(device.local_device_id.clone()),
@@ -256,23 +355,30 @@ fn test_inventory() -> GpuInventory {
     }
 }
 
-pub async fn resolve(
+pub(crate) async fn resolve(
     paths: &EnginePaths,
-    selection: &GpuSelection,
+    selection: Option<&GpuSelection>,
     automatic: ColmapAccelerationStatus,
 ) -> Result<(ResolvedHardwarePlan, ColmapAccelerationStatus)> {
     // Task admission already performed a fresh COLMAP capability and device
     // check. Do not run all six help commands again to resolve this selection.
     let inventory = inventory_with_verified_acceleration(paths, true, Some(&automatic)).await?;
+    let first;
+    let selection = if let Some(selection) = selection {
+        selection
+    } else {
+        first = inventory
+            .configured_selection()
+            .await?
+            .ok_or_else(|| SplatError::Process("GPU_SELECTION_REQUIRED".into()))?;
+        &first
+    };
     let selected = inventory
-        .devices
-        .iter()
-        .find(|device| device.local_device_id == selection.local_device_id)
+        .find(selection)
         .ok_or_else(|| SplatError::Process("GPU_SELECTION_UNAVAILABLE".into()))?;
-    if selected.device_kind != selection.device_kind {
-        return Err(SplatError::Process("GPU_SELECTION_CHANGED".into()));
-    }
-    Ok(selected_hardware(selected, &automatic))
+    let (mut plan, status) = selected_hardware(selected, &automatic);
+    plan.selection = selection.clone();
+    Ok((plan, status))
 }
 
 pub(crate) async fn preview_accelerations(
@@ -460,11 +566,22 @@ fn scalar<'a>(body: &'a str, marker: &str) -> Option<&'a str> {
     Some(value.split(',').next()?.trim())
 }
 
+#[cfg(test)]
 fn build_inventory(
     adapters: Vec<AdapterRecord>,
     nvidia: Vec<GpuDeviceInfo>,
     nvidia_identities: Vec<LocalGpuIdentity>,
     automatic: &ColmapAccelerationStatus,
+) -> GpuInventory {
+    join_inventory(adapters, nvidia, nvidia_identities, automatic, None)
+}
+
+fn join_inventory(
+    adapters: Vec<AdapterRecord>,
+    nvidia: Vec<GpuDeviceInfo>,
+    nvidia_identities: Vec<LocalGpuIdentity>,
+    automatic: &ColmapAccelerationStatus,
+    topology: Option<&native::Topology>,
 ) -> GpuInventory {
     let mut model_counts = HashMap::<String, usize>::new();
     for adapter in &adapters {
@@ -474,20 +591,71 @@ fn build_inventory(
     }
     let mut nvidia_ordinals = HashMap::<String, usize>::new();
     let mut devices = Vec::with_capacity(adapters.len());
-    for adapter in adapters {
+    let mut preferred = None;
+    let adapters = adapters.iter().filter(|adapter| {
+        topology.is_none()
+            || (adapter.backend.as_deref() == Some("Vulkan")
+                && adapter.vendor_id != 0
+                && adapter.device_id != 0
+                && adapters
+                    .iter()
+                    .filter(|other| match (&adapter.pci_bus_id, &other.pci_bus_id) {
+                        (Some(left), Some(right)) => same_pci(left, right),
+                        (Some(_), None) => false,
+                        (None, _) => {
+                            adapter.vendor_id == other.vendor_id
+                                && adapter.device_id == other.device_id
+                        }
+                    })
+                    .count()
+                    == 1)
+    });
+    for adapter in adapters.cloned() {
+        // Preserve the original CubeCL ordinal even when a virtual or
+        // unidentifiable board was excluded earlier in the list.
+        let physical = match topology {
+            Some(t) => match t.find(&adapter) {
+                Some(gpu) => Some(gpu.clone()),
+                None => continue,
+            },
+            None => None,
+        };
         let normalized = normalize_name(&adapter.name);
         let duplicate_model = model_counts.get(&normalized).copied().unwrap_or(0) > 1;
-        let pci_identity = adapter.pci_bus_id.as_deref().and_then(|pci| {
-            nvidia_identities.iter().find(|identity| {
-                identity
-                    .pci_bus_id
-                    .as_deref()
-                    .is_some_and(|candidate| same_pci(candidate, pci))
-            })
-        });
+        let pci_identity = adapter
+            .pci_bus_id
+            .as_deref()
+            .or_else(|| physical.as_ref().map(|p| p.pci_bus_id.as_str()))
+            .and_then(|pci| {
+                let mut matches = nvidia_identities.iter().filter(|identity| {
+                    identity
+                        .pci_bus_id
+                        .as_deref()
+                        .is_some_and(|candidate| same_pci(candidate, pci))
+                });
+                let row = matches.next()?;
+                (matches.next().is_none()
+                    && (topology.is_none()
+                        || (adapter.vendor_id == 0x10de
+                            && nvidia_identities
+                                .iter()
+                                .filter(|other| {
+                                    other.index == row.index
+                                        || row
+                                            .uuid
+                                            .as_ref()
+                                            .is_some_and(|uuid| other.uuid.as_ref() == Some(uuid))
+                                })
+                                .count()
+                                == 1)))
+                    .then_some(row)
+            });
         let ordinal = nvidia_ordinals.entry(normalized.clone()).or_default();
         let model_ordinal = *ordinal;
         let mapped_identity = pci_identity.or_else(|| {
+            if topology.is_some() {
+                return None;
+            }
             nvidia_identities
                 .iter()
                 .filter(|identity| normalize_name(&identity.name) == normalized)
@@ -497,6 +665,9 @@ fn build_inventory(
             .and_then(|identity| nvidia.iter().find(|device| device.index == identity.index))
             .cloned()
             .or_else(|| {
+                if topology.is_some() {
+                    return None;
+                }
                 nvidia
                     .iter()
                     .filter(|device| normalize_name(&device.name) == normalized)
@@ -506,30 +677,72 @@ fn build_inventory(
         if pci_identity.is_none() && mapped_nvidia.is_some() {
             *ordinal += 1;
         }
-        let compatible = mapped_nvidia.as_ref().is_some_and(|device| {
-            version_at_least(
-                &device.driver_version,
-                &automatic.requirements.minimum_driver_version,
-            ) && version_at_least(
-                &device.compute_capability,
-                &automatic.requirements.minimum_compute_capability,
-            )
-        });
-        // Prefer a shared PCI identity. If either runtime omits it, identical
-        // boards intentionally fall back to their respective adapter order.
-        let confidence = if pci_identity.is_some() && mapped_nvidia.is_some() {
+        let cuda_index = match topology {
+            Some(t) => physical
+                .as_ref()
+                .zip(pci_identity)
+                .and_then(|(gpu, row)| t.ordinal(gpu, row)),
+            None => mapped_nvidia.as_ref().map(|device| device.index),
+        };
+        let compatible = cuda_index.is_some()
+            && (topology.is_none()
+                || !matches!(
+                    automatic.reason_code,
+                    AccelerationReasonCode::ColmapUnavailable
+                        | AccelerationReasonCode::ColmapCudaUnavailable
+                        | AccelerationReasonCode::RequirementsUnavailable
+                ))
+            && mapped_nvidia.as_ref().is_some_and(|device| {
+                version_at_least(
+                    &device.driver_version,
+                    &automatic.requirements.minimum_driver_version,
+                ) && version_at_least(
+                    &device.compute_capability,
+                    &automatic.requirements.minimum_compute_capability,
+                )
+            });
+        let confidence = if physical.is_some()
+            || (adapter.pci_bus_id.is_some() && pci_identity.is_some() && mapped_nvidia.is_some())
+        {
             SelectionConfidence::PciIdentity
         } else if duplicate_model {
             SelectionConfidence::Ordered
         } else {
             SelectionConfidence::UniqueModel
         };
-        let stable_uuid = if duplicate_model {
+        let stable_uuid = if duplicate_model && topology.is_none() {
             None
         } else {
             mapped_identity.and_then(|identity| identity.uuid.as_deref())
         };
-        let local_device_id = local_device_id(&adapter, stable_uuid);
+        let mut identity = adapter.clone();
+        let mut legacy_ids = Vec::new();
+        if let Some(native) = &physical {
+            // KMT can prove a slot even when Vulkan omits it. Keep the
+            // original Vulkan observation intact for Brush and free space.
+            identity
+                .pci_bus_id
+                .get_or_insert_with(|| native.pci_bus_id.clone());
+            if let Some(uuid) = stable_uuid {
+                legacy_ids.push(local_device_id(&identity, None));
+                let uuid_only = AdapterRecord {
+                    pci_bus_id: None,
+                    ..identity.clone()
+                };
+                legacy_ids.push(local_device_id(&uuid_only, Some(uuid)));
+            }
+        }
+        let local_device_id = local_device_id(&identity, stable_uuid);
+        if compatible
+            && adapter.kind == BrushDeviceKind::DiscreteGpu
+            && automatic
+                .device
+                .as_ref()
+                .zip(mapped_nvidia.as_ref())
+                .is_some_and(|(a, b)| a.index == b.index)
+        {
+            preferred = Some(local_device_id.clone());
+        }
         let geometry_adapter = adapter
             .backend
             .as_ref()
@@ -566,20 +779,22 @@ fn build_inventory(
                 .as_ref()
                 .map(|device| device.compute_capability.clone()),
             colmap_compatible: compatible,
-            colmap_gpu_index: mapped_nvidia.map(|device| device.index),
+            colmap_gpu_index: cuda_index,
             recommended: false,
             selection_confidence: confidence,
             duplicate_model,
             geometry_adapter,
+            physical,
+            legacy_ids,
         });
     }
-    let recommended = automatic
-        .device
+    let recommended = preferred
         .as_ref()
-        .and_then(|selected| {
-            devices.iter().find(|device| {
-                device.colmap_gpu_index == Some(selected.index) && device.colmap_compatible
-            })
+        .and_then(|id| devices.iter().find(|d| &d.local_device_id == id))
+        .or_else(|| {
+            devices
+                .iter()
+                .find(|d| d.device_kind == BrushDeviceKind::DiscreteGpu && d.colmap_compatible)
         })
         .or_else(|| {
             devices
@@ -600,18 +815,21 @@ fn build_inventory(
 /// Do not launch another Brush probe between training and geometry phases.
 /// Admission has already populated this inventory for the actual hardware plan.
 /// Missing or changed identity means the compute worker cannot be used safely.
-pub(crate) async fn geometry_adapter(
+pub(crate) async fn selected_device(
     paths: &EnginePaths,
     plan: &ResolvedHardwarePlan,
-) -> Option<ooo_splat_inference::geometry_job::AdapterBinding> {
+) -> Option<GpuDeviceOption> {
     #[cfg(feature = "e2e")]
     if crate::testing::enabled() {
         return crate::testing::inventory()
             .ok()?
             .devices
             .into_iter()
-            .find(|d| d.local_device_id == plan.selection.local_device_id)
-            .and_then(|d| d.geometry_adapter);
+            .find(|d| {
+                d.matches_selection(&plan.selection)
+                    && d.name == plan.device_name
+                    && d.cubecl_device() == plan.brush_device
+            });
     }
     let cached = INVENTORY_CACHE.get()?.lock().await;
     let (_, key, inventory) = cached.as_ref()?;
@@ -622,12 +840,38 @@ pub(crate) async fn geometry_adapter(
         .devices
         .iter()
         .find(|d| {
-            d.local_device_id == plan.selection.local_device_id
+            d.matches_selection(&plan.selection)
                 && d.name == plan.device_name
                 && d.cubecl_device() == plan.brush_device
-        })?
-        .geometry_adapter
-        .clone()
+        })
+        .cloned()
+}
+
+pub(super) fn brush_matches(
+    line: &str,
+    expected: &ooo_splat_inference::PhysicalAdapter,
+    cubecl: &str,
+    allow_missing_pci: bool,
+) -> bool {
+    let Some((_, details)) = line.split_once("Created wgpu compute server on device AdapterInfo {")
+    else {
+        return false;
+    };
+    let Some((body, _)) = details.split_once('}') else {
+        return false;
+    };
+    let Some((kind, _)) = cubecl.split_once('(') else {
+        return false;
+    };
+    quoted(body, "name: \"").is_some_and(|name| same_model(name, &expected.name))
+        && scalar(body, "vendor: ").and_then(|v| v.parse::<u32>().ok()) == Some(expected.vendor_id)
+        && scalar(body, "device: ").and_then(|v| v.parse::<u32>().ok()) == Some(expected.device_id)
+        && scalar(body, "device_type: ") == Some(kind)
+        && scalar(body, "backend: ") == Some("Vulkan")
+        && quoted(body, "device_pci_bus_id: \"").is_some_and(|v| {
+            (!v.is_empty() && same_pci(v, &expected.pci_bus_id))
+                || (allow_missing_pci && matches!(v, "" | "0000:00:00.0"))
+        })
 }
 
 fn local_device_id(adapter: &AdapterRecord, stable_uuid: Option<&str>) -> String {
@@ -655,6 +899,18 @@ fn same_pci(left: &str, right: &str) -> bool {
             .to_ascii_lowercase()
     };
     normalize(left) == normalize(right)
+}
+
+pub(crate) fn same_model(left: &str, right: &str) -> bool {
+    let model = |name: &str| {
+        normalize_name(
+            &name
+                .to_ascii_lowercase()
+                .replace("(r)", "")
+                .replace("(tm)", ""),
+        )
+    };
+    !left.trim().is_empty() && model(left) == model(right)
 }
 
 fn normalize_name(value: &str) -> String {
@@ -782,6 +1038,253 @@ mod tests {
             local_device_id(&adapter(1), None)
         );
         assert!(same_pci("00000000:01:00.0", "0000:01:00.0"));
+    }
+
+    fn sample_adapter(vendor_id: u32, slot: u32, index: usize) -> AdapterRecord {
+        AdapterRecord {
+            name: format!("GPU {vendor_id}"),
+            vendor_id,
+            device_id: 11,
+            kind: BrushDeviceKind::DiscreteGpu,
+            index,
+            pci_bus_id: (slot > 0).then(|| format!("0000:{slot:02x}:00.0")),
+            driver: None,
+            backend: Some("Vulkan".into()),
+        }
+    }
+
+    fn board(vendor_id: u32, slot: u32) -> ooo_splat_inference::PhysicalAdapter {
+        let a = sample_adapter(vendor_id, slot, 0);
+        ooo_splat_inference::PhysicalAdapter {
+            name: a.name,
+            vendor_id,
+            device_id: a.device_id,
+            pci_bus_id: a.pci_bus_id.unwrap(),
+            luid: slot.into(),
+            preferred_index: slot - 1,
+        }
+    }
+
+    fn management(index: u32) -> GpuDeviceInfo {
+        GpuDeviceInfo {
+            index,
+            name: "GPU 4318".into(),
+            driver_version: "600".into(),
+            compute_capability: "8.6".into(),
+            total_memory_mb: Some(8192),
+        }
+    }
+
+    fn automatic() -> ColmapAccelerationStatus {
+        ColmapAccelerationStatus {
+            backend: ColmapBackend::Gpu,
+            detection_state: GpuDetectionState::Ready,
+            reason_code: AccelerationReasonCode::GpuReady,
+            reason: String::new(),
+            device: Some(management(0)),
+            requirements: super::super::AccelerationRequirements {
+                minimum_driver_version: "500".into(),
+                minimum_compute_capability: "7.0".into(),
+            },
+            detected_nvidia_device_count: 2,
+        }
+    }
+
+    #[test]
+    fn native_pci_pins_a_unique_vulkan_adapter_even_when_brush_has_no_pci() {
+        let adapter = sample_adapter(0x1002, 0, 0);
+        let inventory = |display| {
+            join_inventory(
+                vec![adapter.clone()],
+                vec![],
+                vec![],
+                &automatic(),
+                Some(&native::Topology {
+                    display,
+                    cuda: vec![],
+                }),
+            )
+        };
+        let one = board(0x1002, 1);
+        let two = board(0x1002, 2);
+        let first = inventory(vec![one.clone()]);
+        let selected = &first.devices[0];
+        assert_eq!(selected.geometry_adapter.as_ref().unwrap().pci_bus_id, None);
+        assert_eq!(
+            selected.selection_confidence,
+            SelectionConfidence::PciIdentity
+        );
+        let weak = GpuSelection {
+            local_device_id: local_device_id(&adapter, None),
+            ..selected.selection()
+        };
+        assert!(first.find(&weak).is_none());
+        assert!(inventory(vec![two.clone()])
+            .find(&selected.selection())
+            .is_none());
+        assert!(inventory(vec![one.clone(), two.clone()]).devices.is_empty());
+        let mut unknown = two;
+        unknown.pci_bus_id.clear();
+        assert!(inventory(vec![one.clone(), unknown]).devices.is_empty());
+        let line = r#"Created wgpu compute server on device AdapterInfo { name: "GPU 4098", vendor: 4098, device: 11, device_type: DiscreteGpu, device_pci_bus_id: "", backend: Vulkan }"#;
+        assert!(brush_matches(line, &one, "DiscreteGpu(0)", true));
+        assert!(!brush_matches(line, &one, "DiscreteGpu(0)", false));
+        assert!(!brush_matches(
+            &line.replace("\"\"", "\"0000:02:00.0\""),
+            &one,
+            "DiscreteGpu(0)",
+            true
+        ));
+        assert!(!brush_matches(
+            &line.replace("Vulkan", "Dx12"),
+            &one,
+            "DiscreteGpu(0)",
+            true
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn proven_old_pci_selection_survives_confidence_and_cubecl_reordering() {
+        let original = sample_adapter(0x1002, 1, 0);
+        let mut frozen = selected_hardware(
+            &build_inventory(vec![original.clone()], vec![], vec![], &automatic()).devices[0],
+            &automatic(),
+        )
+        .0;
+        assert_eq!(
+            frozen.selection_confidence,
+            SelectionConfidence::UniqueModel
+        );
+        let topology = native::Topology {
+            display: vec![board(0x1002, 1)],
+            cuda: vec![],
+        };
+        let live = join_inventory(
+            vec![sample_adapter(0x1002, 1, 2)],
+            vec![],
+            vec![],
+            &automatic(),
+            Some(&topology),
+        );
+        let actual = live.find(&frozen.selection).unwrap();
+        let mut plan = selected_hardware(actual, &automatic()).0;
+        plan.selection = frozen.selection.clone();
+        assert!(frozen.same_execution_device(&plan));
+        frozen.selection.local_device_id = local_device_id(&sample_adapter(0x1002, 2, 0), None);
+        assert!(!frozen.same_training_device(&plan));
+        assert!(live.find(&frozen.selection).is_none());
+    }
+
+    #[tokio::test]
+    async fn native_twin_mapping_preserves_cubecl_and_uses_cuda_ordinals_for_sift_and_ba() {
+        let adapters = vec![sample_adapter(0x10de, 1, 1), sample_adapter(0x10de, 2, 2)];
+        let ids = [uuid::Uuid::from_u128(11), uuid::Uuid::from_u128(22)];
+        let mut topology = native::Topology {
+            display: vec![board(0x10de, 2), board(0x10de, 1), board(0x8086, 3)],
+            cuda: vec![],
+        };
+        for (i, id) in ids.iter().enumerate() {
+            topology.cuda.push(native::CudaDevice {
+                ordinal: 1 - i as u32,
+                pci: adapters[i].pci_bus_id.clone().unwrap(),
+                uuid: *id,
+                luid: Some(i as u64 + 1),
+            });
+        }
+        let joined = |topology: &native::Topology| {
+            let mut integrated = sample_adapter(0x8086, 3, 0);
+            integrated.kind = BrushDeviceKind::IntegratedGpu;
+            let mut all = vec![sample_adapter(42, 4, 0), integrated];
+            all.extend(adapters.clone());
+            let records = adapters
+                .iter()
+                .enumerate()
+                .map(|(i, a)| LocalGpuIdentity {
+                    index: i as u32,
+                    name: a.name.clone(),
+                    pci_bus_id: a.pci_bus_id.clone(),
+                    uuid: Some(format!("GPU-{}", ids[i])),
+                })
+                .collect();
+            join_inventory(
+                all,
+                vec![management(0), management(1)],
+                records,
+                &automatic(),
+                Some(topology),
+            )
+        };
+        let inventory = joined(&topology);
+        assert_eq!(inventory.devices.len(), 3);
+        let first = &inventory.devices[1];
+        let second = &inventory.devices[2];
+        assert!(first.recommended);
+        let legacy = GpuSelection {
+            local_device_id: local_device_id(&adapters[0], None),
+            ..first.selection()
+        };
+        assert_ne!(legacy, first.selection());
+        assert!(inventory.same_physical(&legacy, &first.selection()));
+        assert!(!inventory.same_physical(&legacy, &second.selection()));
+        let mut settings = crate::project::catalog::HardwareSettings::default();
+        assert_eq!(inventory.first_selection(&settings), None);
+        settings.default_gpu = Some(legacy.clone());
+        assert_eq!(inventory.first_selection(&settings), None);
+        settings.ask_on_multiple_gpus = false;
+        assert_eq!(
+            inventory.first_selection(&settings),
+            Some(first.selection())
+        );
+        assert_eq!(inventory.find(&second.selection()), Some(second));
+        let (plan, status) = selected_hardware(first, &automatic());
+        assert_eq!(plan.brush_device, "DiscreteGpu(1)");
+        assert_eq!(status.gpu_index(), Some(1));
+        assert_eq!(second.colmap_gpu_index, Some(0));
+        let (igpu, cpu) = selected_hardware(&inventory.devices[0], &automatic());
+        assert_eq!(igpu.ba_backend, BaBackendPlan::Ceres);
+        assert_eq!(cpu.gpu_index(), None);
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("not-an-executable");
+        let database = super::super::colmap_ba::compatible_database_for_test(root.path());
+        super::super::colmap_ba::cache_success_for_test(&exe, 1).await;
+        if !cfg!(target_os = "macos") {
+            assert_eq!(
+                super::super::colmap_ba::select_for_mapper(
+                    &exe,
+                    &database,
+                    status.gpu_index(),
+                    true
+                )
+                .await
+                .gpu_index,
+                Some(1)
+            );
+        }
+        assert_eq!(
+            super::super::colmap_ba::select_for_mapper(&exe, &database, cpu.gpu_index(), true)
+                .await
+                .gpu_index,
+            None
+        );
+        let public = serde_json::to_string(&inventory).unwrap();
+        assert!(
+            !public.contains("0000:01:00.0")
+                && !public.contains("GPU-00000000")
+                && !public.contains(&legacy.local_device_id)
+        );
+        topology.cuda[0].ordinal = 0;
+        assert!(joined(&topology)
+            .devices
+            .iter()
+            .all(|d| !d.colmap_compatible));
+        topology.cuda[0].ordinal = 1;
+        topology.cuda[0].luid = Some(2);
+        assert!(!joined(&topology).devices[1].colmap_compatible);
+        topology.display.remove(1);
+        let removed = joined(&topology);
+        assert!(removed.find(&legacy).is_none());
+        assert!(removed.first_selection(&settings).is_none());
     }
 
     #[test]

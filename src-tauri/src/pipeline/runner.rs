@@ -1785,7 +1785,7 @@ impl PipelineRunner {
             .find(|status| status.kind == EngineKind::Colmap)
             .and_then(|status| status.acceleration)
             .ok_or_else(|| SplatError::UnsupportedEngine("无法确定 COLMAP 自动加速状态".into()))?;
-        let (acceleration, hardware) = if let Some(selection) = selection {
+        let (acceleration, hardware) = if selection.is_some() || cfg!(windows) {
             let (hardware, acceleration) =
                 crate::engines::gpu_selection::resolve(&self.engines, selection, automatic).await?;
             (acceleration, Some(hardware))
@@ -3727,19 +3727,32 @@ impl PipelineRunner {
         }
         let preserve_moge_device =
             preserve_moge_base || (unbound_probe_resume && state.resolved_hardware.is_some());
+        let first_selection = state.gpu_selection.is_none()
+            && state.resolved_hardware.is_none()
+            && !state.brush_complete
+            && (self.gpu_selection.is_some() || (cfg!(windows) && acceleration.is_none()));
+        if let (Some(bound), Some(requested)) = (&state.gpu_selection, &self.gpu_selection) {
+            if !crate::engines::gpu_selection::equivalent(&self.engines, bound, requested).await? {
+                return Err(SplatError::Process("GPU_SELECTION_CHANGED".into()));
+            }
+        }
         let bound_device = state.resolved_hardware.is_some() || state.gpu_selection.is_some();
-        let early_acceleration = if (preserve_moge_device || bound_device) && acceleration.is_none()
+        let early_acceleration = if (first_selection || preserve_moge_device || bound_device)
+            && acceleration.is_none()
         {
             let detected = self
-                .verify_engines_for_selection(state.gpu_selection.as_ref())
+                .verify_engines_for_selection(
+                    state.gpu_selection.as_ref().or(self.gpu_selection.as_ref()),
+                )
                 .await?;
             self.events.acceleration(detected.clone());
             Some(detected)
         } else {
             None
         };
-        if unbound_probe_resume && preserve_moge_device {
-            moge_fallback::verify_hardware(&state, self.resolved_hardware().as_ref())?;
+        if first_selection && !preserve_moge_device {
+            self.save_hardware_plan(&mut state)?;
+            project_manager.write_state(&paths.state, &state).await?;
         }
         if bound_device && !preserve_moge_device {
             if state.resolved_hardware.is_none()
@@ -3964,14 +3977,20 @@ impl PipelineRunner {
             Some(value) => value,
             None => {
                 detected = self
-                    .verify_engines_for_selection(state.gpu_selection.as_ref())
+                    .verify_engines_for_selection(
+                        state.gpu_selection.as_ref().or(self.gpu_selection.as_ref()),
+                    )
                     .await?;
                 self.events.acceleration(detected.clone());
                 &detected
             }
         };
         let previous_hardware = state.resolved_hardware.clone();
-        if !preserve_moge_device {
+        if preserve_moge_device {
+            // Recheck after any pending Bridge/reshoot reconciliation. A
+            // downgraded reconstruction still needs its original SfM route.
+            moge_fallback::verify_hardware(&state, self.resolved_hardware().as_ref())?;
+        } else {
             self.save_hardware_plan(&mut state)?;
             if !state.reconstruction_complete
                 && previous_hardware.as_ref().is_some_and(|saved| {
@@ -5870,10 +5889,21 @@ impl PipelineRunner {
             } else {
                 None
             };
-        let gpu_launch_policy = brush::BrushGpuLaunchPolicy::from_hardware_plan(
-            acceleration,
-            self.resolved_hardware().as_ref(),
-        );
+        let hardware = self.resolved_hardware();
+        let mut gpu_launch_policy =
+            brush::BrushGpuLaunchPolicy::from_hardware_plan(acceleration, hardware.as_ref());
+        if let Some(plan) = hardware.as_ref() {
+            if let Some(selected) =
+                crate::engines::gpu_selection::selected_device(&self.engines, plan).await
+            {
+                gpu_launch_policy.allow_missing_pci = selected
+                    .geometry_adapter
+                    .as_ref()
+                    .is_some_and(|a| a.pci_bus_id.is_none())
+                    && !selected.duplicate_model;
+                gpu_launch_policy.physical = selected.physical;
+            }
+        }
         let launch_memory = gpu_launch_policy.known_training_memory_mb(acceleration);
         let protection_enabled = super::splat_budget::memory_protection_enabled(state);
         let launch_limit = super::splat_budget::verify_frozen_launch(

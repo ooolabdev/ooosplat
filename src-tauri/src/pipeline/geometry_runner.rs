@@ -163,8 +163,10 @@ impl PipelineRunner {
                 };
                 let (mut resolved, failure) = supervision::resolve(
                     requested,
-                    &self.engines.brush,
-                    state.resolved_hardware.as_ref(),
+                    &self.engines,
+                    self.resolved_hardware()
+                        .as_ref()
+                        .or(state.resolved_hardware.as_ref()),
                     &self.process_manager,
                     &paths.logs,
                     state
@@ -922,7 +924,7 @@ mod real_smoke {
         );
         let (checkpoint, failure) = supervision::resolve(
             Some(geometry_config),
-            &engines.brush,
+            &engines,
             hardware,
             &process,
             &logs,

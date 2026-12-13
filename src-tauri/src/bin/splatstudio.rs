@@ -350,7 +350,11 @@ async fn execute(cli: Cli) -> Result<()> {
                 });
             let gpu_selection = requested_gpu
                 .or_else(|| {
-                    (gpu_inventory.devices.len() == 1).then(|| gpu_inventory.devices[0].selection())
+                    (gpu_inventory.devices.len() == 1
+                        && (!cfg!(windows)
+                            || settings.hardware.default_gpu.is_none()
+                            || saved_gpu.is_some()))
+                    .then(|| gpu_inventory.devices[0].selection())
                 })
                 .or_else(|| {
                     (!settings.hardware.ask_on_multiple_gpus)

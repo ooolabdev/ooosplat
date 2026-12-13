@@ -370,6 +370,8 @@ fn admission_identity(manifest: &Path, brush: &Path) -> Result<AdmissionIdentity
 }
 
 const MODEL_HEALTH_TTL: Duration = Duration::from_secs(600);
+const MODEL_FAILURE_TTL: Duration = Duration::from_secs(5);
+static MODEL_HEALTH_CACHE: OnceLock<Mutex<ModelHealthCache>> = OnceLock::new();
 type HealthReceipt = Option<(Instant, GeometryModelHealth)>;
 
 enum ModelHealthPoll {
@@ -391,6 +393,19 @@ struct ModelHealthCache {
 }
 
 impl ModelHealthCache {
+    fn refresh_failure(&mut self, identity: &AdmissionIdentity) {
+        if self.current.as_ref().is_some_and(|check| {
+            check.identity.as_ref() == identity
+                && check
+                    .receipt
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(_, health)| health.state == GeometryModelState::Invalid)
+        }) {
+            self.current = None;
+        }
+    }
+
     fn request(
         &mut self,
         identity: Arc<AdmissionIdentity>,
@@ -398,7 +413,14 @@ impl ModelHealthCache {
     ) -> ModelHealthPoll {
         if let Some(current) = &self.current {
             if let Some((at, health)) = current.receipt.borrow().as_ref() {
-                if current.identity == identity && at.elapsed() < MODEL_HEALTH_TTL {
+                // The waiter re-enters this method after the receipt arrives.
+                // Share a failure briefly, including with that same waiter.
+                let ttl = if health.state == GeometryModelState::Ready {
+                    MODEL_HEALTH_TTL
+                } else {
+                    MODEL_FAILURE_TTL
+                };
+                if current.identity == identity && at.elapsed() < ttl {
                     return ModelHealthPoll::Checked(health.clone());
                 }
             } else if current.receipt.has_changed().is_ok() {
@@ -456,10 +478,9 @@ async fn request_model_health(brush: &Path) -> ModelHealthPoll {
             detail: "Simulated model; real inference forbidden".into(),
         });
     }
-    static CACHE: OnceLock<Mutex<ModelHealthCache>> = OnceLock::new();
     let brush = brush.to_owned();
     let before = identity.clone();
-    CACHE
+    MODEL_HEALTH_CACHE
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -535,16 +556,10 @@ pub(crate) async fn require_admission(
         Some(value) => value.clone(),
         None => {
             let inventory = crate::engines::gpu_selection::inventory(engines, false).await?;
-            if inventory.devices.len() == 1 {
-                inventory.devices[0].selection()
-            } else {
-                let settings =
-                    crate::project::catalog::hardware_settings_for_inventory(&inventory).await?;
-                settings
-                    .default_gpu
-                    .filter(|_| !settings.ask_on_multiple_gpus)
-                    .ok_or_else(|| unavailable("GPU_SELECTION_REQUIRED"))?
-            }
+            inventory
+                .configured_selection()
+                .await?
+                .ok_or_else(|| unavailable("GPU_SELECTION_REQUIRED"))?
         }
     };
     capability::check_selection(
@@ -711,7 +726,9 @@ fn inference_observer(
                             && msg["provider"] == "WebGPU"
                             && msg["version"] == inference::PROTOCOL_VERSION
                             && msg["jobId"] == job
-                            && msg["adapter"] == expected
+                            && msg["adapter"].as_str().is_some_and(|a| {
+                                crate::engines::gpu_selection::same_model(a, expected)
+                            })
                             && msg["gpuComputeNodes"].as_u64().is_some_and(|n| n > 0)
                             && !verified.swap(true, std::sync::atomic::Ordering::Relaxed)
                         {
@@ -924,12 +941,13 @@ pub(super) fn rgb_checkpoint(
 
 pub(super) async fn resolve(
     requested: Option<GeometryConfig>,
-    brush: &Path,
+    engines: &crate::engines::EnginePaths,
     hardware: Option<&crate::engines::gpu_selection::ResolvedHardwarePlan>,
     process: &ProcessManager,
     logs: &Path,
     admission: Option<&capability::Route>,
 ) -> Result<(Option<Box<GeometryCheckpoint>>, Option<MogeFailure>)> {
+    let brush = engines.brush.as_path();
     if requested.is_none() {
         return Ok((None, None));
     }
@@ -979,8 +997,16 @@ pub(super) async fn resolve(
     result.resource_sha256 = Some(hash(&manifest, &process.child_token()).await?);
     result.resource_manifest = Some(manifest.clone());
     if let Some(route) = admission {
-        if result.resource_sha256.as_deref() != Some(route.resource_sha256.as_str())
-            || !hardware.is_some_and(|plan| plan.selection == route.selection)
+        let current = result.resource_sha256.as_deref().unwrap_or_default();
+        if !hardware.is_some_and(|plan| plan.selection == route.selection)
+            || (current != route.resource_sha256
+                && !super::runner::moge_fallback::verified_early_route(
+                    route,
+                    brush,
+                    &resources.brush_sha256,
+                    current,
+                )
+                .await?)
         {
             return Err(geometry::invalid(
                 "Admitted geometry resource or device identity changed",
@@ -1015,8 +1041,14 @@ pub(super) async fn resolve(
                         &manifest,
                         &resources,
                         &hardware.device_name,
+                        crate::engines::gpu_selection::selected_device(engines, hardware)
+                            .await
+                            .and_then(|d| d.physical)
+                            .as_ref(),
+                        None,
                         process,
                         logs,
+                        tokio::time::Instant::now() + Duration::from_secs(8),
                     )
                     .await?
                     {
@@ -1155,59 +1187,33 @@ fn inference_environment(
 // to another candidate or to CPU. No probing occurs during UI status polling.
 pub(super) const PROBE_ADAPTER_LIMIT: u32 = 16;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn qualify_bundled_adapter(
     manifest: &Path,
     resources: &inference::Resources,
     name: &str,
+    physical: Option<&inference::PhysicalAdapter>,
+    previous: Option<u32>,
     process: &ProcessManager,
     logs: &Path,
+    deadline: tokio::time::Instant,
 ) -> Result<ProbeResult> {
-    probe_adapter_indices(
-        manifest,
-        resources,
-        name,
-        0..PROBE_ADAPTER_LIMIT,
-        process,
-        logs,
-        false,
-    )
-    .await
-}
-
-pub(super) async fn qualify_saved_adapter(
-    manifest: &Path,
-    resources: &inference::Resources,
-    name: &str,
-    index: u32,
-    process: &ProcessManager,
-    logs: &Path,
-) -> Result<ProbeResult> {
-    if index >= PROBE_ADAPTER_LIMIT {
+    let saved = previous.is_some();
+    if previous.is_some_and(|index| index >= PROBE_ADAPTER_LIMIT) {
         return Err(geometry::invalid(
             "Saved WebGPU adapter index is out of range",
         ));
     }
-    probe_adapter_indices(
-        manifest,
-        resources,
-        name,
-        index..index + 1,
-        process,
-        logs,
-        true,
-    )
-    .await
-}
-
-async fn probe_adapter_indices(
-    manifest: &Path,
-    resources: &inference::Resources,
-    name: &str,
-    indices: std::ops::Range<u32>,
-    process: &ProcessManager,
-    logs: &Path,
-    saved: bool,
-) -> Result<ProbeResult> {
+    if cfg!(windows) && physical.is_none() {
+        return Ok(ProbeResult::Cpu("webgpu_adapter_unconfirmed".into()));
+    }
+    let preferred = physical.map(|gpu| gpu.preferred_index);
+    let indices = previous
+        .into_iter()
+        .chain(preferred.filter(|hint| Some(*hint) != previous))
+        .chain((0..PROBE_ADAPTER_LIMIT).filter(|n| {
+            Some(*n) != preferred && Some(*n) != previous && (!saved || physical.is_some())
+        }));
     if name.trim().is_empty() || name.len() > 160 || name.chars().any(char::is_control) {
         if saved {
             return Err(geometry::invalid("Invalid saved WebGPU adapter"));
@@ -1251,8 +1257,19 @@ async fn probe_adapter_indices(
     let probe_root = logs.join("geometry-adapter-probe");
     tokio::fs::create_dir_all(&probe_root).await?;
     let probe_root = probe_root.canonicalize()?;
+    let mut bound = PROBE_ADAPTER_LIMIT;
+    let mut unobserved_crashes = 0;
+    let mut failure = None;
+    let mut recheck = false;
     for index in indices {
         geometry::cancelled(&cancel)?;
+        if index >= bound {
+            continue;
+        }
+        let started = tokio::time::Instant::now();
+        if started >= deadline {
+            break;
+        }
         let request = inference::Request {
             version: inference::PROTOCOL_VERSION,
             job_id: uuid::Uuid::new_v4().to_string(),
@@ -1261,6 +1278,7 @@ async fn probe_adapter_indices(
             model_id: inference::MOGE2_MODEL_ID.into(),
             device: inference::Device::WebGpu { index },
             expected_adapter: Some(name.into()),
+            webgpu_binding: physical.map(|p| p.binding(index)),
             input_root: probe_root.clone(),
             output_root: probe_root.join("sessions"),
             model: inference::ModelRequest::Moge2 {
@@ -1271,29 +1289,76 @@ async fn probe_adapter_indices(
         let job = probe_root.join(format!("{}.json", request.job_id));
         crate::project::manager::atomic_write_json(&job, &request).await?;
         let evidence = Arc::new(Mutex::new(Evidence::for_probe(d3d12)));
-        let output = process
-            .clone()
-            .with_output_capture_limit(64 * 1024)
-            .run_with_environment(
-                ProcessSpec {
-                    executable: worker.clone(),
-                    args: vec!["--probe-webgpu".into(), job.into_os_string()],
-                    working_directory: worker.parent().map(Path::to_owned),
-                    log_path: Some(logs.join("geometry-adapter-probe.log")),
-                    observer: Some(Evidence::observer(&evidence, &request, true, None)),
-                },
-                &environment,
-            )
-            .await;
+        let child = process.short_probe().with_output_capture_limit(64 * 1024);
+        let run = child.run_with_environment(
+            ProcessSpec {
+                executable: worker.clone(),
+                args: vec!["--probe-webgpu".into(), job.into_os_string()],
+                working_directory: worker.parent().map(Path::to_owned),
+                log_path: Some(logs.join("geometry-adapter-probe.log")),
+                observer: Some(Evidence::observer(&evidence, &request, true, None)),
+            },
+            &environment,
+        );
+        tokio::pin!(run);
+        let limit = if d3d12 {
+            (started + Duration::from_millis(1800)).min(deadline)
+        } else {
+            deadline
+        };
+        let output = match tokio::time::timeout_at(limit, &mut run).await {
+            Ok(result) => result,
+            Err(_) => {
+                child.cancel();
+                let _ = run.await;
+                geometry::cancelled(&cancel)?;
+                tracing::warn!(index, "WebGPU candidate timed out");
+                failure = Some(ProbeResult::Cpu("webgpu_probe_timeout".into()));
+                recheck = true;
+                continue;
+            }
+        };
         geometry::cancelled(&cancel)?;
         let output = output?;
+        let count = evidence.lock().unwrap_or_else(|e| e.into_inner()).count;
+        if let Some(n) = count {
+            bound = bound.min(n);
+        }
+        if count.is_none() && output.termination.abnormal() {
+            unobserved_crashes += 1;
+        }
+        tracing::debug!(
+            index,
+            ?count,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            success = output.success,
+            "WebGPU candidate finished"
+        );
         if output.success {
+            if evidence
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .operational_error()
+            {
+                return Err(geometry::invalid(
+                    "WebGPU probe reported a resource or I/O failure",
+                ));
+            }
             if evidence
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .qualified(name)
             {
+                if recheck {
+                    verify_pack(&manifest, &resource_sha256, &cancel).await?;
+                }
+                tracing::info!(adapter = name, index, "Confirmed WebGPU adapter");
                 return Ok(ProbeResult::Qualified(index));
+            }
+            if d3d12 {
+                failure = Some(ProbeResult::Cpu("webgpu_adapter_unconfirmed".into()));
+                recheck = true;
+                continue;
             }
             return Err(geometry::invalid(
                 "WebGPU adapter probe did not confirm its device",
@@ -1314,13 +1379,25 @@ async fn probe_adapter_indices(
                     output.failure_detail()
                 ),
             );
-            if d3d12 || matches!(&decision, ProbeResult::Isolated(_)) {
-                verify_pack(&manifest, &resource_sha256, &cancel).await?;
+            recheck |= d3d12 || matches!(&decision, ProbeResult::Isolated(_));
+            failure = Some(decision);
+            if !d3d12
+                || unobserved_crashes >= 3
+                || (index == 0
+                    && count.is_none()
+                    && matches!(&failure,Some(ProbeResult::Cpu(reason)) if reason=="webgpu_adapter_unavailable"))
+            {
+                break;
             }
-            return Ok(decision);
         }
     }
-    if saved {
+    if recheck {
+        verify_pack(&manifest, &resource_sha256, &cancel).await?;
+    }
+    if let Some(decision) = failure {
+        return Ok(decision);
+    }
+    if saved && !cfg!(windows) {
         return Err(geometry::invalid(
             "Saved WebGPU adapter no longer matches its physical index",
         ));
@@ -1664,7 +1741,7 @@ pub(super) async fn prepare(
         }
         let cache = owned(root, Path::new("work/geometry-inference"))?;
         tokio::fs::create_dir_all(&cache).await?;
-        let request = std::sync::Arc::new(inference::Request {
+        let mut request = std::sync::Arc::new(inference::Request {
             version: inference::PROTOCOL_VERSION,
             job_id: uuid::Uuid::new_v4().to_string(),
             resource_manifest: manifest.clone(),
@@ -1672,6 +1749,7 @@ pub(super) async fn prepare(
             model_id: inference::MOGE2_MODEL_ID.into(),
             device: checkpoint.device,
             expected_adapter: checkpoint.expected_adapter.clone(),
+            webgpu_binding: None,
             input_root: inference_inputs.root,
             output_root: cache.join("maps"),
             model: inference::ModelRequest::Moge2 {
@@ -1699,6 +1777,57 @@ pub(super) async fn prepare(
             None
         };
         if needs_run {
+            if cfg!(windows) && bundled {
+                if let inference::Device::WebGpu { index } = request.device {
+                    let selected = compute
+                        .selected
+                        .as_ref()
+                        .ok_or_else(|| geometry::invalid("Missing verified training device"))?;
+                    let target = selected
+                        .physical
+                        .as_ref()
+                        .ok_or_else(|| geometry::invalid("Missing physical WebGPU binding"))?;
+                    let name = request
+                        .expected_adapter
+                        .as_deref()
+                        .filter(|name| *name == selected.name)
+                        .ok_or_else(|| geometry::invalid("Saved WebGPU identity changed"))?;
+                    let actual = if let Some(slot) =
+                        capability::qualified_index(selected, &request.resource_sha256)
+                    {
+                        slot
+                    } else {
+                        let resources =
+                            read_resource_manifest(&manifest).map_err(inference_error)?;
+                        match qualify_bundled_adapter(
+                            &manifest,
+                            &resources,
+                            name,
+                            Some(target),
+                            Some(index),
+                            process,
+                            logs,
+                            tokio::time::Instant::now() + Duration::from_secs(8),
+                        )
+                        .await?
+                        {
+                            ProbeResult::Qualified(slot) => slot,
+                            ProbeResult::Cpu(detail) => {
+                                return Ok(Preparation::CpuRequired {
+                                    reason: inference::GpuCompatibility::AdapterUnconfirmed,
+                                    detail,
+                                })
+                            }
+                            ProbeResult::Isolated(failure) => {
+                                return Ok(Preparation::Isolated(failure))
+                            }
+                        }
+                    };
+                    // This is intentionally absent from image_identity. A change
+                    // in Dawn enumeration must not invalidate verified maps.
+                    Arc::make_mut(&mut request).webgpu_binding = Some(target.binding(actual));
+                }
+            }
             if matches!(request.device, inference::Device::Cpu)
                 && checkpoint
                     .reason
@@ -1785,7 +1914,7 @@ pub(super) async fn prepare(
                 let decision = evidence
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .inference_failure(&output, request.device)?;
+                    .inference_failure(&output, native_failure::execution_device(&request))?;
                 verify_pack(&manifest, &request.resource_sha256, &cancel).await?;
                 if let Preparation::CpuRequired { reason, .. } = &decision {
                     if let Some(reason) = FallbackReason::from_code(&reason.to_string()) {
@@ -1793,6 +1922,27 @@ pub(super) async fn prepare(
                     }
                 }
                 return Ok(decision);
+            }
+            if request.webgpu_binding.is_some()
+                && !evidence
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .model_verified()
+            {
+                verify_pack(&manifest, &request.resource_sha256, &cancel).await?;
+                if evidence
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .operational_error()
+                {
+                    return Err(geometry::invalid(
+                        "WebGPU model reported a resource or I/O failure",
+                    ));
+                }
+                return Ok(Preparation::CpuRequired {
+                    reason: inference::GpuCompatibility::AdapterUnconfirmed,
+                    detail: "Missing WebGPU model dispatch evidence".into(),
+                });
             }
         } else {
             process.observe_fact(Fact::Reused(Work::Inference));
@@ -2052,6 +2202,7 @@ mod tests {
         }) else {
             panic!("first request must not block for resource hashing")
         };
+        cache.refresh_failure(&first);
         assert!(matches!(
             cache.request(first.clone(), || panic!("duplicate verification")),
             ModelHealthPoll::Checking(_)
@@ -2067,8 +2218,9 @@ mod tests {
         ));
         finish.send(()).unwrap();
         receipt.changed().await.unwrap();
+        cache.refresh_failure(&first);
         assert!(
-            matches!(cache.request(first, || panic!("cache should be fresh")), ModelHealthPoll::Checked(health) if health.state==GeometryModelState::Ready)
+            matches!(cache.request(first.clone(), || panic!("cache should be fresh")), ModelHealthPoll::Checked(health) if health.state==GeometryModelState::Ready)
         );
         let ModelHealthPoll::Checking(mut receipt) = cache.request(second.clone(), move || {
             model_health_for_manifest(&manifest, &brush)
@@ -2079,6 +2231,23 @@ mod tests {
         assert!(
             matches!(cache.request(second.clone(), || panic!("invalid result must also be bounded")), ModelHealthPoll::Checked(health) if health.state==GeometryModelState::Invalid)
         );
+        cache.refresh_failure(&first);
+        assert!(cache.current.is_some());
+        cache.refresh_failure(&second);
+        assert!(cache.current.is_none());
+        let (_, expired) = tokio::sync::watch::channel(Some((
+            Instant::now() - MODEL_FAILURE_TTL,
+            invalid_health(None, "sharing violation"),
+        )));
+        cache.current = Some(ModelHealthCheck {
+            identity: second.clone(),
+            receipt: expired,
+        });
+        let ModelHealthPoll::Checking(mut receipt) = cache.request(second.clone(), fake_ready)
+        else {
+            panic!("failure persisted past its retry interval")
+        };
+        receipt.changed().await.unwrap();
         let (_sender, expired) =
             tokio::sync::watch::channel(Some((Instant::now() - MODEL_HEALTH_TTL, fake_ready())));
         cache.current = Some(ModelHealthCheck {
@@ -2438,8 +2607,17 @@ mod tests {
             &manifest,
             &resources,
             &name,
+            #[cfg(windows)]
+            inference::windows_adapter::inventory()
+                .unwrap()
+                .iter()
+                .find(|d| d.name == name),
+            #[cfg(not(windows))]
+            None,
+            None,
             &ProcessManager::new(),
             logs.path(),
+            tokio::time::Instant::now() + Duration::from_secs(8),
         )
         .await
         .unwrap();

@@ -12,9 +12,17 @@ export interface Media {
   duration?: number; timestamps?: number[]; reportedFrameCount?: number; missingFrames?: number[]; jpeg?: boolean; mismatchedDimensions?: boolean;
   probeTimestampOverrides?: Record<number, { kind: 'unavailable' | 'missing' } | { kind: 'seconds'; seconds: number }>;
 }
+export interface GpuFixture {
+  id: string; name: string; vendorId: number; deviceId: number; pciBusId?: string;
+  kind?: 'discreteGpu' | 'integratedGpu'; brushIndex?: number; cudaIndex?: number;
+  dawnIndex?: number; preferredDawnIndex?: number; recommended?: boolean;
+  probeFailure?: 'dxc' | 'queue_oom' | 'fail_fast' | 'crash';
+}
 export interface Scenario {
   name: string; inputs: Media[]; allowedOperations?: string[]; multipleGpus?: boolean; cpuColmap?: boolean; sharedJsonReaders?: boolean;
   gpuMemoryMib?: (number | null)[];
+  gpuAdapters?: GpuFixture[];
+  gpuAdaptersAfterRestart?: GpuFixture[];
   geometry?: boolean; geometryWebgpu?: boolean; geometryBundled?: boolean; geometryCompute?: boolean;
   sogSh3Fixture?: boolean;
   assistanceUnavailable?: boolean;
@@ -22,7 +30,7 @@ export interface Scenario {
   faults?: { operation: string; occurrence: number; outcome: 'success' | 'geometry' | 'mapper_bad_pair' | 'mapper_rejected_success'
     | 'mapper_empty_then_valid' | 'mapper_empty_only' | 'mapper_dangling_empty' | 'mapper_broken_nonempty'
     | 'truncated_matrix' | 'damaged_prior_group'
-    | 'disconnected_matches' | 'oom' | 'oom_unknown' | 'oom_legacy' | 'export' | 'crash' | 'io' | 'zero' | 'webgpu_incompatible' | 'geometry_incompatible' | 'geometry_oom' | 'dxc' | 'queue_oom' | 'fail_fast' | 'native_failed' | 'io_then_incompatible'; gate?: string; registered?: number; task?: number; source?: string; registeredBySource?: Record<string, number> }[];
+    | 'disconnected_matches' | 'oom' | 'oom_unknown' | 'oom_legacy' | 'export' | 'crash' | 'io' | 'zero' | 'webgpu_incompatible' | 'geometry_incompatible' | 'geometry_oom' | 'dxc' | 'queue_oom' | 'fail_fast' | 'native_failed' | 'io_then_incompatible'; gate?: string; cpuPreflightMs?: number; registered?: number; task?: number; source?: string; registeredBySource?: Record<string, number> }[];
   barriers?: BarrierRule[];
   lateEvent?: { id: string; task: number; operation: string };
 }
@@ -30,6 +38,12 @@ export interface BarrierRule { id: string; operation: string; boundary: 'partial
 export interface Scope { taskId: string | null; runId: string | null; taskOrdinal: number; runOrdinal: number; sourceId: string | null; sourceName: string | null; operationId: number | null }
 export interface Hit { id: string; ruleId: string; scope: Scope; operation: string; boundary: string; occurrence: number; evidence: any; disposition: string }
 export interface TaskRef { taskId: string; runId: string }
+export interface GpuProof {
+  event: 'adapterQualified' | 'backendVerified' | 'dawnAdapterObserved' | 'geometryAdapterObserved'
+    | 'brushAdapterObserved' | 'colmapAdapterObserved';
+  adapter: string; adapterPciBusId: string | null; index?: number; count?: number;
+  provider?: string; bindingEvidence?: string; gpuComputeNodes?: number; backend?: string;
+}
 export interface Call {
   sequence: number; engine: string; operation: string; args: string[]; environment: [string, string][];
   outcome: string; datasetInitFiles: string[];
@@ -38,6 +52,9 @@ export interface Call {
   scope?: Scope;
   inputLists?: Record<string,string[]>;
   capabilityRequest?: any;
+  gpuProof?: GpuProof[];
+  startedAtMs?: number;
+  finishedAtMs?: number;
 }
 export interface Snapshot {
   inputs: string[]; calls: Call[]; pending: string[];

@@ -3,7 +3,8 @@ import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { GeometryCapabilityViews, GpuDeviceOption } from "../types/pipeline";
-import { deviceSelection } from "../components/GenerationHardwarePanel";
+import { deviceSelection, GeometryCapabilityState } from "../components/GenerationHardwarePanel";
+import { LanguageProvider } from "../i18n";
 import { createGenerationDraft } from "./taskWorkspace";
 import { useGenerationHardware } from "./useGenerationHardware";
 
@@ -130,6 +131,99 @@ it("defers optional qualification during an existing run, caches a second adapte
   expect(mocks.getGpuSettings).toHaveBeenLastCalledWith(true);
   expect(mocks.checkGeometryCapabilities).toHaveBeenLastCalledWith(deviceSelection(devices[0]),true);
   expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(3);
+  await act(async()=>root.render(<Harness idle index={1}/>));
+  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(3);
+  expect(container.textContent).toBe("gpu");
+});
+
+it.each(["unavailable", "timeout"] as const)("keeps the %s result across busy and idle until explicit recheck", async state => {
+  const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
+  try {
+    const timeout = { state: "timeout", reason: "timeout" } as const;
+    const failure = state === "timeout" ? { full: timeout, normalsOnly: timeout } : unavailable;
+    mocks.checkGeometryCapabilities.mockResolvedValueOnce(failure).mockResolvedValueOnce(failure);
+    const draft = createGenerationDraft(1);
+    let current!: ReturnType<typeof useGenerationHardware>;
+    function Harness({ idle }: { idle: boolean }) {
+      current = useStartupHardware(draft, idle, false);
+      return <output>{current.capability?.state}</output>;
+    }
+    const show = (idle: boolean) => act(async () => root.render(<Harness idle={idle} />));
+    await show(true);
+    await show(false);
+    now.mockReturnValue(32_000);
+    await show(true);
+    expect(container.textContent).toBe(state);
+    expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(1);
+    // The user may retry immediately, even inside the new failure's cooldown.
+    await act(async () => current.refresh());
+    expect(container.textContent).toBe(state);
+    await act(async () => current.refresh());
+    expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(3);
+    expect(mocks.checkGeometryCapabilities).toHaveBeenLastCalledWith(deviceSelection(devices[0]), true);
+    expect(container.textContent).toBe("gpu");
+  } finally { now.mockRestore(); }
+});
+
+it.each([["unavailable", 1_000], ["timeout", 30_000]] as const)("retries %s on switching back after the cooldown without polling or flushing the other card", async (state, delay) => {
+  const now=vi.spyOn(Date,"now").mockReturnValue(1_000);
+  try {
+    const timeout={state:"timeout",reason:"timeout"} as const;
+    mocks.checkGeometryCapabilities.mockResolvedValueOnce(state === "timeout" ? {full:timeout,normalsOnly:timeout} : unavailable);
+    const draft=createGenerationDraft(1);
+    function Harness({index}:{index:number}) {
+      const h=useStartupHardware({...draft,gpuSelection:deviceSelection(devices[index])},true,false);
+      return <output>{h.capability?.state}</output>;
+    }
+    const show=async(index:number)=>act(async()=>root.render(<Harness index={index}/>));
+    await show(0); await show(1); await show(0);
+    expect(container.textContent).toBe(state);
+    now.mockReturnValue(1_001 + delay);
+    expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(2);
+    await show(1); await show(0);
+    expect(container.textContent).toBe("gpu");
+    expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(3);
+    expect(mocks.checkGeometryCapabilities).toHaveBeenLastCalledWith(deviceSelection(devices[0]),false);
+  } finally { now.mockRestore(); }
+});
+
+it("labels each mixed route and permits a CPU recheck",async()=>{
+  window.localStorage.setItem("ooo-splat-language","zh-CN");
+  const refresh=vi.fn();
+  for(const [inference,compute,label] of [
+    ["cpu","webgpu","深度与法线使用 CPU，生成速度较慢"],
+    ["webgpu","cpu","浮点抑制使用 CPU，生成可能更慢"],
+  ] as const) {
+    await act(async()=>root.render(<LanguageProvider><GeometryCapabilityState deviceName="gpu0"
+      capability={{state:"mixed",reason:null,inference,compute}} onRefresh={refresh}/></LanguageProvider>));
+    expect(container.textContent).toContain(label);
+    await act(async()=>container.querySelector("button")!.click());
+  }
+  expect(refresh).toHaveBeenCalledTimes(2);
+  window.localStorage.removeItem("ooo-splat-language");
+});
+
+it("allows retry after inventory failure and never substitutes a missing default or historical GPU",async()=>{
+  mocks.getGpuSettings.mockRejectedValueOnce(new Error("busy")).mockResolvedValueOnce({
+    settings:{defaultGpu:deviceSelection(devices[1]),askOnMultipleGpus:false},
+    inventory:{devices:[devices[0]],recommendedDeviceId:"gpu0"},
+  });
+  let current!: ReturnType<typeof useGenerationHardware>;
+  const draft=createGenerationDraft(1);
+  function Harness({history=false}:{history?:boolean}){
+    current=useStartupHardware(history?null:draft,true,false,history?[deviceSelection(devices[1])]:[]);
+    return <output>{current.hardware ? "loaded" : "loading"}</output>;
+  }
+  await act(async()=>root.render(<Harness/>));
+  expect(container.textContent).toBe("loaded");
+  expect(current.selectionFor(draft)).toBeUndefined();
+  await act(async()=>current.refresh());
+  expect(current.selectionFor(draft)).toBeUndefined();
+  expect(current.capability?.reason).toBe("unconfirmed");
+  await act(async()=>root.render(<Harness history/>));
+  expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
+  await act(async()=>current.refresh());
+  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledWith(deviceSelection(devices[1]),true);
 });
 
 it("uses the continuation device during startup and does not publish an interrupted result", async () => {

@@ -257,10 +257,12 @@ export interface GpuDeviceOption {
 export interface GpuInventory { devices: GpuDeviceOption[]; recommendedDeviceId: string | null; }
 export interface HardwareSettings { defaultGpu: GpuSelection | null; askOnMultipleGpus: boolean; }
 export interface HardwareSettingsView { settings: HardwareSettings; inventory: GpuInventory; accelerations?: Record<string, ColmapAccelerationStatus>; }
-export type GeometryCapabilityReason = "resources" | "device" | "capacity" | "start" | "output" | "timeout";
+export type GeometryCapabilityReason = "resources" | "device" | "unconfirmed" | "capacity" | "start" | "output" | "timeout";
 export interface GeometryCapabilityStatus {
   state: "gpu" | "cpu" | "mixed" | "unavailable" | "timeout";
   reason: GeometryCapabilityReason | null;
+  inference?: "webgpu" | "cpu" | null;
+  compute?: "webgpu" | "cpu" | null;
 }
 /** Both material modes from one verified device qualification. */
 export interface GeometryCapabilityViews {

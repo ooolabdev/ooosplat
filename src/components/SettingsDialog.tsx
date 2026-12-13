@@ -40,10 +40,10 @@ export function SettingsDialog({ appearance, preferences, telemetryBusy, showRun
   }, [onClose]);
 
   useEffect(() => {
-    if (section !== "hardware" || hardware || hardwareBusy) return;
+    if (section !== "hardware" || hardware || hardwareBusy || hardwareError !== null) return;
     setHardwareBusy(true);
     void getGpuSettings(true).then(setHardware).catch(error => setHardwareError(String(error))).finally(() => setHardwareBusy(false));
-  }, [hardware, hardwareBusy, section]);
+  }, [hardware, hardwareBusy, hardwareError, section]);
 
   const saveHardware = async (next: HardwareSettingsView["settings"]) => {
     setHardwareBusy(true); setHardwareError(null);
@@ -124,7 +124,9 @@ export function SettingsDialog({ appearance, preferences, telemetryBusy, showRun
                 </select>
               </div>
             </> : hardwareBusy ? <p className="settings-unavailable">{t("gpu.scanningDevices")}</p> : null}
-            {hardwareError && <p className="settings-unavailable">{hardwareError}</p>}
+            {hardwareError && <p className="settings-unavailable">{hardwareError}
+              {!hardware && <button type="button" disabled={hardwareBusy} className="hardware-check-again" onClick={() => setHardwareError(null)}>{t("geometry.checkAgain")}</button>}
+            </p>}
           </section>}
           {section === "mcp" && <section id="settings-panel-mcp" role="tabpanel" aria-labelledby="settings-tab-mcp"><McpSettingsPanel /></section>}
           {section === "privacy" && <section id="settings-panel-privacy" role="tabpanel" aria-labelledby="settings-tab-privacy">

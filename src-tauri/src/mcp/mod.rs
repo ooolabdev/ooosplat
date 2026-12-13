@@ -288,9 +288,13 @@ pub(crate) struct McpTools {
 
 async fn gpu_inventory_public(tools: &McpTools) -> Result<Value> {
     let inventory = crate::engines::gpu_selection::inventory(&tools.engines, false).await?;
-    Ok(json!({
+    Ok(gpu_inventory_value(&inventory))
+}
+
+fn gpu_inventory_value(inventory: &crate::engines::gpu_selection::GpuInventory) -> Value {
+    json!({
         "recommended_device_id": inventory.recommended_device_id,
-        "devices": inventory.devices.into_iter().map(|device| json!({
+        "devices": inventory.devices.iter().map(|device| json!({
             "device_id": device.local_device_id,
             "name": device.name,
             "vendor": device.vendor,
@@ -300,7 +304,7 @@ async fn gpu_inventory_public(tools: &McpTools) -> Result<Value> {
             "recommended": device.recommended,
             "same_model_order_only": device.duplicate_model,
         })).collect::<Vec<_>>()
-    }))
+    })
 }
 
 async fn resolve_gpu_selection(
@@ -315,13 +319,18 @@ async fn resolve_gpu_selection(
             "No Brush-compatible hardware graphics device is available",
         ));
     }
-    let find = |selection: &crate::engines::gpu_selection::GpuSelection| {
-        inventory.devices.iter().find(|device| {
-            device.local_device_id == selection.local_device_id
-                && device.device_kind == selection.device_kind
-        })
-    };
+    let find = |selection: &crate::engines::gpu_selection::GpuSelection| inventory.find(selection);
     if let Some(requested) = requested {
+        if let Some(saved) = saved {
+            if saved == requested || inventory.same_physical(&saved, &requested) {
+                return Ok(saved);
+            }
+
+            return Err(ServiceError::new(
+                "GPU_SELECTION_CHANGED",
+                "The task already has a different GPU binding",
+            ));
+        }
         return find(&requested)
             .map(|device| device.selection())
             .ok_or_else(|| {
@@ -332,32 +341,36 @@ async fn resolve_gpu_selection(
             });
     }
     if let Some(saved) = saved {
-        if let Some(device) = find(&saved) {
-            return Ok(device.selection());
+        if find(&saved).is_some() {
+            return Ok(saved);
         }
-        return gpu_confirmation_required(tools).await;
+        return Err(ServiceError::new(
+            "GPU_SELECTION_UNAVAILABLE",
+            "The original GPU is unavailable",
+        ));
     }
-    if inventory.devices.len() == 1 {
-        return Ok(inventory.devices[0].selection());
-    }
-    let settings = crate::project::catalog::hardware_settings_for_inventory(&inventory).await?;
-    if !settings.ask_on_multiple_gpus {
-        if let Some(default) = settings.default_gpu.as_ref().and_then(find) {
-            return Ok(default.selection());
-        }
-    }
-    gpu_confirmation_required(tools).await
+    first_gpu_from_inventory(&inventory).await
 }
 
-async fn gpu_confirmation_required(
-    tools: &McpTools,
+pub(crate) async fn first_task_gpu(
+    engines: &EnginePaths,
 ) -> Result<crate::engines::gpu_selection::GpuSelection> {
+    let inventory = crate::engines::gpu_selection::inventory(engines, true).await?;
+    first_gpu_from_inventory(&inventory).await
+}
+
+async fn first_gpu_from_inventory(
+    inventory: &crate::engines::gpu_selection::GpuInventory,
+) -> Result<crate::engines::gpu_selection::GpuSelection> {
+    if let Some(selected) = inventory.configured_selection().await? {
+        return Ok(selected);
+    }
     let mut error = ServiceError::new(
         "CONFIRMATION_REQUIRED",
         "Ask the user to choose a concrete GPU before starting generation.",
     );
     error.details = Some(
-        json!({"question":{"key":"gpu_selection","title":{"zh-CN":"选择生成使用的显卡","en":"Choose a GPU for generation"},"options":gpu_inventory_public(tools).await?}}),
+        json!({"question":{"key":"gpu_selection","title":{"zh-CN":"选择生成使用的显卡","en":"Choose a GPU for generation"},"options":gpu_inventory_value(inventory)}}),
     );
     Err(error)
 }
@@ -770,9 +783,19 @@ impl McpTools {
                     ),
                 );
                 let saved = tasks.get(request.task_id).await?;
-                let selection =
-                    resolve_gpu_selection(self, request.gpu_selection, saved.gpu_selection).await?;
-                tasks.set_gpu_selection(request.task_id, selection).await?;
+                if let Some(selection) = request.gpu_selection {
+                    tasks
+                        .set_gpu_selection(request.task_id, selection, &self.engines)
+                        .await?;
+                } else if saved.project_id.is_none() && saved.gpu_selection.is_none() {
+                    tasks
+                        .set_gpu_selection(
+                            request.task_id,
+                            resolve_gpu_selection(self, None, None).await?,
+                            &self.engines,
+                        )
+                        .await?;
+                }
                 value(
                     tasks
                         .continue_identified(
@@ -796,9 +819,19 @@ impl McpTools {
                     ),
                 );
                 let saved = tasks.get(request.task_id).await?;
-                let selection =
-                    resolve_gpu_selection(self, request.gpu_selection, saved.gpu_selection).await?;
-                tasks.set_gpu_selection(request.task_id, selection).await?;
+                if let Some(selection) = request.gpu_selection {
+                    tasks
+                        .set_gpu_selection(request.task_id, selection, &self.engines)
+                        .await?;
+                } else if saved.project_id.is_none() && saved.gpu_selection.is_none() {
+                    tasks
+                        .set_gpu_selection(
+                            request.task_id,
+                            resolve_gpu_selection(self, None, None).await?,
+                            &self.engines,
+                        )
+                        .await?;
+                }
                 if let Some(failed_run) = request.retry_failed_run_id {
                     return value(
                         tasks
