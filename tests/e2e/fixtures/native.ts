@@ -130,8 +130,18 @@ export class NativeApp {
     await this.page.waitForURL('http://127.0.0.1:1429/**');
     await this.page.waitForLoadState('domcontentloaded');
     await expect(this.page.locator('.quality-option')).toHaveCount(3);
-    const language = this.page.locator('.language-action');
-    if ((await language.innerText()).includes('中文')) await language.click();
+    const initialLocale = await this.page.evaluate(() => {
+      try {
+        const saved = localStorage.getItem('ooo-splat-language');
+        if (saved === 'zh-CN' || saved === 'en') return saved;
+      } catch { /* Use the system language when storage is unavailable. */ }
+      return navigator.language.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
+    });
+    const html = this.page.locator('html');
+    // The static page starts in zh-CN. Wait for the language provider before deciding whether to switch.
+    await expect(html).toHaveAttribute('lang', initialLocale);
+    if (initialLocale === 'en') await this.page.locator('.language-action').click();
+    await expect(html).toHaveAttribute('lang', 'zh-CN');
     await expect(this.page.locator('.engine-summary[data-engines-ready="true"]')).toBeVisible();
     await expect(this.page.locator('.workspace[data-history-ready="true"]')).toBeVisible();
     // Core-engine readiness no longer waits for the optional calculation.

@@ -1,5 +1,7 @@
-import { CircleAlert, Eye, Film, LoaderCircle, MapPin, Play, Trash2 } from 'lucide-react';
-import { localizePipelineMessage, useI18n } from '../i18n';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { Check, CircleAlert, Eye, Film, LoaderCircle, MapPin, Pencil, Play, Trash2, X } from 'lucide-react';
+import { localizePipelineMessage, useI18n, type TranslationKey } from '../i18n';
+import { isRenameShortcut, nameError } from '../app/projectAliases';
 import { taskBasename, taskFormatBytes, taskStatusLabel } from '../app/taskPresentation';
 import { useTaskElapsed } from '../app/useTaskElapsed';
 import { displayPath } from '../lib/displayPath';
@@ -12,6 +14,12 @@ import { InputAdoptionWarning } from './InputAdoptionWarning';
 interface Props {
   project: ProjectSummary | null;
   task?: SharedTask;
+  alias?: string | null;
+  rename?: {
+    editing: boolean;
+    setEditing: (editing: boolean) => void;
+    save: (alias: string | null) => boolean;
+  };
   selected: boolean;
   busy: boolean;
   previewing: boolean;
@@ -27,8 +35,61 @@ interface Props {
   onDelete: (project: ProjectSummary) => void;
 }
 
+function RecordNameEditor({ name, original, save, close }: {
+  name: string;
+  original: string;
+  save: (alias: string | null) => boolean;
+  close: () => void;
+}) {
+  const { t } = useI18n();
+  const input = useRef<HTMLInputElement>(null);
+  const composing = useRef(false);
+  const errorId = useId();
+  const [error, setError] = useState<TranslationKey | null>(null);
+  const selectText = () => {
+    input.current?.focus({ preventScroll: true });
+    input.current?.select();
+  };
+  useLayoutEffect(selectText, []);
+
+  const confirm = () => {
+    if (composing.current || !input.current) return;
+    const value = input.current.value.trim();
+    // Removing an alias must also work for legacy names longer than 64 characters.
+    const restore = value === original.trim() && value !== '';
+    const issue = restore ? null : nameError(value);
+    if (!issue && save(restore ? null : value)) {
+      close();
+      return;
+    }
+    setError(issue ?? 'project.nameSaveFailed');
+    input.current.focus();
+  };
+
+  return <div className="record-name-editor" onClick={event => event.stopPropagation()}
+    onKeyDown={event => {
+      event.stopPropagation();
+      if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Escape') { event.preventDefault(); close(); }
+      if (event.key === 'Enter' && event.target === input.current) { event.preventDefault(); confirm(); }
+    }}>
+    <input ref={input} type="text" defaultValue={name} aria-label={t('project.recordName')}
+      aria-invalid={Boolean(error)} aria-describedby={error ? errorId : undefined}
+      onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }}
+      onInput={() => setError(null)} />
+    <button type="button" className="record-name-restore" onClick={() => {
+      if (input.current) input.current.value = original;
+      setError(null);
+      selectText();
+    }}>{t('project.restoreName')}</button>
+    <button type="button" className="record-name-save" aria-label={t('project.saveName')} title={t('project.saveName')} onClick={confirm}><Check size={15} /></button>
+    <button type="button" aria-label={t('common.cancel')} title={t('common.cancel')} onClick={close}><X size={15} /></button>
+    {error && <span id={errorId} role="alert">{t(error)}</span>}
+  </div>;
+}
+
 /** The original project row, also used for submitted tasks before project creation. */
-export function ProjectRow({ project, task, selected, busy, previewing, previewDisabled, deleting, revealing, onSelect, onSelectTask, onPreview, onReshoot, onResume, onReveal, onDelete }: Props) {
+export function ProjectRow({ project, task, alias, rename, selected, busy, previewing, previewDisabled, deleting, revealing, onSelect, onSelectTask, onPreview, onReshoot, onResume, onReveal, onDelete }: Props) {
   const { locale, t, formatDate, formatDuration } = useI18n();
   const status = task?.status ?? project?.status ?? 'created';
   const active = task ? taskIsActive(task) : status === 'running';
@@ -42,12 +103,47 @@ export function ProjectRow({ project, task, selected, busy, previewing, previewD
   const duration = task?.run_id ? taskElapsed : project?.durationMs ?? null;
   const imported = project?.taskKind === 'import';
   const missingValue = imported ? '/' : '—';
-  return <article className={selected ? 'project-row selected' : 'project-row'} data-task-id={task?.task_id} tabIndex={0} role="button" aria-pressed={selected} onClick={select} onKeyDown={event => {
-    if (event.target !== event.currentTarget) return;
-    if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(); }
+  const title = alias ?? project?.name ?? taskBasename(task?.input_path ?? '');
+  const editor = project && !active && !deleting && !previewing ? rename : undefined;
+  const titleButton = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (restoreFocus.current) {
+      restoreFocus.current = false;
+      titleButton.current?.focus({ preventScroll: true });
+    }
+  }, [editor?.editing]);
+  // Keep the row's selection marker for desktop automation. The actual toggle is
+  // a sibling of other actions so screen readers can reach the editor and buttons.
+  return <article className={selected ? 'project-row selected' : 'project-row'} data-task-id={task?.task_id} tabIndex={-1} aria-pressed={selected} onClick={() => {
+    if (!editor?.editing) { titleButton.current?.focus({ preventScroll: true }); select(); }
+  }} onKeyDown={event => {
+    if (editor?.editing || event.currentTarget.closest('[hidden]')) return;
+    if (event.target !== event.currentTarget && event.target !== titleButton.current) return;
+    if (editor && isRenameShortcut(event.nativeEvent)) {
+      event.preventDefault();
+      editor.setEditing(true);
+    } else if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
+      event.preventDefault();
+      select();
+    }
   }}>
     <div className="project-row-main">
-      <div className="project-title-line"><span className={`project-status ${active ? 'running' : status}`} /><strong>{project?.name ?? taskBasename(task?.input_path ?? '')}</strong><span className="status-copy">{taskStatusLabel(locale, status)}</span></div>
+      <div className="project-title-line">
+        <span className={`project-status ${active ? 'running' : status}`} />
+        {editor?.editing && project
+          ? <RecordNameEditor key={project.id} name={title} original={project.name} save={editor.save} close={() => {
+            restoreFocus.current = true;
+            editor.setEditing(false);
+          }} />
+          : <>
+            <button ref={titleButton} className="project-select" type="button" aria-pressed={selected}
+              aria-keyshortcuts={editor ? 'F2' : undefined} title={title}><strong>{title}</strong></button>
+            {editor && <button type="button" className="record-rename" aria-label={t('project.rename')} title={t('project.rename')}
+              onClick={event => { event.stopPropagation(); editor.setEditing(true); }}><Pencil size={14} /></button>}
+          </>}
+        <span className="status-copy">{taskStatusLabel(locale, status)}</span>
+      </div>
       <p className="project-path" title={visiblePath}>{visiblePath}</p>
       {task?.source === 'mcp' && <p className="task-origin">{locale === 'zh-CN' ? '由 AI Agent 创建' : 'Created by AI Agent'}</p>}
       {failure && <p className="project-failure"><CompactError message={failure} context={taskFailureContext(task?.error)} /></p>}
@@ -60,7 +156,7 @@ export function ProjectRow({ project, task, selected, busy, previewing, previewD
       <div><dt>{t('project.elapsed')}</dt><dd>{duration == null || imported ? missingValue : formatDuration(duration)}</dd></div>
       <div><dt>{t('project.quality')}</dt><dd>{imported || (!task?.quality && !project?.quality) ? missingValue : t(`quality.${task?.quality ?? project?.quality ?? 'balanced'}`)}</dd></div>
     </dl>
-    {project && <div className="project-actions">
+    {project && <div className="project-actions" inert={editor?.editing}>
       {status === 'completed' && <button className="preview-link" type="button" disabled={previewDisabled || !project.finalPly} onClick={event => { event.stopPropagation(); select(); onPreview(project); }}>{previewing ? <LoaderCircle className="spin" size={14} /> : <Eye size={14} />}{t(previewing ? 'project.opening' : 'project.preview')}</button>}
       {status === 'completed' && <button className="reshoot-link" type="button" title={project.reshootEligible===false ? project.reshootReason ? localizePipelineMessage(locale, project.reshootReason) : t('reshoot.ineligible') : undefined} disabled={previewDisabled || !project.finalPly || (project.reshootEligible===false)} onClick={event => { event.stopPropagation(); select(); onReshoot(project); }}><Film size={14} />{t('project.reshoot')}</button>}
       {canResume && <button className="resume-link" type="button" disabled={busy} onClick={event => { event.stopPropagation(); select(); onResume(project, task?.run_id ?? undefined); }}><Play size={14} fill="currentColor" />{t('project.continue')}</button>}

@@ -59,6 +59,28 @@ it("keeps the Gaussian model fields but removes new COLMAP association", async (
   expect(rejected).not.toHaveBeenCalled();
 });
 
+it.each([
+  ["zh-CN", 1_048_525, "1 MiB", "1.5 MiB"],
+  ["en", 699_016, "682.6 KiB", "1,023.9 KiB"],
+  ["en", 699_017, "682.6 KiB", "1 MiB"],
+  ["zh-CN", 1, "1 B", "2 B"],
+  ["zh-CN", 0, "—", "—"],
+  ["en", -1, "—", "—"],
+  ["zh-CN", NaN, "—", "—"],
+  ["en", Infinity, "—", "—"],
+] as const)("shows model size and rounded-up conversion estimate in %s for %s bytes", async (language, fileSize, size, estimate) => {
+  localStorage.setItem("ooo-splat-language", language);
+  mocks.probe.mockResolvedValue({
+    ...probe,
+    models: [{ ...probe.models[0], name: "model.spz", format: "spz", fileSize, directPly: false }],
+  });
+  await render();
+  expect(container.querySelector(".import-summary-grid article span")?.textContent).toBe(`${size} · 10`);
+  expect(container.querySelector(".import-storage-note")?.textContent).toContain(
+    language === "en" ? `approximately ${estimate} of extra space` : `预计额外占用约 ${estimate}。`,
+  );
+});
+
 it.each(["colmap_disabled", "unsupported_input"] as const)("forwards typed probe rejection to the shared popup (%s)", async reason => {
   mocks.probe.mockRejectedValue(unsupported(reason));
   await render();

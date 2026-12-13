@@ -136,6 +136,16 @@ it("keeps topbar controls frameless and changes only color on hover, preserving 
     expect(declarations).not.toMatch(/background|border|box-shadow/);
   }
   expect(rule("button:focus-visible")).toContain("outline: 2px solid");
+  expect(css.match(/\.topbar-actions\s*\{[^}]*\}/g)).toEqual([expect.stringContaining("gap: 4px")]);
+  for (const selector of ["\\.engine-summary", "\\.settings-action"]) {
+    expect(rule(selector)).toContain("width: 32px");
+    expect(rule(selector)).toContain("height: 32px");
+  }
+  expect(rule("\\.engine-summary")).toContain("color: var(--green)");
+  expect(rule("\\.engine-summary \\.engine-warning")).toContain("color: var(--amber)");
+  expect(rule("\\.engine-summary \\.spin")).toContain("color: var(--faint)");
+  expect(css).toContain(".settings-action:not([title]):hover::after, .settings-action:focus-visible:not(:hover)::after");
+  expect(css).toContain("content: attr(aria-label)");
 });
 
 it("uses a frameless hardware selector with a viewport popup and the integrated caption controls", () => {

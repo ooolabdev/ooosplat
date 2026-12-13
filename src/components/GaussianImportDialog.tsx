@@ -1,6 +1,7 @@
 import { CircleAlert, FileBox, LoaderCircle, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { beginGaussianImport, cancelGaussianImport, completeGaussianImport, probeGaussianImport } from "../lib/backend";
+import { formatFileSize } from "../lib/fileSize";
 import { convertGaussianImport } from "../lib/gaussianImport";
 import type { GaussianImportProbe, ProjectSummary } from "../types/pipeline";
 import { localizePipelineMessage, useI18n } from "../i18n";
@@ -13,14 +14,7 @@ interface Props {
   onUnsupportedInput: (reason: InputAdmissionReason) => void;
 }
 
-const formatBytes = (bytes: number, locale: string) => {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "—";
-  const units = ["B", "KiB", "MiB", "GiB"];
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit += 1; }
-  return `${new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(value)} ${units[unit]}`;
-};
+const formatImportSize = (bytes: number, locale: string) => bytes > 0 ? formatFileSize(bytes, locale) : "—";
 
 const messageOf = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -173,9 +167,9 @@ export function GaussianImportDialog({ selectionId, onClose, onImported, onUnsup
           <label style={{ gridColumn: "1 / -1" }}><span>{t("import.model")}</span><select value={modelId} disabled={busy} onChange={event => setModelId(event.target.value)}>{probe.models.map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.name}</option>)}</select></label>
         </div>
         <div className="import-summary-grid">
-          <article style={{ gridColumn: "1 / -1" }}><FileBox size={18} /><small>{t("import.model")}</small><strong>{model?.format ?? "—"}</strong><span>{formatBytes(model?.fileSize ?? 0, locale)} · {model?.splatCount?.toLocaleString(locale) ?? t("import.readOnImport")}</span></article>
+          <article style={{ gridColumn: "1 / -1" }}><FileBox size={18} /><small>{t("import.model")}</small><strong>{model?.format ?? "—"}</strong><span>{formatImportSize(model?.fileSize ?? 0, locale)} · {model?.splatCount?.toLocaleString(locale) ?? t("import.readOnImport")}</span></article>
         </div>
-        {model && !model.directPly && <p className="import-storage-note">{t("import.conversionEstimate", { size: formatBytes(Math.ceil(model.fileSize * 1.5), locale) })}</p>}
+        {model && !model.directPly && <p className="import-storage-note">{t("import.conversionEstimate", { size: formatImportSize(Math.ceil(model.fileSize * 1.5), locale) })}</p>}
         {busy && <div className="import-progress" aria-live="polite"><div><span>{phaseLabel}</span><b>{Math.round(progress * 100)}%</b></div><progress max={1} value={progress} /></div>}
       </div>}
       <footer><button type="button" onClick={() => void close()}>{t("common.cancel")}</button><button className="primary-action" type="button" disabled={!probe || !model || !name.trim() || busy} onClick={() => void start()}>{busy ? <LoaderCircle className="spin" size={15} /> : null}{t("import.confirm")}</button></footer>

@@ -3653,11 +3653,19 @@ impl PipelineRunner {
             }
         }
         let cameras = (|| -> Result<()> {
+            let db_error = |error| {
+                crate::reconstruction::direct_input::database_read_error_or(error, |error| {
+                    SplatError::Process(error.to_string())
+                })
+                .with_io_diagnostic(
+                    "artifact_validation_operation=read_feature_cameras\npath_role=colmap_database",
+                )
+            };
             let connection = rusqlite::Connection::open_with_flags(
                 &db,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
             )
-            .map_err(|e| SplatError::Process(e.to_string()))?;
+            .map_err(db_error)?;
             for source in &mut c.sources {
                 let mut cameras = std::collections::BTreeSet::new();
                 for name in &source.names {
@@ -3667,7 +3675,7 @@ impl PipelineRunner {
                             [name],
                             |row| row.get(0),
                         )
-                        .map_err(|e| SplatError::Process(e.to_string()))?;
+                        .map_err(db_error)?;
                     cameras.insert(camera);
                 }
                 source.camera_ids = cameras.into_iter().collect();

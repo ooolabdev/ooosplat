@@ -229,8 +229,8 @@ export function saveTaskWorkspace(drafts: TaskDraft[], selected: TaskSelection, 
   try { window.localStorage.setItem(TASK_WORKSPACE_STORAGE_KEY, JSON.stringify(persisted)); } catch { /* optional local recovery */ }
 }
 
-export function draftDisplayName(draft: TaskDraft, newTaskLabel: string, reshootLabel: string, mixedLabel?:string) {
-  if (draft.kind === "reshoot") return `${draft.sourceProjectName ?? newTaskLabel} · ${reshootLabel}`;
+export function draftDisplayName(draft: TaskDraft, newTaskLabel: string, reshootLabel: string, mixedLabel?: string, sourceAlias?: string | null) {
+  if (draft.kind === "reshoot") return `${sourceAlias ?? draft.sourceProjectName ?? newTaskLabel} · ${reshootLabel}`;
   if(draft.inputs?.mode==='materials'&&draft.inputs.items.length>1&&mixedLabel)return mixedLabel;
   if (draft.inputPath) return draft.inputPath.split(/[\\/]/).at(-1) || newTaskLabel;
   return newTaskLabel;

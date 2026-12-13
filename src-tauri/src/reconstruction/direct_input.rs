@@ -42,19 +42,39 @@ pub fn image_path(root: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub(crate) fn open_immutable_database(path: &Path) -> Result<rusqlite::Connection> {
-    let canonical = std::fs::canonicalize(path)?;
-    let raw = canonical.to_string_lossy();
-    let portable = raw
-        .strip_prefix(r"\\?\UNC\")
-        .map(|value| format!("//{value}"))
-        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_owned))
-        .unwrap_or_else(|| raw.into_owned())
-        .replace('\\', "/");
-    let mut uri = String::with_capacity(portable.len() + 24);
+fn immutable_database_uri(canonical: &Path) -> Result<String> {
+    let mut uri = String::with_capacity(canonical.as_os_str().len() + 24);
     uri.push_str("file:");
+    #[cfg(windows)]
+    let bytes = {
+        use std::path::Prefix;
+        let invalid_path = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+        let path = canonical.to_str().ok_or_else(invalid_path)?;
+        let Some(Component::Prefix(prefix)) = canonical.components().next() else {
+            return Err(invalid_path().into());
+        };
+        // SQLite consumes the first two slashes as an empty authority. Keep
+        // both UNC slashes in the path, even when the server is "localhost".
+        match prefix.kind() {
+            Prefix::UNC(..) => {
+                uri.push_str("//");
+                path.as_bytes()
+            }
+            Prefix::VerbatimUNC(..) => {
+                uri.push_str("////");
+                &path.as_bytes()[r"\\?\UNC\".len()..]
+            }
+            Prefix::Disk(_) => path.as_bytes(),
+            Prefix::VerbatimDisk(_) => &path.as_bytes()[r"\\?\".len()..],
+            _ => return Err(invalid_path().into()),
+        }
+    };
+    #[cfg(not(windows))]
+    let bytes = canonical.as_os_str().as_encoded_bytes();
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for byte in portable.bytes() {
+    for &byte in bytes {
+        #[cfg(windows)]
+        let byte = if byte == b'\\' { b'/' } else { byte };
         if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b':' | b'-' | b'_' | b'.' | b'~') {
             uri.push(char::from(byte));
         } else {
@@ -64,19 +84,57 @@ pub(crate) fn open_immutable_database(path: &Path) -> Result<rusqlite::Connectio
         }
     }
     uri.push_str("?immutable=1");
-    rusqlite::Connection::open_with_flags(
-        uri,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-    )
-    .map_err(database_read_error)
+    Ok(uri)
+}
+
+fn immutable_database_flags() -> rusqlite::OpenFlags {
+    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | rusqlite::OpenFlags::SQLITE_OPEN_URI
+}
+
+pub(crate) fn open_immutable_database(path: &Path) -> Result<rusqlite::Connection> {
+    let open = || {
+        let uri = immutable_database_uri(&std::fs::canonicalize(path)?)?;
+        rusqlite::Connection::open_with_flags(uri, immutable_database_flags())
+            .map_err(immutable_open_error)
+    };
+    open().map_err(|error| {
+        error.with_io_diagnostic(
+            "artifact_validation_operation=open_immutable_database\npath_role=colmap_database",
+        )
+    })
+}
+
+fn immutable_open_error(error: rusqlite::Error) -> SplatError {
+    // Only the URI parser's precise open failure is evidence about the path.
+    // Ordinary SQLITE_ERROR (e.g. a missing table) remains a validation failure.
+    if let rusqlite::Error::SqliteFailure(code, Some(message)) = &error {
+        if code.extended_code == rusqlite::ffi::SQLITE_ERROR
+            && message.starts_with("invalid uri authority: ")
+        {
+            return SplatError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                rusqlite::Error::SqliteFailure(*code, None),
+            ));
+        }
+    }
+    database_read_error(error)
 }
 
 /// A malformed cache is replaceable; an inaccessible database is not. Keep
 /// operational SQLite failures in the I/O source chain instead of turning them
 /// into the same validation string used for inconsistent reconstruction data.
 pub(crate) fn database_read_error(error: rusqlite::Error) -> SplatError {
+    database_read_error_or(error, |error| {
+        invalid_model(&format!("COLMAP database validation failed: {error}"))
+    })
+}
+
+pub(crate) fn database_read_error_or(
+    error: rusqlite::Error,
+    invalid: impl FnOnce(rusqlite::Error) -> SplatError,
+) -> SplatError {
     use rusqlite::ErrorCode;
     let kind = match error.sqlite_error_code() {
         Some(ErrorCode::PermissionDenied | ErrorCode::ReadOnly) => {
@@ -96,9 +154,19 @@ pub(crate) fn database_read_error(error: rusqlite::Error) -> SplatError {
         _ => None,
     };
     if let Some(kind) = kind {
+        // rusqlite appends the full filename (possibly an encoded URI) on
+        // CANTOPEN, or returns just the filename if handle allocation failed.
+        let error = match error {
+            rusqlite::Error::SqliteFailure(code, _)
+                if matches!(code.code, ErrorCode::CannotOpen | ErrorCode::OutOfMemory) =>
+            {
+                rusqlite::Error::SqliteFailure(code, None)
+            }
+            other => other,
+        };
         SplatError::Io(std::io::Error::new(kind, error))
     } else {
-        invalid_model(&format!("COLMAP database validation failed: {error}"))
+        invalid(error)
     }
 }
 
@@ -1830,10 +1898,118 @@ pub(crate) mod tests {
         assert!(validate_legacy_shared_frames(&input.images, &database, &input.model, 3).is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn immutable_database_uri_preserves_windows_drives_and_unc_roots() {
+        for (root, expected) in [
+            (r"C:\", "file:C:/"),
+            (r"\\?\C:\", "file:C:/"),
+            (r"Z:\", "file:Z:/"),
+            (r"\\?\Z:\", "file:Z:/"),
+            (r"\\NAS\share\", "file:////NAS/share/"),
+            (r"\\?\UNC\NAS\share\", "file:////NAS/share/"),
+            (r"\\localhost\share\", "file:////localhost/share/"),
+            (r"\\?\UNC\localhost\share\", "file:////localhost/share/"),
+        ] {
+            let path = format!(r"{root}资料 a#%23&x\database.db");
+            assert_eq!(
+                immutable_database_uri(Path::new(&path)).unwrap(),
+                format!("{expected}%E8%B5%84%E6%96%99%20a%23%2523%26x/database.db?immutable=1")
+            );
+        }
+        // Never turn a device namespace into a relative path or a UNC share.
+        for path in [r"\\.\device\db", r"\\?\Volume{123}\db", r"relative\db"] {
+            assert!(immutable_database_uri(Path::new(path)).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn immutable_database_uri_round_trips_through_sqlite_without_network_access() {
+        use rusqlite::{Connection, OpenFlags};
+        // SQLite's built-in memdb VFS copies xFullPathname verbatim, reports
+        // no disk files in xAccess, and keys its in-memory stores by xOpen name.
+        // Seed literal names without URI parsing, then read via the real parser.
+        // There is no fallback to the OS VFS, even if memdb is unavailable.
+        fn seed(name: &str, marker: i64) -> Connection {
+            assert!(!name.contains('?'));
+            let db = Connection::open_with_flags_and_vfs(
+                name,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+                "memdb",
+            )
+            .unwrap();
+            db.execute_batch("CREATE TABLE marker(value INTEGER)")
+                .unwrap();
+            db.execute("INSERT INTO marker VALUES(?1)", [marker])
+                .unwrap();
+            db
+        }
+        fn read(uri: &str) -> rusqlite::Result<i64> {
+            // A URI vfs option could override the explicit VFS. Admit none.
+            assert_eq!(uri.split_once('?').unwrap().1, "immutable=1");
+            let db = Connection::open_with_flags_and_vfs(uri, immutable_database_flags(), "memdb")?;
+            db.query_row("SELECT value FROM marker", [], |row| row.get(0))
+        }
+
+        let suffix = format!("share/{}资料 #100%23/db.db", "segment/".repeat(36));
+        let _local = seed(&format!("/{suffix}"), 1);
+        let _remote = seed(&format!("//NAS/{suffix}"), 2);
+        let _loopback = seed(&format!("//localhost/{suffix}"), 3);
+        for (server, marker) in [("NAS", 2), ("localhost", 3)] {
+            for prefix in [r"\\", r"\\?\UNC\"] {
+                let name = format!(r"{prefix}{server}\{}", suffix.replace('/', r"\"));
+                let uri = immutable_database_uri(Path::new(&name)).unwrap();
+                assert_eq!(read(&uri).unwrap(), marker);
+                let old = uri.replacen("file:////", "file://", 1);
+                if server == "localhost" {
+                    assert_eq!(read(&old).unwrap(), 1);
+                } else {
+                    let error = read(&old).unwrap_err();
+                    assert!(error.to_string().contains("invalid uri authority: NAS"));
+                    let classified = immutable_open_error(error);
+                    assert_eq!(
+                        classified.io_error().unwrap().kind(),
+                        std::io::ErrorKind::InvalidInput
+                    );
+                    assert!(!classified.to_string().contains(server));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn immutable_database_open_does_not_reclassify_schema_or_corruption_errors() {
+        for code in [
+            rusqlite::ffi::SQLITE_ERROR,
+            rusqlite::ffi::SQLITE_CORRUPT,
+            rusqlite::ffi::SQLITE_NOTADB,
+        ] {
+            let failure = rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                Some("no such table: cameras".into()),
+            );
+            assert!(matches!(
+                immutable_open_error(failure),
+                SplatError::Process(_)
+            ));
+        }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("private missing.db");
+        let error = open_immutable_database(&path).unwrap_err();
+        assert_eq!(
+            error.io_error().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(error.to_string().contains("path_role=colmap_database"));
+        assert!(!error.to_string().contains("private"));
+        assert!(!path.exists());
+    }
+
     #[test]
     fn immutable_database_uri_supports_unicode_and_spaces_without_sidecars() {
         let root = tempfile::tempdir().unwrap();
-        let directory = root.path().join("资料 space");
+        let directory = root.path().join("资料 space#%23");
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("database.db");
         let writable = rusqlite::Connection::open(&path).unwrap();
@@ -1842,6 +2018,7 @@ pub(crate) mod tests {
             .unwrap();
         drop(writable);
         let readonly = open_immutable_database(&path).unwrap();
+        assert!(readonly.is_readonly(rusqlite::DatabaseName::Main).unwrap());
         assert_eq!(
             readonly
                 .query_row("SELECT number FROM value", [], |row| row.get::<_, i64>(0))
@@ -1850,6 +2027,7 @@ pub(crate) mod tests {
         );
         assert!(!directory.join("database.db-wal").exists());
         assert!(!directory.join("database.db-shm").exists());
+        assert!(!directory.join("database.db-journal").exists());
     }
     #[test]
     fn imported_binary_model_keeps_pose_ids_observations_and_initial_points() {

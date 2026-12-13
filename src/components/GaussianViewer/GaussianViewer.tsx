@@ -1062,8 +1062,9 @@ const phaseLabelKeys: Record<PreviewAnimationPhase, TranslationKey> = {
   orbit: "animation.orbit",
 };
 
-export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineRunning }: {
+export function GaussianViewer({ previewSessionId, displayName, onExit, onDisposed, pipelineRunning }: {
   previewSessionId: number;
+  displayName?: string;
   onExit: () => void | Promise<void>;
   onDisposed: (projectId: string, previewSessionId: number) => void;
   pipelineRunning: boolean;
@@ -1775,6 +1776,7 @@ export function GaussianViewer({ previewSessionId, onExit, onDisposed, pipelineR
       <div className="preview-heading" data-tauri-drag-region="deep">
         <button className="preview-back-icon" type="button" title={t("viewer.back")} aria-label={t("viewer.back")} disabled={busy} onClick={() => requestNavigation("exit")}><ArrowLeft size={19} /></button>
         <h1>{t("viewer.heading")}</h1>
+        {displayName && <span className="preview-project-name" title={displayName}>{displayName}</span>}
       </div>
       <div className="preview-mode-control">
         <div className={`preview-mode-toggle mode-${mode}`} role="group" aria-label={t("viewer.modeAria")}>

@@ -35,6 +35,30 @@ describe("App update notifications", () => {
   const mount = async () => { await act(async () => root.render(<LanguageProvider><App /></LanguageProvider>)); };
   const click = async (selector: string) => { await act(async () => container.querySelector<HTMLButtonElement>(selector)!.click()); };
 
+  it("keeps the localized icon controls in order outside the drag region", async () => {
+    await mount();
+    await click(".update-notice-actions button");
+    const actions = container.querySelector(".topbar-actions")!;
+    expect(actions.getAttribute("data-tauri-drag-region")).toBe("false");
+    expect(actions.previousElementSibling?.classList.contains("titlebar-drag-space")).toBe(true);
+    const buttons = [...actions.querySelectorAll("button")];
+    expect(buttons.map(button => button.getAttribute("aria-label"))).toEqual([
+      "发现新版本", "中英文切换 / Switch language", "设置", "正在检查引擎",
+    ]);
+    for (const [index, icon] of ["bell-dot", "languages", "settings-2", "loader-circle"].entries()) {
+      const button = buttons[index];
+      expect(button.querySelector(".lucide-" + icon)?.getAttribute("width")).toBe("16");
+      expect(button.querySelector(".visually-hidden")?.textContent).toBe(button.textContent);
+    }
+    await click(".language-action");
+    expect(buttons.map(button => button.getAttribute("aria-label"))).toEqual([
+      "New version available", "中英文切换 / Switch language", "Settings", "Checking engines",
+    ]);
+    expect(buttons[1].querySelector(".visually-hidden")?.textContent).toBe("中文");
+    await click(".settings-action:not(.language-action):not(.update-notice-action)");
+    expect(container.querySelector(".settings-dialog")).not.toBeNull();
+  });
+
   it("automatically shows cached updates, keeps a clickable badge after Ignore, and reminds again next launch", async () => {
     await mount();
     expect(container.querySelector(".update-notice-dialog")).not.toBeNull();

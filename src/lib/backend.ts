@@ -248,9 +248,9 @@ export async function revealFile(path: string): Promise<void> {
   await revealItemInDir(path);
 }
 
-export async function confirmAndDeleteProject(project: ProjectSummary, beforeDelete?: () => void | Promise<void>): Promise<boolean> {
+export async function confirmAndDeleteProject(project: ProjectSummary, beforeDelete?: () => void | Promise<void>, displayName = project.name): Promise<boolean> {
   const locale = getCurrentLocale();
-  const accepted = await confirm(translate(locale, "dialog.deleteProject", { name: project.name }), {
+  const accepted = await confirm(translate(locale, "dialog.deleteProject", { name: displayName }), {
     title: translate(locale, "dialog.deleteTitle"),
     kind: "warning",
     okLabel: translate(locale, "dialog.trash"),

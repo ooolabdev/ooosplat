@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LanguageProvider } from "../../i18n";
+import type { ModelFormat } from "../../lib/modelExportTypes";
 import { PlyExportDialog, type PlyExportDialogState } from "./PlyExportDialog";
 
 describe("model export status (no second format selector)", () => {
@@ -14,8 +15,8 @@ describe("model export status (no second format selector)", () => {
   });
   afterEach(async () => { await act(async () => root.unmount()); container.remove(); localStorage.clear(); });
   const props = () => ({ onClose: vi.fn(), onRetry: vi.fn(), onReveal: vi.fn(), onCancel: vi.fn(), onConfirmAdjustment: vi.fn() });
-  const render = async (state: PlyExportDialogState, progress: number | null = 0, callbacks = props()) => {
-    await act(async () => root.render(<LanguageProvider><PlyExportDialog state={state} progress={progress} format="spz" {...callbacks} /></LanguageProvider>)); return callbacks;
+  const render = async (state: PlyExportDialogState, progress: number | null = 0, callbacks = props(), format: ModelFormat = "spz") => {
+    await act(async () => root.render(<LanguageProvider><PlyExportDialog state={state} progress={progress} format={format} {...callbacks} /></LanguageProvider>)); return callbacks;
   };
   const button = (text: string) => Array.from(container.querySelectorAll("button")).find(b => b.textContent === text)!;
   it("shows selected format immediately with cancellable saving and live processing progress", async () => {
@@ -37,6 +38,25 @@ describe("model export status (no second format selector)", () => {
     expect(container.textContent).toContain("模型导出完成"); expect(container.textContent).toContain("1 MiB");
     await act(async () => button("打开文件夹").click()); expect(callbacks.onReveal).toHaveBeenCalledWith("E:\\Exports\\edit.spz");
     await act(async () => button("关闭").click()); expect(callbacks.onClose).toHaveBeenCalledOnce();
+  });
+  it.each(["ply", "compressedPly", "spz", "sog"] as const)("promotes the completed %s export size after rounding", async format => {
+    localStorage.setItem("ooo-splat-language", "en");
+    const path = `model.${format === "compressedPly" ? "ply" : format}`;
+    await render({ phase: "completed", path, fileSize: 1024 ** 3 - 52_428 }, 100, props(), format);
+    expect(container.textContent).toContain("Model export completed");
+    expect(container.querySelector(".gaussian-export-path + p")?.textContent).toBe("1 GiB");
+  });
+  it("distinguishes missing, zero and invalid completed export sizes", async () => {
+    const completed = { phase: "completed", path: "model.spz" } as const;
+    const size = () => container.querySelector(".gaussian-export-path + p");
+    await render(completed);
+    expect(size()).toBeNull();
+    await render({ ...completed, fileSize: 0 });
+    expect(size()?.textContent).toBe("0 B");
+    for (const fileSize of [-1, NaN, Infinity]) {
+      await render({ ...completed, fileSize });
+      expect(size()?.textContent).toBe("—");
+    }
   });
   it("reports errors with retry and explains SPZ range protection", async () => {
     const callbacks = await render({ phase: "error", error: "disk full" });

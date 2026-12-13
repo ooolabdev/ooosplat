@@ -97,6 +97,19 @@ describe("backend browser guards", () => {
     expect(mocks.invoke).not.toHaveBeenCalled();
   });
 
+  it("shows a local alias in deletion confirmation but sends only the unchanged project ID", async () => {
+    const { confirmAndDeleteProject } = await import("./backend");
+    const project = { id: "project-id", name: "original" } as Parameters<typeof confirmAndDeleteProject>[0];
+    mocks.confirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    await expect(confirmAndDeleteProject(project, undefined, "本机 {1} $&")).resolves.toBe(false);
+    expect(mocks.confirm.mock.calls[0][0]).toContain("本机 {1} $&");
+    expect(mocks.confirm.mock.calls[0][0]).not.toContain("original");
+    expect(mocks.invoke).not.toHaveBeenCalled();
+    await expect(confirmAndDeleteProject(project, undefined, "本机 {1} $&")).resolves.toBe(true);
+    expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("delete_project", { projectId: "project-id" });
+    expect(project.name).toBe("original");
+  });
+
   it("uses validated backend commands for runtime state and project folders", async () => {
     (window as typeof window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
     mocks.invoke.mockResolvedValueOnce({ pipelineRunning: false, previewProjectId: null, taskAcceleration: null });

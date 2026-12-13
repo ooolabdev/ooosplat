@@ -108,7 +108,7 @@ vi.mock("../lib/backend", () => ({
 }));
 
 vi.mock("../components/GaussianViewer", () => ({
-  GaussianViewer: ({ previewSessionId, onExit, onDisposed }: { previewSessionId: number; onExit: () => void | Promise<void>; onDisposed: (projectId: string, previewSessionId: number) => void }) => <section className="preview-workspace"><h1>高斯泼溅预览</h1><button type="button" onClick={() => {
+  GaussianViewer: ({ previewSessionId, displayName, onExit, onDisposed }: { previewSessionId: number; displayName?: string; onExit: () => void | Promise<void>; onDisposed: (projectId: string, previewSessionId: number) => void }) => <section className="preview-workspace"><h1>高斯泼溅预览</h1><span className="preview-project-name">{displayName}</span><button type="button" onClick={() => {
     void onExit();
     mocks.notifyPreviewDisposed(onDisposed, "11111111-1111-1111-1111-111111111111", previewSessionId);
   }}>返回任务</button></section>,
@@ -3390,6 +3390,210 @@ describe("App preview workspace", () => {
     await act(async () => handler({ task, events: [], dropped_event_count: 0 }));
     await flush();
   };
+
+  describe("local record names", () => {
+    const completed = "#completed-task-group-content .project-row";
+    const row = () => container.querySelector<HTMLElement>(completed)!;
+    const editor = () => container.querySelector<HTMLInputElement>(".record-name-editor input");
+    const heading = () => container.querySelector(".control-pane h1")?.textContent;
+    const title = () => row().querySelector(".project-title-line strong")?.textContent;
+    const click = async (selector: string) => {
+      await act(async () => container.querySelector<HTMLElement>(selector)!.click());
+    };
+    const key = async (target: EventTarget, key: string, options: KeyboardEventInit = {}) => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options });
+      await act(async () => { target.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    const typeName = async (value: string) => {
+      const input = editor()!;
+      await act(async () => {
+        input.value = value;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+    const rename = async (value: string, selector = completed) => {
+      await click(selector + " .record-rename");
+      await typeName(value);
+      await key(editor()!, "Enter");
+    };
+    const storageKey = (id: string) => "ooo-splat-project-alias-v1:" + id;
+
+    it("edits without selecting or starting a row, keeps IME Enter and Escape local and never saves on blur", async () => {
+      const originalHeading = heading();
+      await click(".record-rename");
+      const input = editor()!;
+      expect(input.getAttribute("aria-label")).toBe("记录名称");
+      expect(document.activeElement).toBe(input);
+      expect([input.selectionStart, input.selectionEnd]).toEqual([0, project.name.length]);
+      expect(heading()).toBe(originalHeading);
+      expect(input.closest('[role="button"], button')).toBeNull();
+      await typeName("名字");
+      await act(async () => { input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })); });
+      await key(input, "Enter");
+      await key(input, "Escape");
+      await act(async () => { input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })); });
+      await key(input, "Enter", { isComposing: true });
+      await key(input, "Enter", { keyCode: 229 });
+      await act(async () => input.blur());
+      expect(editor()).toBe(input);
+      expect(localStorage.getItem(storageKey(project.id))).toBeNull();
+      await key(input, "Escape");
+      expect(editor()).toBeNull();
+      expect(title()).toBe(project.name);
+      expect(heading()).toBe(originalHeading);
+      expect(document.activeElement).toBe(row().querySelector(".project-select"));
+      expect(mocks.prepareGaussianPreview).not.toHaveBeenCalled();
+      expect(mocks.resumePipeline).not.toHaveBeenCalled();
+      expect(mocks.startPipeline).not.toHaveBeenCalled();
+    });
+
+    it("respects focus, modal and group boundaries for F2 on a focused or selected row", async () => {
+      await click(completed);
+      const select = row().querySelector<HTMLButtonElement>(".project-select")!;
+      expect(select.getAttribute("aria-pressed")).toBe("true");
+      expect(await key(select, "F2")).toBe(true);
+      expect(editor()?.value).toBe(project.name);
+      await key(editor()!, "Escape");
+      const control = container.querySelector<HTMLButtonElement>(".language-action")!;
+      await act(async () => control.focus());
+      expect(await key(control, "F2")).toBe(false);
+      await act(async () => control.blur());
+      expect(await key(document.body, "F2", { ctrlKey: true })).toBe(false);
+      const toggle = ".completed-task-group .group-toggle";
+      await click(toggle);
+      expect(await key(document.body, "F2")).toBe(false);
+      await click(toggle);
+      await click(".settings-action:not(.language-action)");
+      expect(await key(document.body, "F2")).toBe(false);
+      await click(".settings-heading button");
+      expect(editor()).toBeNull();
+      await act(async () => (document.activeElement as HTMLElement)?.blur());
+      expect(await key(document.body, "F2")).toBe(true);
+      expect(document.activeElement).toBe(editor());
+      expect(await key(editor()!, "F2")).toBe(false);
+      await typeName("本地别名");
+      await click('.record-name-editor [aria-label="取消"]');
+      expect(heading()).toBe(project.name);
+    });
+
+    it("counts Unicode characters after trimming and keeps failed input and the previous name until retry", async () => {
+      await click(completed);
+      await rename("  场景 A/1 ?*  ");
+      expect(heading()).toBe("场景 A/1 ?*");
+      expect(title()).toBe(heading());
+      const previous = localStorage.getItem(storageKey(project.id));
+      await click(".record-rename");
+      await typeName("　   ");
+      await click(".record-name-save");
+      expect(row().querySelector('[role="alert"]')?.textContent).toBe("请输入名称");
+      const limit = "🪐".repeat(64);
+      await typeName(limit + "x");
+      await key(editor()!, "Enter");
+      expect(row().querySelector('[role="alert"]')?.textContent).toBe("名称不能超过 64 个字符");
+      await typeName(" " + limit + " ");
+      const write = vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => { throw new DOMException("QuotaExceededError"); });
+      try { await click(".record-name-save"); } finally { write.mockRestore(); }
+      expect(row().querySelector('[role="alert"]')?.textContent).toBe("保存失败，请重试");
+      expect(editor()?.value).toBe(" " + limit + " ");
+      expect(heading()).toBe("场景 A/1 ?*");
+      expect(localStorage.getItem(storageKey(project.id))).toBe(previous);
+      await click(".record-name-save");
+      expect(title()).toBe(limit);
+      expect(heading()).toBe(limit);
+      expect(useAppStore.getState().projects[0].name).toBe("示例项目");
+    });
+
+    it("restores a long imported name only on confirm, and preserves edits on a failed removal", async () => {
+      const original = "原始项目".repeat(20);
+      await act(async () => useAppStore.getState().setProjects([{ ...project, name: original, taskKind: "import" }]));
+      await rename("Imported");
+      await click(".language-action");
+      await click('[aria-label="Rename"]');
+      expect(editor()?.getAttribute("aria-label")).toBe("Record name");
+      expect(container.querySelector(".record-name-restore")?.textContent).toBe("Restore original name");
+      await click(".record-name-restore");
+      expect(editor()?.value).toBe(original);
+      await key(editor()!, "Escape");
+      expect(title()).toBe("Imported");
+      await click(".record-rename");
+      await click(".record-name-restore");
+      const remove = vi.spyOn(Storage.prototype, "removeItem").mockImplementationOnce(() => { throw new Error("disabled"); });
+      try { await key(editor()!, "Enter"); } finally { remove.mockRestore(); }
+      expect(row().querySelector('[role="alert"]')?.textContent).toBe("Couldn’t save. Try again.");
+      expect(editor()?.value).toBe(original);
+      await click('.record-name-editor [aria-label="Save"]');
+      expect(title()).toBe(original);
+      expect(localStorage.getItem(storageKey(project.id))).toBeNull();
+    });
+
+    it("preserves matching aliases by project ID on refresh and restart and clears only a successful deletion", async () => {
+      const second = { ...project, id: "second", name: "旧项目", status: "failed" as const };
+      const overview = { projectsRoot: "E:\\Projects", projects: [project, second] };
+      mocks.getProjectOverview.mockResolvedValue(overview);
+      await click(".refresh-action");
+      await rename("同名");
+      await rename("同名", ".unfinished .project-row");
+      await click(".refresh-action");
+      await flush();
+      await act(async () => root.unmount());
+      root = createRoot(container);
+      await act(async () => root.render(<LanguageProvider><App /></LanguageProvider>));
+      await flush();
+      expect(title()).toBe("同名");
+      expect(container.querySelector(".unfinished strong")?.textContent).toBe("同名");
+      const { confirmAndDeleteProject } = await import("../lib/backend");
+      const confirm = vi.mocked(confirmAndDeleteProject);
+      confirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+      await click(completed + " .danger-link");
+      expect(confirm).toHaveBeenLastCalledWith(project, undefined, "同名");
+      expect(localStorage.getItem(storageKey(project.id))).not.toBeNull();
+      mocks.getProjectOverview.mockResolvedValue({ ...overview, projects: [second] });
+      await click(completed + " .danger-link");
+      expect(localStorage.getItem(storageKey(project.id))).toBeNull();
+      expect(localStorage.getItem(storageKey(second.id))).not.toBeNull();
+      expect(container.querySelector(".unfinished strong")?.textContent).toBe("同名");
+    });
+
+    it("keeps the alias out of reshoot drafts, source data and preview requests", async () => {
+      await rename("第一版");
+      await click(".reshoot-link");
+      await flush();
+      expect(heading()).toBe("第一版 · 补拍");
+      expect(savedDraft().sourceProjectName).toBe(project.name);
+      await rename("第二版");
+      expect(heading()).toBe("第二版 · 补拍");
+      expect(container.querySelector(".draft-row.selected strong")?.textContent).toBe(heading());
+      expect(localStorage.getItem(TASK_WORKSPACE_STORAGE_KEY)).not.toMatch(/第一版|第二版/);
+      expect(mocks.inspectReshootSource).toHaveBeenCalledWith(project.id);
+      await click(".preview-link");
+      await flush();
+      expect(mocks.prepareGaussianPreview).toHaveBeenCalledExactlyOnceWith(project.id);
+      expect(container.querySelector(".preview-project-name")?.textContent).toBe("第二版");
+      expect(useGaussianTransformStore.getState().descriptor?.modelPath).toBe(project.finalPly);
+      expect(await key(document.body, "F2")).toBe(false);
+    });
+
+    it("keeps the project name in shared row and detail through restore, continuation and completion", async () => {
+      await publishTask(sharedTask({ task_kind: "reshoot", status: "interrupted" }));
+      await click(".unfinished .project-row");
+      expect(heading()).toBe(project.name);
+      await rename("补拍 #1", ".unfinished .project-row");
+      expect(heading()).toBe("补拍 #1");
+      await click(".record-rename");
+      await click(".record-name-restore");
+      await click(".record-name-save");
+      expect(heading()).toBe(project.name);
+      await rename("补拍 #2", ".unfinished .project-row");
+      await publishTask(sharedTask({ task_kind: "reshoot", status: "starting", revision: 2 }));
+      expect(container.querySelector(".record-rename")).toBeNull();
+      expect(container.querySelector('[data-task-id="shared-1"] strong')?.textContent).toBe("补拍 #2");
+      expect(heading()).toBe("补拍 #2");
+      await publishTask(sharedTask({ task_kind: "reshoot", revision: 3 }));
+      expect(title()).toBe("补拍 #2");
+      expect(heading()).toBe("补拍 #2");
+    });
+  });
 
   it('opens the first new task immediately, qualifies hardware in parallel with history, and avoids the duplicate startup scan', async () => {
     const task = sharedTask({status:'interrupted', stage:'exporting',

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { CircleCheck, LoaderCircle, TriangleAlert } from "lucide-react";
 import { localizePipelineMessage, useI18n } from "../i18n";
 import { displayPath } from "../lib/displayPath";
 import type { EngineKind, EngineStatus } from "../types/pipeline";
@@ -113,14 +114,17 @@ export function EngineStatusPopover({ engines }: { engines: EngineStatus[] }) {
   }} onBlur={event => {
     if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) dismiss();
   }}>
-    <button ref={trigger} id={`${id}-trigger`} className="engine-summary" type="button" data-engines-ready={!checking && issueCount === 0} aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => {
+    <button ref={trigger} id={`${id}-trigger`} className="engine-summary" type="button" aria-label={summary} data-engines-ready={!checking && issueCount === 0} aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => {
       clearTimers(); setOpen(true);
     }}>
-      <span className={`status-light${checking ? " checking" : issueCount ? " warning" : ""}`} aria-hidden="true" />
-      <span>{summary}</span>
+      {checking ? <LoaderCircle size={16} className="spin" aria-hidden="true" />
+        : issueCount ? <TriangleAlert size={16} className="engine-warning" aria-hidden="true" />
+        : <CircleCheck size={16} aria-hidden="true" />}
+      <span className="visually-hidden">{summary}</span>
     </button>
     {open ? <div ref={panel} id={id} className="engine-diagnostics-panel" role="region" aria-labelledby={`${id}-trigger`} tabIndex={0} style={layout}>
-      {checking ? <p className="engine-checking">{summary}</p> : <>{engines.map(engine => <section key={engine.kind} className="engine-diagnostics-item" aria-label={ENGINE_LABELS[engine.kind]}>
+      <p className="engine-status-label">{summary}</p>
+      {!checking && <>{engines.map(engine => <section key={engine.kind} className="engine-diagnostics-item" aria-label={ENGINE_LABELS[engine.kind]}>
         <div className="engine-item-heading">
           <strong>{ENGINE_LABELS[engine.kind]}</strong>
           <div className="engine-item-flags">

@@ -1962,9 +1962,14 @@ fn validate_extracted_feature_group(
         return Err(SplatError::Cancelled);
     }
     let db_error = |error: rusqlite::Error| {
-        SplatError::Process(format!(
-            "COLMAP feature_extractor database validation failed: {error}"
-        ))
+        crate::reconstruction::direct_input::database_read_error_or(error, |error| {
+            SplatError::Process(format!(
+                "COLMAP feature_extractor database validation failed: {error}"
+            ))
+        })
+        .with_io_diagnostic(
+            "artifact_validation_operation=validate_feature_group\npath_role=colmap_database",
+        )
     };
     let connection = rusqlite::Connection::open_with_flags(
         database,
@@ -2705,6 +2710,38 @@ mod tests {
             );
             assert!(error.contains("incomplete images=1"), "{damage}: {error}");
         }
+    }
+
+    #[test]
+    fn feature_postcheck_distinguishes_inaccessible_database_from_bad_contents() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("private missing.db");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let check = || validate_extracted_feature_group(&path, &["a.jpg".into()], &cancel);
+        let error = check().unwrap_err();
+        let cause = error
+            .io_error()
+            .unwrap()
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<rusqlite::Error>()
+            .unwrap();
+        assert_eq!(
+            cause.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::CannotOpen)
+        );
+        let detail = error.to_string();
+        assert!(detail.contains("artifact_validation_operation=validate_feature_group"));
+        assert!(detail.contains("path_role=colmap_database"));
+        assert!(!detail.contains("private missing.db"));
+        assert!(!path.exists());
+
+        std::fs::write(&path, b"not a valid SQLite database").unwrap();
+        assert!(matches!(
+            check(),
+            Err(SplatError::Process(message))
+                if message.contains("feature_extractor database validation failed")
+        ));
     }
 
     #[test]

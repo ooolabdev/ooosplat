@@ -180,7 +180,9 @@ test.describe('ordinary generation while checking',()=>{
   test('cancels the optional probe, releases it and starts the requested ordinary task',async({app})=>{
     await app.chooseInputs([0],false);
     await expect.poll(async()=> (await app.snapshot()).pending).toContain('stalled-preflight');
-    await expect(app.page.locator('.engine-summary')).toHaveText('引擎就绪');
+    const engines = app.page.locator('.engine-summary');
+    await expect(engines).toHaveAttribute('data-engines-ready', 'true');
+    await expect(engines).toHaveAccessibleName('引擎就绪');
     await expect(toggle(app)).toBeDisabled();
     await expect(app.page.getByRole('button',{name:'开始生成',exact:true})).toBeEnabled();
     await app.generate(false);const done=await app.waitTerminal();

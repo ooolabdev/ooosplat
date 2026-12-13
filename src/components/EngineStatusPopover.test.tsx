@@ -86,17 +86,26 @@ describe('engine status hover panel', () => {
   it.each([
     ['zh-CN', '引擎就绪', '4 个引擎异常', '正在检查引擎'],
     ['en', 'Engines ready', '4 engine issues', 'Checking engines'],
-  ])('uses approved concise status text without engine names (%s)', async (locale, ready, issues, checking) => {
-    await render(allEngines(), locale); expect(trigger().textContent).toBe(ready);
-    expect(trigger().querySelector('svg')).toBeNull();
-    expect(trigger().querySelector('.status-light')?.classList.contains('warning')).toBe(false);
-    await render(allEngines(false), locale); expect(trigger().textContent).toBe(issues);
-    expect(trigger().querySelector('.status-light')?.classList.contains('warning')).toBe(true);
-    await render([], locale); expect(trigger().textContent).toBe(checking);
-    expect(trigger().querySelector('.status-light')?.classList.contains('checking')).toBe(true);
+  ])('pairs one status icon with the localized concise summary (%s)', async (locale, ready, issues, checking) => {
+    const expectStatus = (text: string, icon: string, canStart: boolean) => {
+      expect(trigger().textContent).toBe(text);
+      expect(trigger().querySelector('.visually-hidden')?.textContent).toBe(text);
+      expect(trigger().getAttribute('aria-label')).toBe(text);
+      expect(trigger().getAttribute('data-engines-ready')).toBe(String(canStart));
+      expect(trigger().querySelectorAll('svg')).toHaveLength(1);
+      expect(trigger().querySelector(icon)?.getAttribute('aria-hidden')).toBe('true');
+      expect(trigger().querySelector(icon)?.getAttribute('width')).toBe('16');
+    };
+    await render(allEngines(), locale);
+    expectStatus(ready, '.lucide-circle-check', true);
+    await render(allEngines(false), locale);
+    expectStatus(issues, '.lucide-triangle-alert.engine-warning', false);
+    await render([], locale);
+    expectStatus(checking, '.lucide-loader-circle.spin', false);
     expect(trigger().textContent).not.toMatch(/ffmpeg|ffprobe|colmap|brush/i);
     await act(async () => trigger().focus()); expect(panel()?.textContent).toBe(checking);
-    expect(trigger().querySelector('svg')).toBeNull();
+    await render(allEngines(), locale);
+    expect(panel()?.querySelector('.engine-status-label')?.textContent).toBe(ready);
   });
 
   it('waits 150ms to open and cancels a brief hover', async () => {
