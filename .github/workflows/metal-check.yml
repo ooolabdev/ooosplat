@@ -39,16 +39,22 @@ jobs:
           cargo build --locked --release --manifest-path src-tauri/Cargo.toml -p ooo-splat-inference --features worker --bin ooo-splat-inference-webgpu
           src-tauri/target/release/ooo-splat-inference-webgpu --help
       - name: Build native test driver and verify offline kit
-        if: hashFiles('src-tauri/inference-worker/examples/metal_check.rs') != ''
         run: |
           cargo build --locked --release --manifest-path src-tauri/Cargo.toml -p ooo-splat-inference --features worker --example metal_check
           python3 scripts/metal-check/package.py
-      - name: Upload offline and model-reuse kits
-        if: hashFiles('src-tauri/inference-worker/examples/metal_check.rs') != ''
+      - name: Upload compact kit (uses installed model)
         uses: actions/upload-artifact@v7
         with:
-          name: OOOSplat-Metal-arm64
-          path: .cache/metal-check/dist/*
+          name: OOOSplat-Metal-arm64-lite
+          path: .cache/metal-check/dist/lite/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Upload self-contained kit
+        uses: actions/upload-artifact@v7
+        with:
+          name: OOOSplat-Metal-arm64-full
+          path: .cache/metal-check/dist/full/*
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
