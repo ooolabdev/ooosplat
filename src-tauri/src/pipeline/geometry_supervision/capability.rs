@@ -15,7 +15,8 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-const DEADLINE: Duration = Duration::from_secs(10);
+const INFERENCE_DEADLINE: Duration = Duration::from_secs(10);
+const COMPUTE_DEADLINE: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -120,6 +121,17 @@ impl Report {
         self.inference
             .as_ref()
             .is_some_and(|r| r.is_err() || normals_only || self.compute.is_some())
+    }
+    fn cacheable(&self) -> Option<Self> {
+        if self.inference.is_none() || matches!(self.inference, Some(Err(Issue::Timeout))) {
+            return None;
+        }
+        Some(Self {
+            inference: self.inference.clone(),
+            compute: self
+                .compute
+                .filter(|result| !matches!(result, Err(Issue::Timeout))),
+        })
     }
     fn result(
         &self,
@@ -349,7 +361,7 @@ async fn check_selection_report(
     execution_lock_path: Option<&Path>,
     preview: bool,
 ) -> std::result::Result<CheckedReport, Issue> {
-    let deadline = tokio::time::Instant::now() + DEADLINE;
+    let deadline = tokio::time::Instant::now() + INFERENCE_DEADLINE;
     let inventory = tokio::time::timeout_at(deadline, gpu_selection::inventory(engines, false))
         .await
         .map_err(|_| Issue::Timeout)?
@@ -455,54 +467,54 @@ async fn check_report(
     {
         return Err(Issue::Start);
     }
-    let worker = async {
-        if report.inference.is_none() {
-            report.inference = Some(
-                Box::pin(check_inference(
-                    &engines.brush,
-                    &manifest,
-                    &identity.resources,
-                    &sha,
-                    selected,
-                    &root,
-                    &process,
-                ))
-                .await,
-            );
+    let mut timed_out = false;
+    if report.inference.is_none() {
+        let inference_fut = check_inference(
+            &engines.brush,
+            &manifest,
+            &identity.resources,
+            &sha,
+            selected,
+            &root,
+            &process,
+        );
+        tokio::pin!(inference_fut);
+        match tokio::time::timeout_at(deadline, &mut inference_fut).await {
+            Ok(result) => report.inference = Some(result),
+            Err(_) => {
+                process.cancel();
+                // A timeout isn't a detached GPU job. Wait for the owned
+                // ProcessManager to terminate its job/process group and reap it.
+                let _ = inference_fut.await;
+                timed_out = true;
+            }
         }
-        if report.inference.as_ref().is_some_and(|r| r.is_ok())
-            && !normals_only
-            && report.compute.is_none()
-            && !cancel.is_cancelled()
-        {
-            report.compute = Some(
-                Box::pin(check_compute(
-                    &manifest,
-                    &identity.resources,
-                    &sha,
-                    selected,
-                    &root,
-                    &process,
-                ))
-                .await,
-            );
+    }
+    if !timed_out
+        && report.inference.as_ref().is_some_and(|r| r.is_ok())
+        && !normals_only
+        && report.compute.is_none()
+        && !cancel.is_cancelled()
+    {
+        let compute_deadline = tokio::time::Instant::now() + COMPUTE_DEADLINE;
+        let compute_fut = check_compute(
+            &manifest,
+            &identity.resources,
+            &sha,
+            selected,
+            &root,
+            &process,
+        );
+        tokio::pin!(compute_fut);
+        match tokio::time::timeout_at(compute_deadline, &mut compute_fut).await {
+            Ok(result) => report.compute = Some(result),
+            Err(_) => {
+                process.cancel();
+                let _ = compute_fut.await;
+                timed_out = true;
+            }
         }
-    };
-    let timed_out = {
-        tokio::pin!(worker);
-        if tokio::time::timeout_at(deadline, &mut worker)
-            .await
-            .is_err()
-        {
-            process.cancel();
-            // A timeout isn't a detached GPU job. Wait for the owned
-            // ProcessManager to terminate its job/process group and reap it.
-            worker.await;
-            true
-        } else {
-            false
-        }
-    };
+    }
     if !timed_out && cancel.is_cancelled() {
         return Err(Issue::Start);
     }
@@ -520,12 +532,14 @@ async fn check_report(
     tracing::debug!(elapsed_ms = started.elapsed().as_millis() as u64, state = ?View::from_result(&result).state, "Geometry capability check");
     let mut entries = cache().lock().unwrap_or_else(|e| e.into_inner());
     entries.retain(|e| e.selected.selection() != selected.selection());
-    entries.push(Entry {
-        selected: selected.clone(),
-        identity,
-        sha256: sha.clone(),
-        report: report.clone(),
-    });
+    if let Some(cacheable) = report.cacheable() {
+        entries.push(Entry {
+            selected: selected.clone(),
+            identity,
+            sha256: sha.clone(),
+            report: cacheable,
+        });
+    }
     Ok(CheckedReport {
         selected: selected.clone(),
         sha256: sha,
@@ -1095,6 +1109,28 @@ mod tests {
         assert_eq!(route.selection, selected.selection());
     }
 
+    #[test]
+    fn timeout_outcomes_are_not_cached_to_poison_future_checks() {
+        let timed_out_inference = Report::failed(Issue::Timeout);
+        assert!(timed_out_inference.cacheable().is_none());
+
+        let partial = Report {
+            inference: Some(Ok(InferenceRoute {
+                device: Device::WebGpu { index: 0 },
+                expected_adapter: Some("NVIDIA GeForce RTX 4070 Ti SUPER".into()),
+                reason: None,
+            })),
+            compute: Some(Err(Issue::Timeout)),
+        };
+        let cached = partial
+            .cacheable()
+            .expect("verified inference route should remain cached");
+        assert!(cached.inference.as_ref().is_some_and(|r| r.is_ok()));
+        assert!(cached.compute.is_none());
+        assert!(!cached.complete(false));
+        assert!(cached.complete(true));
+    }
+
     #[tokio::test]
     async fn capability_fixture_exercises_actual_reference_outputs() {
         let temp = tempfile::tempdir().unwrap();
@@ -1152,7 +1188,7 @@ mod tests {
             None,
             false,
             &root,
-            tokio::time::Instant::now() + DEADLINE,
+            tokio::time::Instant::now() + INFERENCE_DEADLINE,
         )
         .await
         .and_then(|receipt| receipt.route(false));
@@ -1177,7 +1213,7 @@ mod tests {
             None,
             false,
             &root,
-            tokio::time::Instant::now() + DEADLINE,
+            tokio::time::Instant::now() + INFERENCE_DEADLINE,
         )
         .await
         .and_then(|receipt| receipt.route(false))
@@ -1200,7 +1236,7 @@ mod tests {
             None,
             false,
             &root,
-            tokio::time::Instant::now() + DEADLINE,
+            tokio::time::Instant::now() + INFERENCE_DEADLINE,
         )
         .await
         .and_then(|receipt| receipt.route(false));
