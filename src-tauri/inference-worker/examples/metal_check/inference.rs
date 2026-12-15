@@ -19,6 +19,9 @@ impl Bundle {
     fn open(root: &Path) -> Check<Self> {
         let manifest =
             owned(root, Path::new("bundle/resources.json")).map_err(|_| "bundle_path")?;
+        if !manifest.is_file() {
+            return Err("manifest_missing");
+        }
         let dir = manifest.parent().ok_or("bundle_path")?;
         let assets = Resources::read(&manifest).map_err(|_| "manifest_invalid")?;
         let ep = assets.webgpu.as_ref().ok_or("webgpu_missing")?;
@@ -97,6 +100,14 @@ impl Bundle {
 
 fn verify_gpu(req: &Request, event: &Value, name: &str, item: &mut Value) -> Check<()> {
     let binding = req.webgpu_binding.as_ref().ok_or("binding_missing")?;
+    if req.device != (Device::WebGpu { index: 0 })
+        || req.expected_adapter.is_none()
+        || binding.adapter_index != 0
+        || !binding.pci_bus_id.is_empty()
+        || (binding.vendor_id, binding.device_id) != (0, 0)
+    {
+        return Err("binding_invalid");
+    }
     let registry = binding
         .registry_id
         .filter(|&id| id > 0)
@@ -149,15 +160,14 @@ fn verify_probe(req: &Request, events: &[Value], item: &mut Value) -> Check<()> 
     verify_gpu(req, receipt, "adapterQualified", item)
 }
 
-fn infer(
-    bundle: &Bundle,
+fn verify_inference(
     req: &Request,
     image: &ImageInput,
     probe: Option<&Request>,
+    events: &[Value],
     item: &mut Value,
-) -> Check<maps::Maps> {
-    let events = bundle.execute(req, "--request", item)?;
-    let completed = match (req.device, probe, events.as_slice()) {
+) -> Check<()> {
+    let completed = match (req.device, probe, events) {
         (Device::Cpu, None, [completed]) => completed,
         (Device::WebGpu { index: 0 }, Some(probe), [receipt, completed]) => {
             if probe.job_id == req.job_id
@@ -181,6 +191,18 @@ fn infer(
     {
         return Err("image_completion_invalid");
     }
+    Ok(())
+}
+
+fn infer(
+    bundle: &Bundle,
+    req: &Request,
+    image: &ImageInput,
+    probe: Option<&Request>,
+    item: &mut Value,
+) -> Check<maps::Maps> {
+    let events = bundle.execute(req, "--request", item)?;
+    verify_inference(req, image, probe, &events, item)?;
     maps::read(req, image, item)
 }
 
@@ -193,20 +215,23 @@ pub(super) fn run(root: &Path, gpu: Option<&PhysicalAdapter>, item: &mut Value) 
     let sample = sample.as_ref().map_err(|_| "sample_failed");
     let probe = stage(item, "probe", |out| {
         let gpu = gpu.ok_or("no_metal_device")?;
-        let req = bundle?.request(&work, "probe", Some(gpu), None)?;
-        let events = bundle?.execute(&req, "--probe-webgpu", out)?;
+        let bundle = bundle?;
+        let req = bundle.request(&work, "probe", Some(gpu), None)?;
+        let events = bundle.execute(&req, "--probe-webgpu", out)?;
         verify_probe(&req, &events, out)?;
         Ok(req)
     });
     let cpu = stage(item, "cpu", |out| {
-        let req = bundle?.request(&work, "cpu", None, Some(sample?))?;
-        infer(bundle?, &req, sample?, None, out)
+        let (bundle, sample) = (bundle?, sample?);
+        let req = bundle.request(&work, "cpu", None, Some(sample))?;
+        infer(bundle, &req, sample, None, out)
     });
     let gpu = stage(item, "gpu", |out| {
         let probe = probe.as_ref().map_err(|_| "probe_failed")?;
         let gpu = gpu.ok_or("no_metal_device")?;
-        let req = bundle?.request(&work, "gpu", Some(gpu), Some(sample?))?;
-        infer(bundle?, &req, sample?, Some(probe), out)
+        let (bundle, sample) = (bundle?, sample?);
+        let req = bundle.request(&work, "gpu", Some(gpu), Some(sample))?;
+        infer(bundle, &req, sample, Some(probe), out)
     });
     let comparison = stage(item, "parity", |out| {
         maps::compare(
@@ -217,4 +242,93 @@ pub(super) fn run(root: &Path, gpu: Option<&PhysicalAdapter>, item: &mut Value) 
     });
     temp.close().map_err(|_| "workspace_cleanup")?;
     comparison
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ooo_splat_inference::Pinhole;
+
+    #[test]
+    fn distinct_probe_and_model_receipts_must_prove_the_same_metal_device() {
+        let bundle = Bundle {
+            manifest: "test/resources.json".into(),
+            digest: "test".into(),
+            worker: "worker".into(),
+        };
+        let gpu = PhysicalAdapter {
+            name: "Apple M4".into(),
+            registry_id: Some(956734987654321001u64),
+            ..Default::default()
+        };
+        let image = ImageInput {
+            name: "sample.png".into(),
+            sha256: "pixels".into(),
+            camera: Pinhole {
+                width: 16,
+                height: 16,
+                fx: 16.,
+                fy: 16.,
+                cx: 8.,
+                cy: 8.,
+            },
+        };
+        let work = Path::new("test");
+        let probe = bundle.request(work, "probe", Some(&gpu), None).unwrap();
+        let model = bundle
+            .request(work, "gpu", Some(&gpu), Some(&image))
+            .unwrap();
+        let receipt = |req: &Request, event: &str| {
+            json!({
+                "event": event, "version": 1, "jobId": req.job_id, "index": 0,
+                "adapter": gpu.name, "provider": "WebGPU", "gpuComputeNodes": 17,
+                "dawnAdapterCount": 1, "dawnBackend": "Metal",
+                "bindingEvidence": "metalAllocation", "adapterRegistryId": gpu.registry_id,
+            })
+        };
+        let mut stages = Vec::new();
+        for stage in ["provider", "device", "session", "matMul"] {
+            for phase in ["enter", "returned"] {
+                stages.push(json!({
+                    "version": 1, "jobId": probe.job_id, "event": "probeNative",
+                    "device": probe.device, "stage": stage, "phase": phase,
+                }));
+            }
+        }
+        stages.push(receipt(&probe, "adapterQualified"));
+        let mut item = json!({});
+        verify_probe(&probe, &stages, &mut item).unwrap();
+        stages.swap(2, 3);
+        assert!(verify_probe(&probe, &stages, &mut item).is_err());
+        let events = [
+            receipt(&model, "backendVerified"),
+            json!({"version": 1, "jobId": model.job_id, "event": "imageComplete",
+                   "current": 1, "total": 1, "mapIdentity": image_identity(&model, &image, true).unwrap()}),
+        ];
+        verify_inference(&model, &image, Some(&probe), &events, &mut item).unwrap();
+        let report = item.to_string();
+        assert!(!report.contains("956734987654321001") && !report.contains(&model.job_id));
+        assert!(verify_inference(&model, &image, Some(&model), &events, &mut item).is_err());
+        assert!(verify_inference(&model, &image, Some(&probe), &events[1..], &mut item).is_err());
+        for (key, value) in [
+            ("provider", json!("CPU")),
+            ("index", json!(1)),
+            ("dawnBackend", json!("Vulkan")),
+            ("dawnAdapterCount", json!(2)),
+            ("adapterRegistryId", json!(956734987654321002u64)),
+            ("bindingEvidence", json!("drmAllocation")),
+            ("vendorId", json!(0)),
+            ("gpuComputeNodes", json!(0)),
+            ("gpuComputeNodes", json!(1.0)),
+            ("jobId", json!(probe.job_id)),
+            ("event", json!("adapterQualified")),
+        ] {
+            let mut bad = events.clone();
+            bad[0][key] = value;
+            assert!(
+                verify_inference(&model, &image, Some(&probe), &bad, &mut item).is_err(),
+                "{key}"
+            );
+        }
+    }
 }

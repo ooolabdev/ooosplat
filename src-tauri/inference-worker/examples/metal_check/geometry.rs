@@ -139,8 +139,13 @@ pub(super) fn child(path: &Path) -> ExitCode {
     };
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) if e.is::<job::Fallback>() => ExitCode::from(job::FALLBACK_EXIT as u8),
-        Err(_) => ExitCode::FAILURE,
+        Err(e) => match e.downcast_ref::<job::Fallback>() {
+            Some(reason) => {
+                eprintln!("{}", json!({"event": "geometryFallback", "reason": reason}));
+                ExitCode::from(job::FALLBACK_EXIT as u8)
+            }
+            None => ExitCode::FAILURE,
+        },
     }
 }
 
@@ -159,6 +164,20 @@ fn verify_progress(events: &[Value], operation: &Operation) -> Check<()> {
         }
         match event["event"].as_str() {
             Some("geometryActivity") => {
+                let activity = event["stage"].as_str();
+                let valid = match operation {
+                    Operation::FreeSpace => matches!(
+                        activity,
+                        Some("stage_free_space_views" | "rank_free_space_candidates")
+                    ),
+                    Operation::Votes { .. } => matches!(
+                        activity,
+                        Some("group_gaussians" | "stage_vote_views" | "verify_omitted_surfaces")
+                    ),
+                };
+                if !valid {
+                    return Err("geometry_activity");
+                }
                 if event["stage"] == staging && n == end && end == VIEWS as u64 {
                     staged = true;
                 }
@@ -200,6 +219,7 @@ fn dispatch(exe: &Path, req: &Request, item: &mut Value) -> Check<job::Receipt> 
     item["uploadedViews"] = json!(stats.uploaded_views);
     item["uploadedViewBytes"] = json!(stats.uploaded_view_bytes);
     item["decodedViews"] = json!(stats.decoded_views);
+    item["maxCandidates"] = json!(stats.max_candidates);
     item["candidateLinks"] = json!(stats.candidate_links);
     item["guardPairs"] = json!(stats.guard_pairs);
     item["guardVetoes"] = json!(stats.guard_vetoes);

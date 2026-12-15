@@ -11,7 +11,8 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
     process::ExitCode,
-    time::Instant,
+    sync::mpsc::{self, RecvTimeoutError},
+    time::{Duration, Instant},
 };
 
 type Check<T> = Result<T, &'static str>;
@@ -76,7 +77,22 @@ fn chip_label(name: &str) -> String {
 fn check(root: &Path, exe: &Path) -> (Value, bool) {
     let start = Instant::now();
     let mut report = json!({"schemaVersion": 1, "chip": null});
-    let gpu = stage(&mut report, "inventory", |_| inventory()).ok();
+    // The initial OS inventory is the only native GPU call outside a child.
+    // A stalled enumeration must still allow a failure report to be written.
+    let gpu = stage(&mut report, "inventory", |_| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let _task = std::thread::Builder::new()
+            .spawn(move || {
+                let _ = tx.send(inventory());
+            })
+            .map_err(|_| "inventory_spawn")?;
+        rx.recv_timeout(Duration::from_secs(30))
+            .map_err(|err| match err {
+                RecvTimeoutError::Timeout => "inventory_timeout",
+                RecvTimeoutError::Disconnected => "inventory_failed",
+            })?
+    })
+    .ok();
     if let Some(gpu) = &gpu {
         report["chip"] = json!(chip_label(&gpu.name));
     }
@@ -142,5 +158,24 @@ pub(super) fn main() -> ExitCode {
             eprintln!("metal_check: {code}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_reports_and_unrecognized_chip_labels_are_protected() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("RESULT.json");
+        fs::write(&path, b"keep").unwrap();
+        assert_eq!(
+            write_report(Some(path.clone())),
+            Err("result_already_exists")
+        );
+        assert_eq!(fs::read(path).unwrap(), b"keep");
+        assert_eq!(chip_label("Apple M3 Max"), "Apple M3 Max");
+        assert_eq!(chip_label("Apple M3 /private/test"), "Apple Silicon");
     }
 }

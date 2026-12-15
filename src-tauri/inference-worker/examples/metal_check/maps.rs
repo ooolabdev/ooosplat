@@ -14,6 +14,9 @@ pub(super) struct Maps {
 
 pub(super) fn sample(root: &Path, work: &Path) -> Check<ImageInput> {
     let source = owned(root, Path::new("sample.png")).map_err(|_| "sample_path")?;
+    if !source.is_file() {
+        return Err("sample_missing");
+    }
     let dir = work.join("images");
     fs::create_dir(&dir).map_err(|_| "workspace")?;
     let path = dir.join("sample.png");
@@ -76,6 +79,14 @@ pub(super) fn read(req: &Request, image: &ImageInput, item: &mut Value) -> Check
     let receipt = read_receipt(req, image, true)
         .map_err(|_| "receipt_invalid")?
         .ok_or("receipt_missing")?;
+    // The shared reader permits extension fields. The candidate smoke check
+    // requires the exact map descriptors emitted by this worker.
+    let wire: Value =
+        serde_json::from_slice(&fs::read(dir.join("receipt.json")).map_err(|_| "receipt_missing")?)
+            .map_err(|_| "receipt_invalid")?;
+    if wire["depth"] != json!(receipt.depth) || wire["normal"] != json!(receipt.normal) {
+        return Err("receipt_map_descriptor");
+    }
     let size = dimensions(image.camera);
     if (receipt.depth.width, receipt.depth.height) != size {
         return Err("map_dimensions");
@@ -160,5 +171,33 @@ pub(super) fn compare(cpu: &Maps, gpu: &Maps, item: &mut Value) -> Check<()> {
         Err("normal_error")
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_depth_mask_and_both_error_gates_are_independent() {
+        let make = || Maps {
+            depth: ImageBuffer::from_pixel(10, 10, Luma([32000])),
+            normal: RgbImage::from_pixel(10, 10, image::Rgb([128, 128, 255])),
+        };
+        let cpu = make();
+        let mut gpu = make();
+        let mut item = json!({});
+        gpu.depth.as_mut()[..2].fill(0);
+        compare(&cpu, &gpu, &mut item).unwrap();
+        assert_eq!(item["validIou"], 0.98);
+        gpu.depth.as_mut()[2] = 0;
+        assert_eq!(compare(&cpu, &gpu, &mut item), Err("depth_overlap"));
+        gpu.depth.as_mut().fill(34000);
+        assert_eq!(compare(&cpu, &gpu, &mut item), Err("depth_error"));
+        gpu.depth = cpu.depth.clone();
+        gpu.normal = RgbImage::from_pixel(10, 10, image::Rgb([255, 128, 128]));
+        assert_eq!(compare(&cpu, &gpu, &mut item), Err("normal_error"));
+        gpu.normal = RgbImage::new(20, 5);
+        assert_eq!(compare(&cpu, &gpu, &mut item), Err("map_registration"));
     }
 }

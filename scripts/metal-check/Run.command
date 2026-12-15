@@ -41,7 +41,9 @@ rc=0
 ./metal_check "$result_dir/RESULT.json" || rc=$?
 if [[ -s "$result_dir/RESULT.json" ]]; then
   print -- "Report: $result_dir/RESULT.json"
-  open -R "$result_dir/RESULT.json" || true
+  if [[ "${OOOSPLAT_METAL_CHECK_NO_FINDER:-0}" != 1 ]]; then
+    open -R "$result_dir/RESULT.json" || true
+  fi
 else
   fail "No report written (exit $rc)."
 fi

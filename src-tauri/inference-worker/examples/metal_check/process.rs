@@ -58,24 +58,25 @@ fn read(mut file: File) -> Check<String> {
 }
 
 fn failure(exit: ExitStatus, stderr: &str) -> &'static str {
-    match exit.code() {
-        Some(GPU_INCOMPATIBLE_EXIT) => {
-            let msg: Value =
-                serde_json::from_str(stderr.lines().last().unwrap_or("")).unwrap_or_default();
-            if msg["event"] == "webgpuIncompatible" {
-                match msg["reason"].as_str() {
-                    Some("adapter_unavailable") => return "adapter_unavailable",
-                    Some("adapter_unconfirmed") => return "adapter_unconfirmed",
-                    Some("unsupported_operator") => return "unsupported_operator",
-                    Some("no_gpu_compute") => return "no_gpu_compute",
-                    _ => {}
-                }
-            }
-            "webgpu_incompatible"
-        }
-        Some(job::FALLBACK_EXIT) => "geometry_fallback",
-        Some(_) => "worker_exit",
-        None => "worker_signal",
+    let msg: Value = serde_json::from_str(stderr.lines().last().unwrap_or("")).unwrap_or_default();
+    let reason = msg["reason"].as_str();
+    match (exit.code(), msg["event"].as_str()) {
+        (Some(GPU_INCOMPATIBLE_EXIT), Some("webgpuIncompatible")) => match reason {
+            Some("adapter_unavailable") => "adapter_unavailable",
+            Some("adapter_unconfirmed") => "adapter_unconfirmed",
+            Some("unsupported_operator") => "unsupported_operator",
+            Some("no_gpu_compute") => "no_gpu_compute",
+            _ => "webgpu_incompatible",
+        },
+        (Some(job::FALLBACK_EXIT), Some("geometryFallback")) => match reason {
+            Some("adapter_unavailable") => "adapter_unavailable",
+            Some("adapter_unconfirmed") => "adapter_unconfirmed",
+            Some("incompatible_limits") => "incompatible_limits",
+            Some("allocation_oom") => "allocation_oom",
+            _ => "geometry_fallback",
+        },
+        (Some(_), _) => "worker_exit",
+        (None, _) => "worker_signal",
     }
 }
 
