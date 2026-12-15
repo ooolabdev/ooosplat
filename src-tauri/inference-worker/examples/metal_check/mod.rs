@@ -76,7 +76,7 @@ fn chip_label(name: &str) -> String {
 
 fn check(root: &Path, exe: &Path) -> (Value, bool) {
     let start = Instant::now();
-    let mut report = json!({"schemaVersion": 1, "chip": null});
+    let mut report = json!({"schemaVersion": 2, "chip": null});
     // The initial OS inventory is the only native GPU call outside a child.
     // A stalled enumeration must still allow a failure report to be written.
     let gpu = stage(&mut report, "inventory", |_| {
@@ -104,7 +104,10 @@ fn check(root: &Path, exe: &Path) -> (Value, bool) {
     let geometry = stage(&mut report, "geometry", |item| {
         geometry::run(exe, gpu.as_ref(), item)
     });
-    let passed = gpu.is_some() && inference.is_ok() && geometry.is_ok();
+    let benchmark = stage(&mut report, "geometryBenchmark", |item| {
+        geometry::benchmark(exe, gpu.as_ref(), item)
+    });
+    let passed = gpu.is_some() && inference.is_ok() && geometry.is_ok() && benchmark.is_ok();
     report["status"] = json!(if passed { "PASS" } else { "FAIL" });
     report["elapsedMs"] = json!(start.elapsed().as_millis() as u64);
     (report, passed)
@@ -114,8 +117,13 @@ fn write_report(output: Option<PathBuf>) -> Check<bool> {
     let exe = env::current_exe()
         .and_then(fs::canonicalize)
         .map_err(|_| "executable")?;
-    let root = exe.parent().ok_or("executable")?;
-    let output = output.unwrap_or_else(|| root.join("RESULT.json"));
+    let folder = exe.parent().ok_or("executable")?;
+    let root = if folder.ends_with("Contents/Helpers") {
+        folder.parent().ok_or("executable")?.join("Resources")
+    } else {
+        folder.to_owned()
+    };
+    let output = output.unwrap_or_else(|| PathBuf::from("RESULT.json"));
     match fs::symlink_metadata(&output) {
         Ok(_) => return Err("result_already_exists"),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -126,7 +134,7 @@ fn write_report(output: Option<PathBuf>) -> Check<bool> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|_| "result_create")?;
-    let (report, passed) = check(root, &exe);
+    let (report, passed) = check(&root, &exe);
     serde_json::to_writer_pretty(&mut file, &report).map_err(|_| "result_write")?;
     file.write_all(b"\n")
         .and_then(|()| file.as_file().sync_all())

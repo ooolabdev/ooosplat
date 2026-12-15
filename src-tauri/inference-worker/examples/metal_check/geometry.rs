@@ -1,104 +1,21 @@
+mod fixture;
+
+use self::fixture::Fixture;
 use super::{inventory, process, stage, Check, GEOMETRY_CHILD};
 use ooo_splat_inference::{
-    self as protocol, geometry_core as core, geometry_gpu,
+    self as protocol, geometry_gpu,
     geometry_job::{self as job, AdapterBinding, ComputeView, Operation, Output, Request, Stats},
     geometry_schedule::Policy,
-    identity, sha256, PhysicalAdapter, Pinhole,
+    identity, PhysicalAdapter,
 };
 use serde_json::{json, Value};
 use std::{
     fs::{self, File},
-    io::{BufWriter, Write},
     path::{Path, PathBuf},
     process::ExitCode,
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
-
-const VIEWS: usize = 4;
-const POINTS: u64 = 128;
-
-// Mirror the application's private compute_fixture. Both implementations
-// consume the same frozen cameras, 16-bit depths and binary PLY.
-fn fixture(root: &Path) -> protocol::Result<(Vec<ComputeView>, Operation)> {
-    let dir = root.join("dataset/depths");
-    fs::create_dir_all(&dir)?;
-    let mut views = Vec::new();
-    for i in 0..VIEWS {
-        let view = core::View {
-            name: format!("view{i}.jpg"),
-            camera: Pinhole {
-                width: 97,
-                height: 65,
-                fx: 80.,
-                fy: 82.,
-                cx: 47.5,
-                cy: 31.5,
-            },
-            rotation: core::quaternion_matrix([1., 0., 0., 0.])?,
-            center: [i as f64 * 0.12 - 0.18, 0., 0.],
-        };
-        let path = dir.join(view.depth_name());
-        core::Depth::from_fn(97, 65, |x, y| image::Luma([32000 + ((x + y) % 16) as u16]))
-            .save(&path)?;
-        views.push(ComputeView::new(
-            &view,
-            core::Calibration {
-                erp_parent: None,
-                scale: 4.,
-                confidence: 0.9,
-                points: 100,
-                coverage: 1.,
-                check_error: None,
-            },
-            sha256(&path)?,
-        ));
-    }
-    let path = root.join("raw.ply");
-    let mut ply = BufWriter::new(File::create_new(&path)?);
-    writeln!(
-        ply,
-        "ply\nformat binary_little_endian 1.0\nelement vertex {POINTS}"
-    )?;
-    for field in [
-        "x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity", "scale_0", "scale_1", "scale_2",
-        "rot_0", "rot_1", "rot_2", "rot_3",
-    ] {
-        writeln!(ply, "property float {field}")?;
-    }
-    writeln!(ply, "end_header")?;
-    for i in 0..POINTS {
-        let row: [f32; 14] = [
-            (i % 8) as f32 * 0.07 - 0.25,
-            (i / 8 % 4) as f32 * 0.07 - 0.1,
-            [0.8, 1.3, 1.95, 3.5][(i / 32) as usize],
-            0.,
-            0.,
-            0.,
-            0.,
-            -4.5,
-            -5.,
-            -5.5,
-            1.,
-            0.,
-            0.,
-            0.,
-        ];
-        for value in row {
-            ply.write_all(&value.to_le_bytes())?;
-        }
-    }
-    ply.flush()?;
-    drop(ply);
-    Ok((
-        views,
-        Operation::Votes {
-            source_relative: "raw.ply".into(),
-            source_sha256: sha256(&path)?,
-            count: POINTS,
-            size: path.metadata()?.len(),
-        },
-    ))
-}
 
 fn binding(gpu: &PhysicalAdapter) -> AdapterBinding {
     AdapterBinding {
@@ -121,14 +38,13 @@ pub(super) fn child(path: &Path) -> ExitCode {
         let req = Request::read(&path)?;
         let gpu = inventory().map_err(protocol::error)?;
         if req.project_root != root
+            || req.job_id != job_id(&req.operation, true)
+            || !req.resource_manifest.as_os_str().is_empty()
+            || !req.resource_sha256.is_empty()
             || req.device != binding(&gpu)
             || req.policy != Some(Policy::Bounded64V2)
-            || req.views.len() != VIEWS
             || req.budget_bytes != job::MIN_BUDGET
-            || !matches!(
-                req.operation,
-                Operation::FreeSpace | Operation::Votes { count: POINTS, .. }
-            )
+            || !fixture::matches(&req)?
         {
             return Err(job::Fallback::AdapterUnconfirmed.into());
         }
@@ -149,10 +65,18 @@ pub(super) fn child(path: &Path) -> ExitCode {
     }
 }
 
-fn verify_progress(events: &[Value], operation: &Operation) -> Check<()> {
-    let (total, staging) = match operation {
-        Operation::FreeSpace => (VIEWS as u64, "stage_free_space_views"),
-        Operation::Votes { count, .. } => (*count, "stage_vote_views"),
+fn work_units(req: &Request) -> u64 {
+    match req.operation {
+        Operation::FreeSpace => req.views.len() as u64,
+        Operation::Votes { count, .. } => count,
+    }
+}
+
+fn verify_progress(events: &[Value], req: &Request) -> Check<()> {
+    let total = work_units(req);
+    let staging = match req.operation {
+        Operation::FreeSpace => "stage_free_space_views",
+        Operation::Votes { .. } => "stage_vote_views",
     };
     let mut staged = false;
     let mut completed = 0;
@@ -165,7 +89,7 @@ fn verify_progress(events: &[Value], operation: &Operation) -> Check<()> {
         match event["event"].as_str() {
             Some("geometryActivity") => {
                 let activity = event["stage"].as_str();
-                let valid = match operation {
+                let valid = match req.operation {
                     Operation::FreeSpace => matches!(
                         activity,
                         Some("stage_free_space_views" | "rank_free_space_candidates")
@@ -178,8 +102,11 @@ fn verify_progress(events: &[Value], operation: &Operation) -> Check<()> {
                 if !valid {
                     return Err("geometry_activity");
                 }
-                if event["stage"] == staging && n == end && end == VIEWS as u64 {
-                    staged = true;
+                if event["stage"] == staging {
+                    if end != req.views.len() as u64 {
+                        return Err("geometry_activity");
+                    }
+                    staged |= n == end;
                 }
             }
             Some("geometryProgress") if staged && end == total && n > completed => completed = n,
@@ -206,7 +133,7 @@ fn dispatch(exe: &Path, req: &Request, item: &mut Value) -> Check<job::Receipt> 
         &req.job_id,
         item,
     )?;
-    verify_progress(&events, &req.operation)?;
+    verify_progress(&events, req)?;
     // Re-read the actual rasters/vote records and bind the receipt to every
     // input, including our original registry ID, in the supervising process.
     let receipt = job::verify_receipt(req).map_err(|_| "geometry_receipt")?;
@@ -227,6 +154,7 @@ fn dispatch(exe: &Path, req: &Request, item: &mut Value) -> Check<job::Receipt> 
     item["computeMs"] = json!(stats.elapsed_ms);
     if stats.dispatches == 0
         || stats.pairs <= stats.corrected_pairs
+        || matches!(req.operation, Operation::Votes { count, .. } if stats.pairs != count * req.views.len() as u64)
         || stats.uploaded_views == 0
         || stats.uploaded_view_bytes == 0
         || !(1..=req.budget_bytes).contains(&stats.peak_buffer_bytes)
@@ -236,24 +164,34 @@ fn dispatch(exe: &Path, req: &Request, item: &mut Value) -> Check<job::Receipt> 
     Ok(receipt)
 }
 
-fn compare(
-    exe: &Path,
-    root: &Path,
-    views: &[ComputeView],
-    operation: Operation,
-    gpu: Option<&PhysicalAdapter>,
-    item: &mut Value,
-) -> Check<()> {
-    let id = |n: u32| format!("00000000-0000-0000-0000-{n:012x}");
-    let first = if matches!(operation, Operation::FreeSpace) {
-        1
-    } else {
-        3
-    };
-    let mut req = Request {
+fn valid_output(req: &Request, output: &Output) -> bool {
+    match (&req.operation, output) {
+        (Operation::FreeSpace, Output::FreeSpace { maps }) => maps.len() == req.views.len(),
+        (
+            Operation::Votes { count, .. },
+            Output::Votes {
+                count: actual,
+                maximum: Some(max),
+                ..
+            },
+        ) => actual == count && *max >= 2,
+        _ => false,
+    }
+}
+
+fn job_id(operation: &Operation, metal: bool) -> String {
+    let n = match operation {
+        Operation::FreeSpace => 1,
+        Operation::Votes { .. } => 3,
+    } + u32::from(metal);
+    format!("00000000-0000-0000-0000-{n:012x}")
+}
+
+fn reference_request(root: &Path, views: &[ComputeView], operation: Operation) -> Request {
+    Request {
         version: job::VERSION,
         policy: Some(Policy::Bounded64V2),
-        job_id: id(first),
+        job_id: job_id(&operation, false),
         resource_manifest: PathBuf::new(),
         resource_sha256: String::new(),
         project_root: root.to_owned(),
@@ -270,18 +208,50 @@ fn compare(
         },
         budget_bytes: job::MIN_BUDGET,
         operation,
-    };
-    let cpu = stage(item, "cpu", |_| {
+    }
+}
+
+fn compare(
+    exe: &Path,
+    root: &Path,
+    views: &[ComputeView],
+    operation: Operation,
+    gpu: Option<&PhysicalAdapter>,
+    item: &mut Value,
+) -> Check<()> {
+    let mut req = reference_request(root, views, operation);
+    let cpu = stage(item, "cpu", |out| {
         let dir = req.directory().map_err(|_| "geometry_path")?;
         fs::create_dir_all(dir).map_err(|_| "geometry_path")?;
         let mut stats = Stats::default();
-        let output =
-            job::execute_reference_observed(&req, &CancellationToken::new(), |_, _| {}, &mut stats)
-                .map_err(|_| "geometry_reference")?;
+        let cancel = CancellationToken::new();
+        let mut completed = (0, 0);
+        // Match geometry_gpu::execute's elapsed_ms scope, from input checks
+        // through scheduling, I/O and output validation. Metal also includes
+        // device setup, transfers and CPU corrections. Neither time includes
+        // process startup or sealing/verification of the Metal receipt.
+        let start = Instant::now();
+        let output = job::execute_reference_observed(
+            &req,
+            &cancel,
+            |n, total| completed = (n, total),
+            &mut stats,
+        )
+        .map_err(|_| "geometry_reference")?;
+        out["computeMs"] = json!(start.elapsed().as_millis() as u64);
+        let total = work_units(&req);
+        if completed != (total, total)
+            || stats.decoded_views != req.views.len() as u64
+            || stats.candidate_links == 0
+            || stats.plan_sha256.is_none()
+            || !valid_output(&req, &output)
+        {
+            return Err("geometry_reference_incomplete");
+        }
         Ok((output, stats))
     });
     let actual = stage(item, "metal", |out| {
-        req.job_id = id(first + 1);
+        req.job_id = job_id(&req.operation, true);
         req.device = binding(gpu.ok_or("no_metal_device")?);
         dispatch(exe, &req, out)
     });
@@ -295,11 +265,7 @@ fn compare(
         && stats.guard_pairs == cpu.guard_pairs
         && stats.guard_unverified == cpu.guard_unverified
         && stats.guard_vetoes == cpu.guard_vetoes;
-    let valid = match &actual.output {
-        Output::FreeSpace { maps } => maps.len() == views.len(),
-        Output::Votes { maximum, count, .. } => maximum.is_some() && *count == POINTS,
-    };
-    let exact = valid
+    let exact = valid_output(&req, &actual.output)
         && identity(&reference).map_err(|_| "reference_hash")?
             == identity(&actual.output).map_err(|_| "geometry_hash")?;
     item["sameSchedule"] = json!(same_plan);
@@ -313,14 +279,21 @@ fn compare(
     }
 }
 
-pub(super) fn run(exe: &Path, gpu: Option<&PhysicalAdapter>, item: &mut Value) -> Check<()> {
+fn check_fixture(
+    sample: &Fixture,
+    exe: &Path,
+    gpu: Option<&PhysicalAdapter>,
+    item: &mut Value,
+) -> Check<()> {
     let temp = tempfile::tempdir().map_err(|_| "workspace")?;
     let root = temp.path().canonicalize().map_err(|_| "workspace")?;
     let data = stage(item, "fixture", |out| {
-        out["views"] = json!(VIEWS);
-        out["points"] = json!(POINTS);
+        out["views"] = json!(sample.views);
+        out["points"] = json!(sample.points);
+        out["width"] = json!(sample.camera.width);
+        out["height"] = json!(sample.camera.height);
         out["policy"] = json!(Policy::Bounded64V2);
-        fixture(&root).map_err(|_| "geometry_fixture")
+        sample.write(&root).map_err(|_| "geometry_fixture")
     });
     let free = stage(item, "freeSpace", |out| {
         let (views, _) = data.as_ref().map_err(|_| "fixture_failed")?;
@@ -332,4 +305,70 @@ pub(super) fn run(exe: &Path, gpu: Option<&PhysicalAdapter>, item: &mut Value) -
     });
     temp.close().map_err(|_| "workspace_cleanup")?;
     free.and(votes)
+}
+
+pub(super) fn run(exe: &Path, gpu: Option<&PhysicalAdapter>, item: &mut Value) -> Check<()> {
+    check_fixture(&fixture::SMOKE, exe, gpu, item)
+}
+
+pub(super) fn benchmark(exe: &Path, gpu: Option<&PhysicalAdapter>, item: &mut Value) -> Check<()> {
+    check_fixture(&fixture::BENCHMARK, exe, gpu, item)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_fixtures_run_both_references_without_metal() {
+        let exe = Path::new("unused");
+        let mut smoke = json!({});
+        let mut large = json!({});
+        assert_eq!(run(exe, None, &mut smoke), Err("no_metal_device"));
+        assert_eq!(benchmark(exe, None, &mut large), Err("no_metal_device"));
+        for (result, views, points, width, height) in
+            [(smoke, 4, 128, 97, 65), (large, 8, 65_536, 512, 320)]
+        {
+            let sample = &result["fixture"];
+            assert_eq!(sample["status"], "PASS");
+            assert_eq!(sample["views"], views);
+            assert_eq!(sample["points"], points);
+            assert_eq!(sample["width"], width);
+            assert_eq!(sample["height"], height);
+            assert_eq!(sample["policy"], "bounded64V2");
+            for op in ["freeSpace", "votes"] {
+                assert_eq!(result[op]["cpu"]["status"], "PASS");
+                assert!(result[op]["cpu"]["computeMs"].is_u64());
+                assert_eq!(result[op]["metal"]["code"], "no_metal_device");
+                assert!(result[op].get("sameSchedule").is_none());
+                assert!(result[op].get("exactOutput").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn child_rejects_mixed_fixtures_and_progress_totals() {
+        for sample in [fixture::SMOKE, fixture::BENCHMARK] {
+            let temp = tempfile::tempdir().unwrap();
+            let (views, votes) = sample.write(temp.path()).unwrap();
+            let mut req = reference_request(temp.path(), &views, votes);
+            assert!(fixture::matches(&req).unwrap());
+            let mut events = [
+                json!({"event":"geometryActivity","stage":"stage_vote_views",
+                    "current":sample.views,"total":sample.views}),
+                json!({"event":"geometryProgress","current":sample.points,"total":sample.points}),
+            ];
+            assert_eq!(verify_progress(&events, &req), Ok(()));
+            events[0]["total"] = json!(sample.views + 1);
+            assert!(verify_progress(&events, &req).is_err());
+            if let Operation::Votes { count, .. } = &mut req.operation {
+                *count = if *count == 128 { 65_536 } else { 128 };
+            }
+            assert!(!fixture::matches(&req).unwrap());
+            req.operation = Operation::FreeSpace;
+            assert!(fixture::matches(&req).unwrap());
+            req.views[0].camera.width += 1;
+            assert!(!fixture::matches(&req).unwrap());
+        }
+    }
 }

@@ -8,6 +8,62 @@ pub(super) mod physical;
 
 const PROVIDER: &str = "WebGpuExecutionProvider";
 
+// Only the standalone kit writes these markers. Do not hold the stderr lock
+// across a native call, or let a diagnostic I/O error affect its outcome.
+#[cfg(feature = "metal-check")]
+struct MetalStep<W: Write> {
+    out: W,
+    stage: &'static str,
+    start: std::time::Instant,
+    returned: bool,
+}
+
+#[cfg(feature = "metal-check")]
+impl<W: Write> MetalStep<W> {
+    fn enter(mut out: W, stage: &'static str) -> Self {
+        let _ = writeln!(out, "metal_check {stage} enter 0");
+        let _ = out.flush();
+        Self {
+            out,
+            stage,
+            start: std::time::Instant::now(),
+            returned: false,
+        }
+    }
+
+    fn returned<T>(mut self, value: T) -> T {
+        self.returned = true;
+        value
+    }
+}
+
+#[cfg(feature = "metal-check")]
+impl<W: Write> Drop for MetalStep<W> {
+    fn drop(&mut self) {
+        let ms = self.start.elapsed().as_millis();
+        let phase = if self.returned { "returned" } else { "failed" };
+        let _ = writeln!(self.out, "metal_check {} {phase} {ms}", self.stage);
+        let _ = self.out.flush();
+    }
+}
+
+// Keep '?' at the original call site. On early return the guard records only
+// the failed stage and its duration, never the underlying error.
+macro_rules! metal_step {
+    ($name:expr, $call:expr $(,)?) => {{
+        #[cfg(feature = "metal-check")]
+        {
+            let step = MetalStep::enter(io::stderr(), $name);
+            let value = $call;
+            step.returned(value)
+        }
+        #[cfg(not(feature = "metal-check"))]
+        {
+            $call
+        }
+    }};
+}
+
 pub(super) struct Backend {
     registration: ort::ep::ExecutionProviderLibrary,
     #[cfg(windows)]
@@ -46,16 +102,19 @@ pub(super) fn initialize(
     let evidence = Arc::new(Mutex::new(Vec::new()));
     // Revalidate the provider lock even on a persisted CPU fallback. Damage
     // to a qualified resource pack must not be mistaken for incompatibility.
-    let plugin = resources
-        .webgpu
-        .as_ref()
-        .map(|p| resources.verify_asset(root, &p.plugin))
-        .transpose()?;
+    let plugin = metal_step!(
+        "verifyPlugin",
+        resources
+            .webgpu
+            .as_ref()
+            .map(|p| resources.verify_asset(root, &p.plugin))
+            .transpose()?
+    );
     let Some(expected) = resources.expected_adapter(request)? else {
         trace.call(NativeStage::Provider, || {
-            ort::init_from(core)?
-                .with_name("OOOSplat inference")
-                .commit();
+            let init = metal_step!("ortLoad", ort::init_from(core)?);
+            let init = metal_step!("ortConfigure", init.with_name("OOOSplat inference"));
+            metal_step!("ortCommit", init.commit());
             Ok(())
         })?;
         return Ok(None);
@@ -66,37 +125,49 @@ pub(super) fn initialize(
         .ok_or_else(|| error("WebGPU not configured"))?;
     let plugin = plugin.ok_or_else(|| error("WebGPU plugin missing"))?;
     #[cfg(not(windows))]
-    let target = physical::Target::resolve(&expected, request.webgpu_binding.as_ref())
-        .ok_or(GpuCompatibility::AdapterUnconfirmed)?;
+    let target = metal_step!(
+        "resolveTarget",
+        physical::Target::resolve(&expected, request.webgpu_binding.as_ref())
+            .ok_or(GpuCompatibility::AdapterUnconfirmed)?
+    );
     let profile = tempfile::Builder::new()
         .prefix("webgpu-profile-")
         .tempdir_in(&request.output_root)?;
     let (env, registration) = trace.call(NativeStage::Provider, || {
         let capture = Arc::clone(&evidence);
-        let init = ort::init_from(core)?
-            .with_name("OOOSplat inference")
-            .with_logger(Arc::new(move |level, _, _, location, message| {
-                let lower = message.to_ascii_lowercase();
-                if location.to_ascii_lowercase().contains("webgpu")
-                    && lower.starts_with("webgpu ep selected physical adapter index ")
-                    && message.len() <= 2048
-                {
-                    if let Ok(mut lines) = capture.lock() {
-                        if lines.len() < 100 {
-                            lines.push(message.to_owned());
+        let init = metal_step!("ortLoad", ort::init_from(core)?);
+        let init = metal_step!(
+            "ortConfigure",
+            init.with_name("OOOSplat inference").with_logger(Arc::new(
+                move |level, _, _, location, message| {
+                    let lower = message.to_ascii_lowercase();
+                    if location.to_ascii_lowercase().contains("webgpu")
+                        && lower.starts_with("webgpu ep selected physical adapter index ")
+                        && message.len() <= 2048
+                    {
+                        if let Ok(mut lines) = capture.lock() {
+                            if lines.len() < 100 {
+                                lines.push(message.to_owned());
+                            }
                         }
+                        #[cfg(not(feature = "metal-check"))]
+                        eprintln!("webgpu_probe: {message}");
+                    } else if !cfg!(feature = "metal-check")
+                        && matches!(level, LogLevel::Error | LogLevel::Fatal)
+                    {
+                        eprintln!("ort: {message}");
                     }
-                    eprintln!("webgpu_probe: {message}");
-                } else if matches!(level, LogLevel::Error | LogLevel::Fatal) {
-                    eprintln!("ort: {message}");
                 }
-            }));
-        init.commit();
-        let env = ort::environment::current()?;
-        env.set_log_level(LogLevel::Info);
-        let registration = env
-            .register_ep_library("ooo_webgpu", plugin)
-            .map_err(|e| execution_error(request.device, Box::new(e)))?;
+            ))
+        );
+        metal_step!("ortCommit", init.commit());
+        let env = metal_step!("ortCurrent", ort::environment::current()?);
+        metal_step!("setLogLevel", env.set_log_level(LogLevel::Info));
+        let registration = metal_step!(
+            "registerEpLibrary",
+            env.register_ep_library("ooo_webgpu", plugin)
+                .map_err(|e| execution_error(request.device, Box::new(e)))?
+        );
         Ok((env, registration))
     })?;
     let backend = Backend {
@@ -119,7 +190,7 @@ pub(super) fn initialize(
 
 impl Backend {
     pub(super) fn close(self) -> Result<()> {
-        self.registration.unregister()?;
+        metal_step!("unregisterEpLibrary", self.registration.unregister()?);
         Ok(())
     }
     pub(super) fn session(
@@ -137,19 +208,29 @@ impl Backend {
         // ORT's convenience iterator returns empty on enumeration errors as
         // well. Our full runtime always lists the CPU: no devices at all is
         // not affirmative evidence that the selected GPU is incompatible.
+        let model = self.observed.get().is_some();
         let mut builder = trace.call(NativeStage::Device, || {
-            let mut devices = env.devices().peekable();
-            if devices.peek().is_none() {
-                return Err(error("ORT device enumeration failed"));
-            }
-            let mut selected = None;
-            for d in devices {
-                if d.ep()? == PROVIDER {
-                    selected = Some(d);
-                    break;
+            let dev = metal_step!(
+                if model {
+                    "modelDevices"
+                } else {
+                    "probeDevices"
+                },
+                {
+                    let mut devices = env.devices().peekable();
+                    if devices.peek().is_none() {
+                        return Err(error("ORT device enumeration failed"));
+                    }
+                    let mut selected = None;
+                    for d in devices {
+                        if d.ep()? == PROVIDER {
+                            selected = Some(d);
+                            break;
+                        }
+                    }
+                    selected.ok_or(GpuCompatibility::AdapterUnavailable)?
                 }
-            }
-            let dev = selected.ok_or(GpuCompatibility::AdapterUnavailable)?;
+            );
             let mut options = vec![(format!("{PROVIDER}.adapterIndex"), index.to_string())];
             #[cfg(windows)]
             options.push((
@@ -163,30 +244,43 @@ impl Backend {
             }
             // A fast MatMul and the model can start in the same timestamp
             // tick. Never let a previous profile satisfy the model session.
-            let prefix = if self.observed.get().is_some() {
-                "model"
-            } else {
-                "matmul"
-            };
-            let builder = builder
-                .with_devices([dev], Some(&options))
-                .map_err(|e| error(e.to_string()))?
-                .with_log_level(LogLevel::Info)
-                .map_err(|e| error(e.to_string()))?
-                .with_profiling(self.profile.path().join(prefix))
-                .map_err(|e| error(e.to_string()))?;
+            let prefix = if model { "model" } else { "matmul" };
+            let builder = metal_step!(
+                if model {
+                    "modelConfigure"
+                } else {
+                    "probeConfigure"
+                },
+                builder
+                    .with_devices([dev], Some(&options))
+                    .map_err(|e| error(e.to_string()))?
+                    .with_log_level(LogLevel::Info)
+                    .map_err(|e| error(e.to_string()))?
+                    .with_profiling(self.profile.path().join(prefix))
+                    .map_err(|e| error(e.to_string()))?
+            );
             Ok(builder)
         })?;
-        let session = trace.call(NativeStage::Session, || {
-            builder
-                .commit_from_file(graph)
-                .map_err(|e| execution_error(Device::WebGpu { index }, Box::new(e)))
-        })?;
-        let lines = self
-            .evidence
-            .lock()
-            .map_err(|_| error("Missing adapter evidence"))?;
-        self.validate_session(&lines, index)?;
+        let session = metal_step!(
+            if model {
+                "modelSession"
+            } else {
+                "probeSession"
+            },
+            {
+                let session = trace.call(NativeStage::Session, || {
+                    builder
+                        .commit_from_file(graph)
+                        .map_err(|e| execution_error(Device::WebGpu { index }, Box::new(e)))
+                })?;
+                let lines = self
+                    .evidence
+                    .lock()
+                    .map_err(|_| error("Missing adapter evidence"))?;
+                self.validate_session(&lines, index)?;
+                session
+            }
+        );
         Ok(session)
     }
 
@@ -257,18 +351,21 @@ impl Backend {
         before: physical::Snapshot,
         #[cfg(windows)] binding: Option<&crate::WebGpuBinding>,
     ) -> Result<serde_json::Value> {
-        let (gpu, proof) = self.measure(
-            before,
-            index,
-            #[cfg(windows)]
-            binding,
-        )?;
-        let count = Self::profile_nodes(session, true)?;
-        self.observed
-            .set((index, gpu))
-            .map_err(|_| error("Duplicate adapter qualification"))?;
-        let mut receipt = self.receipt(job, count, proof)?;
-        receipt["event"] = "adapterQualified".into();
+        let receipt = metal_step!("probeEvidence", {
+            let (gpu, proof) = self.measure(
+                before,
+                index,
+                #[cfg(windows)]
+                binding,
+            )?;
+            let count = Self::profile_nodes(session, true)?;
+            self.observed
+                .set((index, gpu))
+                .map_err(|_| error("Duplicate adapter qualification"))?;
+            let mut receipt = self.receipt(job, count, proof)?;
+            receipt["event"] = "adapterQualified".into();
+            receipt
+        });
         Ok(receipt)
     }
 
@@ -326,22 +423,24 @@ impl Backend {
         if self.measured.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let (index, expected) = self
-            .observed
-            .get()
-            .ok_or(GpuCompatibility::AdapterUnconfirmed)?;
-        let (gpu, proof) = self.measure(
-            before.ok_or(GpuCompatibility::AdapterUnconfirmed)?,
-            *index,
-            #[cfg(windows)]
-            Some(&expected.binding(*index)),
-        )?;
-        if &gpu != expected {
-            return Err(GpuCompatibility::AdapterUnconfirmed.into());
-        }
-        let count = Self::profile_nodes(session, false)?;
-        println!("{}", self.receipt(job, count, proof)?);
-        self.measured.store(true, Ordering::Relaxed);
+        metal_step!("modelEvidence", {
+            let (index, expected) = self
+                .observed
+                .get()
+                .ok_or(GpuCompatibility::AdapterUnconfirmed)?;
+            let (gpu, proof) = self.measure(
+                before.ok_or(GpuCompatibility::AdapterUnconfirmed)?,
+                *index,
+                #[cfg(windows)]
+                Some(&expected.binding(*index)),
+            )?;
+            if &gpu != expected {
+                return Err(GpuCompatibility::AdapterUnconfirmed.into());
+            }
+            let count = Self::profile_nodes(session, false)?;
+            println!("{}", self.receipt(job, count, proof)?);
+            self.measured.store(true, Ordering::Relaxed);
+        });
         Ok(())
     }
 }
@@ -427,6 +526,7 @@ pub(super) fn execution_error(
 ) -> Box<dyn std::error::Error + Send + Sync> {
     if let Some(e) = err.downcast_ref::<ort::Error>() {
         if let Some(reason) = capability_reason(device, e.code(), &e.to_string()) {
+            #[cfg(not(feature = "metal-check"))]
             eprintln!("webgpu_error: {err}");
             return Box::new(reason);
         }
@@ -478,6 +578,53 @@ fn capability_reason(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "metal-check")]
+    #[test]
+    fn metal_markers_flush_before_the_call_and_never_include_its_error() {
+        #[derive(Default)]
+        struct Sink {
+            bytes: Vec<u8>,
+            flushes: usize,
+        }
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+        fn call(out: &mut Sink, value: Result<u32>) -> Result<u32> {
+            let step = MetalStep::enter(out, "ortLoad");
+            assert_eq!(step.out.flushes, 1);
+            assert_eq!(step.out.bytes, b"metal_check ortLoad enter 0\n");
+            let result = value?;
+            Ok(step.returned(result))
+        }
+        for success in [false, true] {
+            let mut out = Sink::default();
+            let result = call(
+                &mut out,
+                success.then_some(5).ok_or_else(|| error("/private/error")),
+            );
+            assert_eq!(result.ok(), success.then_some(5));
+            assert_eq!(out.flushes, 2);
+            let phase = if success { "returned" } else { "failed" };
+            let text = String::from_utf8(out.bytes).unwrap();
+            let prefix = format!("metal_check ortLoad enter 0\nmetal_check ortLoad {phase} ");
+            assert!(text
+                .strip_prefix(&prefix)
+                .unwrap()
+                .strip_suffix('\n')
+                .unwrap()
+                .parse::<u64>()
+                .is_ok());
+        }
+    }
+
     #[test]
     fn native_ep_only_accepts_explicit_vulkan_and_d3d12_options() {
         assert_eq!(dawn_option("windows", Some("D3D12")), Some("D3D12"));

@@ -2,6 +2,9 @@
 //! does not load ONNX Runtime or any accelerator library.
 use serde::{Deserialize, Serialize};
 
+#[cfg(all(feature = "metal-check", target_os = "macos"))]
+mod metal_kit;
+
 #[cfg(feature = "geometry-core")]
 pub mod native_adapter;
 #[cfg(all(windows, feature = "geometry-core"))]
@@ -380,6 +383,14 @@ pub fn verified_asset(root: &Path, asset: &Asset) -> Result<PathBuf> {
 /// Check every component, not just the canonical leaf: an installed DLL or
 /// model cannot be substituted with a symlink/junction out of the package.
 fn bundled_path(root: &Path, relative: &Path) -> Result<PathBuf> {
+    #[cfg(all(feature = "metal-check", target_os = "macos"))]
+    if let Some(mapped) = metal_kit::asset(root, relative)? {
+        return Ok(mapped);
+    }
+    checked_asset(root, relative)
+}
+
+fn checked_asset(root: &Path, relative: &Path) -> Result<PathBuf> {
     let portable = relative
         .to_str()
         .ok_or_else(|| error("Invalid bundled inference resource path"))?;

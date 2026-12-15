@@ -1,5 +1,5 @@
 //! Standalone, offline acceptance check for the Apple Silicon candidate pack.
-//! Build the example with --features worker. No application code calls it.
+//! Build the packaged example with --features metal-check. No application code calls it.
 use std::process::ExitCode;
 
 #[cfg(feature = "worker")]
