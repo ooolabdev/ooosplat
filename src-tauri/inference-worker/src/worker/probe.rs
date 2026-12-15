@@ -43,8 +43,8 @@ fn tensor_info(name: &[u8]) -> Vec<u8> {
 
 fn graph() -> Vec<u8> {
     // MatMul(A, W) with a real runtime input and a 1 MiB initializer. The
-    // initializer also lets native inventory observe device allocation at
-    // session creation, before accepting any GPU work on this device.
+    // initializer is uploaded during setup. Measure only after setup so
+    // that allocating the weights alone cannot qualify an adapter.
     let mut weights = Vec::new();
     number(&mut weights, 1, EDGE);
     number(&mut weights, 1, EDGE);
@@ -73,7 +73,7 @@ fn graph() -> Vec<u8> {
     model
 }
 
-pub(super) fn run(request: &Request, runtime: &Runtime) -> Result<()> {
+pub(super) fn run(request: &Request, runtime: &Runtime) -> Result<serde_json::Value> {
     let tmp = tempfile::Builder::new()
         .prefix("adapter-probe-")
         .tempdir_in(&request.output_root)?;
@@ -81,6 +81,8 @@ pub(super) fn run(request: &Request, runtime: &Runtime) -> Result<()> {
     std::fs::write(&path, graph())?;
     let mut session = runtime.session(&path)?;
     let input = Tensor::from_array(([EDGE, EDGE], vec![0.25f32; EDGE * EDGE]))?;
+    let before =
+        webgpu::physical::Snapshot::capture().ok_or(GpuCompatibility::AdapterUnconfirmed)?;
     {
         let outputs = runtime.trace.call(NativeStage::MatMul, || {
             session
@@ -96,9 +98,19 @@ pub(super) fn run(request: &Request, runtime: &Runtime) -> Result<()> {
             return Err(error("WebGPU adapter probe produced invalid results"));
         }
     }
+    let Device::WebGpu { index } = runtime.device else {
+        return Err(error("Invalid probe device"));
+    };
     runtime
         .webgpu
         .as_ref()
         .ok_or(GpuCompatibility::AdapterUnconfirmed)?
-        .verify_execution(&mut session, &request.job_id)
+        .qualify(
+            &mut session,
+            &request.job_id,
+            index,
+            before,
+            #[cfg(windows)]
+            request.webgpu_binding.as_ref(),
+        )
 }

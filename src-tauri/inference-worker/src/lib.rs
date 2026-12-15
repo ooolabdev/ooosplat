@@ -3,6 +3,46 @@
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "geometry-core")]
+pub mod native_adapter;
+#[cfg(all(windows, feature = "geometry-core"))]
+pub mod windows_adapter;
+
+/// Local enumeration data only. Ordinals, LUID and registry ID are session scoped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PhysicalAdapter {
+    pub pci_bus_id: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub preferred_index: u32,
+    pub luid: u64,
+    pub registry_id: Option<u64>,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WebGpuBinding {
+    pub adapter_index: u32,
+    pub pci_bus_id: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_id: Option<u64>,
+}
+
+impl PhysicalAdapter {
+    pub fn binding(&self, adapter_index: u32) -> WebGpuBinding {
+        WebGpuBinding {
+            adapter_index,
+            pci_bus_id: self.pci_bus_id.clone(),
+            vendor_id: self.vendor_id,
+            device_id: self.device_id,
+            registry_id: self.registry_id,
+        }
+    }
+}
+
+#[cfg(feature = "geometry-core")]
 pub mod geometry_core;
 #[cfg(feature = "geometry-gpu")]
 pub mod geometry_gpu;
@@ -10,6 +50,15 @@ pub mod geometry_gpu;
 pub mod geometry_job;
 #[cfg(feature = "geometry-core")]
 pub mod geometry_schedule;
+#[cfg(all(
+    feature = "geometry-gpu",
+    any(
+        test,
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+mod native_gpu;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -248,6 +297,9 @@ pub struct Request {
     /// the resource manifest so their saved map identities do not change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_adapter: Option<String>,
+    /// Execution-only relocation. Map identity uses the original device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webgpu_binding: Option<WebGpuBinding>,
     pub input_root: PathBuf,
     pub output_root: PathBuf,
     pub model: ModelRequest,
@@ -560,6 +612,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn windows_bindings_keep_their_exact_wire_format_and_metal_has_an_independent_id() {
+        let legacy =
+            r#"{"adapterIndex":3,"pciBusId":"0000:01:00.0","vendorId":4318,"deviceId":123}"#;
+        let read: WebGpuBinding = serde_json::from_str(legacy).unwrap();
+        assert_eq!(read.registry_id, None);
+        assert_eq!(serde_json::to_string(&read).unwrap(), legacy);
+        let gpu = PhysicalAdapter {
+            registry_id: Some(17),
+            ..Default::default()
+        };
+        let binding = serde_json::to_value(gpu.binding(0)).unwrap();
+        assert_eq!(binding["registryId"], 17);
+        assert_eq!(binding["pciBusId"], "");
+        assert_eq!(binding["vendorId"], 0);
+        assert_eq!(binding["deviceId"], 0);
+    }
+
+    #[test]
     fn bundled_assets_are_relative_and_content_bound() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("native.bin"), b"locked").unwrap();
@@ -646,6 +716,7 @@ mod tests {
             model_id: MOGE2_MODEL_ID.into(),
             device: Device::WebGpu { index: 0 },
             expected_adapter: None,
+            webgpu_binding: None,
             input_root: "images".into(),
             output_root: "maps".into(),
             model: ModelRequest::Moge2 {
@@ -668,6 +739,10 @@ mod tests {
         assert_eq!(image_identity(&request, &view, true).unwrap(), legacy);
         request.expected_adapter = Some("GPU A".into());
         let a = image_identity(&request, &view, true).unwrap();
+        request.webgpu_binding = Some(PhysicalAdapter::default().binding(2));
+        assert_eq!(image_identity(&request, &view, true).unwrap(), a);
+        request.webgpu_binding.as_mut().unwrap().registry_id = Some(123);
+        assert_eq!(image_identity(&request, &view, true).unwrap(), a);
         request.expected_adapter = Some("GPU B".into());
         let b = image_identity(&request, &view, true).unwrap();
         assert_ne!(a, legacy);

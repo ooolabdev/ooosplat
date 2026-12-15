@@ -2,6 +2,13 @@
 
 The app loads the native libraries from the installed resource pack. Downloads,
 the Python wheel wrappers and model conversion tools never enter the application.
+
+Linux release bundles enable Vulkan qualification by default. For a separate
+native MoGe candidate, set OOOSPLAT_BUILD_NATIVE_WEBGPU_CANDIDATE to
+linux-x86_64 or macos-aarch64 on the Tauri build command. Both prepare and
+verify in the beforeBuild hook then use the same policy. Linux release smoke
+defaults to CPU. To require real GPU proof, pass --gpu-name and --sample.
+Diagnostic packs additionally require --native-webgpu-candidate for smoke.
 """
 
 import argparse
@@ -29,6 +36,8 @@ LOCK_PATH = WORKSPACE / "engines" / "inference-runtime.json"
 CACHE = WORKSPACE / ".cache" / "inference-bundle"
 DESTINATION = WORKSPACE / "engines" / "inference" / "bundle"
 WORKER = "ooo-splat-inference-webgpu"
+CANDIDATE_ENV = "OOOSPLAT_BUILD_NATIVE_WEBGPU_CANDIDATE"
+CANDIDATE_TARGETS = ("linux-x86_64", "macos-aarch64")
 
 # Archive members are explicit. Python bindings and the preview D3D12 SDK
 # must never leak into the installer. On Windows the provider uses the
@@ -42,7 +51,7 @@ NATIVE = {
     "linux-x86_64": {
         "runtime": ["onnxruntime/capi/libonnxruntime.so.1.24.4", "onnxruntime/capi/libonnxruntime_providers_shared.so"],
         "webgpu": ["onnxruntime_ep_webgpu/libonnxruntime_providers_webgpu.so"],
-        "backend": "Vulkan", "autoBind": False,
+        "backend": "Vulkan", "autoBind": True,
     },
     "macos-aarch64": {
         "runtime": ["onnxruntime/capi/libonnxruntime.1.24.4.dylib"],
@@ -252,7 +261,16 @@ def native_names(target):
     return worker, files
 
 
-def verify_pack(root, lock, target, compare_with=None):
+def native_policy(target, native_webgpu_candidate):
+    if native_webgpu_candidate is False:
+        return NATIVE[target]
+    if native_webgpu_candidate is not True or target not in CANDIDATE_TARGETS:
+        raise ValueError("Native WebGPU candidates require Linux x86_64 or Apple Silicon")
+    return {**NATIVE[target], "autoBind": True}
+
+
+def verify_pack(root, lock, target, compare_with=None, *, native_webgpu_candidate=False):
+    policy = native_policy(target, native_webgpu_candidate)
     root = root.resolve(strict=True)
     manifest_path = owned_file(root, "resources.json")
     if compare_with is not None and manifest_path.read_bytes() != compare_with.read_bytes():
@@ -262,7 +280,6 @@ def verify_pack(root, lock, target, compare_with=None):
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     meta = json.loads(owned_file(root, "BUILD-INFO.json").read_text(encoding="utf-8"))
     os_name, arch = target.split("-", 1)
-    policy = NATIVE[target]
     worker, native = native_names(target)
     core, provider = [PurePosixPath(policy[role][0]).name for role in ("runtime", "webgpu")]
     expected_libraries = {f"runtime/{name}" for name in native if name not in (core, provider)}
@@ -277,10 +294,20 @@ def verify_pack(root, lock, target, compare_with=None):
     webgpu = manifest["webgpu"]
     if (manifest["worker"]["path"] != f"runtime/{worker}" or manifest["runtime"]["path"] != f"runtime/{core}"
             or webgpu["plugin"]["path"] != f"runtime/{provider}" or webgpu["adapters"] != {}
-            or webgpu["autoBind"] is not policy["autoBind"] or webgpu["dawnBackend"] != policy["backend"]
+            or webgpu.get("autoBind") is not policy["autoBind"] or webgpu["dawnBackend"] != policy["backend"]
             or {a["path"] for a in manifest["runtimeLibraries"]} != expected_libraries
             or {f.name for f in (root / "runtime").iterdir()} != {worker, *native}):
         raise ValueError("Unexpected native inference files or adapter policy")
+    if native_webgpu_candidate or target == "linux-x86_64":
+        marker = "nativeWebgpuCandidateSha256" if native_webgpu_candidate else "nativeWebgpuReleaseSha256"
+        forbidden = "nativeWebgpuReleaseSha256" if native_webgpu_candidate else "nativeWebgpuCandidateSha256"
+        if (meta.get(marker) != digest(manifest_path) or forbidden in meta
+                or set(webgpu) != {"plugin", "adapters", "autoBind", "dawnBackend"}
+                or len(manifest["runtimeLibraries"]) != len(expected_libraries)
+                or manifest.get("cuda") is not False or manifest.get("directml") is not False):
+            raise ValueError("Invalid native WebGPU manifest or build provenance")
+    elif "nativeWebgpuCandidateSha256" in meta or "nativeWebgpuReleaseSha256" in meta:
+        raise ValueError("Unexpected native WebGPU provenance")
     for item in [manifest["worker"], manifest["runtime"], webgpu["plugin"], expected_graph, *manifest["runtimeLibraries"]]:
         if digest(owned_file(root, item["path"])) != item["sha256"]:
             raise ValueError(f"Bundled inference checksum mismatch: {item['path']}")
@@ -369,10 +396,37 @@ def fetch_resources(lock, target, model_file):
     return archives, model, provenance
 
 
-def prepare(lock, target, model_file):
+def write_pack_metadata(stage, lock, target, *, native_webgpu_candidate=False):
+    policy = native_policy(target, native_webgpu_candidate)
+    worker, native = native_names(target)
+    core, provider = [PurePosixPath(policy[role][0]).name for role in ("runtime", "webgpu")]
+    os_name, arch = target.split("-", 1)
+    config = {
+        "version": 1, "bundled": True, "platform": os_name, "architecture": arch,
+        "runtimeVersion": lock["runtimeVersion"], "brushSha256": brush_identity(target),
+        "worker": asset(stage, f"runtime/{worker}"), "runtime": asset(stage, f"runtime/{core}"),
+        "models": {lock["model"]["id"]: {"graphs": {"geometry": asset(stage, "models/moge2-vitb-normal/model.onnx")}}},
+        "runtimeLibraries": [asset(stage, f"runtime/{name}") for name in sorted(native) if name not in (core, provider)],
+        "cuda": False, "directml": False, "geometryComputeProtocol": 3,
+        "webgpu": {"plugin": asset(stage, f"runtime/{provider}"), "adapters": {}, "autoBind": policy["autoBind"], "dawnBackend": policy["backend"]},
+    }
+    json_write(stage / "resources.json", config)
+    meta = {"schemaVersion": 1, "platform": target, "lockSha256": digest(LOCK_PATH),
+            "archives": {role: spec["sha256"] for role, spec in lock["platforms"][target].items()},
+            "modelSource": {k: lock["model"][k] for k in ("revision", "url", "sha256", "originalWeights")},
+            "runtimeSources": lock["platforms"][target],
+            "licenses": {file.name: digest(file) for file in (stage / "licenses").iterdir()}}
+    if native_webgpu_candidate:
+        meta["nativeWebgpuCandidateSha256"] = digest(stage / "resources.json")
+    elif target == "linux-x86_64":
+        meta["nativeWebgpuReleaseSha256"] = digest(stage / "resources.json")
+    json_write(stage / "BUILD-INFO.json", meta)
+
+
+def prepare(lock, target, model_file, *, native_webgpu_candidate=False):
     if target != host_platform():
         raise ValueError("The worker must be packaged on its native target platform")
-    policy = NATIVE[target]
+    policy = native_policy(target, native_webgpu_candidate)
     archives, model, provenance = fetch_resources(lock, target, model_file)
     if digest(brush_path(target)) != brush_identity(target):
         raise ValueError("The bundled Brush runtime does not match the inference pack")
@@ -380,7 +434,7 @@ def prepare(lock, target, model_file):
     # Reuse the same Cargo cache/target as the application's bundle build.
     subprocess.run(["cargo", "build", "--manifest-path", manifest, "--locked", "--release", "-p", "ooo-splat-inference", "--features", "worker", "--bin", WORKER], cwd=WORKSPACE, check=True)
     metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--manifest-path", manifest, "--format-version", "1", "--no-deps"], cwd=WORKSPACE, text=True))
-    worker, native = native_names(target)
+    worker, _ = native_names(target)
     worker_source = Path(metadata["target_directory"]) / "release" / worker
     stage = Path(tempfile.mkdtemp(prefix="stage-", dir=CACHE))
     backup = CACHE / f"previous-{uuid.uuid4().hex}"
@@ -404,29 +458,13 @@ def prepare(lock, target, model_file):
             file.chmod(0o755)
         if target.startswith("macos-"):
             prepare_macos_native(stage / "runtime")
-        core, provider = [PurePosixPath(policy[role][0]).name for role in ("runtime", "webgpu")]
-        os_name, arch = target.split("-", 1)
-        config = {
-            "version": 1, "bundled": True, "platform": os_name, "architecture": arch,
-            "runtimeVersion": lock["runtimeVersion"], "brushSha256": brush_identity(target),
-            "worker": asset(stage, f"runtime/{worker}"), "runtime": asset(stage, f"runtime/{core}"),
-            "models": {lock["model"]["id"]: {"graphs": {"geometry": asset(stage, "models/moge2-vitb-normal/model.onnx")}}},
-            "runtimeLibraries": [asset(stage, f"runtime/{name}") for name in sorted(native) if name not in (core, provider)],
-            "cuda": False, "directml": False, "geometryComputeProtocol": 3,
-            "webgpu": {"plugin": asset(stage, f"runtime/{provider}"), "adapters": {}, "autoBind": policy["autoBind"], "dawnBackend": policy["backend"]},
-        }
-        json_write(stage / "resources.json", config)
-        json_write(stage / "BUILD-INFO.json", {"schemaVersion": 1, "platform": target, "lockSha256": digest(LOCK_PATH),
-                   "archives": {role: spec["sha256"] for role, spec in lock["platforms"][target].items()},
-                   "modelSource": {k: lock["model"][k] for k in ("revision", "url", "sha256", "originalWeights")},
-                   "runtimeSources": lock["platforms"][target],
-                   "licenses": {file.name: digest(file) for file in (stage / "licenses").iterdir()}})
+        write_pack_metadata(stage, lock, target, native_webgpu_candidate=native_webgpu_candidate)
         # mkdtemp itself is private (0700); packaged directories must remain
         # readable after a root-owned DEB or a machine-wide installation.
         stage.chmod(0o755)
         for file in stage.rglob("*"):
             file.chmod(0o755 if file.is_dir() or file.parent == stage / "runtime" else 0o644)
-        verify_pack(stage, lock, target)
+        verify_pack(stage, lock, target, native_webgpu_candidate=native_webgpu_candidate)
         if DESTINATION.exists():
             if redirected(DESTINATION) or not (DESTINATION / "BUILD-INFO.json").is_file() or not DESTINATION.resolve().is_relative_to(WORKSPACE):
                 raise ValueError("Refusing to replace an unrecognized inference directory")
@@ -544,16 +582,97 @@ def clean_environment(root=None):
     return env
 
 
-def parsed_events(output, job):
+def parsed_events(output, job, *, strict=False):
     events = []
     for line in output.splitlines():
         try:
             event = json.loads(line)
         except ValueError:
+            if strict and line.lstrip().startswith("{"):
+                raise ValueError("Malformed native inference event")
             continue
+        if strict and (not isinstance(event, dict) or type(event.get("version")) is not int
+                       or event["version"] != 1 or event.get("jobId") != job):
+            raise ValueError("Native inference event belongs to another request or protocol")
         if isinstance(event, dict) and event.get("version") == 1 and event.get("jobId") == job:
             events.append(event)
     return events
+
+
+def positive_uint(value, bits):
+    return type(value) is int and 0 < value < (1 << bits)
+
+
+def physical_binding(target, pci_bus_id=None, vendor_id=None, device_id=None, registry_id=None):
+    # A Dawn ordinal is added separately for each attempt. Never persist the
+    # build machine's IDs in the bundle or use a name as physical evidence.
+    if target == "linux-x86_64":
+        if (not isinstance(pci_bus_id, str) or not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]", pci_bus_id)
+                or pci_bus_id == "0000:00:00.0" or type(vendor_id) is not int or vendor_id not in (0x1002, 0x8086, 0x10de)
+                or not positive_uint(device_id, 16) or device_id == 0xffff or registry_id is not None):
+            raise ValueError("Linux requires a lowercase PCI BDF, vendor ID and device ID")
+        return {"pciBusId": pci_bus_id, "vendorId": vendor_id, "deviceId": device_id}
+    if (target != "macos-aarch64" or not positive_uint(registry_id, 64)
+            or any(value is not None for value in (pci_bus_id, vendor_id, device_id))):
+        raise ValueError("Apple Silicon requires a nonzero Metal registry ID only")
+    return {"pciBusId": "", "vendorId": 0, "deviceId": 0, "registryId": registry_id}
+
+
+def candidate_binding(target, request, events, *, probe_receipt=None):
+    index = request["device"]["index"]
+    if probe_receipt is None:
+        stages = [(stage, phase) for stage in ("provider", "device", "session", "matMul")
+                  for phase in ("enter", "returned")]
+        if ([(e.get("stage"), e.get("phase")) for e in events[:-1]] != stages
+                or any(e.get("event") != "probeNative" or e.get("device") != request["device"]
+                       or type(e["device"]["index"]) is not int for e in events[:-1])
+                or events[-1].get("event") != "adapterQualified"):
+            raise ValueError("Missing or inconsistent native WebGPU probe stages")
+        receipt = events[-1]
+    else:
+        if [e.get("event") for e in events] != ["backendVerified", "imageComplete"]:
+            raise ValueError("The MoGe request did not independently prove WebGPU execution")
+        receipt = events[0]
+        if (probe_receipt["jobId"] == request["jobId"]
+                or probe_receipt["dawnAdapterCount"] != receipt.get("dawnAdapterCount")):
+            raise ValueError("Native probe and inference must independently confirm the same Dawn inventory")
+    count = receipt.get("dawnAdapterCount")
+    evidence = receipt.get("bindingEvidence")
+    if (receipt.get("provider") != "WebGPU" or receipt.get("adapter") != request["expectedAdapter"]
+            or type(receipt.get("index")) is not int or receipt["index"] != index
+            or not positive_uint(receipt.get("gpuComputeNodes"), 64)
+            or receipt.get("dawnBackend") != NATIVE[target]["backend"]
+            or not positive_uint(count, 32) or not 0 <= index < count
+            or (evidence in ("metalAllocation", "drmAllocation") and count != 1)):
+        raise ValueError("Invalid native WebGPU dispatch or Dawn adapter evidence")
+    if target == "linux-x86_64":
+        if evidence not in ("drmEngine", "drmAllocation") or "adapterRegistryId" in receipt:
+            raise ValueError("Missing or ambiguous Linux DRM evidence")
+    elif evidence != "metalAllocation" or any(k in receipt for k in ("adapterPciBusId", "vendorId", "deviceId")):
+        raise ValueError("Missing or ambiguous Metal allocation evidence")
+    observed = physical_binding(target, receipt.get("adapterPciBusId"), receipt.get("vendorId"),
+                                receipt.get("deviceId"), receipt.get("adapterRegistryId"))
+    binding = request.get("webgpuBinding")
+    if (probe_receipt is not None or binding is not None) and binding != {"adapterIndex": index, **observed}:
+        raise ValueError("Native WebGPU execution used a different physical adapter")
+    return observed
+
+
+def candidate_map_identity(request):
+    # Match inference::image_identity, including serde field order and exact
+    # f64 bits. The physical execution binding is deliberately not a cache key.
+    params = request["model"]["parameters"]
+    image, = params["images"]
+    camera = image["camera"]
+    view = {"name": image["name"], "sha256": image["sha256"],
+            "camera": {"width": camera["width"], "height": camera["height"],
+                       **{k: struct.pack(">d", camera[k]).hex() for k in ("fx", "fy", "cx", "cy")}}}
+    device = request["device"]
+    key = [request["version"], 1, request["resourceSha256"], request["modelId"],
+           {"kind": device["kind"], **device}, view, params["normals"], 1064, 1200]
+    if "expectedAdapter" in request:
+        key = [key, request["expectedAdapter"]]
+    return hashlib.sha256(json.dumps(key, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
 def map_metrics(cpu, gpu):
@@ -578,8 +697,16 @@ def map_metrics(cpu, gpu):
     return result
 
 
-def smoke(root, lock, target, cli=None, gpu_name=None, sample=None):
-    manifest = verify_pack(root, lock, target, DESTINATION / "resources.json" if root.resolve() != DESTINATION.resolve() else None)
+def smoke(root, lock, target, cli=None, gpu_name=None, sample=None, *, native_webgpu_candidate=False, binding=None):
+    strict_native = native_webgpu_candidate or target == "linux-x86_64"
+    if native_webgpu_candidate or (strict_native and (gpu_name is not None or binding is not None)):
+        if (sample is None or not gpu_name or not gpu_name.strip() or len(gpu_name.encode()) > 160
+                or re.search(r"[\x00-\x1f\x7f-\x9f]", gpu_name)):
+            raise ValueError("Native WebGPU smoke requires --gpu-name and a real PNG via --sample")
+    elif binding is not None:
+        raise ValueError("Explicit physical bindings require a native WebGPU smoke test")
+    manifest = verify_pack(root, lock, target, DESTINATION / "resources.json" if root.resolve() != DESTINATION.resolve() else None,
+                           native_webgpu_candidate=native_webgpu_candidate)
     if target != host_platform():
         raise ValueError("Real inference requires the native platform")
     CACHE.mkdir(parents=True, exist_ok=True)
@@ -601,6 +728,9 @@ def smoke(root, lock, target, cli=None, gpu_name=None, sample=None):
     worker = owned_file(root, manifest["worker"]["path"])
     env = clean_environment(runtime)
     report = {"platform": target, "manifestSha256": digest(root / "resources.json"), "modelSha256": lock["model"]["sha256"]}
+    sample_sha256 = digest(image)
+    if strict_native:
+        report["sampleSha256"] = sample_sha256
     print(f"Running native inference smoke test in {work}", flush=True)
 
     def execute(kind, index=None, probe=False):
@@ -609,10 +739,12 @@ def smoke(root, lock, target, cli=None, gpu_name=None, sample=None):
         request = {"version": 1, "jobId": job, "resourceManifest": str((root / "resources.json").resolve()),
                    "resourceSha256": report["manifestSha256"], "modelId": lock["model"]["id"], "device": {"kind": kind},
                    "inputRoot": str(inputs), "outputRoot": str(output), "model": {"kind": "moge2", "parameters": {"normals": True, "images": [] if probe else [
-                       {"name": image.name, "sha256": digest(image), "camera": {"width": width, "height": height, "fx": width, "fy": width, "cx": width / 2, "cy": height / 2}}]}}}
+                       {"name": image.name, "sha256": sample_sha256, "camera": {"width": width, "height": height, "fx": width, "fy": width, "cx": width / 2, "cy": height / 2}}]}}}
         if kind == "webgpu":
             request["device"]["index"] = index
             request["expectedAdapter"] = gpu_name
+            if binding is not None:
+                request["webgpuBinding"] = {**binding, "adapterIndex": index}
         path = work / f"request-{job}.json"
         json_write(path, request)
         import time
@@ -620,38 +752,57 @@ def smoke(root, lock, target, cli=None, gpu_name=None, sample=None):
         process = subprocess.run([worker, "--probe-webgpu" if probe else "--request", path], cwd=runtime, env=env,
                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
         (work / f"{job}.log").write_text(process.stdout + "\n" + process.stderr, encoding="utf-8")
-        events = parsed_events(process.stdout, job)
+        events = parsed_events(process.stdout, job, strict=strict_native)
         elapsed = time.monotonic() - start
-        return process, events, output, elapsed
+        return process, events, request, elapsed
 
     def infer(kind, index=None):
-        process, events, output, elapsed = execute(kind, index)
+        process, events, request, elapsed = execute(kind, index)
         if process.returncode:
             raise ValueError(f"Packaged {kind} inference failed (exit {process.returncode}): {process.stderr[-3000:]}")
+        if strict_native:
+            if kind == "webgpu":
+                candidate_binding(target, request, events, probe_receipt=report["probe"]["provider"])
+            elif [e.get("event") for e in events] != ["imageComplete"]:
+                raise ValueError("Unexpected GPU or failure event in CPU reference inference")
         completed = [e for e in events if e.get("event") == "imageComplete"]
         if len(completed) != 1 or completed[0].get("current") != 1 or completed[0].get("total") != 1:
             raise ValueError("Packaged inference did not complete a view")
         identity = completed[0]["mapIdentity"]
         if not re.fullmatch(r"[a-f0-9]{64}", identity):
             raise ValueError("Invalid inference receipt identity")
-        folder = output / identity
-        receipt = json.loads((folder / "receipt.json").read_text(encoding="utf-8"))
-        expected = (width, height) if max(width, height) <= 1064 else (max(1, math.floor(width * 1064 / max(width, height) + 0.5)), max(1, math.floor(height * 1064 / max(width, height) + 0.5)))
-        if receipt.get("inputIdentity") != identity:
+        if strict_native and (identity != candidate_map_identity(request)
+                or any(type(completed[0][k]) is not int for k in ("current", "total"))):
+            raise ValueError("Map identity does not match this native inference request")
+        receipt_file = owned_file(work, f"{kind}/{identity}/receipt.json")
+        if strict_native and receipt_file.stat().st_size > 4096:
+            raise ValueError("Oversized native inference receipt")
+        receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
+        scale = min(1.0, 1064 / max(width, height))
+        expected = tuple(max(1, math.floor(value * scale + 0.5)) for value in (width, height))
+        if receipt.get("inputIdentity") != identity or (strict_native and
+                (type(receipt.get("version")) is not int or receipt["version"] != 1)):
             raise ValueError("Packaged inference receipt mismatch")
         maps = []
-        for name in ("depth", "normal"):
-            file = folder / f"{name}.png"
+        for name, channels in (("depth", 1), ("normal", 3)):
+            file = owned_file(work, f"{kind}/{identity}/{name}.png")
             w, h, raster = read_map(file)
             if (w, h) != expected or receipt[name] != {"sha256": digest(file), "width": w, "height": h}:
                 raise ValueError("Packaged inference map identity mismatch")
+            if strict_native and (len(raster) != w * h * channels
+                    or any(type(receipt[name][k]) is not int for k in ("width", "height"))):
+                raise ValueError("Unexpected native inference raster format")
             maps.append(raster)
         if not any(maps[0]):
             raise ValueError("Packaged inference produced no valid depth")
+        if strict_native and not any(d and any(maps[1][3*i:3*i+3]) for i, d in enumerate(maps[0])):
+            raise ValueError("Packaged inference produced no matching depth and normal maps")
         verified = [e for e in events if e.get("event") == "backendVerified"]
-        if kind == "webgpu" and not (len(verified) == 1 and verified[0].get("adapter") == gpu_name and verified[0].get("gpuComputeNodes", 0) > 0):
+        if kind == "webgpu" and not strict_native and not (len(verified) == 1 and verified[0].get("adapter") == gpu_name and verified[0].get("gpuComputeNodes", 0) > 0):
             raise ValueError("Packaged inference did not prove GPU compute")
         report[kind] = {"seconds": round(elapsed, 3), "validDepthPixels": sum(bool(x) for x in maps[0]), "provider": verified}
+        if strict_native:
+            report[kind].update(jobId=request["jobId"], mapIdentity=identity, depth=receipt["depth"], normal=receipt["normal"])
         print(f"Packaged {kind} inference passed in {elapsed:.2f}s", flush=True)
         return maps
 
@@ -670,14 +821,21 @@ def smoke(root, lock, target, cli=None, gpu_name=None, sample=None):
             raise ValueError("This platform does not yet enable automatic GPU inference")
         chosen = None
         for index in range(16):
-            process, events, _, _ = execute("webgpu", index, probe=True)
+            process, events, request, elapsed = execute("webgpu", index, probe=True)
+            if strict_native and process.returncode == 0:
+                # Pin even a name-only probe to the hardware it actually used.
+                binding = candidate_binding(target, request, events)
+                report["probe"] = {"seconds": round(elapsed, 3), "provider": events[-1]}
+                chosen = index
+                break
             if process.returncode == 0 and any(e.get("event") == "adapterQualified" and e.get("index") == index and e.get("adapter") == gpu_name for e in events):
                 chosen = index
                 break
             if process.returncode != 78:
                 raise ValueError(f"Packaged GPU probe failed (exit {process.returncode}): {process.stderr[-3000:]}")
             reason = json.loads(process.stderr.strip().splitlines()[-1])
-            if reason.get("event") != "webgpuIncompatible" or reason.get("reason") != "adapter_unconfirmed":
+            if (reason.get("event") != "webgpuIncompatible" or reason.get("reason") != "adapter_unconfirmed"
+                    or (strict_native and any(e.get("event") != "probeNative" for e in events))):
                 raise ValueError(f"Packaged GPU could not be qualified: {reason}")
         if chosen is None:
             raise ValueError("No Dawn index could be bound to the requested GPU")
@@ -686,16 +844,50 @@ def smoke(root, lock, target, cli=None, gpu_name=None, sample=None):
     print(json.dumps(report, indent=2), flush=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("action", choices=["inspect", "fetch", "prepare", "verify", "smoke", "check-lock"])
     parser.add_argument("--platform", choices=["windows-x86_64", "linux-x86_64", "macos-aarch64"], default=host_platform())
     parser.add_argument("--pack", type=Path, default=DESTINATION)
     parser.add_argument("--model-file", type=Path, help="Reuse an exact hash-matching local model (build only)")
     parser.add_argument("--cli", type=Path, help="Check the installed CLI resource discovery before real inference")
-    parser.add_argument("--gpu-name", help="Require real WebGPU inference and CPU/GPU parity on this device")
-    parser.add_argument("--sample", type=Path, help="Optional local PNG for a real-image smoke test")
-    args = parser.parse_args()
+    parser.add_argument("--gpu-name", help="Require WebGPU dispatch and CPU/GPU parity on this device (Linux release defaults to CPU)")
+    parser.add_argument("--sample", type=Path, help="Local PNG required for Linux GPU and native candidate smoke tests")
+    parser.add_argument("--native-webgpu-candidate", action="store_true",
+                        help="Use diagnostic Linux x86_64 or Apple Silicon provenance, with --gpu-name and --sample for smoke")
+    parser.add_argument("--gpu-pci-bus-id", help="Linux smoke target, e.g. 0000:01:00.0")
+    for name in ("vendor", "device", "registry"):
+        platform_name = "Metal" if name == "registry" else "Linux PCI"
+        parser.add_argument(f"--gpu-{name}-id", type=lambda value: int(value, 0),
+                            help=f"{platform_name} {name} ID for native smoke (decimal or 0x-prefixed)")
+    args = parser.parse_args(argv)
+    # Tauri runs prepare and verify in separate npm processes. Only those
+    # build steps inherit this opt-in. Never infer it from a pack on disk.
+    if args.action in ("prepare", "verify") and CANDIDATE_ENV in os.environ:
+        if os.environ[CANDIDATE_ENV] != args.platform or args.platform != host_platform():
+            parser.error(f"{CANDIDATE_ENV} must exactly match the native target")
+        args.native_webgpu_candidate = True
+    if args.native_webgpu_candidate and (args.action not in ("prepare", "verify", "smoke")
+                                         or args.platform not in CANDIDATE_TARGETS):
+        parser.error("Native WebGPU candidates support only prepare, verify and smoke on Linux x86_64 or Apple Silicon")
+    ids = args.gpu_pci_bus_id, args.gpu_vendor_id, args.gpu_device_id, args.gpu_registry_id
+    args.binding = None
+    if (args.action == "smoke" and args.platform == "linux-x86_64" and args.gpu_name is not None
+            and (not args.gpu_name.strip() or args.sample is None)):
+        parser.error("Linux GPU smoke requires --gpu-name and --sample")
+    if any(value is not None for value in ids):
+        if args.action != "smoke" or not (args.native_webgpu_candidate or
+                (args.platform == "linux-x86_64" and args.gpu_name and args.sample)):
+            parser.error("Physical GPU IDs are only valid for native WebGPU smoke tests")
+        try:
+            args.binding = physical_binding(args.platform, *ids)
+        except ValueError as exc:
+            parser.error(str(exc))
+    return args
+
+
+def main():
+    args = parse_args()
     lock = load_lock()
     if args.action == "inspect":
         inspect(lock, args.platform)
@@ -703,11 +895,13 @@ def main():
         fetch_resources(lock, args.platform, args.model_file)
         print("Verified and cached inference archives, model and source notices.")
     elif args.action == "prepare":
-        prepare(lock, args.platform, args.model_file)
+        prepare(lock, args.platform, args.model_file, native_webgpu_candidate=args.native_webgpu_candidate)
     elif args.action == "verify":
-        verify_pack(args.pack.resolve(), lock, args.platform, DESTINATION / "resources.json" if args.pack.resolve() != DESTINATION.resolve() else None)
+        verify_pack(args.pack.resolve(), lock, args.platform, DESTINATION / "resources.json" if args.pack.resolve() != DESTINATION.resolve() else None,
+                    native_webgpu_candidate=args.native_webgpu_candidate)
     elif args.action == "smoke":
-        smoke(args.pack.resolve(), lock, args.platform, args.cli, args.gpu_name, args.sample)
+        smoke(args.pack.resolve(), lock, args.platform, args.cli, args.gpu_name, args.sample,
+              native_webgpu_candidate=args.native_webgpu_candidate, binding=args.binding)
     else:
         print("Verified inference download, model provenance and platform locks.")
 

@@ -4,13 +4,18 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
-mod physical;
+pub(super) mod physical;
 
 const PROVIDER: &str = "WebGpuExecutionProvider";
 
 pub(super) struct Backend {
     registration: ort::ep::ExecutionProviderLibrary,
+    #[cfg(windows)]
     expected: String,
+    #[cfg(not(windows))]
+    target: physical::Target,
+    observed: std::sync::OnceLock<(u32, crate::PhysicalAdapter)>,
+    dawn_count: std::sync::OnceLock<u32>,
     dawn_backend: Option<String>,
     evidence: Arc<Mutex<Vec<String>>>,
     // ORT profiles contain model internals and can be large. Keep the file
@@ -18,6 +23,17 @@ pub(super) struct Backend {
     profile: tempfile::TempDir,
     measured: AtomicBool,
     _environment: Arc<Environment>,
+}
+
+fn dawn_option<'a>(os: &str, configured: Option<&'a str>) -> Option<&'a str> {
+    match os {
+        // WebGPU EP 0.6.0 only accepts "Vulkan" and "D3D12" as explicit
+        // values. On Apple Silicon use its native default and require
+        // actual Metal work on the sole MTLDevice in both sessions.
+        "macos" => None,
+        "linux" => Some("Vulkan"),
+        _ => configured,
+    }
 }
 
 pub(super) fn initialize(
@@ -49,6 +65,9 @@ pub(super) fn initialize(
         .as_ref()
         .ok_or_else(|| error("WebGPU not configured"))?;
     let plugin = plugin.ok_or_else(|| error("WebGPU plugin missing"))?;
+    #[cfg(not(windows))]
+    let target = physical::Target::resolve(&expected, request.webgpu_binding.as_ref())
+        .ok_or(GpuCompatibility::AdapterUnconfirmed)?;
     let profile = tempfile::Builder::new()
         .prefix("webgpu-profile-")
         .tempdir_in(&request.output_root)?;
@@ -82,8 +101,14 @@ pub(super) fn initialize(
     })?;
     let backend = Backend {
         registration,
+        #[cfg(windows)]
         expected,
-        dawn_backend: pack.dawn_backend.clone(),
+        #[cfg(not(windows))]
+        target,
+        observed: std::sync::OnceLock::new(),
+        dawn_count: std::sync::OnceLock::new(),
+        dawn_backend: dawn_option(std::env::consts::OS, pack.dawn_backend.as_deref())
+            .map(str::to_owned),
         evidence,
         profile,
         measured: AtomicBool::new(false),
@@ -105,6 +130,10 @@ impl Backend {
         trace: &NativeTrace,
     ) -> Result<Session> {
         let env = &self._environment;
+        self.evidence
+            .lock()
+            .map_err(|_| error("Missing adapter evidence"))?
+            .clear();
         // ORT's convenience iterator returns empty on enumeration errors as
         // well. Our full runtime always lists the CPU: no devices at all is
         // not affirmative evidence that the selected GPU is incompatible.
@@ -122,29 +151,32 @@ impl Backend {
             }
             let dev = selected.ok_or(GpuCompatibility::AdapterUnavailable)?;
             let mut options = vec![(format!("{PROVIDER}.adapterIndex"), index.to_string())];
+            #[cfg(windows)]
+            options.push((
+                format!("{PROVIDER}.powerPreference"),
+                "high-performance".to_string(),
+            ));
             if let Some(backend) = &self.dawn_backend {
                 // Use the platform's qualified native backend. The Windows
                 // pack has no preview Agility SDK and uses system D3D12.
                 options.push((format!("{PROVIDER}.dawnBackendType"), backend.clone()));
             }
+            // A fast MatMul and the model can start in the same timestamp
+            // tick. Never let a previous profile satisfy the model session.
+            let prefix = if self.observed.get().is_some() {
+                "model"
+            } else {
+                "matmul"
+            };
             let builder = builder
                 .with_devices([dev], Some(&options))
                 .map_err(|e| error(e.to_string()))?
                 .with_log_level(LogLevel::Info)
                 .map_err(|e| error(e.to_string()))?
-                .with_profiling(self.profile.path().join("dispatch"))
+                .with_profiling(self.profile.path().join(prefix))
                 .map_err(|e| error(e.to_string()))?;
             Ok(builder)
         })?;
-        let before = physical::inventory().ok_or(GpuCompatibility::AdapterUnconfirmed)?;
-        if before
-            .values()
-            .filter(|(name, _)| name.trim().eq_ignore_ascii_case(self.expected.trim()))
-            .count()
-            != 1
-        {
-            return Err(GpuCompatibility::AdapterUnconfirmed.into());
-        }
         let session = trace.call(NativeStage::Session, || {
             builder
                 .commit_from_file(graph)
@@ -154,21 +186,118 @@ impl Backend {
             .evidence
             .lock()
             .map_err(|_| error("Missing adapter evidence"))?;
-        let after = physical::inventory().ok_or(GpuCompatibility::AdapterUnconfirmed)?;
-        if !lines.iter().any(|l| selected_adapter(l, index))
-            || !physical::confirmed(&before, &after, &self.expected)
-        {
-            return Err(GpuCompatibility::AdapterUnconfirmed.into());
-        }
+        self.validate_session(&lines, index)?;
         Ok(session)
     }
 
-    /// Registering an EP does not guarantee it received any compute nodes.
-    /// Profile only the first *uncached* image, before committing its maps.
-    pub(super) fn verify_execution(&self, session: &mut Session, job: &str) -> Result<()> {
-        if self.measured.load(Ordering::Relaxed) {
-            return Ok(());
+    fn validate_session(&self, lines: &[String], index: u32) -> Result<()> {
+        // The EP can reuse a Dawn context without another selection log. Only
+        // the model session may omit it, and that session must independently
+        // demonstrate work on the same adapter before publishing a receipt.
+        let prior = self
+            .observed
+            .get()
+            .and_then(|(slot, _)| (*slot == index).then_some(self.dawn_count.get().copied()))
+            .flatten();
+        let count =
+            session_count(lines, index, prior).ok_or(GpuCompatibility::AdapterUnconfirmed)?;
+        if *self.dawn_count.get_or_init(|| count) != count {
+            return Err(GpuCompatibility::AdapterUnconfirmed.into());
         }
+        Ok(())
+    }
+
+    pub(super) fn before_model(&self) -> Result<Option<physical::Snapshot>> {
+        if self.measured.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        Ok(Some(
+            physical::Snapshot::capture().ok_or(GpuCompatibility::AdapterUnconfirmed)?,
+        ))
+    }
+
+    fn measure(
+        &self,
+        before: physical::Snapshot,
+        index: u32,
+        #[cfg(windows)] binding: Option<&crate::WebGpuBinding>,
+    ) -> Result<(crate::PhysicalAdapter, &'static str)> {
+        let after = physical::Snapshot::capture().ok_or(GpuCompatibility::AdapterUnconfirmed)?;
+        let lines = self
+            .evidence
+            .lock()
+            .map_err(|_| error("Missing adapter evidence"))?;
+        self.validate_session(&lines, index)?;
+        #[cfg(windows)]
+        {
+            let gpu = before
+                .observed(&after, &self.expected, binding)
+                .ok_or(GpuCompatibility::AdapterUnconfirmed)?;
+            Ok((gpu, "processNode"))
+        }
+        #[cfg(not(windows))]
+        {
+            let count = self
+                .dawn_count
+                .get()
+                .copied()
+                .ok_or(GpuCompatibility::AdapterUnconfirmed)?;
+            let proof = before
+                .evidence(&after, &self.target, count)
+                .ok_or(GpuCompatibility::AdapterUnconfirmed)?;
+            Ok((self.target.gpu.clone(), proof))
+        }
+    }
+
+    pub(super) fn qualify(
+        &self,
+        session: &mut Session,
+        job: &str,
+        index: u32,
+        before: physical::Snapshot,
+        #[cfg(windows)] binding: Option<&crate::WebGpuBinding>,
+    ) -> Result<serde_json::Value> {
+        let (gpu, proof) = self.measure(
+            before,
+            index,
+            #[cfg(windows)]
+            binding,
+        )?;
+        let count = Self::profile_nodes(session, true)?;
+        self.observed
+            .set((index, gpu))
+            .map_err(|_| error("Duplicate adapter qualification"))?;
+        let mut receipt = self.receipt(job, count, proof)?;
+        receipt["event"] = "adapterQualified".into();
+        Ok(receipt)
+    }
+
+    fn receipt(&self, job: &str, count: usize, proof: &str) -> Result<serde_json::Value> {
+        let (index, gpu) = self
+            .observed
+            .get()
+            .ok_or(GpuCompatibility::AdapterUnconfirmed)?;
+        let mut receipt = serde_json::json!({"version":PROTOCOL_VERSION,"jobId":job,"event":"backendVerified","provider":"WebGPU","gpuComputeNodes":count});
+        receipt["index"] = (*index).into();
+        receipt["adapter"] = gpu.name.clone().into();
+        #[cfg(windows)]
+        {
+            receipt["adapterPciBusId"] = gpu.pci_bus_id.clone().into();
+        }
+        #[cfg(not(windows))]
+        {
+            let total = self
+                .dawn_count
+                .get()
+                .copied()
+                .ok_or(GpuCompatibility::AdapterUnconfirmed)?;
+            native_receipt(&mut receipt, gpu, total);
+        }
+        receipt["bindingEvidence"] = proof.into();
+        Ok(receipt)
+    }
+
+    fn profile_nodes(session: &mut Session, matmul: bool) -> Result<usize> {
         let path = session.end_profiling()?;
         let file = File::open(path)?;
         if file.metadata()?.len() > 64 * 1024 * 1024 {
@@ -176,31 +305,120 @@ impl Backend {
         }
         let events: Vec<serde_json::Value> =
             serde_json::from_reader(std::io::BufReader::new(file))?;
-        let count = events.iter().filter(|event| heavy_gpu_op(event)).count();
+        let count = events
+            .iter()
+            .filter(|event| heavy_gpu_op(event, matmul))
+            .count();
         if count == 0 {
             return Err(GpuCompatibility::NoGpuCompute.into());
         }
-        println!(
-            "{}",
-            serde_json::json!({"version":PROTOCOL_VERSION,"jobId":job,"event":"backendVerified","provider":"WebGPU","adapter":self.expected,"gpuComputeNodes":count})
-        );
+        Ok(count)
+    }
+
+    /// Measure the first uncached model image independently of the synthetic
+    /// session. Do not commit any maps until the model actually dispatched.
+    pub(super) fn verify_execution(
+        &self,
+        session: &mut Session,
+        job: &str,
+        before: Option<physical::Snapshot>,
+    ) -> Result<()> {
+        if self.measured.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let (index, expected) = self
+            .observed
+            .get()
+            .ok_or(GpuCompatibility::AdapterUnconfirmed)?;
+        let (gpu, proof) = self.measure(
+            before.ok_or(GpuCompatibility::AdapterUnconfirmed)?,
+            *index,
+            #[cfg(windows)]
+            Some(&expected.binding(*index)),
+        )?;
+        if &gpu != expected {
+            return Err(GpuCompatibility::AdapterUnconfirmed.into());
+        }
+        let count = Self::profile_nodes(session, false)?;
+        println!("{}", self.receipt(job, count, proof)?);
         self.measured.store(true, Ordering::Relaxed);
         Ok(())
     }
 }
 
-fn heavy_gpu_op(event: &serde_json::Value) -> bool {
+#[cfg(any(not(windows), test))]
+fn native_receipt(receipt: &mut serde_json::Value, gpu: &crate::PhysicalAdapter, total: u32) {
+    receipt["dawnAdapterCount"] = total.into();
+    if let Some(id) = gpu.registry_id {
+        receipt["dawnBackend"] = "Metal".into();
+        receipt["adapterRegistryId"] = id.into();
+    } else {
+        receipt["dawnBackend"] = "Vulkan".into();
+        receipt["adapterPciBusId"] = gpu.pci_bus_id.clone().into();
+        receipt["vendorId"] = gpu.vendor_id.into();
+        receipt["deviceId"] = gpu.device_id.into();
+    }
+}
+
+fn heavy_gpu_op(event: &serde_json::Value, matmul: bool) -> bool {
     event["cat"] == "Node"
         && event["args"]["provider"] == PROVIDER
-        && event["args"]["op_name"].as_str().is_some_and(|s| {
-            s.contains("MatMul") || s.contains("Conv") || s.contains("Attention") || s == "Gemm"
+        && event["args"]["op_name"].as_str().is_some_and(|op| {
+            if cfg!(windows) {
+                // Preserve the P1-06 operator set and its reported node count.
+                op.contains("MatMul")
+                    || op.contains("Conv")
+                    || op.contains("Attention")
+                    || op == "Gemm"
+            } else {
+                native_operator(op, matmul)
+            }
         })
 }
 
+fn native_operator(op: &str, matmul: bool) -> bool {
+    matches!(op, "MatMul" | "FusedMatMul" | "Gemm")
+        || (!matmul
+            && matches!(
+                op,
+                "Conv"
+                    | "FusedConv"
+                    | "ConvTranspose"
+                    | "Attention"
+                    | "MultiHeadAttention"
+                    | "GroupQueryAttention"
+                    | "MatMulNBits"
+            ))
+}
+
+#[cfg(test)]
 fn selected_adapter(line: &str, index: u32) -> bool {
-    line.starts_with(&format!(
+    adapter_count(line, index).is_some()
+}
+
+fn session_count(lines: &[String], index: u32, qualified: Option<u32>) -> Option<u32> {
+    let mut total = qualified;
+    for line in lines {
+        let n = adapter_count(line, index)?;
+        if total.is_some_and(|old| old != n) {
+            return None;
+        }
+        total = Some(n);
+    }
+    total
+}
+
+fn adapter_count(line: &str, index: u32) -> Option<u32> {
+    line.strip_prefix(&format!(
         "WebGPU EP selected physical adapter index {index} of "
     ))
+    .and_then(|rest| {
+        rest.split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse::<u32>()
+            .ok()
+    })
+    .filter(|count| *count > index)
 }
 
 pub(super) fn execution_error(
@@ -261,14 +479,75 @@ fn capability_reason(
 mod tests {
     use super::*;
     #[test]
+    fn native_ep_only_accepts_explicit_vulkan_and_d3d12_options() {
+        assert_eq!(dawn_option("windows", Some("D3D12")), Some("D3D12"));
+        assert_eq!(dawn_option("windows", None), None);
+        assert_eq!(dawn_option("linux", Some("Vulkan")), Some("Vulkan"));
+        assert_eq!(dawn_option("linux", None), Some("Vulkan"));
+        assert_eq!(dawn_option("macos", Some("Metal")), None);
+    }
+    #[test]
+    fn private_receipts_use_real_platform_identifiers() {
+        let mut metal = serde_json::json!({});
+        native_receipt(
+            &mut metal,
+            &PhysicalAdapter {
+                registry_id: Some(0x1234_5678_9abc_def0),
+                ..Default::default()
+            },
+            1,
+        );
+        assert_eq!(
+            metal["adapterRegistryId"].as_u64(),
+            Some(0x1234_5678_9abc_def0)
+        );
+        assert_eq!(metal["dawnBackend"], "Metal");
+        assert_eq!(metal["dawnAdapterCount"], 1);
+        assert!(metal.get("adapterPciBusId").is_none());
+        let mut vk = serde_json::json!({});
+        native_receipt(
+            &mut vk,
+            &PhysicalAdapter {
+                pci_bus_id: "0001:01:00.0".into(),
+                vendor_id: 0x10de,
+                device_id: 1,
+                ..Default::default()
+            },
+            2,
+        );
+        assert_eq!(vk["adapterPciBusId"], "0001:01:00.0");
+        assert_eq!(vk["vendorId"], 0x10de);
+        assert_eq!(vk["deviceId"], 1);
+        assert_eq!(vk["dawnBackend"], "Vulkan");
+        assert_eq!(vk["dawnAdapterCount"], 2);
+        assert!(vk.get("adapterRegistryId").is_none());
+    }
+    #[test]
+    fn session_logs_cannot_mix_dawn_devices_or_counts() {
+        let line = |i, n| format!("WebGPU EP selected physical adapter index {i} of {n}");
+        assert_eq!(session_count(&[], 1, None), None);
+        assert_eq!(session_count(&[], 1, Some(3)), Some(3));
+        assert_eq!(session_count(&[line(1, 3)], 1, None), Some(3));
+        assert_eq!(session_count(&[line(1, 3), line(1, 4)], 1, None), None);
+        assert_eq!(session_count(&[line(1, 2)], 1, Some(3)), None);
+        assert_eq!(session_count(&[line(0, 3)], 1, Some(3)), None);
+    }
+    #[test]
     fn adapter_and_compute_require_positive_evidence() {
         let line = "WebGPU EP selected physical adapter index 10 of 11";
         assert!(selected_adapter(line, 10));
         assert!(!selected_adapter(line, 1));
         let event = |ep, op| serde_json::json!({"cat":"Node","args":{"provider":ep,"op_name":op}});
-        assert!(heavy_gpu_op(&event(PROVIDER, "FusedMatMul")));
-        assert!(!heavy_gpu_op(&event("CPUExecutionProvider", "FusedMatMul")));
-        assert!(!heavy_gpu_op(&event(PROVIDER, "Memcpy")));
+        assert!(heavy_gpu_op(&event(PROVIDER, "FusedMatMul"), true));
+        assert!(heavy_gpu_op(&event(PROVIDER, "Conv"), false));
+        assert!(native_operator("MatMul", true));
+        assert!(!native_operator("Conv", true));
+        assert!(!heavy_gpu_op(
+            &event("CPUExecutionProvider", "FusedMatMul"),
+            false
+        ));
+        assert!(!heavy_gpu_op(&event(PROVIDER, "Memcpy"), false));
+        assert!(!native_operator("Convert", false));
     }
     #[test]
     fn only_known_capability_failures_authorize_cpu() {
