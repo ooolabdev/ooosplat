@@ -16,6 +16,19 @@ pub(super) fn confirmed(before: &Inventory, after: &Inventory, expected: &str) -
     active.next().is_some_and(|(_, (name, _))| same(name)) && active.next().is_none()
 }
 
+pub(super) fn expected_active(before: &Inventory, after: &Inventory, expected: &str) -> bool {
+    let same = |name: &str| name.trim().eq_ignore_ascii_case(expected.trim());
+    if before.len() != after.len()
+        || before.keys().ne(after.keys())
+        || after.values().filter(|(name, _)| same(name)).count() != 1
+    {
+        return false;
+    }
+    after
+        .iter()
+        .any(|(key, (name, bytes))| same(name) && before[key].1 < *bytes)
+}
+
 #[cfg(windows)]
 pub(super) fn inventory() -> Option<Inventory> {
     use windows::{core::Interface, Win32::Graphics::Dxgi::*};
@@ -202,5 +215,26 @@ mod tests {
             "GPU A"
         ));
         assert!(!confirmed(&Inventory::new(), &before, "GPU A"));
+    }
+
+    #[test]
+    fn dual_gpu_enumeration_noise_defers_exclusivity_until_execution() {
+        let snapshot = |nvidia: u64, intel: u64| {
+            Inventory::from([
+                ("pci#ven_10de".into(), ("NVIDIA GeForce RTX 4070 Ti SUPER".into(), nvidia)),
+                ("pci#ven_8086".into(), ("Intel(R) UHD Graphics 770".into(), intel)),
+            ])
+        };
+        let initial = snapshot(0, 0);
+        // Dawn D3D12 session initialization touches Intel UHD 770 (+192 KiB) while loading on NVIDIA.
+        let after_session = snapshot(55_173_120, 196_608);
+        assert!(!confirmed(&initial, &after_session, "NVIDIA GeForce RTX 4070 Ti SUPER"));
+        assert!(expected_active(&initial, &after_session, "NVIDIA GeForce RTX 4070 Ti SUPER"));
+        // Subsequent execution allocates exclusively on NVIDIA.
+        let after_run = snapshot(60_899_328, 196_608);
+        assert!(confirmed(&after_session, &after_run, "NVIDIA GeForce RTX 4070 Ti SUPER"));
+        // WARP / software adapter run leaves both hardware GPUs unchanged.
+        let warp_session = snapshot(18_219_008, 196_608);
+        assert!(!confirmed(&warp_session, &warp_session, "NVIDIA GeForce RTX 4070 Ti SUPER"));
     }
 }

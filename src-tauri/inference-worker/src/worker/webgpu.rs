@@ -13,6 +13,7 @@ pub(super) struct Backend {
     expected: String,
     dawn_backend: Option<String>,
     evidence: Arc<Mutex<Vec<String>>>,
+    pending_inventory: Mutex<Option<physical::Inventory>>,
     // ORT profiles contain model internals and can be large. Keep the file
     // in a worker-owned temporary directory, never among reusable maps.
     profile: tempfile::TempDir,
@@ -85,6 +86,7 @@ pub(super) fn initialize(
         expected,
         dawn_backend: pack.dawn_backend.clone(),
         evidence,
+        pending_inventory: Mutex::new(None),
         profile,
         measured: AtomicBool::new(false),
         _environment: env,
@@ -155,9 +157,22 @@ impl Backend {
             .lock()
             .map_err(|_| error("Missing adapter evidence"))?;
         let after = physical::inventory().ok_or(GpuCompatibility::AdapterUnconfirmed)?;
-        if !lines.iter().any(|l| selected_adapter(l, index))
-            || !physical::confirmed(&before, &after, &self.expected)
-        {
+        if !lines.iter().any(|l| selected_adapter(l, index)) {
+            return Err(GpuCompatibility::AdapterUnconfirmed.into());
+        }
+        if physical::confirmed(&before, &after, &self.expected) {
+            *self
+                .pending_inventory
+                .lock()
+                .map_err(|_| error("Missing adapter inventory lock"))? = None;
+        } else if physical::expected_active(&before, &after, &self.expected) {
+            // Dawn D3D12 enumeration can touch secondary adapters during session creation;
+            // defer strict exclusive allocation confirmation until the first execution run.
+            *self
+                .pending_inventory
+                .lock()
+                .map_err(|_| error("Missing adapter inventory lock"))? = Some(after);
+        } else {
             return Err(GpuCompatibility::AdapterUnconfirmed.into());
         }
         Ok(session)
@@ -168,6 +183,17 @@ impl Backend {
     pub(super) fn verify_execution(&self, session: &mut Session, job: &str) -> Result<()> {
         if self.measured.load(Ordering::Relaxed) {
             return Ok(());
+        }
+        let pending = self
+            .pending_inventory
+            .lock()
+            .map_err(|_| error("Missing adapter inventory lock"))?
+            .take();
+        if let Some(before_run) = pending {
+            let after_run = physical::inventory().ok_or(GpuCompatibility::AdapterUnconfirmed)?;
+            if !physical::confirmed(&before_run, &after_run, &self.expected) {
+                return Err(GpuCompatibility::AdapterUnconfirmed.into());
+            }
         }
         let path = session.end_profiling()?;
         let file = File::open(path)?;
