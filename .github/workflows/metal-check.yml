@@ -1,0 +1,54 @@
+name: Apple Silicon offline test kit
+
+on:
+  push:
+    branches: ["test/metal-check-092"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kit:
+    runs-on: macos-15
+    timeout-minutes: 55
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Require Apple Silicon and the repository toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          rustc -Vv
+          python3 scripts/inference-bundle.py check-lock
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          shared-key: metal-check-v1
+      - name: Compile the production Metal worker
+        run: |
+          cargo build --locked --release --manifest-path src-tauri/Cargo.toml -p ooo-splat-inference --features worker --bin ooo-splat-inference-webgpu
+          src-tauri/target/release/ooo-splat-inference-webgpu --help
+      - name: Build native test driver and verify offline kit
+        if: hashFiles('src-tauri/inference-worker/examples/metal_check.rs') != ''
+        run: |
+          cargo build --locked --release --manifest-path src-tauri/Cargo.toml -p ooo-splat-inference --features worker --example metal_check
+          python3 scripts/metal-check/package.py
+      - name: Upload offline and model-reuse kits
+        if: hashFiles('src-tauri/inference-worker/examples/metal_check.rs') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: OOOSplat-Metal-arm64
+          path: .cache/metal-check/dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

@@ -7,9 +7,9 @@ autobins = false
 
 [features]
 default = []
-geometry-core = ["dep:image", "dep:tokio-util", "dep:tempfile", "dep:bytemuck"]
+geometry-core = ["dep:image", "dep:tokio-util", "dep:tempfile", "dep:bytemuck", "dep:windows", "dep:objc2", "dep:objc2-foundation"]
 geometry-gpu = ["geometry-core", "dep:wgpu", "dep:bytemuck", "dep:pollster"]
-worker = ["dep:ort", "dep:image", "dep:windows", "dep:objc2", "dep:objc2-foundation", "dep:tempfile", "geometry-gpu"]
+worker = ["dep:ort", "geometry-gpu"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -27,7 +27,7 @@ wgpu = { git = "https://github.com/ArthurBrussee/wgpu", rev = "de4d137a530348691
 ort = { version = "=2.0.0-rc.12", default-features = false, features = ["load-dynamic", "api-24", "directml", "cuda"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61.3", features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Wdk_Graphics_Direct3D"], optional = true }
+windows = { version = "0.61.3", features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Wdk_Graphics_Direct3D", "Win32_System_Threading"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6.4", optional = true }
