@@ -5434,6 +5434,7 @@ async fn cancelling_flushes_activity_beyond_the_five_hundred_event_memory_window
         .get_mut(&task.task_id)
         .unwrap()
         .project_path = Some(project);
+    let journal = service.activity_journal(task.task_id, run);
     for sequence in 1..=620 {
         service.on_event(
             task.task_id,
@@ -5441,7 +5442,7 @@ async fn cancelling_flushes_activity_beyond_the_five_hundred_event_memory_window
             notification_event(sequence, crate::pipeline::EventKind::Log),
         );
         if sequence % 50 == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            journal.wait_for_dequeue(sequence).await;
         }
     }
     let runner = Arc::new(PipelineRunner::new(default_engine_paths(None), |_| {}));

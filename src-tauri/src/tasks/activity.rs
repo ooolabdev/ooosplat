@@ -241,6 +241,25 @@ impl Journal {
         }
         self.snapshot()
     }
+
+    // In single-producer tests, reserving every slot waits for the writer to
+    // dequeue the batch. Leave the final partial batch for close to drain.
+    #[cfg(test)]
+    pub(super) async fn wait_for_dequeue(&self, sequence: u64) {
+        let slots = self.sender.reserve_many(self.sender.max_capacity());
+        match tokio::time::timeout(Duration::from_secs(5), slots).await {
+            Ok(Ok(permits)) => drop(permits),
+            Ok(Err(_)) => panic!("activity writer closed at event {sequence}"),
+            Err(_) => panic!(
+                "activity writer stalled at event {sequence} with {} bytes queued",
+                self.queued_bytes.load(Ordering::Acquire)
+            ),
+        }
+        assert!(
+            self.healthy.load(Ordering::Acquire),
+            "activity journal lost events by sequence {sequence}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -275,7 +294,7 @@ mod tests {
             event.level = EventLevel::Info;
             journal.push(&event);
             if sequence % 50 == 0 {
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                journal.wait_for_dequeue(sequence).await;
             }
         }
         let log = journal.close().await.unwrap();
