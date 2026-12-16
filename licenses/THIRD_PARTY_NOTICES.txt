@@ -50,21 +50,32 @@ configure string can be inspected with `ffmpeg.exe -buildconf`.
 
 COLMAP
 ------
-Release: colmap-4.2.1-runtime.2, prebuilt for Windows, Linux and macOS
+Windows x64, Linux x64 and macOS arm64 use colmap-4.2.1-runtime.3.
 Source commit: bd1fcf654d2dd8fefa1466999c190a246f83f4b9
 License: BSD 3-Clause License
 SPDX identifier: BSD-3-Clause
 License text: licenses/COLMAP-LICENSE.txt
 Release source: https://github.com/colmap/colmap/releases/tag/4.2.1
 Commit source: https://github.com/colmap/colmap/tree/bd1fcf654d2dd8fefa1466999c190a246f83f4b9
-Runtime release: https://github.com/ooolabdev/ooosplat-colmap/releases/tag/colmap-4.2.1-runtime.2
+Runtime archives and manifests
+https://github.com/ooolabdev/ooosplat-colmap/releases/tag/colmap-4.2.1-runtime.3
+Build scripts and patches
+https://github.com/ooolabdev/ooosplat-colmap/tree/0e020cbd55c9643fd6a80c1a515fa7e78481dc27
+
+The Windows build includes colmap-4.2.1-windows-vocab-index-v4 and
+single-threaded OpenBLAS 0.3.33 with workspace locking enabled. The
+OpenBLAS license is included at licenses/openblas/0-copyright in the runtime.
+The Linux build uses colmap-4.2.1-linux-vocab-index-v1 with libgomp and
+OpenBLAS. The macOS build uses colmap-4.2.1-macos-vocab-index-v1 with
+libomp and Apple Accelerate. Both builds use the same Unix source patch.
+
 Windows/Linux include Caspar f32 (Symforce-Caspar, Apache-2.0) and Ceres.
 Caspar and dependency notices are packaged under runtime licenses/ and
 listed in BUNDLED-COMPONENTS.json. GUI, OpenGL, MVS, ONNX, CGAL, LSD,
 downloads and test programs are disabled.
 
-COLMAP 4.2.1 macOS arm64 CPU CLI-only distribution comes from the same pinned
-ooolabdev/ooosplat-colmap Release, with CUDA, Caspar, GUI, tests and OpenGL
+COLMAP 4.2.1 macOS arm64 CPU CLI-only distribution comes from the pinned
+ooolabdev/ooosplat-colmap runtime.3 release, with CUDA, Caspar, GUI, tests and OpenGL
 disabled. Required redistributable libraries, the offline SIFT vocabulary and
 the validation model are included. Direct build details are emitted in
 BUILD-INFO.json; the exact runtime/license inventory is emitted in
@@ -81,23 +92,23 @@ Upstream source: https://docs.nvidia.com/cuda/eula/index.html
 
 Brush
 -----
-Version: OOOBrush ooo-v1.2.0 (headless brush-cli 1.0.0)
-Source commit: 9a811038d3727917220a8d26f251f13364fc7ba8
+Version: OOOBrush ooo-v1.3.0 (headless brush-cli 1.0.0)
+Source commit: 3a4cc1ab76bafac7d6043275c04b5d08de6199ad
 License: Apache License 2.0
 SPDX identifier: Apache-2.0
 License text: licenses/Brush-LICENSE.txt
-Fork source: https://github.com/ooolabdev/OOOBrush/tree/9a811038d3727917220a8d26f251f13364fc7ba8
+Fork source: https://github.com/ooolabdev/OOOBrush/tree/3a4cc1ab76bafac7d6043275c04b5d08de6199ad
 Original upstream and attribution: https://github.com/ArthurBrussee/brush
-Windows x64 release archive: https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.2.0/OOOBrush-x86_64-pc-windows-msvc.zip
-Ubuntu 24.04 Alpha, Linux x86_64 release archive: https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.2.0/OOOBrush-x86_64-unknown-linux-gnu.tar.gz
-macOS 15+ Apple Silicon arm64 release archive: https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.2.0/OOOBrush-aarch64-apple-darwin.tar.gz
+Windows x64 release archive: https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.3.0/OOOBrush-x86_64-pc-windows-msvc.zip
+Ubuntu 24.04 Alpha, Linux x86_64 release archive: https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.3.0/OOOBrush-x86_64-unknown-linux-gnu.tar.gz
+macOS 15+ Apple Silicon arm64 release archive: https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.3.0/OOOBrush-aarch64-apple-darwin.tar.gz
 Only brush-cli is installed, aliased to brush_app(.exe) for path compatibility.
 The viewer executable is excluded. Each runtime retains the release LICENSE,
 BUILDINFO.json, UPSTREAM-README.md, UPSTREAM-SHA256SUMS (source archive only),
 and INSTALL-INFO.json recording the original binary and installed alias.
-The release binaries are unsigned/not notarized; macOS application packaging
-uses the existing signing policy. GPU training acceptance is not implied by
-CLI version/help smoke tests.
+The macOS brush-cli carries an ad hoc signature, which the engine bundle
+preserves. This is not Developer ID signing or proof of notarization.
+GPU training acceptance is not implied by CLI version/help smoke tests.
 
 MoGe-2 and native inference runtime
 -----------------------------------

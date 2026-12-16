@@ -12,13 +12,14 @@ export const panorama = {
   high: { steps: 45000, gradient: 0.001, fraction: 0.3, stop: 38000, coefficient: 1.0, cap: 29027 },
 } as const;
 /** Exact option set: absent LR/noise overrides are part of the contract too. */
-export function brushOptions(quality: keyof typeof ordinary, erp = false) {
+export function brushOptions(quality: keyof typeof ordinary, erp = false, storage: 'quant16-m8' | 'legacy' = 'quant16-m8') {
   const r = erp ? panorama[quality] : ordinary[quality];
   return {
     '--total-train-iters': String(r.steps), '--max-resolution': erp ? '32' : '96', '--refine-every': '200',
     '--max-splats': String(erp ? panorama[quality].cap : ordinary[quality].photoCap),
     '--growth-grad-threshold': String(r.gradient), '--growth-select-fraction': String(r.fraction),
     '--growth-stop-iter': String(r.stop), '--export-every': String(r.steps), '--export-name': 'final.ply.tmp',
+    ...(storage === 'legacy' ? {} : { '--sh-storage': storage }),
     ...(erp ? { '--growth-start-iter': '0', '--sh-degree': '3' } : {}),
   };
 }

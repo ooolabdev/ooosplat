@@ -376,6 +376,171 @@ async fn continuation_defers_original_reads_and_uses_the_current_callers_scope()
 }
 
 #[tokio::test]
+async fn stale_or_unauthorized_mcp_starts_never_bind_a_gpu_or_rewrite_the_request() {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("private-clip.mp4");
+    std::fs::write(&input, b"fixture").unwrap();
+    let registry = root.path().join("registry");
+    let tasks = TaskService::at(registry.clone());
+    let task = tasks
+        .create(
+            None,
+            input,
+            Quality::Balanced,
+            root.path().join("projects"),
+            true,
+            "gui",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    *tasks.executor.lock().unwrap() = Some(Arc::new(|_, _| {
+        Box::pin(async { Err(crate::error::SplatError::Cancelled) })
+    }));
+    let mut tools = McpTools {
+        app: None,
+        tasks: tasks.clone(),
+        engines: EnginePaths::from_root(root.path().join("missing-engines")),
+        settings: McpSettings {
+            input_roots: vec![],
+            ..Default::default()
+        },
+        telemetry: None,
+    };
+    let gpu = crate::engines::gpu_selection::inventory(&tools.engines, false)
+        .await
+        .unwrap()
+        .devices[0]
+        .selection();
+    let file = registry.join("tasks.json");
+    let created = std::fs::read(&file).unwrap();
+    let denied = tools
+        .dispatch(
+            "start_task",
+            json!({"task_id":task.task_id,"gpu_selection":gpu}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code, "PATH_NOT_AUTHORIZED");
+    assert!(!denied.message.contains("private-clip"));
+    assert_eq!(std::fs::read(&file).unwrap(), created);
+    tasks
+        .start(task.task_id, tools.engines.clone(), None)
+        .await
+        .unwrap();
+    let first = tasks.wait(task.task_id).await.unwrap();
+    tasks
+        .continue_identified(
+            task.task_id,
+            first.run_id.unwrap(),
+            tools.engines.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    let stopped = tasks.wait(task.task_id).await.unwrap();
+    assert!(stopped.gpu_selection.is_none());
+    let original = std::fs::read(&file).unwrap();
+    for (tool, key) in [
+        ("resume_task", "expected_run_id"),
+        ("start_task", "retry_failed_run_id"),
+    ] {
+        for selection in [None, Some(&gpu)] {
+            let mut args = json!({"task_id":task.task_id,(key):first.run_id});
+            if let Some(gpu) = selection {
+                args["gpu_selection"] = json!(gpu);
+            }
+            assert_eq!(
+                tools.dispatch(tool, args).await.unwrap_err().code,
+                "STALE_RUN_ID"
+            );
+        }
+        let args = json!({"task_id":task.task_id,(key):stopped.run_id,"gpu_selection":gpu});
+        assert_eq!(
+            tools.dispatch(tool, args).await.unwrap_err().code,
+            "PATH_NOT_AUTHORIZED"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        let unchanged = tasks.get(task.task_id).await.unwrap();
+        assert!(unchanged.gpu_selection.is_none());
+        assert_eq!(unchanged.revision, stopped.revision);
+        assert_eq!(unchanged.creation_intent, stopped.creation_intent);
+    }
+    tools.settings.input_roots = vec![root.path().canonicalize().unwrap()];
+    let started = tools
+        .dispatch(
+            "resume_task",
+            json!({"task_id":task.task_id,"expected_run_id":stopped.run_id,"gpu_selection":gpu}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(started["accepted"], true);
+    let resumed = tasks.wait(task.task_id).await.unwrap();
+    assert_eq!(resumed.gpu_selection, Some(gpu));
+    assert_eq!(resumed.creation_intent, stopped.creation_intent);
+}
+
+#[tokio::test]
+async fn active_start_replay_is_idempotent_for_the_same_gpu_and_rejects_a_different_one() {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("input.mp4");
+    std::fs::write(&input, b"fixture").unwrap();
+    let tasks = TaskService::at(root.path().join("registry"));
+    let task = tasks
+        .create(
+            None,
+            input,
+            Quality::Fast,
+            root.path().join("projects"),
+            false,
+            "gui",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let done = CancellationToken::new();
+    let wait = done.clone();
+    *tasks.executor.lock().unwrap() = Some(Arc::new(move |_, _| {
+        let wait = wait.clone();
+        Box::pin(async move {
+            wait.cancelled().await;
+            Err(crate::error::SplatError::Cancelled)
+        })
+    }));
+    let tools = McpTools {
+        app: None,
+        tasks: tasks.clone(),
+        engines: EnginePaths::from_root(root.path().join("missing-engines")),
+        settings: McpSettings {
+            input_roots: vec![root.path().canonicalize().unwrap()],
+            ..Default::default()
+        },
+        telemetry: None,
+    };
+    let gpu = crate::engines::gpu_selection::inventory(&tools.engines, false)
+        .await
+        .unwrap()
+        .devices[0]
+        .selection();
+    let mut args = json!({"task_id":task.task_id,"gpu_selection":gpu});
+    let first = tools.dispatch("start_task", args.clone()).await.unwrap();
+    let duplicate = tools.dispatch("start_task", args.clone()).await.unwrap();
+    assert_eq!(duplicate["accepted"], false);
+    assert_eq!(duplicate["run_id"], first["run_id"]);
+    args["gpu_selection"]["localDeviceId"] = json!("different");
+    assert_eq!(
+        tools.dispatch("start_task", args).await.unwrap_err().code,
+        "GPU_SELECTION_CHANGED"
+    );
+    done.cancel();
+    let stopped = tasks.wait(task.task_id).await.unwrap();
+    assert_eq!(stopped.gpu_selection, Some(gpu));
+    assert_eq!(stopped.runs.len(), 1);
+}
+
+#[tokio::test]
 async fn resume_and_legacy_retry_tool_aliases_share_continuation_without_new_consent() {
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("clip.mp4");
@@ -1171,6 +1336,37 @@ fn schemas_and_annotations_match_the_fourteen_tool_contracts() {
             schema["anyOf"][1]["properties"]["error"]["required"],
             json!(["code", "message"])
         );
+    }
+}
+
+#[test]
+fn brush_release_keeps_the_public_mcp_key_across_registry_formats() {
+    for (field, value) in [
+        ("brushRelease", "ooo-v1.1.0"),
+        ("brushRelease", "ooo-v1.2.0"),
+        ("brushRuntime", "ooo-v1.3.0"),
+    ] {
+        let facts = serde_json::from_value(json!({
+            (field): value, "colmapRuntime":"colmap-4.2.1-runtime.3"
+        }))
+        .unwrap();
+        let public = public_run_observations(&facts);
+        assert_eq!(public["brush_release"], value);
+        assert_eq!(public["colmap_release"], "colmap-4.2.1-runtime.3");
+        assert!(public.get("brush_runtime").is_none());
+    }
+}
+
+#[test]
+fn colmap_release_uses_one_public_field_for_both_record_formats() {
+    for (field, version) in [
+        ("colmapRelease", "colmap-4.2.1-runtime.2"),
+        ("colmapRuntime", "colmap-4.2.1-runtime.3"),
+    ] {
+        let observed = serde_json::from_value(json!({(field): version})).unwrap();
+        let public = public_run_observations(&observed);
+        assert_eq!(public["colmap_release"], version);
+        assert!(public.get("colmap_runtime").is_none());
     }
 }
 

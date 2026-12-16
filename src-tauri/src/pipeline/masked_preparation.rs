@@ -229,6 +229,7 @@ impl PipelineRunner {
                 let times = crate::video::panorama::read_actual_frame_times(
                     &self.engines.ffprobe,
                     path,
+                    &mask_video,
                     &self.process_manager,
                     FrameTiming::Synchronized,
                 )

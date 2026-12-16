@@ -84,8 +84,9 @@ fn inspections() -> &'static Mutex<VecDeque<Inspection>> {
 /// Reuse approved UI text, embedded at build time; never read arbitrary files.
 pub(super) fn text(key: &str, count: u64) -> Value {
     let source = include_str!("../../../src/i18n/index.tsx");
+    // The typed `en` assignment only adds aliases to the base dictionary.
     let (zh, en) = source
-        .split_once("const en:")
+        .split_once("const enBase =")
         .expect("UI locale dictionaries");
     let read = |source: &str| {
         let marker = format!("\"{key}\": ");

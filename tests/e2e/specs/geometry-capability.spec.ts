@@ -1,11 +1,50 @@
-import { test, expect, expectStartupCapabilityChecks, type NativeApp } from '../fixtures/native';
+import { test, expect, expectStartupCapabilityChecks, type Call, type NativeApp } from '../fixtures/native';
 import { flags } from '../expected/recipes';
+import type { GenerationInputs, InputsInspection, MaterialInput } from '../../../src/types/inputs';
+import type { GenerationPolicy } from '../../../src/types/pipeline';
+import type { StartReceipt } from '../../../src/types/tasks';
+import path from 'node:path';
 
 const photos = { name:'photos', kind:'images' as const, count:30, width:128, height:96 };
 const base = { inputs:[photos], geometry:true, geometryWebgpu:true, geometryCompute:true };
 const status = (app: NativeApp) => app.page.locator('.generation-hardware');
 const selector = (app: NativeApp) => app.gpuSelector();
 const toggle = (app: NativeApp) => app.page.getByRole('switch', { name:'深度与法线辅助', exact:true });
+const startGeneration = (app: NativeApp) => app.page.getByRole('button', { name:'开始生成', exact:true });
+const stalledPhaseMs = (call: Call) => call.finishedAtMs! - call.startedAtMs!;
+
+test.describe('independent model resource check', () => {
+  test.use({ scenario: { ...base, name: 'capability-resource-pending', startupWhileChecking: true,
+    barriers: [{ id: 'model-check', operation: 'geometryModelHealth', boundary: 'entered' }] } });
+  test('completes ordinary COLMAP and Brush while auxiliary resource verification is blocked', async ({ app }, info) => {
+    const hit = await app.waitHit('model-check');
+    const observedBlockedAt = performance.now();
+    expect(hit).toMatchObject({ occurrence: 1, scope: { taskId: null, runId: null }, evidence: { refresh: false } });
+    await app.chooseInputs([0], false);
+    const engine = app.page.locator('.engine-summary');
+    await expect(engine).toHaveAccessibleName('引擎就绪');
+    await expect(engine).toHaveAttribute('data-engines-ready', 'true');
+    await expect(status(app)).toContainText('正在检查辅助资源');
+    await expect(toggle(app)).toBeDisabled();
+    await expect(startGeneration(app)).toBeEnabled();
+    await app.generate(false);
+    const done = await app.waitTerminal();
+    expect(done.lifecycle.hits.find(item => item.id === hit.id)?.disposition).toBe('pending');
+    const calls = done.calls.filter(call => call.scope?.taskId === app.taskId);
+    expect(calls.some(call => call.engine === 'colmap' && call.operation === 'feature_extractor' && call.outcome === 'success')).toBe(true);
+    expect(calls.filter(call => call.engine === 'brush' && call.operation === 'train').map(call => call.outcome)).toEqual(['success']);
+    expect(done.calls.filter(call => call.engine === 'inference' || call.engine === 'geometry')).toHaveLength(0);
+    expect(app.project(done).state.generationPolicy.geometryAssistanceEnabled).toBe(false);
+    await expect.poll(() => performance.now() - observedBlockedAt, {timeout:35_000, intervals:[500]}).toBeGreaterThanOrEqual(30_000);
+    const stillBlocked = (await app.snapshot()).lifecycle.hits.find(item => item.id === hit.id);
+    expect(stillBlocked?.disposition).toBe('pending');
+    await info.attach('resource-check-hold', { contentType:'application/json', body:JSON.stringify({
+      hitId:hit.id, taskId:app.taskId, terminal:'completed', observedBlockedMs:performance.now()-observedBlockedAt,
+    }) });
+    await app.releaseHit(hit);
+    await expect.poll(async () => (await app.snapshot()).lifecycle.hits.find(item => item.id === hit.id)?.disposition).toBe('released');
+  });
+});
 
 test.describe('device capability cache',()=>{
   test.use({scenario:{...base,name:'capability-multigpu',multipleGpus:true}});
@@ -32,12 +71,13 @@ test.describe('device capability cache',()=>{
     await expect(menu).toHaveCount(0);
     const first = await app.page.locator('.project-row[data-draft-id][aria-pressed=true]').getAttribute('data-draft-id');
     await app.selectGpu('e2e-gpu-1');
-    await expect(status(app)).toContainText('深度与法线使用 CPU，生成速度较慢');
+    await expect(status(app)).toContainText('推理将使用 CPU');
     await app.setGeometryAssistance(true);
     await expect(status(app).locator('.acceleration-status').first()).toContainText('E2E GPU 1');
     const before = await app.snapshot();
     expect(before.calls.filter(c=>c.operation==='check-predict').map(c=>c.capabilityRequest.device.kind)).toEqual(['webgpu','cpu']);
     expect(before.calls.filter(c=>c.operation==='check-pair')).toHaveLength(2);
+    expect(before.calls.filter(c=>c.engine==='brush'&&c.operation==='help')).toHaveLength(1);
     await app.page.locator('.new-task-group .group-add-action').click();
     await expect(selector(app)).toHaveAttribute('data-device-id','e2e-gpu-0');
     await expect(toggle(app)).toHaveAttribute('aria-checked','false');
@@ -45,7 +85,7 @@ test.describe('device capability cache',()=>{
     await app.page.locator(`.project-row[data-draft-id="${first}"]`).click();
     await expect(selector(app)).toHaveAttribute('data-device-id','e2e-gpu-1');
     await expect(toggle(app)).toHaveAttribute('aria-checked','true');
-    await expect(status(app)).toContainText('深度与法线使用 CPU，生成速度较慢');
+    await expect(status(app)).toContainText('推理将使用 CPU');
     expect((await app.snapshot()).calls.filter(c=>c.operation.startsWith('check-')))
       .toEqual(before.calls.filter(c=>c.operation.startsWith('check-')));
     await app.quality('fast'); await app.generate();
@@ -93,7 +133,7 @@ test.describe('hardware panel presentation',()=>{
       await app.page.locator('#settings-appearance').selectOption(theme);
       await expect(app.page.locator('html')).toHaveAttribute('data-theme',theme);
       await app.page.locator('.settings-heading button').click();
-      await expect(panel).toContainText('仅可使用 CPU，计算速度较慢');
+      await expect(panel).toContainText('辅助计算将使用 CPU');
       await expect(app.page.locator('.generation-hardware-heading')).toHaveText('硬件');
       const color=await checkLayout(560,false);
       await checkLayout(320,true);
@@ -114,7 +154,7 @@ test.describe('preflight backend selection',()=>{
   ]}});
   test('qualifies the CPU geometry reference once, then never retries GPU computation in the task',async({app})=>{
     await app.chooseInputs();
-    await expect(status(app)).toContainText('浮点抑制使用 CPU，生成可能更慢');
+    await expect(status(app)).toContainText('几何计算将使用 CPU');
     await app.setGeometryAssistance(true);
     await app.generate();const done=await app.waitTerminal();
     expect(app.project(done).state.brushTraining.geometry.computeBackend).toBe('cpu');
@@ -147,23 +187,31 @@ test.describe('preflight timeout',()=>{
     {operation:'inference:check-predict',occurrence:1,outcome:'success',gate:'stalled-gpu-preflight'},
     {operation:'inference:check-predict',occurrence:2,outcome:'success',gate:'stalled-cpu-preflight'},
   ]}});
-  test('ends a stalled worker within the shared deadline and leaves normal generation usable',async({app})=>{
+  test('reaps stalled GPU and CPU workers and leaves normal generation usable',async({app})=>{
+    test.setTimeout(195_000);
     await expect.poll(async()=> (await app.snapshot()).pending).toContain('stalled-gpu-preflight');
     await app.chooseInputs([0],false);
-    await expect.poll(async()=> (await app.snapshot()).pending).toContain('stalled-cpu-preflight');
+    await expect(status(app)).toContainText('正在检测辅助能力');
+    await expect.poll(async()=> (await app.snapshot()).pending, {timeout:75_000}).toContain('stalled-cpu-preflight');
     const fallback = await app.snapshot();
     expect(fallback.calls.filter(c=>c.operation==='check-predict').map(c=>[c.capabilityRequest.device.kind,c.outcome]))
       .toEqual([['webgpu','cancelled'],['cpu','running']]);
     expect(fallback.pending).not.toContain('stalled-gpu-preflight');
-    await expect(status(app)).toContainText('深度与法线辅助检测超时');
+    await expect(status(app)).toContainText('深度与法线辅助检测超时', {timeout:75_000});
     await expect(toggle(app)).toBeDisabled();
     await expect(toggle(app)).toHaveAttribute('aria-checked','false');
     const before=await app.snapshot();
     expect(before.pending).not.toContain('stalled-gpu-preflight');
     expect(before.pending).not.toContain('stalled-cpu-preflight');
-    expect(before.calls.filter(c=>c.operation==='check-predict').map(c=>[c.capabilityRequest.device.kind,c.outcome]))
-      .toEqual([['webgpu','cancelled'],['cpu','cancelled']]);
-    await expect(app.page.getByRole('button',{name:'开始生成',exact:true})).toBeEnabled();
+    const checks = before.calls.filter(c=>c.operation==='check-predict');
+    expect(checks.map(c=>[c.capabilityRequest.device.kind,c.outcome])).toEqual([['webgpu','cancelled'],['cpu','cancelled']]);
+    for (const check of checks) {
+      expect(stalledPhaseMs(check)).toBeGreaterThanOrEqual(59_000);
+      expect(stalledPhaseMs(check)).toBeLessThan(75_000);
+    }
+    expect(checks[1].startedAtMs!).toBeGreaterThanOrEqual(checks[0].finishedAtMs!);
+    expect(before.calls.filter(c=>c.operation==='check-pair')).toHaveLength(0);
+    await expect(startGeneration(app)).toBeEnabled();
     await app.generate(false); const done=await app.waitTerminal();
     expect(done.calls.filter(c=>c.operation==='predict')).toHaveLength(0);
     expect(done.calls.filter(c=>c.operation==='train'&&c.scope?.taskId===app.taskId)).toHaveLength(1);
@@ -176,7 +224,7 @@ test.describe('preflight timeout',()=>{
 test.describe('ordinary generation while checking',()=>{
   test.use({scenario:{...base,name:'capability-cancel-on-start',startupWhileChecking:true,faults:[
     {operation:'inference:check-predict',occurrence:1,outcome:'success',gate:'stalled-preflight'},
-  ]}});
+  ],barriers:[{id:'ordinary-train',operation:'brush:train',boundary:'entered',task:1}]}});
   test('cancels the optional probe, releases it and starts the requested ordinary task',async({app})=>{
     await app.chooseInputs([0],false);
     await expect.poll(async()=> (await app.snapshot()).pending).toContain('stalled-preflight');
@@ -184,12 +232,100 @@ test.describe('ordinary generation while checking',()=>{
     await expect(engines).toHaveAttribute('data-engines-ready', 'true');
     await expect(engines).toHaveAccessibleName('引擎就绪');
     await expect(toggle(app)).toBeDisabled();
-    await expect(app.page.getByRole('button',{name:'开始生成',exact:true})).toBeEnabled();
-    await app.generate(false);const done=await app.waitTerminal();
-    expect(done.pending).not.toContain('stalled-preflight');
-    expect(done.calls.find(c=>c.operation==='check-predict')?.outcome).toBe('cancelled');
+    await expect(status(app)).toContainText('正在检测辅助能力');
+    await expect(startGeneration(app)).toBeEnabled();
+    await app.generate(false);
+    const hit=await app.waitHit('ordinary-train');
+    const during=await app.snapshot();
+    expect(hit.scope.taskId).toBe(app.taskId);
+    expect(during.pending).not.toContain('stalled-preflight');
+    const cancelled=during.calls.filter(c=>c.operation==='check-predict');
+    expect(cancelled.map(c=>[c.capabilityRequest.device.kind,c.outcome])).toEqual([['webgpu','cancelled']]);
+    expect(during.calls.filter(c=>c.operation==='check-pair')).toHaveLength(0);
+    await app.releaseHit(hit);
+    const done=await app.waitTerminal();
     expect(done.calls.filter(c=>c.operation==='predict')).toHaveLength(0);
     expect(app.project(done).state.generationPolicy.geometryAssistanceEnabled).toBe(false);
+    await app.page.locator('.new-task-group .group-add-action').click();
+    await expect(selector(app)).toHaveAttribute('data-device-id','e2e-gpu-0');
+    await expect(toggle(app)).toBeEnabled();
+    const retried=(await app.snapshot()).calls.filter(c=>c.operation==='check-predict');
+    expect(retried.map(c=>[c.capabilityRequest.device.kind,c.outcome])).toEqual([['webgpu','cancelled'],['webgpu','success']]);
+  });
+});
+
+test.describe('cancellation during explicit assistance admission', () => {
+  test.use({ scenario: { ...base, name: 'capability-cancel-admission', startupWhileChecking: true,
+    barriers: [{ id: 'preview-resource-check', operation: 'geometryModelHealth', boundary: 'entered' }],
+    faults: [{ operation: 'inference:check-predict', occurrence: 1, outcome: 'success', gate: 'admission-model' }] } });
+
+  test('cancels a pending assisted submission before any task starts and accepts the next submission', async ({ app }) => {
+    // Only the application's background resource IPC is parked. The explicit
+    // submission still performs its own real admission and device checks.
+    const preview = await app.waitHit('preview-resource-check');
+    await app.chooseInputs([0], false);
+    const workspaceTaskId = await app.page.locator('.project-row[data-draft-id][aria-pressed="true"]').getAttribute('data-draft-id');
+    const materialId = await app.page.locator('.material-item[data-material-id]').getAttribute('data-material-id');
+    if (!workspaceTaskId || !materialId) throw new Error('Expected the active draft and its own material');
+    const initial = await app.snapshot();
+    expect(initial.inputs).toHaveLength(1);
+    const material: MaterialInput = { id: materialId, source: { kind: 'imageFolder', path: initial.inputs[0] },
+      projection: 'perspective', imageMatchingStrategy: 'exhaustive', confirmedSmallImages: true };
+    const generationPolicy: GenerationPolicy = { version: 9, autoRetryEnabled: false, geometryAssistanceEnabled: true,
+      frameSamplingRatio: null, frameSamplingFps: null };
+    const inputs: GenerationInputs = { mode: 'materials', items: [material] };
+    const inspection = await app.page.evaluate(args => (window as any).__TAURI_INTERNALS__.invoke(
+      'inspect_material_inputs', args) as Promise<InputsInspection>, { inputs, quality: 'fast', generationPolicy });
+    expect(inspection.errors).toEqual({});
+    const analyzed = inspection.materials.find(item => item.id === materialId);
+    expect(analyzed?.imageSequence?.imageCount).toBe(photos.count);
+    expect(analyzed?.identity).toBeTruthy();
+    material.identity = analyzed!.identity;
+
+    const args = { inputs, quality: 'fast', projectsRoot: path.join(app.root, 'app-data', 'projects'),
+      workspaceTaskId, generationPolicy, sourceProjectId: null, reshootOptions: null,
+      gpuSelection: { localDeviceId: 'e2e-gpu-0', deviceKind: 'discreteGpu', selectionConfidence: 'uniqueModel' } };
+    const submit = () => app.page.evaluate(async request => {
+      try {
+        return { receipt: await (window as any).__TAURI_INTERNALS__.invoke('start_gui_inputs', request) as StartReceipt };
+      } catch (error) {
+        return { error };
+      }
+    }, args);
+    const first = submit();
+    await expect.poll(async () => (await app.snapshot()).pending).toContain('admission-model');
+    const waiting = await app.snapshot();
+    expect(waiting.tasks).toHaveLength(0);
+    expect(waiting.projects).toHaveLength(0);
+    expect(waiting.calls.filter(c => c.operation === 'check-predict').map(c => [c.capabilityRequest.device.kind, c.outcome]))
+      .toEqual([['webgpu', 'running']]);
+
+    await app.page.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke('cancel_pipeline'));
+    expect(await first).toMatchObject({ error: { code: 'cancelled' } });
+    const cancelled = await app.snapshot();
+    expect(cancelled.pending).not.toContain('admission-model');
+    expect(cancelled.tasks).toHaveLength(0);
+    expect(cancelled.projects).toHaveLength(0);
+    expect(cancelled.calls.filter(c => c.operation === 'check-predict').map(c => [c.capabilityRequest.device.kind, c.outcome]))
+      .toEqual([['webgpu', 'cancelled']]);
+    expect(cancelled.calls.filter(c => c.operation !== 'help' && c.operation !== 'check-predict')).toHaveLength(0);
+
+    const next = await submit();
+    expect(next).toMatchObject({ receipt: { accepted: true, task_id: workspaceTaskId, run_id: expect.any(String) } });
+    app.taskId = workspaceTaskId;
+    const done = await app.waitTerminal('completed', workspaceTaskId);
+    expect(done.tasks.map(task => [task.task_id, task.run_id, task.status]))
+      .toEqual([[workspaceTaskId, next.receipt?.run_id, 'completed']]);
+    expect(done.calls.filter(c => c.operation === 'check-predict').map(c => [c.capabilityRequest.device.kind, c.outcome]))
+      .toEqual([['webgpu', 'cancelled'], ['webgpu', 'success']]);
+    const train = done.calls.filter(c => c.operation === 'train');
+    expect(train).toHaveLength(1);
+    expect(train[0].scope).toMatchObject({ taskId: workspaceTaskId, runId: next.receipt?.run_id });
+    expect(flags(train[0].args)['--geometry-supervision']).toBe('on');
+    expect(app.project(done).state.generationPolicy.geometryAssistanceEnabled).toBe(true);
+    expect(app.project(done).state.brushTraining.geometry.device.kind).toBe('webgpu');
+    expect(done.lifecycle.hits.find(hit => hit.id === preview.id)?.disposition).toBe('pending');
+    await app.releaseHit(preview);
   });
 });
 

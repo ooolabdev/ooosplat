@@ -366,6 +366,7 @@ impl PipelineRunner {
             self.resolved_hardware()
                 .or_else(|| state.resolved_hardware.clone()),
             &paths.project,
+            &checkpoint,
         )
         .await;
         checkpoint
@@ -375,7 +376,6 @@ impl PipelineRunner {
             )
             .await?;
         compute.policy = state.generation_policy.and_then(|p| p.geometry_view_policy);
-        compute.backend = checkpoint.compute_backend;
         self.events.training_substage("trainingPreparation");
         let prepared = match Box::pin(supervision::prepare(
             &checkpoint,
@@ -629,7 +629,7 @@ impl PipelineRunner {
                 "Geometry raw provenance mismatch".into(),
             ));
         }
-        let prepared = checkpoint.prepared.ok_or_else(|| {
+        let prepared = checkpoint.prepared.as_ref().ok_or_else(|| {
             SplatError::Process("Missing geometry evidence for completed training".into())
         })?;
         if prepared.view_policy != state.generation_policy.and_then(|p| p.geometry_view_policy) {
@@ -648,7 +648,7 @@ impl PipelineRunner {
             )
             .await?;
         let version = ooo_splat_inference::geometry_schedule::record_version(prepared.view_policy);
-        let prep_identity = ooo_splat_inference::identity(&prepared)
+        let prep_identity = ooo_splat_inference::identity(prepared)
             .map_err(|e| SplatError::Process(e.to_string()))?;
         let result_dir = original.parent().unwrap();
         let receipt_path = result_dir.join("vote-receipt.json");
@@ -692,10 +692,10 @@ impl PipelineRunner {
                 self.resolved_hardware()
                     .or_else(|| state.resolved_hardware.clone()),
                 &paths.project,
+                &checkpoint,
             )
             .await;
             compute.policy = prepared.view_policy;
-            compute.backend = checkpoint.compute_backend;
             let result = crate::pipeline::geometry_compute::votes(
                 &compute,
                 &paths.project,
@@ -1020,6 +1020,7 @@ mod real_smoke {
             &dataset,
             &raw_dir,
             brush::BrushTrainingOptions {
+                storage: brush::BrushStorage::Fp32,
                 oom_retry: false,
                 geometry: checkpoint.cli(),
                 init_sh_degree: None,

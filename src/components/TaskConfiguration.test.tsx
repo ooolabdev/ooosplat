@@ -167,24 +167,25 @@ it('uses the cached capability for an unfinished task or its new continuation de
   // Alpha only needs the inference part of the receipt; the full check's timeout is irrelevant.
   await render();
   expect(states()).toContain('深度与法线辅助可用');
-  expect(states()).toContain('仅可使用 CPU，计算速度较慢');
+  expect(states()).toContain('辅助计算将使用 CPU');
   expect(states()).toContain('当前素材仅使用法线辅助');
   expect(host.querySelector('.geometry-assistance-switch')?.getAttribute('aria-checked')).toBe('true');
   await render({ video: { ...video, hasAlpha: false } });
   expect(states()).toContain('深度与法线辅助检测超时');
+  expect(states()).toContain('辅助检测未完成，请重新检测');
   expect(states()).not.toContain('当前素材仅使用法线辅助');
   // Actual historical execution is authoritative, even if a current check disagrees.
   await render({ geometryObservation: { geometryMode: 'normals_only', inference: { backend: 'webgpu' } } });
   expect(states()).toContain('使用 Saved GPU');
-  expect(states()).not.toContain('仅可使用 CPU');
+  expect(states()).not.toContain('辅助计算将使用 CPU');
   const other = { ...current, selection: { ...selection, localDeviceId: 'other' }, deviceName: 'Other GPU' };
   await render({ geometryCapability: other });
-  expect(states()).not.toContain('仅可使用 CPU');
+  expect(states()).not.toContain('辅助计算将使用 CPU');
   expect(host.querySelector('.generation-gpu-value')?.textContent).toBe('Saved GPU');
   await render({ geometryCapability: other, hardwareSelector: <button>Other GPU</button> });
-  expect(states()).toContain('仅可使用 CPU，计算速度较慢');
+  expect(states()).toContain('辅助计算将使用 CPU');
   await render({ geometryCapability: { ...current, views: null, checking: true } });
-  expect(states()).toContain('正在检测深度与法线辅助');
+  expect(states()).toContain('正在检测辅助能力');
   await render({ completed: true });
   expect(states()).toBeUndefined();
   await render({ generationPolicy: null, geometryAssistanceEffective: false });

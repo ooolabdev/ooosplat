@@ -1,6 +1,7 @@
 //! Durable geometry recipe and its independently validated inference assets.
 use super::run_observation::{Backend, Fact, FallbackReason, Work, WorkTimer};
 use crate::{
+    engines::gpu_selection::NativePlatform,
     error::{Result, SplatError},
     pipeline::{
         runner::{application_activity::ApplicationActivity, EventSink},
@@ -23,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) mod capability;
 mod native_failure;
+pub(super) mod preflight;
 use native_failure::Evidence;
 pub(super) use native_failure::ProbeResult;
 pub use native_failure::{MogeFailure, MogeFailureKind};
@@ -120,6 +122,98 @@ impl PartialEq for FrozenRaw {
 const BUNDLED_MANIFEST: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/bundled-inference-manifest.json"));
 
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+const NATIVE_BUILD_INFO: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/native-inference-build-info.json"
+));
+#[cfg(not(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+)))]
+const NATIVE_BUILD_INFO: &[u8] = &[];
+
+// A diagnostic pack may have the exact same autoBind resources.
+// Never infer release provenance from the mutable installation alone.
+fn native_release_info(
+    platform: NativePlatform,
+    manifest: &Path,
+    sha: &str,
+    embedded: &[u8],
+) -> bool {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    if embedded.is_empty() || embedded.len() > 64 * 1024 {
+        return false;
+    }
+    let Ok(info) = serde_json::from_slice::<serde_json::Value>(embedded) else {
+        return false;
+    };
+    let lock = include_bytes!("../../../engines/inference-runtime.json");
+    if info["schemaVersion"] != 1
+        || info["platform"] != platform.bundle_target()
+        || info["lockSha256"] != format!("{:x}", Sha256::digest(lock))
+        || info["nativeWebgpuReleaseSha256"] != sha
+        || info.get("nativeWebgpuCandidateSha256").is_some()
+    {
+        return false;
+    }
+    let path = manifest.with_file_name("BUILD-INFO.json");
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == embedded.len() as u64)
+    {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(embedded.len() as u64 + 1).read_to_end(&mut bytes))
+        .is_ok()
+        && bytes == embedded
+}
+
+pub(super) fn native_gpu_locked(
+    manifest: &Path,
+    resources: &inference::Resources,
+    sha: &str,
+) -> bool {
+    locked_pack(sha)
+        && NativePlatform::current().is_none_or(|platform| {
+            development_manifest().is_none()
+                && !(platform == NativePlatform::Apple
+                    && cfg!(debug_assertions)
+                    && std::env::var_os("OOOSPLAT_BRUSH").is_some())
+                && native_pack(platform, resources)
+                && crate::engines::brush::pinned_release_sha256(&resources.brush_sha256)
+                && native_release_info(platform, manifest, sha, NATIVE_BUILD_INFO)
+        })
+}
+
+pub(super) fn native_pack(platform: NativePlatform, resources: &inference::Resources) -> bool {
+    let (os, arch) = match platform {
+        NativePlatform::Linux => ("linux", "x86_64"),
+        NativePlatform::Apple => ("macos", "aarch64"),
+    };
+    resources.bundled && resources.platform == os && resources.architecture == arch
+}
+
+pub(super) fn native_provider(platform: NativePlatform, resources: &inference::Resources) -> bool {
+    native_pack(platform, resources)
+        && resources.webgpu.as_ref().is_some_and(|pack| {
+            pack.auto_bind
+                && pack.adapters.is_empty()
+                && pack.dawn_backend.as_deref() == Some(platform.backend())
+        })
+}
+
+pub(super) fn locked_pack(sha: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    !BUNDLED_MANIFEST.is_empty() && sha == format!("{:x}", Sha256::digest(BUNDLED_MANIFEST))
+}
+
 fn bundled_manifest_path(brush: &Path) -> Option<PathBuf> {
     // All three platform layouts place inference alongside the engines
     // directory, not relative to the current directory or project.
@@ -164,6 +258,10 @@ pub fn local_manifest(brush: &Path) -> Option<PathBuf> {
     #[cfg(feature = "e2e")]
     if crate::testing::enabled() {
         return crate::testing::geometry_manifest();
+    }
+    #[cfg(test)]
+    if let Ok(path) = NATIVE_TEST_ROOT.try_with(|root| private_test_manifest(root, brush)) {
+        return path;
     }
     development_manifest().or_else(|| {
         bundled_resources(brush)
@@ -314,44 +412,117 @@ fn model_health_for_manifest(manifest: &Path, brush: &Path) -> GeometryModelHeal
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct ResourceStamp {
     path: PathBuf,
     size: u64,
     modified: SystemTime,
+    proof: ResourceProof,
 }
 
-fn resource_stamp(path: &Path) -> Result<ResourceStamp> {
-    let path = path.canonicalize()?;
-    let metadata = path.metadata()?;
-    if !metadata.is_file() {
-        return Err(geometry::invalid("Missing geometry resource file"));
+#[derive(Debug, PartialEq, Eq)]
+enum ResourceProof {
+    Change(super::artifacts::FileChangeIdentity),
+    Digest(String),
+}
+
+#[cfg(windows)]
+mod content;
+
+fn resource_stamps(
+    paths: Vec<PathBuf>,
+    change: impl Fn(&Path, &std::fs::Metadata) -> Result<Option<super::artifacts::FileChangeIdentity>>,
+) -> Result<Vec<ResourceStamp>> {
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        let path = path.canonicalize()?;
+        let metadata = path.metadata()?;
+        if !metadata.is_file() {
+            return Err(geometry::invalid("Missing geometry resource file"));
+        }
+        let proof = change(&path, &metadata)?;
+        files.push((path, metadata.len(), metadata.modified()?, proof));
     }
-    Ok(ResourceStamp {
-        path,
-        size: metadata.len(),
-        modified: metadata.modified()?,
-    })
+    // Compute all missing proofs as one bounded batch. No entry can reach
+    // either cache with just a file name, size and modification time.
+    let weak = files
+        .iter()
+        .filter(|f| f.3.is_none())
+        .map(|f| (f.0.as_path(), f.1, f.2))
+        .collect::<Vec<_>>();
+    #[cfg(windows)]
+    let mut digests = content::digests(&weak)?.into_iter();
+    #[cfg(not(windows))]
+    let mut digests = weak
+        .iter()
+        .map(|f| inference::sha256(f.0).map_err(inference_error))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter();
+    files
+        .into_iter()
+        .map(|(path, size, modified, proof)| {
+            let proof = match proof {
+                Some(change) => ResourceProof::Change(change),
+                None => ResourceProof::Digest(
+                    digests
+                        .next()
+                        .ok_or_else(|| geometry::invalid("Missing resource digest"))?,
+                ),
+            };
+            Ok(ResourceStamp {
+                path,
+                size,
+                modified,
+                proof,
+            })
+        })
+        .collect()
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct AdmissionIdentity {
+    manifest: PathBuf,
+    sha: String,
+    // Part of the cache identity. Losing or restoring release evidence must
+    // invalidate previous GPU decisions without invalidating the CPU model.
+    gpu_locked: bool,
     resources: inference::Resources,
     files: Vec<ResourceStamp>,
+}
+
+// The three snapshot sites share one permit. Waiting can be cancelled by
+// dropping this future. Once started, the blocking reader owns the permit
+// until all its scoped workers are joined, even if its caller went away.
+async fn sample_identity(manifest: &Path, brush: &Path) -> Result<AdmissionIdentity> {
+    static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let permit = READS.acquire().await.map_err(wrap)?;
+    let (manifest, brush) = (manifest.to_owned(), brush.to_owned());
+    blocking(move || {
+        let _permit = permit;
+        admission_identity(&manifest, &brush)
+    })
+    .await
 }
 
 fn admission_identity(manifest: &Path, brush: &Path) -> Result<AdmissionIdentity> {
     let manifest = manifest.canonicalize()?;
     let resources = read_resource_manifest(&manifest).map_err(inference_error)?;
+    let sha = inference::sha256(&manifest).map_err(inference_error)?;
     let root = manifest
         .parent()
         .ok_or_else(|| geometry::invalid("Missing resource directory"))?;
-    let mut files = vec![resource_stamp(&manifest)?, resource_stamp(brush)?];
+    let mut paths = vec![manifest.clone(), brush.to_owned()];
     #[cfg(feature = "e2e")]
     if crate::testing::enabled() && !crate::testing::bundled_geometry() {
         // The simulator deliberately supplies no real model weights. Its
         // exact manifest and executable identities still scope the receipt.
-        return Ok(AdmissionIdentity { resources, files });
+        return Ok(AdmissionIdentity {
+            manifest,
+            sha,
+            gpu_locked: false,
+            resources,
+            files: resource_stamps(paths, super::artifacts::file_change_identity)?,
+        });
     }
     let model = resources
         .models
@@ -364,9 +535,15 @@ fn admission_identity(manifest: &Path, brush: &Path) -> Result<AdmissionIdentity
         .chain(model.graphs.values())
         .chain(model.auxiliary.iter())
     {
-        files.push(resource_stamp(&root.join(&asset.path))?);
+        paths.push(root.join(&asset.path));
     }
-    Ok(AdmissionIdentity { resources, files })
+    Ok(AdmissionIdentity {
+        gpu_locked: native_gpu_locked(&manifest, &resources, &sha),
+        manifest,
+        sha,
+        resources,
+        files: resource_stamps(paths, super::artifacts::file_change_identity)?,
+    })
 }
 
 const MODEL_HEALTH_TTL: Duration = Duration::from_secs(600);
@@ -409,12 +586,11 @@ impl ModelHealthCache {
     fn request(
         &mut self,
         identity: Arc<AdmissionIdentity>,
-        verify: impl FnOnce() -> GeometryModelHealth + Send + 'static,
+        verify: impl std::future::Future<Output = GeometryModelHealth> + Send + 'static,
     ) -> ModelHealthPoll {
         if let Some(current) = &self.current {
             if let Some((at, health)) = current.receipt.borrow().as_ref() {
-                // The waiter re-enters this method after the receipt arrives.
-                // Share a failure briefly, including with that same waiter.
+                // Separate requests can share a transient failure briefly.
                 let ttl = if health.state == GeometryModelState::Ready {
                     MODEL_HEALTH_TTL
                 } else {
@@ -435,9 +611,7 @@ impl ModelHealthCache {
             receipt: receipt.clone(),
         });
         tokio::spawn(async move {
-            let health = tokio::task::spawn_blocking(verify)
-                .await
-                .unwrap_or_else(|error| invalid_health(None, error));
+            let health = verify.await;
             send.send_replace(Some((Instant::now(), health)));
         });
         ModelHealthPoll::Checking(receipt)
@@ -452,68 +626,115 @@ fn invalid_health(path: Option<PathBuf>, error: impl std::fmt::Display) -> Geome
     }
 }
 
-async fn request_model_health(brush: &Path) -> ModelHealthPoll {
+async fn request_model_health(
+    brush: &Path,
+    refresh: bool,
+) -> (ModelHealthPoll, Option<Arc<AdmissionIdentity>>) {
     let Some(manifest) = local_manifest(brush) else {
-        return ModelHealthPoll::Checked(GeometryModelHealth {
-            state: GeometryModelState::NotConfigured,
-            path: None,
-            detail: "未配置 MoGe-2 模型".into(),
-        });
+        return (
+            ModelHealthPoll::Checked(GeometryModelHealth {
+                state: GeometryModelState::NotConfigured,
+                path: None,
+                detail: "未配置 MoGe-2 模型".into(),
+            }),
+            None,
+        );
     };
-    // Only stat files and read the small resource manifest on a cache hit;
-    // never hash the graph or execute a worker from a status poll.
-    let identity = {
-        let (manifest, brush) = (manifest.clone(), brush.to_owned());
-        blocking(move || admission_identity(&manifest, &brush)).await
-    };
-    let identity = match identity {
+    // Normally just stamps and the small manifest. A file without a
+    // reliable change stamp needs a digest even for a cache lookup.
+    let identity = match sample_identity(&manifest, brush).await {
         Ok(identity) => Arc::new(identity),
-        Err(error) => return ModelHealthPoll::Checked(invalid_health(Some(manifest), error)),
+        Err(error) => {
+            return (
+                ModelHealthPoll::Checked(invalid_health(Some(manifest), error)),
+                None,
+            )
+        }
     };
     #[cfg(feature = "e2e")]
     if crate::testing::enabled() {
-        return ModelHealthPoll::Checked(GeometryModelHealth {
-            state: GeometryModelState::Ready,
-            path: Some(manifest),
-            detail: "Simulated model; real inference forbidden".into(),
-        });
+        return (
+            ModelHealthPoll::Checked(GeometryModelHealth {
+                state: GeometryModelState::Ready,
+                path: Some(manifest),
+                detail: "Simulated model; real inference forbidden".into(),
+            }),
+            Some(identity),
+        );
     }
     let brush = brush.to_owned();
     let before = identity.clone();
-    MODEL_HEALTH_CACHE
+    let mut cache = MODEL_HEALTH_CACHE
         .get_or_init(Default::default)
         .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .request(identity, move || {
-            let health = model_health_for_manifest(&manifest, &brush);
-            match admission_identity(&manifest, &brush) {
-                Ok(after) if after == *before => health,
-                _ => invalid_health(
-                    Some(manifest),
-                    "Geometry resources changed during verification",
-                ),
-            }
-        })
+        .unwrap_or_else(|error| error.into_inner());
+    if refresh {
+        cache.refresh_failure(&identity);
+    }
+    let poll = cache.request(identity.clone(), async move {
+        let (source, executable) = (manifest.clone(), brush.clone());
+        let health =
+            tokio::task::spawn_blocking(move || model_health_for_manifest(&source, &executable))
+                .await
+                .unwrap_or_else(|error| invalid_health(None, error));
+        match sample_identity(&manifest, &brush).await {
+            Ok(after) if after == *before => health,
+            _ => invalid_health(
+                Some(manifest),
+                "Geometry resources changed during verification",
+            ),
+        }
+    });
+    // A different identity may already be hashing. Its completion only
+    // wakes us to request our own check, never to adopt its result.
+    let matching = cache
+        .current
+        .as_ref()
+        .is_some_and(|c| c.identity == identity);
+    (poll, matching.then_some(identity))
 }
 
 /// Non-blocking display snapshot for MCP status and material inspection.
 /// None means a verification is in flight, not that assistance is unavailable.
 pub(crate) async fn poll_model_health(brush: &Path) -> Option<GeometryModelHealth> {
-    match request_model_health(brush).await {
+    match request_model_health(brush, false).await.0 {
         ModelHealthPoll::Checked(health) => Some(health),
         ModelHealthPoll::Checking(_) => None,
     }
 }
 
 pub async fn check_model_health(brush: &Path) -> GeometryModelHealth {
+    check_display_model_health(brush, false).await
+}
+
+pub(crate) async fn check_display_model_health(brush: &Path, refresh: bool) -> GeometryModelHealth {
+    verified_model_health(brush, refresh).await.0
+}
+
+async fn verified_model_health(
+    brush: &Path,
+    refresh: bool,
+) -> (GeometryModelHealth, Option<Arc<AdmissionIdentity>>) {
     loop {
-        match request_model_health(brush).await {
-            ModelHealthPoll::Checked(health) => return health,
+        let (poll, identity) = request_model_health(brush, refresh).await;
+        match poll {
+            ModelHealthPoll::Checked(health) => return (health, identity),
             ModelHealthPoll::Checking(mut receipt) => {
-                if receipt.borrow().is_none() {
-                    let _ = receipt.changed().await;
+                let pending = receipt.borrow().is_none();
+                if pending && receipt.changed().await.is_err() {
+                    return (
+                        invalid_health(None, "Geometry resource check interrupted"),
+                        None,
+                    );
                 }
-                // Recheck identity before using any completed result.
+                // The verifier checked this identity again after hashing.
+                // Consume that exact receipt, even if hashing itself took
+                // longer than the failure TTL. Do not poll or refresh it.
+                if identity.is_some() {
+                    if let Some((_, health)) = receipt.borrow().as_ref() {
+                        return (health.clone(), identity);
+                    }
+                }
             }
         }
     }
@@ -546,7 +767,11 @@ pub(crate) async fn require_admission(
     selection: Option<&crate::engines::gpu_selection::GpuSelection>,
     normals_only: bool,
     execution_lock: &Path,
+    caller_cancel: Option<&CancellationToken>,
 ) -> Result<Option<capability::Route>> {
+    if let Some(caller) = caller_cancel {
+        geometry::cancelled(caller)?;
+    }
     if !policy.is_some_and(|p| p.geometry_assistance_enabled == Some(true)) {
         return Ok(None);
     }
@@ -555,24 +780,54 @@ pub(crate) async fn require_admission(
     let selected = match selection {
         Some(value) => value.clone(),
         None => {
-            let inventory = crate::engines::gpu_selection::inventory(engines, false).await?;
-            inventory
-                .configured_selection()
-                .await?
-                .ok_or_else(|| unavailable("GPU_SELECTION_REQUIRED"))?
+            let selection = Box::pin(async {
+                let inventory = crate::engines::gpu_selection::inventory(engines, false).await?;
+                inventory
+                    .configured_selection()
+                    .await?
+                    .ok_or_else(|| unavailable("GPU_SELECTION_REQUIRED"))
+            });
+            if let Some(caller) = caller_cancel {
+                tokio::select! {
+                    biased;
+                    _ = caller.cancelled() => return Err(SplatError::Cancelled),
+                    result = selection => result?,
+                }
+            } else {
+                selection.await?
+            }
         }
     };
-    capability::check_selection(
+    let result = capability::check_selection(
         engines,
         &selected,
         normals_only,
         false,
         Some(execution_lock),
         false,
+        caller_cancel,
     )
-    .await
-    .map(Some)
-    .map_err(|reason| unavailable(reason.detail()))
+    .await;
+    if let Some(caller) = caller_cancel {
+        geometry::cancelled(caller)?;
+    }
+    result
+        .map(Some)
+        .map_err(|reason| unavailable(reason.detail()))
+}
+
+async fn geometry_cli_supported(
+    brush: &Path,
+    process: &ProcessManager,
+    log_path: Option<PathBuf>,
+) -> Result<bool> {
+    Ok(crate::engines::health::brush_cli(brush, process, log_path)
+        .await?
+        .geometry)
+}
+
+fn unsupported_geometry_cli() -> SplatError {
+    geometry::invalid("Verified Brush does not support the geometry CLI contract")
 }
 
 async fn verify_geometry_cli(
@@ -580,25 +835,8 @@ async fn verify_geometry_cli(
     process: &ProcessManager,
     log_path: Option<PathBuf>,
 ) -> Result<()> {
-    let help = process
-        .clone()
-        .with_output_capture_limit(256 * 1024)
-        .run(ProcessSpec {
-            executable: brush.to_owned(),
-            args: vec!["--help".into()],
-            working_directory: None,
-            log_path,
-            observer: None,
-        })
-        .await?;
-    if !help.success
-        || crate::engines::brush::GEOMETRY_CLI_FLAGS
-            .iter()
-            .any(|flag| !help.stdout.contains(flag))
-    {
-        return Err(geometry::invalid(
-            "Verified Brush does not support the geometry CLI contract",
-        ));
+    if !geometry_cli_supported(brush, process, log_path).await? {
+        return Err(unsupported_geometry_cli());
     }
     Ok(())
 }
@@ -869,7 +1107,6 @@ impl GeometryCheckpoint {
                 return Ok(false);
             }
             if self.raw.is_some()
-                || self.bundle_upgrade.is_some()
                 || expected.len() != 64
                 || !expected.bytes().all(|b| b.is_ascii_hexdigit())
                 || !crate::engines::brush::pinned_sha256(&actual)
@@ -882,22 +1119,15 @@ impl GeometryCheckpoint {
                 // remains authoritative even when installation overwrote its
                 // manifest. Incomplete maps must first complete the durable
                 // bundle transaction; no output identity may be rebound.
-                let complete = if self.active() {
-                    self.prepared.is_some()
-                } else {
-                    self.rgb_fallback
-                        .as_ref()
-                        .is_some_and(|rgb| rgb.isolation.complete)
-                };
-                if !complete
-                    || super::runner::moge_fallback::verified_windows_upgrade_target(
-                        self, exe, &actual,
-                    )
-                    .await?
-                    .is_none()
+                if !super::runner::moge_fallback::complete_release_cache(self)
+                    || super::runner::moge_fallback::verified_upgrade_target(self, exe, &actual)
+                        .await?
+                        .is_none()
                 {
                     return Err(geometry::invalid("Saved geometry Brush identity changed"));
                 }
+            } else if !self.plain_rgb() {
+                return Err(geometry::invalid("Saved geometry Brush identity changed"));
             }
         } else if self.raw.is_some() {
             return Err(geometry::invalid("Cannot rebind an existing Brush output"));
@@ -909,9 +1139,35 @@ impl GeometryCheckpoint {
             // Unverified legacy CLI has no qualified geometry switches.
             return Ok(false);
         }
-        verify_geometry_cli(exe, process, Some(logs.join("geometry-capabilities.log"))).await?;
+        if !geometry_cli_supported(exe, process, Some(logs.join("geometry-capabilities.log")))
+            .await?
+        {
+            // Only a fresh RGB launch can use the legacy switch-free CLI.
+            // A successful help query cannot invalidate any frozen identity.
+            if self.can_use_rgb_cli() {
+                return Ok(false);
+            }
+            return Err(unsupported_geometry_cli());
+        }
         self.brush_sha256 = Some(actual);
         Ok(true)
+    }
+
+    fn can_use_rgb_cli(&self) -> bool {
+        self.brush_sha256.is_none() && self.plain_rgb()
+    }
+
+    fn plain_rgb(&self) -> bool {
+        !self.active()
+            && self.resource_sha256.is_none()
+            && self.resource_manifest.is_none()
+            && self.prepared.is_none()
+            && self.raw.is_none()
+            && self.bundle_upgrade.is_none()
+            && self.rgb_fallback.is_none()
+            && self.device == inference::Device::Cpu
+            && self.compute_backend.is_none()
+            && self.expected_adapter.is_none()
     }
 }
 
@@ -998,19 +1254,34 @@ pub(super) async fn resolve(
     result.resource_manifest = Some(manifest.clone());
     if let Some(route) = admission {
         let current = result.resource_sha256.as_deref().unwrap_or_default();
-        if !hardware.is_some_and(|plan| plan.selection == route.selection)
-            || (current != route.resource_sha256
-                && !super::runner::moge_fallback::verified_early_route(
-                    route,
-                    brush,
-                    &resources.brush_sha256,
-                    current,
-                )
-                .await?)
-        {
-            return Err(geometry::invalid(
-                "Admitted geometry resource or device identity changed",
-            ));
+        let changed = || geometry::invalid("Admitted geometry resource or device identity changed");
+        let plan = hardware
+            .filter(|plan| plan.selection == route.selection)
+            .ok_or_else(changed)?;
+        if current != route.resource_sha256 {
+            if !super::runner::moge_fallback::verified_early_route(
+                route,
+                plan,
+                brush,
+                &resources.brush_sha256,
+                current,
+                &process.child_token(),
+            )
+            .await?
+            {
+                return Err(changed());
+            }
+            verify_geometry_cli(brush, process, Some(logs.join("geometry-capabilities.log")))
+                .await?;
+        }
+        if !cfg!(windows) {
+            validate_native_route(
+                route.device,
+                route.expected_adapter.as_deref(),
+                &manifest,
+                &resources,
+                current,
+            )?;
         }
         result.device = route.device;
         result.expected_adapter = route.expected_adapter.clone();
@@ -1024,6 +1295,19 @@ pub(super) async fn resolve(
                     detail: "Auxiliary computation was not admitted for these inputs".into(),
                 }),
             ));
+        }
+        return Ok((Some(Box::new(result)), None));
+    }
+    // Only a newly admitted task may opt into a native GPU. An old recipe
+    // without a route must keep the original CPU path even in a trial build.
+    if !cfg!(windows) && (resources.bundled || resources.webgpu.is_some()) {
+        if resources.bundled
+            && resources
+                .webgpu
+                .as_ref()
+                .is_some_and(|pack| !pack.auto_bind)
+        {
+            result.reason = Some("platform_gpu_not_validated".into());
         }
         return Ok((Some(Box::new(result)), None));
     }
@@ -1048,7 +1332,6 @@ pub(super) async fn resolve(
                         None,
                         process,
                         logs,
-                        tokio::time::Instant::now() + Duration::from_secs(8),
                     )
                     .await?
                     {
@@ -1101,6 +1384,33 @@ pub(super) async fn resolve(
         }
     }
     Ok((Some(Box::new(result)), None))
+}
+
+fn validate_native_route(
+    device: inference::Device,
+    expected: Option<&str>,
+    manifest: &Path,
+    resources: &inference::Resources,
+    sha: &str,
+) -> Result<()> {
+    let valid = match device {
+        inference::Device::Cpu => expected.is_none(),
+        inference::Device::WebGpu { index } => {
+            index < PROBE_ADAPTER_LIMIT
+                && expected.is_some_and(|n| {
+                    !n.trim().is_empty() && n.len() <= 160 && !n.chars().any(char::is_control)
+                })
+                && NativePlatform::current().is_some_and(|p| native_provider(p, resources))
+                && native_gpu_locked(manifest, resources, sha)
+        }
+        _ => !resources.bundled && expected.is_none(),
+    };
+    if !valid {
+        return Err(geometry::invalid(
+            "Saved native inference binding is unavailable",
+        ));
+    }
+    Ok(())
 }
 
 /// An abnormal exit can occur before the child returned its own resource
@@ -1187,7 +1497,6 @@ fn inference_environment(
 // to another candidate or to CPU. No probing occurs during UI status polling.
 pub(super) const PROBE_ADAPTER_LIMIT: u32 = 16;
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn qualify_bundled_adapter(
     manifest: &Path,
     resources: &inference::Resources,
@@ -1196,16 +1505,46 @@ pub(super) async fn qualify_bundled_adapter(
     previous: Option<u32>,
     process: &ProcessManager,
     logs: &Path,
-    deadline: tokio::time::Instant,
 ) -> Result<ProbeResult> {
+    let (result, recheck) = probe_adapters(
+        manifest, resources, None, name, physical, previous, process, logs,
+    )
+    .await?;
+    if let Some(sha) = recheck {
+        verify_pack(manifest, &sha, &process.child_token()).await?;
+    }
+    Ok(result)
+}
+
+// Admission has already verified the worker and runtime. Return the recheck
+// obligation to the caller so it can release both native execution locks.
+#[allow(clippy::too_many_arguments)]
+async fn probe_adapters(
+    manifest: &Path,
+    resources: &inference::Resources,
+    admitted: Option<&AdmissionIdentity>,
+    name: &str,
+    physical: Option<&inference::PhysicalAdapter>,
+    previous: Option<u32>,
+    process: &ProcessManager,
+    logs: &Path,
+) -> Result<(ProbeResult, Option<String>)> {
     let saved = previous.is_some();
     if previous.is_some_and(|index| index >= PROBE_ADAPTER_LIMIT) {
         return Err(geometry::invalid(
             "Saved WebGPU adapter index is out of range",
         ));
     }
-    if cfg!(windows) && physical.is_none() {
-        return Ok(ProbeResult::Cpu("webgpu_adapter_unconfirmed".into()));
+    let native = NativePlatform::current();
+    if physical.is_none()
+        || (!cfg!(windows)
+            && !native.is_some_and(|platform| {
+                native_provider(platform, resources)
+                    && physical
+                        .is_some_and(|gpu| platform.matches_physical(gpu) && gpu.name == name)
+            }))
+    {
+        return Ok((ProbeResult::Cpu("webgpu_adapter_unconfirmed".into()), None));
     }
     let preferred = physical.map(|gpu| gpu.preferred_index);
     let indices = previous
@@ -1218,41 +1557,63 @@ pub(super) async fn qualify_bundled_adapter(
         if saved {
             return Err(geometry::invalid("Invalid saved WebGPU adapter"));
         }
-        return Ok(ProbeResult::Cpu("webgpu_adapter_unconfirmed".into()));
+        return Ok((ProbeResult::Cpu("webgpu_adapter_unconfirmed".into()), None));
     }
-    let manifest = manifest.to_owned();
-    let copy = manifest.clone();
     let d3d12 = cfg!(windows)
         && resources.bundled
         && resources
             .webgpu
             .as_ref()
             .is_some_and(|p| p.auto_bind && p.dawn_backend.as_deref() == Some("D3D12"));
-    let resources = resources.clone();
-    let (worker, runtime, plugin, resource_sha256) = blocking(move || {
-        let root = copy
-            .parent()
-            .ok_or_else(|| geometry::invalid("Missing resource root"))?;
-        let worker = resources
-            .verify_asset(root, &resources.worker)
-            .map_err(inference_error)?;
-        let runtime = resources
-            .verify_asset(root, &resources.runtime)
-            .map_err(inference_error)?;
-        let plugin = resources
-            .webgpu
-            .as_ref()
-            .ok_or_else(|| geometry::invalid("Missing WebGPU provider"))?;
-        let plugin = root.join(&plugin.plugin.path).parent().map(Path::to_owned);
-        Ok((
-            worker,
-            runtime,
-            plugin,
-            inference::sha256(&copy).map_err(inference_error)?,
-        ))
-    })
-    .await?;
+    let root = manifest
+        .parent()
+        .ok_or_else(|| geometry::invalid("Missing resource root"))?;
+    geometry::cancelled(&process.child_token())?;
+    let (worker, runtime, resource_sha256) = if let Some(identity) = admitted {
+        (
+            root.join(&resources.worker.path),
+            root.join(&resources.runtime.path),
+            identity.sha.clone(),
+        )
+    } else {
+        // A historical job has no live admission receipt. Keep the original
+        // identity and executable checks after validating the saved target.
+        let (copy, assets) = (manifest.to_owned(), resources.clone());
+        blocking(move || {
+            let root = copy
+                .parent()
+                .ok_or_else(|| geometry::invalid("Missing resource root"))?;
+            Ok((
+                assets
+                    .verify_asset(root, &assets.worker)
+                    .map_err(inference_error)?,
+                assets
+                    .verify_asset(root, &assets.runtime)
+                    .map_err(inference_error)?,
+                inference::sha256(&copy).map_err(inference_error)?,
+            ))
+        })
+        .await?
+    };
+    let provider = resources
+        .webgpu
+        .as_ref()
+        .ok_or_else(|| geometry::invalid("Missing WebGPU provider"))?;
+    let plugin = root
+        .join(&provider.plugin.path)
+        .parent()
+        .map(Path::to_owned);
     let environment = inference_environment(&runtime, plugin, true)?;
+    // The admission snapshot was verified outside the native execution locks.
+    if native.is_some()
+        && !admitted.map_or_else(
+            || native_gpu_locked(manifest, resources, &resource_sha256),
+            |identity| identity.gpu_locked,
+        )
+    {
+        return Err(geometry::invalid("Unverified native WebGPU resources"));
+    }
+    let bounded_probe = d3d12 || native.is_some();
     let cancel = process.child_token();
     let probe_root = logs.join("geometry-adapter-probe");
     tokio::fs::create_dir_all(&probe_root).await?;
@@ -1266,15 +1627,12 @@ pub(super) async fn qualify_bundled_adapter(
         if index >= bound {
             continue;
         }
-        let started = tokio::time::Instant::now();
-        if started >= deadline {
-            break;
-        }
+        let started = Instant::now();
         let request = inference::Request {
             version: inference::PROTOCOL_VERSION,
             job_id: uuid::Uuid::new_v4().to_string(),
-            resource_manifest: manifest.clone(),
-            resource_sha256: resource_sha256.clone(),
+            resource_manifest: manifest.to_owned(),
+            resource_sha256: resource_sha256.to_owned(),
             model_id: inference::MOGE2_MODEL_ID.into(),
             device: inference::Device::WebGpu { index },
             expected_adapter: Some(name.into()),
@@ -1288,7 +1646,10 @@ pub(super) async fn qualify_bundled_adapter(
         };
         let job = probe_root.join(format!("{}.json", request.job_id));
         crate::project::manager::atomic_write_json(&job, &request).await?;
-        let evidence = Arc::new(Mutex::new(Evidence::for_probe(d3d12)));
+        let progress = preflight::Progress::new("adapter_probe");
+        let mut facts = Evidence::for_probe(bounded_probe);
+        facts.progress = Some(progress.clone());
+        let evidence = Arc::new(Mutex::new(facts));
         let child = process.short_probe().with_output_capture_limit(64 * 1024);
         let run = child.run_with_environment(
             ProcessSpec {
@@ -1300,22 +1661,27 @@ pub(super) async fn qualify_bundled_adapter(
             },
             &environment,
         );
-        tokio::pin!(run);
-        let limit = if d3d12 {
-            (started + Duration::from_millis(1800)).min(deadline)
-        } else {
-            deadline
-        };
-        let output = match tokio::time::timeout_at(limit, &mut run).await {
+        let output = match progress.run(&child, run).await {
             Ok(result) => result,
-            Err(_) => {
-                child.cancel();
-                let _ = run.await;
+            Err(preflight::Stop::Cancelled) => return Err(SplatError::Cancelled),
+            Err(preflight::Stop::Stalled) => {
                 geometry::cancelled(&cancel)?;
+                if evidence
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .operational_error()
+                {
+                    return Err(geometry::invalid(
+                        "WebGPU probe reported a resource or I/O failure",
+                    ));
+                }
                 tracing::warn!(index, "WebGPU candidate timed out");
-                failure = Some(ProbeResult::Cpu("webgpu_probe_timeout".into()));
-                recheck = true;
-                continue;
+                // A stalled driver is not a negative ordinal lookup. Do not
+                // consume another full inactivity interval on every slot.
+                return Ok((
+                    ProbeResult::Cpu("webgpu_probe_timeout".into()),
+                    Some(resource_sha256),
+                ));
             }
         };
         geometry::cancelled(&cancel)?;
@@ -1349,13 +1715,14 @@ pub(super) async fn qualify_bundled_adapter(
                 .unwrap_or_else(|e| e.into_inner())
                 .qualified(name)
             {
-                if recheck {
-                    verify_pack(&manifest, &resource_sha256, &cancel).await?;
-                }
                 tracing::info!(adapter = name, index, "Confirmed WebGPU adapter");
-                return Ok(ProbeResult::Qualified(index));
+                crate::auxiliary_log::record("adapter_probe", "verified", started.elapsed());
+                return Ok((
+                    ProbeResult::Qualified(index),
+                    recheck.then_some(resource_sha256),
+                ));
             }
-            if d3d12 {
+            if bounded_probe {
                 failure = Some(ProbeResult::Cpu("webgpu_adapter_unconfirmed".into()));
                 recheck = true;
                 continue;
@@ -1364,6 +1731,7 @@ pub(super) async fn qualify_bundled_adapter(
                 "WebGPU adapter probe did not confirm its device",
             ));
         }
+        crate::auxiliary_log::record("adapter_probe", "failed", started.elapsed());
         let decision = evidence
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1379,11 +1747,12 @@ pub(super) async fn qualify_bundled_adapter(
                     output.failure_detail()
                 ),
             );
-            recheck |= d3d12 || matches!(&decision, ProbeResult::Isolated(_));
+            recheck |= bounded_probe || matches!(&decision, ProbeResult::Isolated(_));
             failure = Some(decision);
-            if !d3d12
+            if !bounded_probe
                 || unobserved_crashes >= 3
-                || (index == 0
+                || (d3d12
+                    && index == 0
                     && count.is_none()
                     && matches!(&failure,Some(ProbeResult::Cpu(reason)) if reason=="webgpu_adapter_unavailable"))
             {
@@ -1391,18 +1760,18 @@ pub(super) async fn qualify_bundled_adapter(
             }
         }
     }
-    if recheck {
-        verify_pack(&manifest, &resource_sha256, &cancel).await?;
-    }
     if let Some(decision) = failure {
-        return Ok(decision);
+        return Ok((decision, recheck.then_some(resource_sha256)));
     }
     if saved && !cfg!(windows) {
         return Err(geometry::invalid(
             "Saved WebGPU adapter no longer matches its physical index",
         ));
     }
-    Ok(ProbeResult::Cpu("webgpu_adapter_unconfirmed".into()))
+    Ok((
+        ProbeResult::Cpu("webgpu_adapter_unconfirmed".into()),
+        recheck.then_some(resource_sha256),
+    ))
 }
 
 impl PreparedGeometry {
@@ -1545,6 +1914,41 @@ async fn check_cached_map(
         Ok(false)
     })
     .await
+}
+
+// A child may stop before checking its inputs. Re-establish the frozen
+// identities before allowing isolation of the optional Metal operation.
+async fn verify_metal_failure(
+    compute: &super::geometry_compute::Context,
+    request: &Arc<inference::Request>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    compute
+        .recheck_metal(&request.resource_manifest, &request.resource_sha256, cancel)
+        .await?;
+    let request = request.clone();
+    let token = cancel.clone();
+    blocking(move || {
+        let root = request.input_root.canonicalize()?;
+        let inference::ModelRequest::Moge2 { images, .. } = &request.model;
+        for image in images {
+            geometry::cancelled(&token)?;
+            let path = root
+                .join(inference::relative_name(&image.name).map_err(inference_error)?)
+                .canonicalize()?;
+            if !path.starts_with(&root)
+                || crate::video::panorama::fingerprint_cancellable(&path, &token)? != image.sha256
+            {
+                return Err(geometry::invalid("Metal inference source changed"));
+            }
+        }
+        geometry::cancelled(&token)
+    })
+    .await?;
+    if let Some(selected) = &compute.selected {
+        capability::invalidate(&selected.selection());
+    }
+    Ok(())
 }
 
 async fn install_map(source: &Path, target: &Path) -> Result<()> {
@@ -1777,21 +2181,45 @@ pub(super) async fn prepare(
             None
         };
         if needs_run {
-            if cfg!(windows) && bundled {
+            let metal = NativePlatform::current() == Some(NativePlatform::Apple)
+                && bundled
+                && matches!(request.device, inference::Device::WebGpu { .. });
+            if !cfg!(windows) {
+                let resources = read_resource_manifest(&manifest).map_err(inference_error)?;
+                validate_native_route(
+                    request.device,
+                    request.expected_adapter.as_deref(),
+                    &manifest,
+                    &resources,
+                    &request.resource_sha256,
+                )?;
+            }
+            if bundled {
                 if let inference::Device::WebGpu { index } = request.device {
                     let selected = compute
                         .selected
                         .as_ref()
                         .ok_or_else(|| geometry::invalid("Missing verified training device"))?;
-                    let target = selected
-                        .physical
-                        .as_ref()
-                        .ok_or_else(|| geometry::invalid("Missing physical WebGPU binding"))?;
                     let name = request
                         .expected_adapter
                         .as_deref()
                         .filter(|name| *name == selected.name)
                         .ok_or_else(|| geometry::invalid("Saved WebGPU identity changed"))?;
+                    if metal && NativePlatform::Apple.missing_registry(selected) {
+                        verify_metal_failure(compute, &request, &cancel).await?;
+                        return Ok(Preparation::CpuRequired {
+                            reason: inference::GpuCompatibility::AdapterUnconfirmed,
+                            detail: "Metal device observation unavailable".into(),
+                        });
+                    }
+                    let target = if cfg!(windows) {
+                        selected.physical.as_ref()
+                    } else {
+                        NativePlatform::current()
+                            .and_then(|p| p.target(selected))
+                            .map(|(gpu, _)| gpu)
+                    }
+                    .ok_or_else(|| geometry::invalid("Missing physical WebGPU binding"))?;
                     let actual = if let Some(slot) =
                         capability::qualified_index(selected, &request.resource_sha256)
                     {
@@ -1807,19 +2235,24 @@ pub(super) async fn prepare(
                             Some(index),
                             process,
                             logs,
-                            tokio::time::Instant::now() + Duration::from_secs(8),
                         )
                         .await?
                         {
                             ProbeResult::Qualified(slot) => slot,
                             ProbeResult::Cpu(detail) => {
+                                if metal {
+                                    verify_metal_failure(compute, &request, &cancel).await?;
+                                }
                                 return Ok(Preparation::CpuRequired {
                                     reason: inference::GpuCompatibility::AdapterUnconfirmed,
                                     detail,
-                                })
+                                });
                             }
                             ProbeResult::Isolated(failure) => {
-                                return Ok(Preparation::Isolated(failure))
+                                if metal {
+                                    verify_metal_failure(compute, &request, &cancel).await?;
+                                }
+                                return Ok(Preparation::Isolated(failure));
                             }
                         }
                     };
@@ -1873,49 +2306,65 @@ pub(super) async fn prepare(
             let environment = inference_environment(&runtime, plugin_dir, bundled)?;
             let timer = WorkTimer::new(process, Work::Inference);
             let evidence = Arc::new(Mutex::new(Evidence::default()));
-            let output = process
-                .clone()
-                .with_output_capture_limit(64 * 1024)
-                .run_with_environment(
-                    ProcessSpec {
-                        executable: worker,
-                        args: vec!["--request".into(), job.into_os_string()],
-                        working_directory: if bundled {
-                            runtime.parent().map(Path::to_owned)
-                        } else {
-                            Some(cache)
-                        },
-                        log_path: Some(logs.join("geometry-inference.log")),
-                        observer: Some(Evidence::observer(
-                            &evidence,
-                            &request,
-                            false,
-                            Some(timer.observer(inference_observer(
-                                request.job_id.clone(),
-                                images.len() as u64,
-                                inference_activity.clone(),
-                                adapter_name,
-                                if matches!(request.device, inference::Device::Cpu) {
-                                    first_missing
-                                } else {
-                                    None
-                                },
-                                process.clone(),
-                            ))),
-                        )),
+            let output = preflight::run_worker(
+                process,
+                ProcessSpec {
+                    executable: worker,
+                    args: vec!["--request".into(), job.into_os_string()],
+                    working_directory: if bundled {
+                        runtime.parent().map(Path::to_owned)
+                    } else {
+                        Some(cache)
                     },
-                    &environment,
-                )
-                .await;
+                    log_path: Some(logs.join("geometry-inference.log")),
+                    observer: Some(Evidence::observer(
+                        &evidence,
+                        &request,
+                        false,
+                        Some(timer.observer(inference_observer(
+                            request.job_id.clone(),
+                            images.len() as u64,
+                            inference_activity.clone(),
+                            adapter_name,
+                            if matches!(request.device, inference::Device::Cpu) {
+                                first_missing
+                            } else {
+                                None
+                            },
+                            process.clone(),
+                        ))),
+                    )),
+                },
+                &environment,
+                metal.then(|| preflight::MetalWork::Inference(request.clone())),
+            )
+            .await;
             drop(timer);
             geometry::cancelled(&cancel)?;
             let output = output?;
+            if metal {
+                evidence
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .check_metal_execution()?;
+            }
+            let Some(output) = output else {
+                verify_metal_failure(compute, &request, &cancel).await?;
+                return Ok(Preparation::Isolated(MogeFailure {
+                    kind: MogeFailureKind::InferenceFailed,
+                    detail: "Metal inference worker stalled".into(),
+                }));
+            };
             if !output.success {
                 let decision = evidence
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .inference_failure(&output, native_failure::execution_device(&request))?;
-                verify_pack(&manifest, &request.resource_sha256, &cancel).await?;
+                if metal {
+                    verify_metal_failure(compute, &request, &cancel).await?;
+                } else {
+                    verify_pack(&manifest, &request.resource_sha256, &cancel).await?;
+                }
                 if let Preparation::CpuRequired { reason, .. } = &decision {
                     if let Some(reason) = FallbackReason::from_code(&reason.to_string()) {
                         process.observe_fact(Fact::Fallback(Work::Inference, reason));
@@ -1929,7 +2378,11 @@ pub(super) async fn prepare(
                     .unwrap_or_else(|e| e.into_inner())
                     .model_verified()
             {
-                verify_pack(&manifest, &request.resource_sha256, &cancel).await?;
+                if metal {
+                    verify_metal_failure(compute, &request, &cancel).await?;
+                } else {
+                    verify_pack(&manifest, &request.resource_sha256, &cancel).await?;
+                }
                 if evidence
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -2171,8 +2624,165 @@ pub(super) async fn prepare(
 }
 
 #[cfg(test)]
+tokio::task_local! { static NATIVE_TEST_ROOT: PathBuf; }
+
+// Only the ignored full-capability test sets this root. Accept exactly the
+// packaged layout. Never turn on the developer manifest exception for it.
+#[cfg(test)]
+fn private_test_manifest(root: &Path, brush: &Path) -> Option<PathBuf> {
+    let manifest = bundled_manifest_path(brush)?;
+    let expected = root.join("inference/bundle/resources.json");
+    (root.is_absolute()
+        && manifest == expected
+        && brush.canonicalize().ok()? == brush
+        && manifest.canonicalize().ok()? == expected)
+        .then_some(manifest)
+}
+
+#[cfg(test)]
+fn test_engine_paths(root: PathBuf) -> crate::engines::EnginePaths {
+    crate::engines::EnginePaths::from_root(if cfg!(target_os = "macos") {
+        root.join("macos/arm64")
+    } else {
+        root
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_gpu_needs_the_embedded_release_and_installed_proof_but_cpu_does_not() {
+        check_release_proof(
+            NativePlatform::Linux,
+            NativePlatform::Apple,
+            include_bytes!("../../../tests/fixtures/moge/linux-0.9.1-resources.json"),
+        );
+    }
+
+    #[test]
+    fn metal_requires_matching_build_and_installed_release_provenance() {
+        check_release_proof(
+            NativePlatform::Apple,
+            NativePlatform::Linux,
+            include_bytes!("../../../tests/fixtures/moge/macos-0.9.1-resources.json"),
+        );
+    }
+
+    fn check_release_proof(platform: NativePlatform, other: NativePlatform, original: &[u8]) {
+        use sha2::{Digest, Sha256};
+        let root = tempfile::tempdir().unwrap();
+        let manifest = root.path().join("resources.json");
+        let info = root.path().join("BUILD-INFO.json");
+        let mut resources: inference::Resources = serde_json::from_slice(original).unwrap();
+        resources.webgpu.as_mut().unwrap().auto_bind = true;
+        std::fs::write(&manifest, serde_json::to_vec(&resources).unwrap()).unwrap();
+        let sha = inference::sha256(&manifest).unwrap();
+        let lock = include_bytes!("../../../engines/inference-runtime.json");
+        let release = serde_json::json!({
+            "platform":platform.bundle_target(), "schemaVersion":1,
+            "lockSha256":format!("{:x}", Sha256::digest(lock)),
+            "nativeWebgpuReleaseSha256":sha,
+        });
+        let embedded = serde_json::to_vec(&release).unwrap();
+        assert!(!native_release_info(platform, &manifest, &sha, &embedded));
+        assert!(
+            validate_native_route(inference::Device::Cpu, None, &manifest, &resources, &sha)
+                .is_ok()
+        );
+        std::fs::write(&info, &embedded).unwrap();
+        assert!(native_release_info(platform, &manifest, &sha, &embedded));
+        assert!(!native_release_info(platform, &manifest, &sha, &[]));
+        assert!(!native_release_info(
+            platform,
+            &manifest,
+            &"0".repeat(64),
+            &embedded
+        ));
+        let mut oversized = embedded.clone();
+        oversized.resize(64 * 1024 + 1, b' ');
+        std::fs::write(&info, &oversized).unwrap();
+        assert!(!native_release_info(platform, &manifest, &sha, &oversized));
+        for (key, value) in [
+            ("platform", other.bundle_target()),
+            ("lockSha256", "wrong"),
+            ("nativeWebgpuReleaseSha256", "wrong"),
+            ("nativeWebgpuCandidateSha256", &sha),
+        ] {
+            let mut changed = release.clone();
+            changed[key] = value.into();
+            let bytes = serde_json::to_vec(&changed).unwrap();
+            std::fs::write(&info, &bytes).unwrap();
+            assert!(!native_release_info(platform, &manifest, &sha, &embedded));
+            assert!(!native_release_info(platform, &manifest, &sha, &bytes));
+        }
+        let mut candidate = release;
+        candidate
+            .as_object_mut()
+            .unwrap()
+            .remove("nativeWebgpuReleaseSha256");
+        candidate["nativeWebgpuCandidateSha256"] = sha.clone().into();
+        let bytes = serde_json::to_vec(&candidate).unwrap();
+        std::fs::write(&info, &bytes).unwrap();
+        assert!(!native_release_info(platform, &manifest, &sha, &embedded));
+        assert!(!native_release_info(platform, &manifest, &sha, &bytes));
+    }
+
+    #[test]
+    fn a_missing_journal_requires_content_even_with_restored_size_and_mtime() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("worker");
+        std::fs::write(&path, b"first").unwrap();
+        let before = path.metadata().unwrap();
+        let read = |path: &Path| resource_stamps(vec![path.to_owned()], |_, _| Ok(None));
+        let proof = read(&path).unwrap();
+        assert_eq!(read(&path).unwrap(), proof);
+        std::fs::write(&path, b"other").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let after = path.metadata().unwrap();
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        assert_ne!(read(&path).unwrap(), proof);
+        assert!(read(&temp.path().join("absent")).is_err());
+    }
+
+    #[tokio::test]
+    async fn only_a_fresh_plain_rgb_recipe_may_use_help_without_geometry_switches() {
+        let mut rgb = rgb_checkpoint(None, true);
+        assert!(rgb.can_use_rgb_cli());
+        assert!(rgb.cli().is_none());
+        rgb.effective = GeometryConfig::default().normals_only();
+        assert!(!rgb.can_use_rgb_cli());
+        rgb.effective = rgb.effective.disabled();
+        rgb.brush_sha256 = Some("a".repeat(64));
+        assert!(!rgb.can_use_rgb_cli());
+        rgb.brush_sha256 = None;
+        rgb.resource_sha256 = Some("b".repeat(64));
+        assert!(!rgb.can_use_rgb_cli());
+        rgb.resource_sha256 = None;
+        rgb.prepared = Some(PreparedGeometry {
+            view_policy: None,
+            candidate_identity: None,
+            version: 1,
+            dataset_relative: "dataset".into(),
+            base_identity: "old".into(),
+            max_resolution: 32,
+            files: BTreeMap::new(),
+        });
+        assert!(!rgb.can_use_rgb_cli());
+        let cancelled = ProcessManager::new();
+        cancelled.cancel();
+        assert!(matches!(
+            geometry_cli_supported(Path::new("never-launch"), &cancelled, None).await,
+            Err(SplatError::Cancelled)
+        ));
+    }
 
     #[tokio::test]
     async fn geometry_health_cache_deduplicates_checks_and_invalidates_changed_resources() {
@@ -2190,21 +2800,21 @@ mod tests {
         })).unwrap()).unwrap();
         let first = Arc::new(admission_identity(&manifest, &brush).unwrap());
         let mut cache = ModelHealthCache::default();
-        let (finish, wait) = std::sync::mpsc::channel();
+        let (finish, wait) = tokio::sync::oneshot::channel();
         let fake_ready = || GeometryModelHealth {
             state: GeometryModelState::Ready,
             path: None,
             detail: "fixture".into(),
         };
-        let ModelHealthPoll::Checking(mut receipt) = cache.request(first.clone(), move || {
-            wait.recv().unwrap();
+        let ModelHealthPoll::Checking(mut receipt) = cache.request(first.clone(), async move {
+            wait.await.unwrap();
             fake_ready()
         }) else {
             panic!("first request must not block for resource hashing")
         };
         cache.refresh_failure(&first);
         assert!(matches!(
-            cache.request(first.clone(), || panic!("duplicate verification")),
+            cache.request(first.clone(), async { panic!("duplicate verification") }),
             ModelHealthPoll::Checking(_)
         ));
         // A different Brush/runtime identity cannot see the previous ready
@@ -2213,23 +2823,23 @@ mod tests {
         let second = Arc::new(admission_identity(&manifest, &brush).unwrap());
         assert_ne!(first, second);
         assert!(matches!(
-            cache.request(second.clone(), || panic!("parallel hashing")),
+            cache.request(second.clone(), async { panic!("parallel hashing") }),
             ModelHealthPoll::Checking(_)
         ));
         finish.send(()).unwrap();
         receipt.changed().await.unwrap();
         cache.refresh_failure(&first);
         assert!(
-            matches!(cache.request(first.clone(), || panic!("cache should be fresh")), ModelHealthPoll::Checked(health) if health.state==GeometryModelState::Ready)
+            matches!(cache.request(first.clone(), async { panic!("cache should be fresh") }), ModelHealthPoll::Checked(health) if health.state==GeometryModelState::Ready)
         );
-        let ModelHealthPoll::Checking(mut receipt) = cache.request(second.clone(), move || {
+        let ModelHealthPoll::Checking(mut receipt) = cache.request(second.clone(), async move {
             model_health_for_manifest(&manifest, &brush)
         }) else {
             panic!("old readiness must not be reused")
         };
         receipt.changed().await.unwrap();
         assert!(
-            matches!(cache.request(second.clone(), || panic!("invalid result must also be bounded")), ModelHealthPoll::Checked(health) if health.state==GeometryModelState::Invalid)
+            matches!(cache.request(second.clone(), async { panic!("invalid result must also be bounded") }), ModelHealthPoll::Checked(health) if health.state==GeometryModelState::Invalid)
         );
         cache.refresh_failure(&first);
         assert!(cache.current.is_some());
@@ -2243,7 +2853,8 @@ mod tests {
             identity: second.clone(),
             receipt: expired,
         });
-        let ModelHealthPoll::Checking(mut receipt) = cache.request(second.clone(), fake_ready)
+        let ModelHealthPoll::Checking(mut receipt) =
+            cache.request(second.clone(), async move { fake_ready() })
         else {
             panic!("failure persisted past its retry interval")
         };
@@ -2254,7 +2865,9 @@ mod tests {
             identity: second.clone(),
             receipt: expired,
         });
-        let ModelHealthPoll::Checking(mut receipt) = cache.request(second, fake_ready) else {
+        let ModelHealthPoll::Checking(mut receipt) =
+            cache.request(second, async move { fake_ready() })
+        else {
             panic!("expired result must be checked again")
         };
         receipt.changed().await.unwrap();
@@ -2547,6 +3160,22 @@ mod tests {
     }
 
     #[test]
+    fn private_capability_test_only_resolves_the_same_packaged_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let manifest = root.join("inference/bundle/resources.json");
+        let brush = test_engine_paths(root.clone()).brush;
+        std::fs::create_dir_all(brush.parent().unwrap()).unwrap();
+        std::fs::write(&brush, b"fixture").unwrap();
+        assert!(private_test_manifest(&root, &brush).is_none());
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        std::fs::write(&manifest, b"{}").unwrap();
+        assert_eq!(private_test_manifest(&root, &brush), Some(manifest));
+        assert!(private_test_manifest(&root.join("other"), &brush).is_none());
+        assert!(private_test_manifest(&root, &root.join("brush_app")).is_none());
+    }
+
+    #[test]
     fn installed_manifest_is_relative_to_the_actual_brush_layout() {
         let root = PathBuf::from("custom installation").join("engines");
         let brush = root.join(if cfg!(windows) {
@@ -2603,6 +3232,22 @@ mod tests {
         let resources = inference::Resources::read(&manifest).unwrap();
         let name = std::env::var("OOOSPLAT_TEST_INFERENCE_GPU").unwrap();
         let logs = tempfile::tempdir().unwrap();
+        #[cfg(not(windows))]
+        let target = {
+            let engines = test_engine_paths(manifest.ancestors().nth(3).unwrap().to_owned());
+            let inventory = crate::engines::gpu_selection::inventory(&engines, true)
+                .await
+                .unwrap();
+            let mut matches = inventory.devices.iter().filter(|d| d.name == name);
+            let target = matches.next().expect("missing named adapter");
+            assert!(matches.next().is_none(), "ambiguous named adapter");
+            NativePlatform::current()
+                .unwrap()
+                .target(target)
+                .unwrap()
+                .0
+                .clone()
+        };
         let result = qualify_bundled_adapter(
             &manifest,
             &resources,
@@ -2613,11 +3258,10 @@ mod tests {
                 .iter()
                 .find(|d| d.name == name),
             #[cfg(not(windows))]
-            None,
+            Some(&target),
             None,
             &ProcessManager::new(),
             logs.path(),
-            tokio::time::Instant::now() + Duration::from_secs(8),
         )
         .await
         .unwrap();

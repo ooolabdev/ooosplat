@@ -26,8 +26,11 @@ async function mcpBalanced(app: NativeApp, requestV7 = false, assistance: boolea
 
 test('MCP preflight, creation and start use the same final balanced recipe', async ({ app }) => {
   const { snapshot: s } = await mcpBalanced(app);
-  expect(Number(flags(s.calls.find(c => c.operation === 'train')!.args)['--max-splats'])).toBe(ordinary.balanced.photoCap);
-  expect(Number(flags(s.calls.find(c => c.operation === 'train')!.args)['--total-train-iters'])).toBe(ordinary.balanced.steps);
+  const train = s.calls.find(c => c.operation === 'train')!;
+  expect(Number(flags(train.args)['--max-splats'])).toBe(ordinary.balanced.photoCap);
+  expect(Number(flags(train.args)['--total-train-iters'])).toBe(ordinary.balanced.steps);
+  expect(flags(train.args)['--sh-storage']).toBe('quant16-m8');
+  expect(Object.fromEntries(train.environment).BRUSH_TILE_SORT_BUDGET_MIB).toBe('32');
 });
 
 async function cliFast(app: NativeApp, assistance: boolean | 'default' = false) {
@@ -52,6 +55,8 @@ test('CLI generation uses the same final fast recipe without acquiring a real GP
   const train=s.calls.find(c=>c.operation==='train')!;
   expect(Number(flags(train.args)['--total-train-iters'])).toBe(ordinary.fast.steps);
   expect(Number(flags(train.args)['--max-splats'])).toBe(ordinary.fast.photoCap);
+  expect(flags(train.args)['--sh-storage']).toBe('quant16-m8');
+  expect(Object.fromEntries(train.environment).BRUSH_TILE_SORT_BUDGET_MIB).toBe('32');
 });
 
 test.describe('independent geometry compute shared entrypoints',()=>{

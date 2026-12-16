@@ -1437,7 +1437,8 @@ pub(super) mod tests {
         template.preset.max_resolution = 64;
         let train = &mut state.brush_training;
         let initial =
-            splat_budget::apply_current_budget(train, budget, template, Some(2), 10, true).unwrap();
+            splat_budget::apply_current_budget(train, budget, template, Some(2), 10, true, None)
+                .unwrap();
         train.oom_retry_used = true;
         train.oom_retry_started = true;
         train.oom_retry_source_count = Some(100);

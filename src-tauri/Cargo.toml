@@ -1,6 +1,6 @@
 [package]
 name = "ooo-splat"
-version = "0.9.1"
+version = "0.9.2"
 description = "Local video-to-Gaussian-Splatting pipeline for Windows, Apple Silicon macOS Alpha, and Ubuntu 24.04 Alpha"
 authors = ["ooolabdev"]
 license = "Apache-2.0"
@@ -25,6 +25,8 @@ sfm-ba-120 = []
 sfm-ba-130 = []
 sfm-retrieval-cache = []
 sfm-match-delta = []
+# Marks a diagnostic build, not a GPU opt-in. Release builds verify the pack and device at runtime.
+geometry-native-candidate = []
 
 [lib]
 name = "ooo_splat"

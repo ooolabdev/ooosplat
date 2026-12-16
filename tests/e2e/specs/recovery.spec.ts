@@ -12,6 +12,8 @@ test.describe('OOM retries', () => {
     const s = await app.waitTerminal();
     const runs = s.calls.filter(c => c.operation === 'train'); expect(runs).toHaveLength(2);
     const first = flags(runs[0].args), second = flags(runs[1].args);
+    expect(first['--sh-storage']).toBe('quant16-m8');
+    for (const call of runs) expect(Object.fromEntries(call.environment).BRUSH_TILE_SORT_BUDGET_MIB).toBe('32');
     expect(second['--max-splats']).toBe('800');
     expect(app.project(s).state.brushTraining.oomRetrySourceCount).toBe(1000);
     expect(app.task(s).runs.at(-1).run_observations).toMatchObject({
@@ -140,6 +142,18 @@ function resumedEngineCalls(snapshot: Snapshot, taskId: string, runId: string) {
   return snapshot.calls.filter(call => call.scope?.taskId === taskId && call.scope.runId === runId && call.engine !== 'publication');
 }
 
+// The simulated core health response has no cached CLI metadata after restart.
+// The only permitted invocation before training is Brush's input-free help.
+function resumedBrush(snapshot: Snapshot, taskId: string, runId: string) {
+  const calls = resumedEngineCalls(snapshot, taskId, runId);
+  expect(calls.map(c => [c.engine, c.operation, c.outcome])).toEqual([
+    ['brush', 'help', 'success'], ['brush', 'train', 'success'],
+  ]);
+  expect(calls[0].args).toEqual(['--help']);
+  expect(calls[0].workingDirectory).toBeNull();
+  return calls[1];
+}
+
 async function expectMissingVideoAndDatabase(original: string, database: string) {
   await expect(lstat(original)).rejects.toMatchObject({ code: 'ENOENT' });
   await expect(lstat(database)).rejects.toMatchObject({ code: 'ENOENT' });
@@ -205,10 +219,9 @@ test.describe('retained authoritative reconstruction before training preparation
     const resumed = await app.continueTask(ref.taskId);
     expect(resumed.runId).not.toBe(ref.runId);
     const done = await completed(app, ref.taskId);
-    const calls = resumedEngineCalls(done, ref.taskId, resumed.runId);
-    expect(calls.map(call => [call.engine, call.operation, call.outcome])).toEqual([['brush', 'train', 'success']]);
-    expect(flags(calls[0].args)).toMatchObject(brushOptions('fast'));
-    const datasetArgs = calls[0].args.filter(arg => path.isAbsolute(arg) && path.basename(arg) === 'dataset');
+    const training = resumedBrush(done, ref.taskId, resumed.runId);
+    expect(flags(training.args)).toMatchObject(brushOptions('fast'));
+    const datasetArgs = training.args.filter(arg => path.isAbsolute(arg) && path.basename(arg) === 'dataset');
     expect(datasetArgs).toHaveLength(1);
     expect(await realpath(datasetArgs[0])).toBe(await realpath(dataset));
 
@@ -300,11 +313,10 @@ for (const damaged of [false, true]) {
         expect(resumedEngineCalls(failed, ref.taskId, resumed.runId)).toEqual([]);
       } else {
         const done = await completed(app, ref.taskId);
-        const appended = resumedEngineCalls(done, ref.taskId, resumed.runId);
-        expect(appended.map(c => [c.engine, c.operation, c.outcome])).toEqual([['brush', 'train', 'success']]);
-        expect(flags(appended[0].args)).toEqual(flags(first.args));
-        expect(appended[0].datasetInitSha256).toEqual(first.datasetInitSha256);
-        expect(appended[0].environment).toEqual(first.environment);
+        const training = resumedBrush(done, ref.taskId, resumed.runId);
+        expect(flags(training.args)).toEqual(flags(first.args));
+        expect(training.datasetInitSha256).toEqual(first.datasetInitSha256);
+        expect(training.environment).toEqual(first.environment);
         const current = app.project(done, ref.taskId).state;
         expect(current.brushTraining).toMatchObject({
           resolved: saved.resolved, initialResolved: saved.initialResolved, datasetIdentity: saved.datasetIdentity,

@@ -1923,6 +1923,7 @@ impl PipelineRunner {
             let actual_times = crate::video::panorama::read_actual_frame_times(
                 &self.engines.ffprobe,
                 input,
+                &video,
                 &self.process_manager,
                 timing,
             )
@@ -3569,6 +3570,7 @@ impl PipelineRunner {
         // GUI already installs this scope, but CLI and compatibility callers
         // must replay the same saved configuration as well.
         if let Some(configuration) = state.configuration.clone() {
+            configuration.ensure_executable()?;
             Box::pin(crate::presets::with_pipeline_config(
                 configuration,
                 Box::pin(self.execute_configured_work_order(
@@ -5631,14 +5633,31 @@ impl PipelineRunner {
                 "Splat budget does not match the resolved training recipe".into(),
             ));
         }
-        let protection_enabled = super::splat_budget::memory_protection_enabled(state);
+        let storage = if state
+            .brush_training
+            .execution_options
+            .is_some_and(|o| o.negotiates_storage())
+        {
+            let cli =
+                crate::engines::health::brush_cli(&self.engines.brush, &self.process_manager, None)
+                    .await?;
+            Some(if cli.quant16_m8 {
+                brush::BrushStorage::Quant16M8
+            } else {
+                brush::BrushStorage::Fp32
+            })
+        } else {
+            None
+        };
+        let legacy_cap_enabled = super::splat_budget::oom_retry_enabled(state);
         let resolved = super::splat_budget::apply_current_budget(
             &mut state.brush_training,
             budget,
             template,
             memory,
             initial,
-            protection_enabled,
+            legacy_cap_enabled,
+            storage,
         )?;
         let details = state
             .brush_training
@@ -5649,12 +5668,12 @@ impl PipelineRunner {
         self.events.send(
             PipelineStage::TrainingSplats, Some(PipelineEngine::System), EventKind::Log,
             EventLevel::Info, None, false,
-            format!("[SplatBudget] version={} k={:.6} effectivePixels={} registeredImages={} meanTrackLength={:.6} maxSplats={} ordinaryPixels={} erpPixels={} erpViews={} erpFaces={} memoryMiB={:?} hardwareCap={} actualMaxSplats={} legacyNoTracks={}",
+            format!("[SplatBudget] version={} k={:.6} effectivePixels={} registeredImages={} meanTrackLength={:.6} maxSplats={} ordinaryPixels={} erpPixels={} erpViews={} erpFaces={} memoryMiB={:?} hardwareCap={} actualMaxSplats={} legacyNoTracks={} storage={:?}",
                 budget.version, budget.coefficient, budget.effective_pixels, budget.registered_images,
                 budget.mean_track_length, budget.requested_max_splats, details.ordinary_pixels,
                 details.erp_pixels, details.erp_views, details.erp_faces, protection.memory_mib,
                 protection.hardware_cap.map_or_else(|| "off".into(), |cap| cap.to_string()),
-                protection.effective_max_splats, details.legacy_no_tracks),
+                protection.effective_max_splats, details.legacy_no_tracks, state.brush_training.launch_storage()),
             None, None, None,
         );
         Ok(resolved)
@@ -5905,7 +5924,7 @@ impl PipelineRunner {
             }
         }
         let launch_memory = gpu_launch_policy.known_training_memory_mb(acceleration);
-        let protection_enabled = super::splat_budget::memory_protection_enabled(state);
+        let oom_retry_enabled = super::splat_budget::oom_retry_enabled(state);
         let launch_limit = super::splat_budget::verify_frozen_launch(
             state,
             resolved,
@@ -5913,6 +5932,7 @@ impl PipelineRunner {
             initial_sfm_points,
             None,
         )?;
+        let storage = state.brush_training.launch_storage();
         let check_candidate_limit = |candidate: PathBuf, limit: u32| -> Result<PathBuf> {
             // Invalid/partial files are still classified by the existing full
             // candidate validator. A readable over-limit result cannot publish.
@@ -5989,6 +6009,7 @@ impl PipelineRunner {
                 // Continuing a previously launched, reduced-cap recipe is not
                 // another automatic retry in this run.
                 oom_retry: pending_oom_retry,
+                storage,
                 geometry: state.brush_training.geometry.as_ref().and_then(|g| g.cli()),
                 init_sh_degree: state.inputs.as_ref().and_then(|i| i.init_sh_degree),
                 alpha_mode,
@@ -6028,7 +6049,7 @@ impl PipelineRunner {
             Ok(candidate) => check_candidate_limit(candidate, launch_limit),
             Err(error)
                 if error.is_brush_oom()
-                    && protection_enabled
+                    && oom_retry_enabled
                     && (state.generation_policy.is_some()
                         || quality == Quality::High
                         || resolved.panorama.is_some())
@@ -6142,6 +6163,7 @@ impl PipelineRunner {
                     dataset,
                     &paths.brush,
                     brush::BrushTrainingOptions {
+                        storage,
                         oom_retry: true,
                         geometry: state.brush_training.geometry.as_ref().and_then(|g| g.cli()),
                         init_sh_degree: state.inputs.as_ref().and_then(|i| i.init_sh_degree),

@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     engines::ColmapAccelerationStatus,
@@ -37,7 +37,16 @@ pub(crate) fn pinned_sha256(sha: &str) -> bool {
 
 /// The build-time release lock, without the synthetic E2E runtime exception.
 pub(crate) fn pinned_release_sha256(sha: &str) -> bool {
-    native_colmap_capability().is_some_and(|c| c.runtime_binary_sha256.eq_ignore_ascii_case(sha))
+    native_colmap_capability().is_some_and(|c| {
+        c.release(std::env::consts::OS).is_some()
+            && c.runtime_binary_sha256.eq_ignore_ascii_case(sha)
+    })
+}
+
+pub(super) fn locked_release_tag() -> Option<&'static str> {
+    let capability = native_colmap_capability()?;
+    capability.release(std::env::consts::OS)?;
+    capability.release_tag.as_deref()
 }
 
 type BrushBinaryIdentity = (PathBuf, u64, std::time::SystemTime);
@@ -58,13 +67,14 @@ fn brush_release_for_version(
     match version {
         Some("1.1.0") => Some(EngineRelease::Brush110),
         Some("1.2.0") => Some(EngineRelease::Brush120),
+        Some("1.3.0") => Some(EngineRelease::Brush130),
         _ => None,
     }
 }
 fn observed_brush_release(
     executable: &Path,
 ) -> Option<crate::pipeline::run_observation::EngineRelease> {
-    let release = brush_release_for_version(native_colmap_capability()?.version.as_deref())?;
+    let release = native_colmap_capability()?.release(std::env::consts::OS)?;
     let identity = binary_identity(executable)?;
     let cache = RUNTIME_CACHE.get()?.lock().ok()?;
     cache
@@ -98,8 +108,27 @@ pub(crate) fn is_pinned_runtime(executable: &Path) -> bool {
 #[serde(rename_all = "camelCase")]
 struct NativeColmapCapability {
     version: Option<String>,
+    release_tag: Option<String>,
+    target: Option<String>,
     runtime_binary_sha256: String,
     native_colmap_model_ids: Vec<u32>,
+}
+
+impl NativeColmapCapability {
+    fn release(&self, os: &str) -> Option<crate::pipeline::run_observation::EngineRelease> {
+        let target = match os {
+            "windows" => "x86_64-pc-windows-msvc",
+            "linux" => "x86_64-unknown-linux-gnu",
+            "macos" => "aarch64-apple-darwin",
+            _ => return None,
+        };
+        if self.target.as_deref()? != target
+            || self.release_tag.as_deref()?.strip_prefix("ooo-v")? != self.version.as_deref()?
+        {
+            return None;
+        }
+        brush_release_for_version(self.version.as_deref())
+    }
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -205,7 +234,29 @@ pub struct BrushGpuLaunchPolicy {
     selection_reason: &'static str,
 }
 
+/// The storage recipe includes the associated tile-sort scratch budget.
+/// FP32 retains the original arguments, including on pre-quantization CLIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum BrushStorage {
+    #[serde(rename = "fp32")]
+    Fp32,
+    #[serde(rename = "quant16-m8")]
+    Quant16M8,
+}
+
+impl BrushStorage {
+    fn configure(self, args: &mut Vec<OsString>, environment: &mut Vec<(OsString, OsString)>) {
+        if self == Self::Quant16M8 {
+            // quant16-m8 already enables compact SH gradients. Do not force
+            // the serial loader used for controlled training comparisons.
+            args.extend(["--sh-storage".into(), "quant16-m8".into()]);
+            environment.push(("BRUSH_TILE_SORT_BUDGET_MIB".into(), "32".into()));
+        }
+    }
+}
+
 pub struct BrushTrainingOptions<'a> {
+    pub storage: BrushStorage,
     /// Observation only; does not change command-line arguments.
     pub oom_retry: bool,
     /// None means the runtime is an older CLI without geometry flags.
@@ -518,6 +569,15 @@ pub async fn train(
     if manager.child_token().is_cancelled() {
         return Err(SplatError::Cancelled);
     }
+    if options.storage == BrushStorage::Quant16M8
+        && !super::health::brush_cli(executable, manager, None)
+            .await?
+            .quant16_m8
+    {
+        return Err(SplatError::UnsupportedEngine(
+            "Saved Brush training requires --sh-storage quant16-m8".into(),
+        ));
+    }
     let root = dataset.to_owned();
     let token = manager.child_token();
     let expected_signature = options.expected_mask_signature.map(str::to_owned);
@@ -565,13 +625,14 @@ pub async fn train(
             )),
         }
     }
-    let environment = options.gpu_launch_policy.environment();
+    let mut environment = options.gpu_launch_policy.environment();
     let mut args = train_args_for_mode(
         dataset,
         output_directory,
         options.preset,
         options.panorama && options.warm.is_none(),
     );
+    options.storage.configure(&mut args, &mut environment);
     if strict_foreground {
         args.push("--foreground-masks".into());
     }
@@ -811,6 +872,7 @@ mod tests {
             root.path(),
             &output,
             BrushTrainingOptions {
+                storage: BrushStorage::Fp32,
                 oom_retry: false,
                 geometry: None,
                 init_sh_degree: None,
@@ -853,6 +915,7 @@ mod tests {
             root.path(),
             root.path(),
             BrushTrainingOptions {
+                storage: BrushStorage::Fp32,
                 oom_retry: false,
                 geometry: None,
                 init_sh_degree: None,
@@ -874,6 +937,25 @@ mod tests {
     }
 
     #[test]
+    fn only_quantized_training_adds_storage_and_child_tile_budget() {
+        for storage in [BrushStorage::Fp32, BrushStorage::Quant16M8] {
+            let mut args = vec![OsString::from("--max-splats"), "4148006".into()];
+            let mut env = vec![("CUBECL_WGPU_DEFAULT_DEVICE".into(), "DiscreteGpu(1)".into())];
+            storage.configure(&mut args, &mut env);
+            assert_eq!(args[..2], ["--max-splats", "4148006"]);
+            assert_eq!(env[0].1, "DiscreteGpu(1)");
+            if storage == BrushStorage::Quant16M8 {
+                assert_eq!(args[2..], ["--sh-storage", "quant16-m8"]);
+                assert_eq!(env.len(), 2);
+                assert_eq!(env[1], ("BRUSH_TILE_SORT_BUDGET_MIB".into(), "32".into()));
+            } else {
+                assert_eq!(args.len(), 2);
+                assert_eq!(env.len(), 1);
+            }
+        }
+    }
+
+    #[test]
     fn native_camera_capability_rejects_unknown_and_changed_runtime() {
         let temp = tempfile::tempdir().unwrap();
         let binary = temp.path().join("brush_app.exe");
@@ -889,24 +971,38 @@ mod tests {
     fn native_camera_capability_is_loaded_from_reviewed_platform_manifests() {
         let cases = [
             (
+                "windows",
                 include_str!("../../../engines/manifest.json"),
                 "e82018b4c4075117b7222ad48e7ff837bb386ae9966b785e1cc7b88dfcf62ab4",
             ),
             (
+                "linux",
                 include_str!("../../../engines/manifest.linux.json"),
                 "cb66cd2875cc5e4f45ce05b8a935f730011389297d9a7184c2b0d40c957151ee",
             ),
             (
+                "macos",
                 include_str!("../../../engines/manifest.macos.json"),
                 "f1bfdb43260268f7e8a1ea28f8e9edb3aac6498c03399ee9d8c1ffecb06db020",
             ),
         ];
-        for (manifest, digest) in cases {
-            let capability = parse_native_colmap_capability(manifest).unwrap();
-            assert!(capability
+        use crate::pipeline::run_observation::EngineRelease;
+        for (os, manifest, digest) in cases {
+            let mut capability = parse_native_colmap_capability(manifest).unwrap();
+            let old = capability
                 .runtime_binary_sha256
-                .eq_ignore_ascii_case(digest));
+                .eq_ignore_ascii_case(digest);
+            match capability.release(os) {
+                Some(EngineRelease::Brush120) => assert!(old),
+                Some(EngineRelease::Brush130) => assert!(!old),
+                _ => panic!("Unrecognized {os} Brush lock"),
+            }
             assert_eq!(capability.native_colmap_model_ids, [0, 1, 2, 3, 4, 6]);
+            assert!(capability.release("unknown").is_none());
+            capability.release_tag = Some("ooo-v1.1.0".into());
+            assert!(capability.release(os).is_none());
+            capability.release_tag = None;
+            assert!(capability.release(os).is_none());
         }
     }
 
@@ -931,6 +1027,10 @@ mod tests {
         assert!(matches!(
             brush_release_for_version(Some("1.2.0")),
             Some(EngineRelease::Brush120)
+        ));
+        assert!(matches!(
+            brush_release_for_version(Some("1.3.0")),
+            Some(EngineRelease::Brush130)
         ));
         assert!(brush_release_for_version(Some("1.2.1")).is_none());
         assert!(brush_release_for_version(None).is_none());

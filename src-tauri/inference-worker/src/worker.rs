@@ -73,8 +73,10 @@ impl Runtime {
         // reorders adapters. Only the validated local binding changes.
         let device = match (&request.webgpu_binding, request.device) {
             (None, device) => device,
-            #[cfg(windows)]
-            (Some(binding), Device::WebGpu { .. }) if binding.adapter_index < 16 => {
+            (Some(binding), Device::WebGpu { .. })
+                if binding.adapter_index < 16
+                    && (!cfg!(windows) || binding.registry_id.is_none()) =>
+            {
                 Device::WebGpu {
                     index: binding.adapter_index,
                 }
@@ -177,14 +179,11 @@ pub fn run(path: &Path) -> Result<()> {
         return Err(error("Inference output must be separate from inputs"));
     }
     let runtime = Runtime::new(&request, &resources, false)?;
-    #[cfg(windows)]
     let qualification = if runtime.webgpu.is_some() {
         probe::run(&request, &runtime).map(|_| ())
     } else {
         Ok(())
     };
-    #[cfg(not(windows))]
-    let qualification: Result<()> = Ok(());
     let result = qualification
         .and_then(|()| run_model(&request, &graphs, &input_root, &output_root, &runtime));
     finish(runtime, result)
@@ -210,13 +209,7 @@ pub fn probe_webgpu(path: &Path) -> Result<()> {
         .expected_adapter(&request)?
         .ok_or(GpuCompatibility::AdapterUnconfirmed)?;
     std::fs::create_dir_all(&request.output_root)?;
-    let d3d12 = cfg!(windows)
-        && resources
-            .webgpu
-            .as_ref()
-            .and_then(|p| p.dawn_backend.as_deref())
-            == Some("D3D12");
-    let runtime = Runtime::new(&request, &resources, d3d12)?;
+    let runtime = Runtime::new(&request, &resources, true)?;
     let result = probe::run(&request, &runtime);
     let receipt = finish(runtime, result)?;
     println!("{receipt}");
@@ -279,7 +272,6 @@ fn run_model(
                         return Err(error("Inference source changed"));
                     }
                     let start = std::time::Instant::now();
-                    #[cfg(windows)]
                     let before = runtime
                         .webgpu
                         .as_ref()
@@ -290,12 +282,7 @@ fn run_model(
                         .predict(&source, image.camera, *normals, &runtime.trace)
                         .map_err(|e| webgpu::execution_error(request.device, e))?;
                     if let Some(backend) = &runtime.webgpu {
-                        backend.verify_execution(
-                            &mut model.session,
-                            &request.job_id,
-                            #[cfg(windows)]
-                            before,
-                        )?;
+                        backend.verify_execution(&mut model.session, &request.job_id, before)?;
                     }
                     eprintln!("moge_prediction_ms={}", start.elapsed().as_millis());
                     if sha256(&source)? != image.sha256 {

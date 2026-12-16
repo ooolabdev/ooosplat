@@ -472,7 +472,7 @@ pub async fn validate_registered_final_ply(source: &Path) -> Result<PathBuf> {
     Err(SplatError::InvalidPath(source))
 }
 
-async fn load_registered_project_from(
+pub(crate) async fn load_registered_project_from(
     index_path: &Path,
     id: Uuid,
 ) -> Result<(PathBuf, ProjectMetadata)> {

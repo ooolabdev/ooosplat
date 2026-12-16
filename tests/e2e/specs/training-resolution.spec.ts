@@ -28,7 +28,11 @@ function verifyRecipe(app: NativeApp, result: Snapshot, quality: Tier, edge: num
   const project = app.project(result);
   const calls = result.calls.filter(c => c.operation === 'train' && c.runId === app.task(result).run_id);
   expect(calls.length).toBeGreaterThan(0);
-  for (const call of calls) expect(Number(flags(call.args)['--max-resolution'])).toBe(edge);
+  for (const call of calls) {
+    expect(Number(flags(call.args)['--max-resolution'])).toBe(edge);
+    expect(flags(call.args)['--sh-storage']).toBe('quant16-m8');
+    expect(Object.fromEntries(call.environment).BRUSH_TILE_SORT_BUDGET_MIB).toBe('32');
+  }
   const actual = flags(calls.at(-1)!.args);
   const resolved = project.state.brushTraining.resolved;
   expect(project.state.generationPolicy.version).toBe(9);
@@ -47,16 +51,15 @@ function verifyRecipe(app: NativeApp, result: Snapshot, quality: Tier, edge: num
   const erpPixels = erpViews * 6 * core * core;
   const ko = ordinary[quality].coefficient, ke = panorama[quality].coefficient;
   const requested = Math.round(Math.sqrt(2462476 * .063362106 * (ko * ko * ordinaryPixels + ke * ke * erpPixels) / views));
-  // These fixtures use an ordered (not physical-identity verified) adapter.
-  const cap = Math.min(requested, 1_000_000);
+  // Unknown capacity on the ordered adapter does not clip the formula.
   expect(budget.version).toBe(3);
   expect(budget.effectivePixels).toBe(ordinaryPixels + erpPixels);
   expect(budget.registeredImages).toBe(views);
   expect(budget.meanTrackLength).toBe(views);
-  expect(budget.current).toMatchObject({ ordinaryPixels, erpPixels, erpViews, erpFaces: erpViews * 6, ordinaryCoefficient: ko, erpCoefficient: ke, protection: { hardwareCap: 1_000_000, memoryMib: null, effectiveMaxSplats: cap } });
+  expect(budget.current).toMatchObject({ ordinaryPixels, erpPixels, erpViews, erpFaces: erpViews * 6, ordinaryCoefficient: ko, erpCoefficient: ke, protection: { storage: 'quant16-m8', hardwareCap: null, memoryMib: null, effectiveMaxSplats: requested } });
   expect(budget.requestedMaxSplats).toBe(requested);
   expect(budget.trainingMaxResolution).toBe(edge);
-  expect(Number(actual['--max-splats'])).toBe(cap);
+  expect(Number(actual['--max-splats'])).toBe(requested);
   return project;
 }
 

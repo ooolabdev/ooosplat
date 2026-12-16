@@ -5,9 +5,58 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { archiveEntriesSafe, commitColmapRuntime, normalizeMacosRuntimePermissions, renameRuntimeDirectory } from "./setup-colmap-runtime.mjs";
-import { assertHashPin, fileHash, filesUnder, isLockedColmapHelp, runtimeLock, verifyIntegrity, verifyColmap } from "./colmap-runtime.mjs";
+import { assertHashPin, assertReviewedColmapLock, colmapRelease, fileHash, filesUnder, isLockedColmapHelp, runtimeLock, sha256, verifyIntegrity, verifyColmap, verifyReleaseMetadata } from "./colmap-runtime.mjs";
+import { checkUnifiedColmapLock } from "./colmap-release-policy.mjs";
+import { checkColmapArtifacts } from "./verify-colmap-lock.mjs";
 
-function releaseFixture(t, platform = "linux") {
+const originalArchives = {
+  windows: "87935f48e15690e9dd97793c1fabdcaaa721d398da4c577db9be5458fecf260e",
+  linux: "3a4f3c3196e0884d4051e04230407a35765de106eb8c95d18bad8f6662b630e5",
+  macos: "b8941b0573d4f00e0523dedc92ab5b93759d92266b65918d8ea5bdbbb3b075e7",
+};
+const otherScript = runtimeLock.platforms.linux.scriptCommit === runtimeLock.platforms.windows.scriptCommit
+  ? "f".repeat(40) : runtimeLock.platforms.linux.scriptCommit;
+
+function patchFixture(platform) {
+  const windows = platform === "windows";
+  const id = `colmap-4.2.1-${platform}-vocab-index-${windows ? "v4" : "v1"}`;
+  const patch = windows ? `patches/${id}.patch` : "patches/colmap-4.2.1-unix-vocab-index-v1.patch";
+  return {
+    id, target: "colmap/source", upstreamCommit: runtimeLock.sourceCommit, platforms: [platform], patch,
+    file: "src/colmap/retrieval/visual_index.cc", requiredChecks: ["vocab-index-parity"],
+    patchSha256: sha256(patch), beforeSha256: sha256("fixture before"), afterSha256: sha256(`fixture after ${patch}`),
+    stagedTreeSha256: sha256(`fixture tree ${patch}`), versionSha256: sha256("fixture version"),
+  };
+}
+
+// Synthetic review candidates stay on the metadata-only path. The production
+// verifier always uses the independent, checked-in approval.
+function unifiedLockFixture() {
+  const lock = structuredClone(runtimeLock);
+  lock.resolvedProfileSha256 = sha256("fixture profile");
+  lock.toolchainLockSha256 = sha256("fixture toolchain");
+  for (const [platform, entry] of Object.entries(lock.platforms)) {
+    const windows = platform === "windows";
+    const releaseTag = "colmap-4.2.1-runtime.3";
+    const archiveName = `${releaseTag}-${platform}-${entry.architecture}-aaaaaaaa-run123-attempt2.${windows ? "zip" : "tar.xz"}`;
+    const sourcePatch = patchFixture(platform);
+    Object.assign(entry, {
+      runtimeRevision: 3, releaseTag, scriptCommit: "a".repeat(40), archiveName, sourcePatch,
+      sourceUrl: `https://github.com/${lock.repository}/releases/download/${releaseTag}/${archiveName}`,
+      archiveSha256: sha256(`fixture archive ${platform}`), buildInfoSha256: sha256(`fixture info ${platform}`),
+      integritySha256: sha256(`fixture integrity ${platform}`), manifestSha256: sha256(`fixture manifest ${platform}`),
+      vocabIndex: { indexSha256: sha256(`index ${platform}`), candidatesSha256: sha256(`candidates ${platform}`) },
+    });
+    if (windows) entry.openBlasSha256 = sha256("locked single-threaded BLAS");
+    else entry.vocabBuild = {
+      platform, faissVersion: "1.14.1", openmp: platform === "linux" ? "libgomp" : "libomp",
+      blas: platform === "linux" ? "OpenBLAS" : "Accelerate", executableSha256: sha256(`colmap ${sourcePatch.id}\0`),
+    };
+  }
+  return lock;
+}
+
+function releaseFixture(t, platform = "linux", lock = structuredClone(runtimeLock)) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ooosplat-colmap-release-test-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const write = (name, contents) => {
@@ -19,25 +68,27 @@ function releaseFixture(t, platform = "linux") {
   const shared = platform === "windows" ? "bin/runtime.dll" : platform === "macos" ? "lib/runtime.dylib" : "lib/runtime.so.1";
   const vocabulary = "lib/colmap/vocab_tree_faiss_flickr100K_words256K.bin";
   const models = ["lib/validation/model/cameras.txt", "lib/validation/model/images.txt", "lib/validation/model/points3D.txt"];
-  write(binary, "colmap");
+  const expected = lock.platforms[platform];
+  write(binary, expected.sourcePatch ? `colmap ${expected.sourcePatch.id}\0` : "colmap");
   write(shared, "runtime");
   write(vocabulary, "vocabulary");
   for (const model of models) write(model, "model");
   write("licenses/COLMAP/0-COPYING.txt", "BSD-3-Clause");
 
-  const lock = structuredClone(runtimeLock);
   lock.offlineVocabulary = { path: vocabulary, sha256: fileHash(path.join(root, ...vocabulary.split("/"))), bytes: 10 };
-  lock.platforms[platform] = { ...lock.platforms[platform], buildInfoSha256: "0".repeat(64) };
-  const expected = lock.platforms[platform];
+  const [, runId, runAttempt] = /-run(\d+)-attempt(\d+)/.exec(expected.archiveName);
   const info = {
     schemaVersion: 1,
     platform,
     architecture: expected.architecture,
     sourceCommit: lock.sourceCommit,
-    scriptCommit: lock.scriptCommit,
+    scriptCommit: expected.scriptCommit,
     repository: lock.repository,
-    runtimeRevision: lock.runtimeRevision,
-    profileId: "4.2.1-runtime.2",
+    runId, runAttempt,
+    resolvedProfileSha256: lock.resolvedProfileSha256,
+    toolchainLockSha256: lock.toolchainLockSha256,
+    runtimeRevision: expected.runtimeRevision,
+    profileId: `${lock.colmapVersion}-runtime.${expected.runtimeRevision}`,
     compatibilityAdapter: "colmap_4_2",
     openImageIOPatch: { patchSha256: lock.openImageIOPatchSha256 },
     cpuValidation: { passed: true, checks: ["xmp-rational-focal-length"], xmpFocalLength: {
@@ -61,6 +112,44 @@ function releaseFixture(t, platform = "linux") {
   const runtimeFiles = [binary, shared, vocabulary, ...models];
   const inventory = { schemaVersion: 1, components: [{ name: "COLMAP", licenseFiles: ["licenses/COLMAP/0-COPYING.txt"], runtimeFiles }] };
   inventory.components.push({ name: "openimageio", openImageIOPatch: { ...info.openImageIOPatch }, licenseFiles: [], runtimeFiles: [] });
+  if (expected.runtimeRevision === 3) {
+    info.sourceRepository = "https://github.com/colmap/colmap.git";
+    info.sourcePatch = { ...patchFixture(platform), ...structuredClone(expected.sourcePatch) };
+    inventory.components[0].sourcePatch = structuredClone(info.sourcePatch);
+    info.cpuValidation.checks.push("vocab-index-parity");
+    info.cpuValidation.environment = { cudaVisibleDevices: "-1", developmentSearchPathsRemoved: true, testedSystem: platform };
+    info.cpuValidation.vocabIndex = {
+      1: { ...expected.vocabIndex }, 2: { ...expected.vocabIndex }, "-1": { ...expected.vocabIndex, autoBudget: { target: 1 } },
+    };
+    if (platform !== "windows") {
+      const executableSha256 = fileHash(path.join(root, binary));
+      expected.vocabBuild.executableSha256 = executableSha256;
+      info.vocabBuild = {
+        ...structuredClone(expected.vocabBuild), runtime2: { sha256: originalArchives[platform] },
+        symbolCheck: platform === "linux" ? "static-openblas" : "weak-threading-accelerate",
+        faissIndexIVFSha256: sha256("FAISS source"), visualCompileSha256: sha256("compile retrieval"),
+        faissCompileSha256: sha256("compile FAISS"), linkSha256: sha256("link"), archiveSha256: sha256("lib"),
+      };
+      info.cpuValidation.vocabNative = {
+        executableSha256, runtime2Sha256: originalArchives[platform], workers: { 2: [[2, 2, 512]] },
+      };
+      info.cpuValidation.checks.push("vocab-native-parity");
+      info.cpuValidation.vocabIndex.reference = { ...expected.vocabIndex };
+      info.cpuValidation.vocabIndex.runtime2 = { ...expected.vocabIndex };
+    }
+  }
+  if (platform === "windows") {
+    write("bin/openblas.dll", "locked single-threaded BLAS");
+    write("licenses/openblas/0-copyright", "BSD");
+    expected.openBlasSha256 = fileHash(path.join(root, "bin", "openblas.dll"));
+    inventory.components.push({ name: "openblas", version: "0.3.33", licenseFiles: ["licenses/openblas/0-copyright"], runtimeFiles: ["bin/openblas.dll"] });
+    info.vocabOpenBLAS = {
+      config: "OpenBLAS 0.3.33 NO_LAPACK NO_LAPACKE NO_AFFINITY USE_LOCKING generic SINGLE_THREADED",
+      core: "generic", parallel: 0, threads: 1, sha256: expected.openBlasSha256,
+    };
+    info.cpuValidation.checks.push("openblas-workspace-locking");
+    info.cpuValidation.vocabOpenBLAS = { ...info.vocabOpenBLAS };
+  }
   const writeMetadata = () => {
     write("BUILD-INFO.json", `${JSON.stringify(info)}\n`);
     lock.platforms[platform].buildInfoSha256 = fileHash(path.join(root, "BUILD-INFO.json"));
@@ -69,25 +158,46 @@ function releaseFixture(t, platform = "linux") {
   const reseal = () => {
     writeMetadata();
     write("SHA256SUMS", `${filesUnder(root).filter(file => path.basename(file) !== "SHA256SUMS").map(file => `${fileHash(file)}  ${path.relative(root, file).split(path.sep).join("/")}`).join("\n")}\n`);
-    return fileHash(path.join(root, "SHA256SUMS"));
+    expected.integritySha256 = fileHash(path.join(root, "SHA256SUMS"));
+    return expected.integritySha256;
   };
-  return { root, lock, info, inventory, write, reseal };
+  const verify = (pin = reseal()) => verifyReleaseMetadata(root, platform, verifyIntegrity(root, pin), lock, pin);
+  return { root, lock, info, inventory, write, reseal, verify };
 }
 
-test("published runtime lock pins the requested immutable asset identities", () => {
+test("formal setup pins the original Windows #33 and Unix runtime.2 assets until a unified release is approved", () => {
   assert.equal(runtimeLock.repository, "ooolabdev/ooosplat-colmap");
-  assert.equal(runtimeLock.releaseTag, "colmap-4.2.1-runtime.2");
   assert.equal(runtimeLock.sourceCommit, "bd1fcf654d2dd8fefa1466999c190a246f83f4b9");
-  const expected = {
-    windows: "7f9e850fee97808a9298c1a442202ba56e4ac4c51e4a587c1c0e9c4b356e650c",
-    linux: "3a4f3c3196e0884d4051e04230407a35765de106eb8c95d18bad8f6662b630e5",
-    macos: "b8941b0573d4f00e0523dedc92ab5b93759d92266b65918d8ea5bdbbb3b075e7",
-  };
-  for (const [platform, hash] of Object.entries(expected)) {
-    assert.equal(runtimeLock.platforms[platform].archiveSha256, hash);
-    assertHashPin(runtimeLock.platforms[platform].integritySha256, `${platform} inventory`);
-    assert.match(runtimeLock.platforms[platform].sourceUrl, /github\.com\/ooolabdev\/ooosplat-colmap\/releases\/download\/colmap-4\.2\.1-runtime\.2\//);
+  const mixed = runtimeLock.platforms.linux.runtimeRevision === 2;
+  if (!mixed) checkUnifiedColmapLock(runtimeLock);
+  for (const [platform, hash] of Object.entries(originalArchives)) {
+    const runtime = colmapRelease(platform);
+    const revision = platform === "windows" || !mixed ? 3 : 2;
+    if (mixed) assert.equal(runtime.archiveSha256, hash);
+    assertHashPin(runtime.integritySha256, `${platform} inventory`);
+    assert.equal(runtime.runtimeRevision, revision);
+    assert.equal(runtime.releaseTag, `colmap-4.2.1-runtime.${revision}`);
+    assert.equal(runtime.sourceUrl, `https://github.com/ooolabdev/ooosplat-colmap/releases/download/${runtime.releaseTag}/${runtime.archiveName}`);
   }
+  assert.throws(() => colmapRelease("other"), /Unsupported/);
+});
+
+test("setup rejects mismatched manifest fields before using a cached installation or archive", () => {
+  const original = JSON.parse(fs.readFileSync(new URL("../engines/manifest.json", import.meta.url), "utf8"));
+  for (const mutate of [
+    e => { e.releaseTag = "colmap-4.2.1-runtime.2"; },
+    e => { e.runtimeRevision = 2; },
+    e => { e.buildScriptCommit = otherScript; },
+    e => { e.install.archiveName = "runtime-github.zip"; },
+    e => { e.sourceUrl += "?temporary=1"; },
+    ...["archiveSha256", "integritySha256", "buildInfoSha256"].map(key => e => { e[key] = "0".repeat(64); }),
+  ]) {
+    const manifest = structuredClone(original);
+    mutate(manifest.engines.find(e => e.name === "COLMAP"));
+    assert.throws(() => colmapRelease("windows", manifest), /manifest differs/);
+  }
+  original.requiredFiles.find(f => f.path === "engines/colmap/SHA256SUMS").sha256 = "0".repeat(64);
+  assert.throws(() => colmapRelease("windows", original), /requiredFiles/);
 });
 
 test("COLMAP identity accepts the locked full or standard short commit only", () => {
@@ -100,7 +210,231 @@ test("COLMAP identity accepts the locked full or standard short commit only", ()
 test("new Release metadata validates for all three platform policies", t => {
   for (const platform of ["windows", "linux", "macos"]) {
     const fixture = releaseFixture(t, platform);
-    assert.doesNotThrow(() => verifyColmap(fixture.root, platform, fixture.reseal(), { run: false, requireRelease: true, releaseLock: fixture.lock }));
+    assert.doesNotThrow(() => fixture.verify());
+  }
+});
+
+test("resealed releases and caller-supplied lock values cannot authorize installation", t => {
+  assert.doesNotThrow(() => assertReviewedColmapLock(runtimeLock));
+  for (const platform of Object.keys(originalArchives)) {
+    for (const key of ["archiveSha256", "buildInfoSha256", "integritySha256"]) {
+      const modified = structuredClone(runtimeLock);
+      modified.platforms[platform][key] = sha256("replaced");
+      assert.throws(() => assertReviewedColmapLock(modified), /reviewed release/);
+    }
+    const f = releaseFixture(t, platform, unifiedLockFixture());
+    const pin = f.reseal();
+    assert.doesNotThrow(() => checkUnifiedColmapLock(f.lock));
+    assert.doesNotThrow(() => f.verify(pin));
+    assert.throws(() => assertReviewedColmapLock(f.lock), /reviewed release/);
+    assert.throws(() => verifyColmap(f.root, platform, pin, { run: false, requireRelease: true, releaseLock: f.lock }), /integrity pin/);
+  }
+});
+
+test("runtime.3 candidates require three canonical assets from the same full script commit, run and attempt", () => {
+  const rename = (entry, from, to) => {
+    entry.archiveName = entry.archiveName.replace(from, to);
+    entry.sourceUrl = entry.sourceUrl.replace(from, to);
+  };
+  for (const [mutate, reason] of [
+    [l => { delete l.platforms.macos; }, /three/],
+    [l => { l.platforms.extra = l.platforms.linux; }, /three/],
+    [l => { l.platforms.linux.runtimeRevision = 2; }, /runtime.3/],
+    [l => { l.repository = "other/ooosplat-colmap"; }, /identity/],
+    [l => { l.platforms.macos.architecture = "x64"; }, /identity/],
+    [l => { l.platforms.linux.destination = "engines/colmap"; }, /identity/],
+    [l => { l.platforms.windows.scriptCommit = "a".repeat(39) + "b"; }, /same build/],
+    [l => { rename(l.platforms.macos, "run123", "run124"); }, /same build/],
+    [l => { rename(l.platforms.linux, "attempt2", "attempt3"); }, /same build/],
+    [l => { rename(l.platforms.linux, "attempt2", "attempt02"); }, /identity/],
+    [l => { rename(l.platforms.windows, ".zip", ".tar.xz"); }, /identity/],
+    [l => { l.platforms.macos.sourceUrl += "?redirect"; }, /identity/],
+    [l => { delete l.resolvedProfileSha256; }, /profile/],
+    [l => { delete l.toolchainLockSha256; }, /toolchain/],
+    [l => { delete l.platforms.macos.manifestSha256; }, /manifest/],
+    [l => { delete l.platforms.windows.openBlasSha256; }, /OpenBLAS/],
+    [l => { l.platforms.linux.sourcePatch = l.platforms.macos.sourcePatch; }, /patch/],
+    [l => { l.platforms.macos.sourcePatch.patch = "patches/colmap-4.2.1-macos-vocab-index-v1.patch"; }, /patch/],
+    [l => { l.platforms.macos.sourcePatch.patchSha256 = sha256("different source"); }, /patch/],
+    [l => { l.platforms.windows.sourcePatch.id = "colmap-4.2.1-windows-vocab-index-v3"; }, /patch/],
+    [l => { l.platforms.linux.vocabIndex.candidatesSha256 = ["a".repeat(64)]; }, /candidates/],
+    [l => { l.platforms.macos.vocabBuild.blas = "OpenBLAS"; }, /build/],
+    [l => { l.platforms.linux.vocabBuild.openmp = "libomp"; }, /build/],
+    [l => { l.platforms.linux.vocabBuild.faissVersion = "1.14.0"; }, /build/],
+  ]) {
+    const lock = unifiedLockFixture();
+    mutate(lock);
+    assert.throws(() => checkUnifiedColmapLock(lock), reason);
+  }
+});
+
+test("BUILD-INFO must identify the locked workflow, resolved profile and platform-specific patch", t => {
+  for (const platform of Object.keys(originalArchives)) {
+    for (const [mutate, reason] of [
+      [f => { f.info.runId = "124"; }, /identity/],
+      [f => { f.info.runAttempt = 2; }, /identity/],
+      [f => { f.info.profileId = "4.2.1-runtime.2"; }, /identity/],
+      [f => { f.info.resolvedProfileSha256 = sha256("other"); }, /profile/],
+      [f => { delete f.info.toolchainLockSha256; }, /profile/],
+      [f => { delete f.info.sourcePatch; }, /patch/],
+      [f => {
+        f.info.sourcePatch.beforeSha256 = sha256("drift");
+        f.inventory.components[0].sourcePatch = structuredClone(f.info.sourcePatch);
+      }, /patch/],
+      [f => { delete f.inventory.components[0].sourcePatch; }, /patch/],
+      [f => { f.write(platform === "windows" ? "bin/colmap.exe" : "bin/colmap", "stock executable"); }, /marker/],
+      [f => { f.info.cpuValidation.environment.testedSystem = " "; }, /parity/],
+    ]) {
+      const f = releaseFixture(t, platform, unifiedLockFixture());
+      mutate(f);
+      assert.throws(() => f.verify(), reason);
+    }
+  }
+});
+
+test("Unix runtime.3 needs matching native build evidence, two controls and real parallel work", t => {
+  for (const platform of ["linux", "macos"]) {
+    for (const [mutate, reason] of [
+      [f => { delete f.info.vocabBuild; }, /build/],
+      [f => { f.info.vocabBuild.openmp = "other"; }, /build/],
+      [f => { delete f.info.vocabBuild.faissCompileSha256; }, /build/],
+      [f => { delete f.info.vocabBuild.linkSha256; }, /build/],
+      [f => { delete f.info.vocabBuild.symbolCheck; }, /build/],
+      [f => { f.info.vocabBuild.executableSha256 = sha256("other"); }, /build/],
+      [f => { f.write("bin/colmap", `other ${f.info.sourcePatch.id}\0`); }, /executable/],
+      [f => { f.info.cpuValidation.checks.pop(); }, /parity/],
+      [f => { delete f.info.cpuValidation.vocabNative; }, /parity/],
+      [f => { f.info.cpuValidation.vocabNative.workers[2] = [[1, 2, 512]]; }, /parity/],
+      [f => { f.info.cpuValidation.vocabNative.executableSha256 = sha256("other"); }, /parity/],
+      [f => {
+        f.info.vocabBuild.runtime2.sha256 = sha256("self-reported control");
+        f.info.cpuValidation.vocabNative.runtime2Sha256 = f.info.vocabBuild.runtime2.sha256;
+      }, /parity/],
+      [f => { f.info.cpuValidation.vocabIndex["-1"].autoBudget.target = 1.5; }, /parity/],
+      [f => { f.info.cpuValidation.vocabIndex["-1"].autoBudget.target = 0; }, /parity/],
+      [f => { delete f.info.cpuValidation.vocabIndex.reference; }, /parity/],
+      [f => { delete f.info.cpuValidation.vocabIndex.runtime2; }, /parity/],
+      [f => { f.info.cpuValidation.vocabIndex.runtime2.indexSha256 = sha256("other"); }, /parity/],
+      [f => { f.info.cpuValidation.vocabIndex.reference.candidatesSha256 = sha256("other order"); }, /parity/],
+      [f => {
+        for (const result of Object.values(f.info.cpuValidation.vocabIndex)) result.candidatesSha256 = sha256("all drifted");
+      }, /parity/],
+    ]) {
+      const f = releaseFixture(t, platform, unifiedLockFixture());
+      mutate(f);
+      assert.throws(() => f.verify(), reason);
+    }
+  }
+});
+
+test("offline release review compares three sidecars and adjacent archive bytes with their independent pins", t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ooosplat-colmap-artifacts-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const lock = unifiedLockFixture();
+  const artifacts = {};
+  for (const [platform, entry] of Object.entries(lock.platforms)) {
+    const f = releaseFixture(t, platform, lock);
+    f.verify();
+    const { info } = f;
+    const folder = path.join(directory, platform);
+    fs.mkdirSync(folder);
+    const archive = path.join(folder, entry.archiveName);
+    const file = path.join(folder, entry.archiveName.split("-attempt2.")[0] + "-attempt2.manifest.json");
+    fs.writeFileSync(archive, `fixture archive ${platform}`);
+    const manifest = {
+      schemaVersion: 1, verified: true, platform, architecture: entry.architecture, version: lock.colmapVersion,
+      repository: lock.repository, runtimeRevision: 3, profileId: info.profileId, compatibilityAdapter: info.compatibilityAdapter,
+      resolvedProfileSha256: lock.resolvedProfileSha256, toolchainLockSha256: lock.toolchainLockSha256,
+      scriptCommit: entry.scriptCommit, sourceCommit: lock.sourceCommit, sourceRepository: info.sourceRepository,
+      runId: info.runId, runAttempt: info.runAttempt, sourcePatch: info.sourcePatch, validation: info.cpuValidation,
+      archive: entry.archiveName, sha256: entry.archiveSha256, compressedBytes: fs.statSync(archive).size, buildInfoSha256: entry.buildInfoSha256,
+    };
+    const seal = data => {
+      fs.writeFileSync(file, JSON.stringify(data));
+      entry.manifestSha256 = fileHash(file);
+    };
+    seal(manifest);
+    artifacts[platform] = { archive, file, manifest, seal };
+  }
+  const verify = () => checkColmapArtifacts(directory, lock);
+  assert.doesNotThrow(verify);
+  if (runtimeLock.platforms.linux.runtimeRevision === 2) assert.throws(() => checkColmapArtifacts(directory, runtimeLock), /runtime.3/);
+  for (const [platform, mutate, reason] of [
+    ["windows", m => { m.verified = false; }, /manifest/],
+    ["windows", m => { m.validation.vocabOpenBLAS.threads = 2; }, /OpenBLAS/],
+    ["linux", m => { m.runId = "124"; }, /identity/],
+    ["linux", m => { m.validation.passed = false; }, /focal/],
+    ["linux", m => { m.validation.vocabIndex.runtime2.candidatesSha256 = sha256("drift"); }, /parity/],
+    ["linux", m => { m.sha256 = sha256("substitute"); }, /manifest/],
+    ["macos", m => { m.runAttempt = "1"; }, /identity/],
+    ["macos", m => { m.sourcePatch = null; }, /patch/],
+    ["macos", m => { m.buildInfoSha256 = sha256("substitute"); }, /manifest/],
+    ["macos", m => { m.archive = "../other.tar.xz"; }, /manifest/],
+    ["macos", m => { m.validation.vocabNative.workers = {}; }, /parity/],
+  ]) {
+    const { manifest, seal } = artifacts[platform];
+    const modified = structuredClone(manifest);
+    mutate(modified);
+    seal(modified);
+    assert.throws(verify, reason);
+    seal(manifest);
+  }
+  const { archive, file, manifest, seal } = artifacts.linux;
+  fs.appendFileSync(file, " ");
+  assert.throws(verify, /manifest hash/);
+  seal(manifest);
+  fs.writeFileSync(archive, "fixture archive wrong");
+  assert.throws(verify, /archive mismatch/);
+  fs.writeFileSync(archive, "fixture archive linux");
+  fs.copyFileSync(file, path.join(directory, path.basename(file)));
+  assert.throws(verify, /three COLMAP release manifests/);
+});
+
+test("Windows rejects old, mismatched or unproven index builds even after inventory resealing", t => {
+  for (const [mutate, reason] of [
+    [f => { f.info.runtimeRevision = 2; f.info.profileId = "4.2.1-runtime.2"; }, /identity/],
+    [f => { f.info.scriptCommit = otherScript; }, /identity/],
+    [f => { f.info.profileId = "4.2.1-runtime.2"; }, /identity/],
+    [f => { delete f.info.sourcePatch; }, /patch/],
+    [f => { f.inventory.components[0].sourcePatch.patchSha256 = "0".repeat(64); }, /patch/],
+    [f => {
+      f.info.sourcePatch.stagedTreeSha256 = "0".repeat(64);
+      f.inventory.components[0].sourcePatch = structuredClone(f.info.sourcePatch);
+    }, /patch/],
+    [f => { f.info.cpuValidation.xmpFocalLength.passed = false; }, /focal/],
+    [f => { f.info.cpuValidation.checks = ["xmp-rational-focal-length", "vocab-index-parity"]; }, /OpenBLAS/],
+    [f => {
+      f.info.vocabOpenBLAS.config = f.info.vocabOpenBLAS.config.replace("USE_LOCKING ", "");
+      f.info.cpuValidation.vocabOpenBLAS = { ...f.info.vocabOpenBLAS };
+    }, /OpenBLAS/],
+    [f => { f.info.cpuValidation.vocabOpenBLAS.threads = 2; }, /OpenBLAS/],
+    [f => { f.inventory.components[2].version = "0.3.32"; }, /OpenBLAS/],
+    [f => { f.write("bin/openblas.dll", "old unlocked library"); }, /OpenBLAS/],
+    [f => { f.info.cpuValidation.checks = ["xmp-rational-focal-length", "openblas-workspace-locking"]; }, /parity/],
+    [f => { f.info.cpuValidation.environment.cudaVisibleDevices = "0"; }, /parity/],
+    [f => { delete f.info.cpuValidation.vocabIndex["-1"]; }, /parity/],
+    [f => { f.info.cpuValidation.vocabIndex["-1"].autoBudget.target = 13; }, /parity/],
+    [f => { f.info.cpuValidation.vocabIndex[1].indexSha256 = "0".repeat(64); }, /parity/],
+    [f => { f.info.cpuValidation.vocabIndex[2].candidatesSha256 = "0".repeat(64); }, /parity/],
+    [f => { for (const result of Object.values(f.info.cpuValidation.vocabIndex)) result.indexSha256 = "0".repeat(64); }, /parity/],
+  ]) {
+    const f = releaseFixture(t, "windows");
+    mutate(f);
+    assert.throws(() => f.verify(), reason);
+  }
+});
+
+test("release verification cannot substitute a supplied inventory pin or another platform's revision", t => {
+  for (const platform of ["windows", "linux", "macos"]) {
+    const f = releaseFixture(t, platform);
+    const pin = f.reseal();
+    const expected = f.lock.platforms[platform];
+    const check = () => f.verify(pin);
+    expected.integritySha256 = "0".repeat(64);
+    assert.throws(check, /integrity pin/);
+    expected.integritySha256 = pin;
+    expected.runtimeRevision = expected.runtimeRevision === 3 ? 2 : 3;
+    assert.throws(check, /identity/);
   }
 });
 
@@ -113,7 +447,7 @@ test("identity, feature, platform and vocabulary drift are rejected", t => {
   ]) {
     const fixture = releaseFixture(t);
     mutate(fixture);
-    assert.throws(() => verifyColmap(fixture.root, "linux", fixture.reseal(), { run: false, requireRelease: true, releaseLock: fixture.lock }), /identity|feature|architecture|vocabulary/i);
+    assert.throws(() => fixture.verify(), /identity|feature|architecture|vocabulary/i);
   }
 });
 
@@ -126,14 +460,14 @@ test("unchanged COLMAP banner cannot admit runtime.1, a missing OIIO fix or fail
   ]) {
     const f = releaseFixture(t);
     mutate(f);
-    assert.throws(() => verifyColmap(f.root, "linux", f.reseal(), { run: false, requireRelease: true, releaseLock: f.lock }), /identity|focal/i);
+    assert.throws(() => f.verify(), /identity|focal/i);
   }
 });
 
 test("inventory requires every dependency, license, model and vocabulary", t => {
   const fixture = releaseFixture(t);
   fixture.inventory.components[0].runtimeFiles = fixture.inventory.components[0].runtimeFiles.filter(file => file !== "lib/runtime.so.1");
-  assert.throws(() => verifyColmap(fixture.root, "linux", fixture.reseal(), { run: false, requireRelease: true, releaseLock: fixture.lock }), /license inventory/);
+  assert.throws(() => fixture.verify(), /license inventory/);
 });
 
 test("changed, unlisted and traversal files are rejected", t => {

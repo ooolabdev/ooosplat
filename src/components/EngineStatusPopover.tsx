@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { CircleCheck, LoaderCircle, TriangleAlert } from "lucide-react";
 import { localizePipelineMessage, useI18n } from "../i18n";
 import { displayPath } from "../lib/displayPath";
-import type { EngineKind, EngineStatus } from "../types/pipeline";
+import type { EngineKind, EngineStatus, GeometryModelStatus } from "../types/pipeline";
 
 const ENGINE_LABELS: Record<EngineKind, string> = {
   ffmpeg: "FFmpeg", ffprobe: "FFprobe", colmap: "COLMAP", brush: "Brush",
@@ -26,7 +26,7 @@ export function enginePanelLayout(
   };
 }
 
-export function EngineStatusPopover({ engines }: { engines: EngineStatus[] }) {
+export function EngineStatusPopover({ engines, model }: { engines: EngineStatus[]; model?: GeometryModelStatus }) {
   const { locale, t } = useI18n();
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -37,8 +37,11 @@ export function EngineStatusPopover({ engines }: { engines: EngineStatus[] }) {
   const [open, setOpen] = useState(false);
   const [layout, setLayout] = useState<CSSProperties>({});
   const id = useId();
-  const model = engines.find(engine => engine.kind === "brush")?.geometryModel;
-  const issueCount = engines.filter(engine => !engine.canStart).length + (model?.state === "invalid" ? 1 : 0);
+  const modelIssue = model?.state === "invalid" || model?.state === "incomplete";
+  const modelLabel = model?.state === "checking" ? t("geometry.checkingResources") : model?.state === "incomplete" ? t("geometry.incomplete")
+    : t(model?.state === "ready" ? "top.modelReady" : model?.state === "invalid" ? "top.modelInvalid" : "top.modelNotConfigured");
+  const coreIssueCount = engines.filter(engine => !engine.canStart).length;
+  const issueCount = coreIssueCount + (modelIssue ? 1 : 0);
   const checking = engines.length === 0;
   const summary = checking ? t("top.checkingEngines") : issueCount ? t("top.engineIssues", { count: issueCount }) : t("top.enginesReady");
 
@@ -114,7 +117,7 @@ export function EngineStatusPopover({ engines }: { engines: EngineStatus[] }) {
   }} onBlur={event => {
     if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) dismiss();
   }}>
-    <button ref={trigger} id={`${id}-trigger`} className="engine-summary" type="button" aria-label={summary} data-engines-ready={!checking && issueCount === 0} aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => {
+    <button ref={trigger} id={`${id}-trigger`} className="engine-summary" type="button" aria-label={summary} data-engines-ready={!checking && coreIssueCount === 0} aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => {
       clearTimers(); setOpen(true);
     }}>
       {checking ? <LoaderCircle size={16} className="spin" aria-hidden="true" />
@@ -139,7 +142,7 @@ export function EngineStatusPopover({ engines }: { engines: EngineStatus[] }) {
         <div className="engine-item-heading">
           <strong>MoGe-2</strong>
           <div className="engine-item-flags">
-            <span>{t("top.modelStatus")}<b className={model.state === "ready" ? "engine-available" : model.state === "invalid" ? "engine-issue" : ""}>{t(model.state === "ready" ? "top.modelReady" : model.state === "invalid" ? "top.modelInvalid" : "top.modelNotConfigured")}</b></span>
+            <span>{t("top.modelStatus")}<b className={model.state === "ready" ? "engine-available" : modelIssue ? "engine-issue" : ""} aria-live="polite">{modelLabel}</b></span>
           </div>
         </div>
         {model.path ? <dl className="engine-item-path"><dt>{t("top.enginePath")}</dt><dd>{displayPath(model.path)}</dd></dl> : null}

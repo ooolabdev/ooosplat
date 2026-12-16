@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LanguageProvider } from '../i18n';
 import { mergeTask, type SharedTask } from '../types/tasks';
-import type { ProjectSummary, ReshootRecipeSummary } from '../types/pipeline';
+import type { GpuSelection, ProjectSummary, ReshootRecipeSummary } from '../types/pipeline';
 
 const mocks = vi.hoisted(() => ({ logs: vi.fn(), detail: vi.fn(), start: vi.fn(), cancel: vi.fn(), hint: vi.fn(), snapshot: vi.fn() }));
 vi.mock('../lib/backend', () => ({ readSharedTaskLogs: mocks.logs, getProjectTaskDetail: mocks.detail, startGuiTask: mocks.start, cancelSharedTask: mocks.cancel, getMapperConnectionHint: mocks.hint, getSharedTask: mocks.snapshot }));
@@ -424,6 +424,55 @@ describe('restored shared task detail', () => {
     await act(async () => button('继续生成')!.click());
     expect(mocks.start).toHaveBeenCalledWith('agent-1','run-1');
     expect(resume).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { status: 'created', runId: null, caption: '开始生成' },
+    { status: 'failed', runId: 'run-1', caption: '继续生成' },
+  ] as const)('holds the shared run gate for a $status task without a project', async ({ status, runId, caption }) => {
+    const acquire = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
+    const release = vi.fn();
+    const stopQueue = vi.fn();
+    const selection: GpuSelection = { localDeviceId: 'saved-gpu', deviceKind: 'discreteGpu', selectionConfidence: 'pciIdentity' };
+    let finish!: () => void;
+    mocks.start.mockImplementationOnce(() => new Promise<void>((resolve, reject) => {
+      finish = () => {
+        if (status === 'failed') reject(new Error('Saved work rejected'));
+        else resolve();
+      };
+    }));
+    await act(async () => root.render(<LanguageProvider><SharedTaskDetail
+      task={task({ status, run_id: runId, stage: null })} gpuSelection={selection}
+      onBeforeStart={acquire} onAfterStart={release} onBeforeContinue={stopQueue} onResume={resume}
+    /></LanguageProvider>));
+
+    await act(async () => button(caption)!.click());
+    expect(acquire).toHaveBeenCalledTimes(1);
+    expect(mocks.start).not.toHaveBeenCalled();
+    expect(stopQueue).not.toHaveBeenCalled();
+    expect(release).not.toHaveBeenCalled();
+
+    await act(async () => button(caption)!.click());
+    expect(mocks.start).toHaveBeenCalledTimes(1);
+    expect(mocks.start).toHaveBeenCalledWith('agent-1', runId ?? undefined, selection);
+    expect(acquire.mock.invocationCallOrder[1]).toBeLessThan(mocks.start.mock.invocationCallOrder[0]);
+    if (runId) {
+      expect(stopQueue).toHaveBeenCalledTimes(1);
+      expect(acquire.mock.invocationCallOrder[1]).toBeLessThan(stopQueue.mock.invocationCallOrder[0]);
+      expect(stopQueue.mock.invocationCallOrder[0]).toBeLessThan(mocks.start.mock.invocationCallOrder[0]);
+    } else {
+      expect(stopQueue).not.toHaveBeenCalled();
+    }
+    expect(resume).not.toHaveBeenCalled();
+    expect(button(caption)!.disabled).toBe(true);
+    await act(async () => button(caption)!.click());
+    expect(acquire).toHaveBeenCalledTimes(2);
+    expect(release).not.toHaveBeenCalled();
+
+    await act(async () => finish());
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(button(caption)!.disabled).toBe(false);
+    if (status === 'failed') expect(container.querySelector('[role="alert"]')?.textContent).toContain('Saved work rejected');
   });
 
   it.each(['cancelled', 'interrupted'] as const)('shows %s consistently while allowing the backend to validate continuation', async status => {

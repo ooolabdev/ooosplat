@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     engines::colmap::{detect_cli_family, ColmapCliFamily},
+    pipeline::run_observation::EngineRelease,
     process::{ProcessManager, ProcessSpec},
 };
 
@@ -286,9 +287,7 @@ fn colmap_health_cache() -> &'static ColmapHealthCache {
 }
 
 /// Reuse the actual help + distribution verification. Never start a probe for analytics.
-pub(crate) fn observed_colmap_release(
-    path: &Path,
-) -> Option<crate::pipeline::run_observation::EngineRelease> {
+pub(crate) fn observed_colmap_release(path: &Path) -> Option<EngineRelease> {
     let cache = colmap_health_cache().latest.lock().ok()?;
     let (_, key, status, pinned) = cache.as_ref()?;
     if !pinned
@@ -298,10 +297,7 @@ pub(crate) fn observed_colmap_release(
     {
         return None;
     }
-    let lock: serde_json::Value =
-        serde_json::from_str(include_str!("../../../engines/colmap-runtime.json")).ok()?;
-    (lock["releaseTag"] == "colmap-4.2.1-runtime.2")
-        .then_some(crate::pipeline::run_observation::EngineRelease::Colmap421Runtime2)
+    colmap_release_lock(std::env::consts::OS).map(|(_, release)| release)
 }
 
 #[derive(Debug, Clone)]
@@ -587,6 +583,122 @@ async fn check_basic(kind: EngineKind, path: &Path, args: &[&str]) -> EngineStat
     }
 }
 
+// Reuse only the CLI contract, never a model or execution authorization.
+// A timestamp alone cannot distinguish a same-sized replacement. If the
+// filesystem cannot supply change evidence, keep the standalone help check.
+#[derive(Debug, PartialEq, Eq)]
+struct BrushHelpKey {
+    binary: FileProbeStamp,
+    change: crate::pipeline::artifacts::FileChangeIdentity,
+}
+
+impl BrushHelpKey {
+    fn read(path: &Path) -> Option<Self> {
+        let binary = file_probe_stamp(path)?;
+        let metadata = binary.path.metadata().ok()?;
+        let change =
+            crate::pipeline::artifacts::file_change_identity(&binary.path, &metadata).ok()??;
+        Some(Self { binary, change })
+    }
+
+    fn remember(self, path: &Path, supported: BrushCli) {
+        // Only cache a completed, successful help command if its executable
+        // is still the one that was present immediately before launching it.
+        if Self::read(path).as_ref() == Some(&self) {
+            *BRUSH_HELP.lock().unwrap_or_else(|e| e.into_inner()) = Some((self, supported));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BrushCli {
+    pub geometry: bool,
+    pub quant16_m8: bool,
+}
+
+impl BrushCli {
+    fn from_help(stdout: &str) -> Self {
+        // Only accept the exact value in --sh-storage's own Clap value list,
+        // never an example in the description of an unrelated argument.
+        let storage = stdout
+            .split_whitespace()
+            .skip_while(|t| *t != "--sh-storage")
+            .skip(1)
+            .take_while(|t| !t.starts_with('-'))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let quant16_m8 = stdout
+            .split_whitespace()
+            .any(|t| t == "--compact-sh-gradients")
+            && storage
+                .split_once("[possible values:")
+                .and_then(|(_, rest)| rest.split_once(']'))
+                .is_some_and(|(list, _)| list.split(',').any(|v| v.trim() == "quant16-m8"));
+        Self {
+            geometry: supports_geometry_cli(stdout),
+            quant16_m8,
+        }
+    }
+}
+
+static BRUSH_HELP: std::sync::Mutex<Option<(BrushHelpKey, BrushCli)>> = std::sync::Mutex::new(None);
+
+fn cached_brush_cli(path: &Path) -> Option<BrushCli> {
+    let key = BrushHelpKey::read(path)?;
+    BRUSH_HELP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|(saved, _)| *saved == key)
+        .map(|(_, supported)| *supported)
+}
+
+fn supports_geometry_cli(stdout: &str) -> bool {
+    super::brush::GEOMETRY_CLI_FLAGS
+        .iter()
+        .all(|flag| stdout.split_whitespace().any(|token| token == *flag))
+}
+
+/// Share the core help probe with training and geometry. No inference
+/// resources, GPU qualification or runtime authorization are involved here.
+pub(crate) async fn brush_cli(
+    path: &Path,
+    process: &ProcessManager,
+    log_path: Option<PathBuf>,
+) -> crate::error::Result<BrushCli> {
+    use crate::error::SplatError;
+    let token = process.child_token();
+    if token.is_cancelled() {
+        return Err(SplatError::Cancelled);
+    }
+    if let Some(cli) = cached_brush_cli(path) {
+        return Ok(cli);
+    }
+    let key = BrushHelpKey::read(path);
+    let output = process
+        .clone()
+        .with_output_capture_limit(256 * 1024)
+        .run(ProcessSpec {
+            executable: path.to_owned(),
+            args: vec!["--help".into()],
+            working_directory: None,
+            log_path,
+            observer: None,
+        })
+        .await?;
+    if token.is_cancelled() {
+        return Err(SplatError::Cancelled);
+    }
+    if !output.success {
+        return Err(SplatError::UnsupportedEngine("Brush CLI help".into()));
+    }
+    let cli = BrushCli::from_help(&output.stdout);
+    if let Some(key) = key {
+        key.remember(path, cli);
+    }
+    Ok(cli)
+}
+
 async fn check_brush(path: &Path) -> EngineStatus {
     let mut status = check_basic(EngineKind::Brush, path, &["--version"]).await;
     if !status.can_start {
@@ -594,10 +706,13 @@ async fn check_brush(path: &Path) -> EngineStatus {
     }
     if status.version.as_deref() != Some("brush-cli 1.0.0") {
         status.can_start = false;
-        status.detail = "需要 OOOBrush ooo-v1.2.0 的无界面 brush-cli；请重新准备 Brush".into();
+        let tag = super::brush::locked_release_tag().map_or(String::new(), |tag| format!(" {tag}"));
+        status.detail = format!("需要 OOOBrush{tag} 的无界面 brush-cli；请重新准备 Brush");
         return status;
     }
+    let key = BrushHelpKey::read(path);
     let manager = ProcessManager::new();
+    let started = std::time::Instant::now();
     match manager
         .run(ProcessSpec {
             executable: path.to_path_buf(),
@@ -616,13 +731,27 @@ async fn check_brush(path: &Path) -> EngineStatus {
                 .copied()
                 .collect();
             status.can_start = output.success && missing.is_empty();
+            let supported = BrushCli::from_help(&output.stdout);
+            let outcome = if !status.can_start {
+                "failed"
+            } else if supported.geometry {
+                "supported"
+            } else {
+                "core-only"
+            };
+            crate::auxiliary_log::record("brush-help", outcome, started.elapsed());
             status.detail = if status.can_start {
+                if let Some(key) = key {
+                    key.remember(path, supported);
+                }
                 let executable = path.to_owned();
-                if tokio::task::spawn_blocking(move || super::brush::is_pinned_runtime(&executable))
-                    .await
-                    .unwrap_or(false)
-                {
-                    "OOOBrush ooo-v1.2.0 无界面 CLI 可启动；GPU 训练将在任务中验证".into()
+                let pinned = tokio::task::spawn_blocking(move || {
+                    super::brush::is_pinned_runtime(&executable)
+                })
+                .await
+                .unwrap_or(false);
+                if let Some(tag) = super::brush::locked_release_tag().filter(|_| pinned) {
+                    format!("OOOBrush {tag} 无界面 CLI 可启动；GPU 训练将在任务中验证")
                 } else {
                     "Brush 无界面 CLI 可启动；GPU 训练将在任务中验证".into()
                 }
@@ -635,6 +764,7 @@ async fn check_brush(path: &Path) -> EngineStatus {
             };
         }
         Err(error) => {
+            crate::auxiliary_log::record("brush-help", "start-failed", started.elapsed());
             status.can_start = false;
             status.detail = error.to_string();
         }
@@ -770,8 +900,7 @@ async fn check_colmap_uncached(
     }
 
     let cli_family = detect_cli_family(&feature_help, &matching_help);
-    // runtime.1 and runtime.2 print the same COLMAP version and source commit.
-    // A release build must not silently use the old PNG metadata reader.
+    // The upstream banner cannot distinguish the XMP fix or Windows index patch.
     let locked_build = super::colmap::is_locked_build(&feature_help)
         && path
             .parent()
@@ -888,13 +1017,43 @@ fn colmap_identity_accepted(locked_build: bool) -> bool {
     locked_build || cfg!(feature = "local-colmap")
 }
 
-pub(crate) fn pinned_colmap_release(dir: &Path) -> bool {
+fn colmap_release(os: &str, revision: u64, tag: &str) -> Option<EngineRelease> {
+    match (os, revision, tag) {
+        ("windows" | "linux" | "macos", 3, "colmap-4.2.1-runtime.3") => {
+            Some(EngineRelease::Colmap421Runtime3)
+        }
+        ("linux" | "macos", 2, "colmap-4.2.1-runtime.2") => Some(EngineRelease::Colmap421Runtime2),
+        _ => None,
+    }
+}
+
+fn colmap_release_lock(os: &str) -> Option<(&'static serde_json::Value, EngineRelease)> {
     static LOCK: OnceLock<serde_json::Value> = OnceLock::new();
     let lock = LOCK.get_or_init(|| {
         serde_json::from_str(include_str!("../../../engines/colmap-runtime.json"))
             .expect("packaged COLMAP release lock must be valid JSON")
     });
-    let platform = &lock["platforms"][std::env::consts::OS];
+    if lock["colmapVersion"] != "4.2.1" {
+        return None;
+    }
+    let platform = lock["platforms"].get(os)?;
+    let tag = platform["releaseTag"].as_str()?;
+    let release = colmap_release(os, platform["runtimeRevision"].as_u64()?, tag)?;
+    let arch = if os == "macos" { "arm64" } else { "x64" };
+    if platform["architecture"] != arch
+        || !platform["archiveName"]
+            .as_str()?
+            .starts_with(&format!("{tag}-{os}-{arch}-"))
+    {
+        return None;
+    }
+    Some((platform, release))
+}
+
+pub(crate) fn pinned_colmap_release(dir: &Path) -> bool {
+    let Some((platform, _)) = colmap_release_lock(std::env::consts::OS) else {
+        return false;
+    };
     matches_release_file(
         &dir.join("BUILD-INFO.json"),
         platform["buildInfoSha256"].as_str(),
@@ -1665,6 +1824,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn geometry_requires_every_exact_auxiliary_token_separately_from_core_help() {
+        let core = super::super::brush::REQUIRED_CLI_FLAGS.join(" ");
+        let flags = super::super::brush::GEOMETRY_CLI_FLAGS;
+        assert!(!supports_geometry_cli(&core));
+        let full = format!("{core}\n{}", flags.join("\n"));
+        assert!(supports_geometry_cli(&full));
+        for flag in flags {
+            let missing = full
+                .split_whitespace()
+                .filter(|token| token != flag)
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(!supports_geometry_cli(&missing));
+            assert!(!supports_geometry_cli(&format!("{missing} {flag}-extra")));
+        }
+    }
+
+    #[test]
+    fn low_memory_requires_the_actual_storage_option_and_compact_contract() {
+        let help = "--compact-sh-gradients\n--sh-storage <SH_STORAGE>\n  Store higher SH bands [default: fp32] [possible values: fp32, quant16,\n  quant16-m8]\n--lr-mean <LR_MEAN>";
+        let cli = BrushCli::from_help(help);
+        assert!(cli.quant16_m8 && !cli.geometry);
+        for invalid in [
+            help.replace("--sh-storage", "--sh-storage-extra"),
+            help.replace("quant16-m8", "quant16-m8-extra"),
+            help.replace("--compact-sh-gradients", "--compact-sh-gradients-extra"),
+            help.replace("[possible values:", "--other [possible values:"),
+            help.replace("[possible values:", "[example:"),
+            super::super::brush::GEOMETRY_CLI_FLAGS.join(" "),
+        ] {
+            assert!(!BrushCli::from_help(&invalid).quant16_m8);
+        }
+    }
+
+    #[test]
+    fn brush_help_never_reuses_a_different_binary_or_an_inflight_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let brush = root.path().join("brush");
+        std::fs::write(&brush, b"old").unwrap();
+        let Some(old) = BrushHelpKey::read(&brush) else {
+            // Volumes without a change identity must never give a hit.
+            assert_eq!(cached_brush_cli(&brush), None);
+            return;
+        };
+        let full = BrushCli {
+            geometry: true,
+            quant16_m8: true,
+        };
+        old.remember(&brush, full);
+        assert_eq!(cached_brush_cli(&brush), Some(full));
+        let pending = BrushHelpKey::read(&brush).unwrap();
+        std::fs::write(&brush, b"new runtime").unwrap();
+        pending.remember(&brush, full);
+        assert_eq!(cached_brush_cli(&brush), None);
+        let legacy = BrushCli::from_help("");
+        BrushHelpKey::read(&brush).unwrap().remember(&brush, legacy);
+        assert_eq!(cached_brush_cli(&brush), Some(legacy));
+    }
+
+    #[test]
     fn parses_local_nvidia_identity_without_exposing_it_in_public_device_info() {
         let devices = parse_nvidia_smi_identity_csv(
             "0, NVIDIA RTX 4090, 00000000:01:00.0, GPU-private-a\n\
@@ -1734,6 +1953,28 @@ mod tests {
             root.join("colmap").join("bin").join("colmap.exe")
         );
         assert_eq!(paths.brush, root.join("brush").join("brush_app.exe"));
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires a compatible low-memory Brush and the previous FP32 runtime; help only"]
+    async fn native_brush_storage_contract() {
+        for (key, quant16_m8) in [
+            ("OOOSPLAT_TEST_BRUSH_LOW_MEMORY", true),
+            ("OOOSPLAT_TEST_BRUSH_FP32", false),
+        ] {
+            let exe = PathBuf::from(std::env::var_os(key).expect("absolute path to Brush"));
+            assert!(exe.is_absolute() && exe.is_file());
+            let status = check_brush(&exe).await;
+            assert!(status.can_start, "{}", status.detail);
+            let cli = brush_cli(&exe, &ProcessManager::new(), None).await.unwrap();
+            assert_eq!(
+                cli,
+                BrushCli {
+                    geometry: true,
+                    quant16_m8
+                }
+            );
+        }
     }
 
     #[tokio::test]
@@ -1980,6 +2221,40 @@ mod tests {
     #[test]
     fn locked_colmap_identity_is_always_accepted() {
         assert!(colmap_identity_accepted(true));
+    }
+
+    #[test]
+    fn colmap_observation_uses_the_platform_whose_release_files_are_pinned() {
+        for os in ["windows", "linux", "macos"] {
+            let (lock, release) = colmap_release_lock(os).unwrap();
+            let revision = lock["runtimeRevision"].as_u64().unwrap();
+            let tag = format!("colmap-4.2.1-runtime.{revision}");
+            assert_eq!(serde_json::to_value(release).unwrap(), tag);
+            assert_eq!(lock["releaseTag"], tag);
+            assert!(revision == 3 || (os != "windows" && revision == 2));
+            assert!(lock["archiveName"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{tag}-{os}-")));
+        }
+        assert!(colmap_release_lock("unknown").is_none());
+    }
+
+    #[test]
+    fn colmap_release_requires_a_matching_platform_revision_and_tag() {
+        let old = "colmap-4.2.1-runtime.2";
+        let new = "colmap-4.2.1-runtime.3";
+        for os in ["windows", "linux", "macos"] {
+            assert!(matches!(
+                colmap_release(os, 3, new),
+                Some(EngineRelease::Colmap421Runtime3)
+            ));
+            assert_eq!(colmap_release(os, 2, old).is_some(), os != "windows");
+            assert!(colmap_release(os, 3, old).is_none());
+            assert!(colmap_release(os, 2, new).is_none());
+            assert!(colmap_release(os, 3, "colmap-4.2.2-runtime.3").is_none());
+        }
+        assert!(colmap_release("unknown", 3, new).is_none());
     }
 
     #[test]

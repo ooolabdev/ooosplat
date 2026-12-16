@@ -1,9 +1,12 @@
 use std::{
+    future::{poll_fn, Future},
+    io::Write,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering::SeqCst},
         Arc,
     },
+    task::Poll,
     time::Duration,
 };
 
@@ -18,6 +21,12 @@ use crate::{
 };
 
 use super::event::{validate_privacy, TelemetryEvent, TelemetryPayload};
+
+#[cfg(test)]
+#[path = "consent_tests.rs"]
+mod consent_tests;
+#[cfg(test)]
+use consent_tests::Point;
 
 /// The production endpoint is compiled from `config/telemetry-endpoint.txt` by `build.rs`.
 /// Invalid or non-HTTPS configuration fails closed and disables network delivery.
@@ -74,23 +83,85 @@ impl Default for TelemetryConfig {
 struct RuntimeState {
     config: Option<TelemetryConfig>,
     heartbeat_in_flight: bool,
+    // The app version is fixed for this process. A successful delivery can
+    // outlive its consent epoch and therefore have no durable receipt.
+    last_delivered_day: Option<NaiveDate>,
     settings_error: Option<String>,
+    last_consent_epoch: u64,
 }
 
 #[derive(Default)]
 struct ConsentGate {
-    disabled: AtomicBool,
-    epoch: AtomicU64,
+    // The low bit closes dispatch. The remaining bits order explicit requests.
+    // Zero keeps the initial preference governed by the saved configuration.
+    state: AtomicU64,
+    // Serialize revocation with the actual handoff to the sink. Never wait
+    // for settings, a sink lock or a response while holding this mutex.
+    handoff: std::sync::Mutex<()>,
 }
 
 impl ConsentGate {
+    const CLOSED: u64 = 1;
+
+    fn lock_handoff(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.handoff.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn close(&self) -> u64 {
-        self.disabled.store(true, Ordering::SeqCst);
-        self.epoch.fetch_add(1, Ordering::SeqCst) + 1
+        let _handoff = self.lock_handoff();
+        let mut current = self.state.load(SeqCst);
+        loop {
+            let next = current.saturating_add(2) | Self::CLOSED;
+            match self
+                .state
+                .compare_exchange_weak(current, next, SeqCst, SeqCst)
+            {
+                Ok(_) => return next >> 1,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn open_if_current(&self, epoch: u64) {
+        let open = epoch << 1;
+        let _ = self
+            .state
+            .compare_exchange(open | Self::CLOSED, open, SeqCst, SeqCst);
+    }
+
+    fn open_epoch(&self) -> Option<u64> {
+        let state = self.state.load(SeqCst);
+        (state & Self::CLOSED == 0).then_some(state >> 1)
+    }
+
+    fn disable(&self) {
+        let _handoff = self.lock_handoff();
+        self.state.fetch_or(Self::CLOSED, SeqCst);
     }
 
     fn accepts(&self, epoch: u64) -> bool {
-        !self.disabled.load(Ordering::SeqCst) && self.epoch.load(Ordering::SeqCst) == epoch
+        self.open_epoch() == Some(epoch)
+    }
+
+    fn dispatch<T>(&self, epoch: u64, start: impl FnOnce() -> T) -> Option<T> {
+        let _handoff = self.lock_handoff();
+        self.accepts(epoch).then(start)
+    }
+
+    async fn start_http(&self, epoch: u64, send: impl Future<Output = bool>) -> bool {
+        let mut send = std::pin::pin!(send);
+        let mut first = true;
+        poll_fn(|cx| {
+            if std::mem::take(&mut first) {
+                // The first poll calls send() and polls the client. Even when
+                // it returns Pending, dispatch drops its guard before we yield.
+                self.dispatch(epoch, || send.as_mut().poll(cx))
+                    .unwrap_or(Poll::Ready(false))
+            } else {
+                send.as_mut().poll(cx)
+            }
+        })
+        .await
     }
 }
 
@@ -145,29 +216,31 @@ impl Delivery {
         }
     }
 
-    async fn deliver(&self, payload: serde_json::Value) -> bool {
+    async fn deliver(&self, payload: serde_json::Value, gate: &ConsentGate, epoch: u64) -> bool {
         match self {
             Self::Disabled => false,
             Self::Debug => {
-                eprintln!(
-                    "OOOSPLAT_TELEMETRY_DEBUG {}",
-                    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into())
-                );
-                true
+                let line = format!("OOOSPLAT_TELEMETRY_DEBUG {payload}\n");
+                let mut stderr = std::io::stderr().lock();
+                gate.dispatch(epoch, || stderr.write_all(line.as_bytes()).is_ok())
+                    .unwrap_or(false)
             }
-            Self::Http { endpoint, client } => client
-                .post(endpoint.clone())
-                .json(&payload)
-                .send()
+            Self::Http { endpoint, client } => {
+                let request = client.post(endpoint.clone()).json(&payload);
+                gate.start_http(epoch, async move {
+                    request
+                        .send()
+                        .await
+                        .is_ok_and(|response| response.status().is_success())
+                })
                 .await
-                .is_ok_and(|response| response.status().is_success()),
+            }
             #[cfg(test)]
             Self::Recording(events) => {
-                events
+                let mut events = events
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push(payload);
-                true
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                gate.dispatch(epoch, || events.push(payload)).is_some()
             }
         }
     }
@@ -179,6 +252,8 @@ pub struct TelemetryService {
     state: Arc<Mutex<RuntimeState>>,
     delivery: Delivery,
     consent_gate: Arc<ConsentGate>,
+    #[cfg(test)]
+    hooks: Arc<consent_tests::Hooks>,
 }
 
 impl Default for TelemetryService {
@@ -201,13 +276,16 @@ impl TelemetryService {
             })),
             delivery: Delivery::from_environment(),
             consent_gate: Arc::new(ConsentGate::default()),
+            #[cfg(test)]
+            hooks: Arc::default(),
         }
     }
 
     pub async fn initialize(&self) -> Result<TelemetryPreferences> {
+        let epoch = self.consent_gate.open_epoch();
         let preferences = self.preferences().await?;
-        if preferences.analytics_enabled {
-            self.spawn_daily_active();
+        if let Some(epoch) = epoch.filter(|_| preferences.analytics_enabled) {
+            self.spawn_daily_active_at(epoch);
         }
         Ok(preferences)
     }
@@ -222,8 +300,17 @@ impl TelemetryService {
         // A close must take effect even while another operation is awaiting disk
         // I/O. A successful enable is the only operation that opens this gate.
         let epoch = self.consent_gate.close();
+        #[cfg(test)]
+        self.hooks.reach(Point::AfterClose).await;
         let preferences = {
             let mut state = self.state.lock().await;
+            // Requests can reach this lock out of order. A newer completed
+            // attempt (including a failure) supersedes us even after a repair.
+            // A newer request still waiting must get its own turn at the lock.
+            if epoch <= state.last_consent_epoch {
+                return Ok(self.preferences_for(&state));
+            }
+            state.last_consent_epoch = epoch;
             // Only an explicit settings action may retry a previously failed
             // read. Background events never repair or replace an unreadable file.
             if state.settings_error.take().is_some() {
@@ -243,8 +330,10 @@ impl TelemetryService {
                 Ok(()) => {
                     state.config = Some(snapshot);
                     state.settings_error = None;
-                    if enabled && self.consent_gate.epoch.load(Ordering::SeqCst) == epoch {
-                        self.consent_gate.disabled.store(false, Ordering::SeqCst);
+                    if enabled {
+                        #[cfg(test)]
+                        self.hooks.reach(Point::BeforeOpen).await;
+                        self.consent_gate.open_if_current(epoch);
                     }
                 }
                 Err(error) => self.fail_closed(&mut state, &error),
@@ -252,7 +341,7 @@ impl TelemetryService {
             self.preferences_for(&state)
         };
         if preferences.analytics_enabled {
-            self.spawn_daily_active();
+            self.spawn_daily_active_at(epoch);
         }
         Ok(preferences)
     }
@@ -263,27 +352,40 @@ impl TelemetryService {
     /// intentionally unobservable to callers: telemetry must never change a pipeline result,
     /// emit a user-facing pipeline event, or block completion while the HTTP request is running.
     pub fn track(&self, event: TelemetryEvent) {
+        // An event created while enabling must not inherit the pending grant.
+        let Some(epoch) = self.consent_gate.open_epoch() else {
+            return;
+        };
         let service = self.clone();
-        let epoch = self.consent_gate.epoch.load(Ordering::SeqCst);
         tauri::async_runtime::spawn(async move {
             let _ = service.deliver_if_enabled_at(event, epoch).await;
         });
     }
 
     pub fn spawn_daily_active(&self) {
+        if let Some(epoch) = self.consent_gate.open_epoch() {
+            self.spawn_daily_active_at(epoch);
+        }
+    }
+
+    fn spawn_daily_active_at(&self, epoch: u64) {
+        if !self.consent_gate.accepts(epoch) {
+            return;
+        }
         let service = self.clone();
-        let epoch = self.consent_gate.epoch.load(Ordering::SeqCst);
         tauri::async_runtime::spawn(async move {
-            service
-                .daily_active_on_at(Local::now().date_naive(), epoch)
-                .await;
+            let today = Local::now().date_naive();
+            #[cfg(test)]
+            let today = service.hooks.day.get().copied().unwrap_or(today);
+            service.daily_active_on_at(today, epoch).await;
         });
     }
 
     #[cfg(test)]
     async fn daily_active_on(&self, today: NaiveDate) {
-        let epoch = self.consent_gate.epoch.load(Ordering::SeqCst);
-        self.daily_active_on_at(today, epoch).await;
+        if let Some(epoch) = self.consent_gate.open_epoch() {
+            self.daily_active_on_at(today, epoch).await;
+        }
     }
 
     async fn daily_active_on_at(&self, today: NaiveDate, epoch: u64) {
@@ -308,6 +410,7 @@ impl TelemetryService {
             if !enabled
                 || !self.consent_gate.accepts(epoch)
                 || heartbeat_already_sent
+                || state.last_delivered_day == Some(today)
                 || state.heartbeat_in_flight
             {
                 return;
@@ -323,12 +426,20 @@ impl TelemetryService {
             )
             .await;
 
+        #[cfg(test)]
+        if delivered {
+            self.hooks.reach(Point::DailyDelivered).await;
+        }
         let mut state = self.state.lock().await;
         state.heartbeat_in_flight = false;
+        if !delivered {
+            return;
+        }
+        state.last_delivered_day = Some(today);
         let Some(config) = state.config.as_mut() else {
             return;
         };
-        if delivered && config.analytics_enabled && self.consent_gate.accepts(epoch) {
+        if config.analytics_enabled && self.consent_gate.accepts(epoch) {
             config.last_heartbeat_date = Some(today);
             config.last_heartbeat_app_version = Some(CURRENT_APP_VERSION.to_owned());
             let snapshot = config.clone();
@@ -338,7 +449,9 @@ impl TelemetryService {
 
     #[cfg(test)]
     async fn deliver_if_enabled(&self, event: TelemetryEvent) -> bool {
-        let epoch = self.consent_gate.epoch.load(Ordering::SeqCst);
+        let Some(epoch) = self.consent_gate.open_epoch() else {
+            return false;
+        };
         self.deliver_if_enabled_at(event, epoch).await
     }
 
@@ -364,8 +477,8 @@ impl TelemetryService {
         if !validate_privacy(&value) {
             return false;
         }
-        // Recheck after preparation, immediately before dispatch. Requests
-        // already handed to the HTTP client cannot be recalled by opting out.
+        // Validate the configuration after preparation. Delivery rechecks the
+        // same epoch at the sink, after any wait for that sink to be available.
         {
             let state = self.state.lock().await;
             if state.settings_error.is_some()
@@ -375,10 +488,11 @@ impl TelemetryService {
                 return false;
             }
         }
-        if !self.consent_gate.accepts(epoch) {
-            return false;
-        }
-        self.delivery.deliver(value).await
+        #[cfg(test)]
+        self.hooks.reach(Point::BeforeDispatch).await;
+        self.delivery
+            .deliver(value, &self.consent_gate, epoch)
+            .await
     }
 
     async fn ensure_config<'a>(
@@ -432,7 +546,7 @@ impl TelemetryService {
     fn fail_closed(&self, state: &mut RuntimeState, error: &SplatError) {
         // An earlier I/O failure cannot invalidate a later explicit request
         // already waiting for this lock. Only user actions advance the epoch.
-        self.consent_gate.disabled.store(true, Ordering::SeqCst);
+        self.consent_gate.disable();
         if let Some(config) = state.config.as_mut() {
             config.analytics_enabled = false;
         }
@@ -454,7 +568,7 @@ impl TelemetryService {
         TelemetryPreferences {
             analytics_enabled: state.config.as_ref().is_some_and(|c| c.analytics_enabled)
                 && state.settings_error.is_none()
-                && !self.consent_gate.disabled.load(Ordering::SeqCst),
+                && self.consent_gate.open_epoch().is_some(),
             consent_decided: state.config.as_ref().is_none_or(|c| c.consent_decided),
             delivery_status: self.delivery.status(),
             settings_error: state.settings_error.clone(),
@@ -472,6 +586,7 @@ impl TelemetryService {
                 state: Arc::new(Mutex::new(RuntimeState::default())),
                 delivery: Delivery::Recording(events.clone()),
                 consent_gate: Arc::new(ConsentGate::default()),
+                hooks: Arc::default(),
             },
             events,
         )
@@ -484,7 +599,8 @@ impl TelemetryService {
         state.config.as_mut().unwrap().analytics_enabled = true;
         state.config.as_mut().unwrap().consent_decided = true;
         state.settings_error = None;
-        self.consent_gate.disabled.store(false, Ordering::SeqCst);
+        let epoch = self.consent_gate.close();
+        self.consent_gate.open_if_current(epoch);
     }
 }
 
@@ -747,15 +863,12 @@ mod tests {
         let (service, _) = TelemetryService::recording(directory.path().join("telemetry.json"));
         assert!(service.preferences().await.unwrap().analytics_enabled);
         let state = service.state.lock().await;
-        let previous_epoch = service.consent_gate.epoch.load(Ordering::SeqCst);
+        let previous_epoch = service.consent_gate.open_epoch().unwrap();
         let pending_service = service.clone();
         let pending = tokio::spawn(async move { pending_service.set_consent(false).await });
         tokio::task::yield_now().await;
-        assert!(service.consent_gate.disabled.load(Ordering::SeqCst));
-        assert_ne!(
-            service.consent_gate.epoch.load(Ordering::SeqCst),
-            previous_epoch
-        );
+        assert!(service.consent_gate.open_epoch().is_none());
+        assert_ne!(service.consent_gate.state.load(SeqCst) >> 1, previous_epoch);
         assert!(!pending.is_finished());
         drop(state);
         assert!(!pending.await.unwrap().unwrap().analytics_enabled);
@@ -829,7 +942,7 @@ mod tests {
         let (service, events) =
             TelemetryService::recording(directory.path().join("telemetry.json"));
         service.preferences().await.unwrap();
-        let old_epoch = service.consent_gate.epoch.load(Ordering::SeqCst);
+        let old_epoch = service.consent_gate.open_epoch().unwrap();
         let event = || TelemetryEvent::GenerationStarted {
             quality_preset: TelemetryQuality::Balanced,
             input_type: TelemetryInputType::Video,
@@ -867,6 +980,7 @@ mod tests {
             state: Arc::new(Mutex::new(RuntimeState::default())),
             delivery: Delivery::Disabled,
             consent_gate: Arc::new(ConsentGate::default()),
+            hooks: Arc::default(),
         };
 
         assert!(service.preferences().await.unwrap().analytics_enabled);

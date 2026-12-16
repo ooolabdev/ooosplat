@@ -54,6 +54,8 @@ pub struct AdapterBinding {
     pub kind: String,
     pub backend: String,
     pub pci_bus_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -627,6 +629,7 @@ mod tests {
                 kind: "DiscreteGpu".into(),
                 backend: "Vulkan".into(),
                 pci_bus_id: None,
+                registry_id: None,
             },
             budget_bytes: MIN_BUDGET,
             operation: Operation::FreeSpace,
@@ -638,6 +641,10 @@ mod tests {
     #[test]
     fn exact_camera_bits_safe_names_and_depth_identity() {
         let (_dir, request) = fixture();
+        assert!(serde_json::to_value(&request.device)
+            .unwrap()
+            .get("registryId")
+            .is_none());
         let mut copy: Request =
             serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
         assert_eq!(identity(&request).unwrap(), identity(&copy).unwrap());

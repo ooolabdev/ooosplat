@@ -155,6 +155,7 @@ pub fn enumerate() -> Option<Vec<PhysicalAdapter>> {
                 device_id: d.DeviceId,
                 preferred_index: index,
                 luid,
+                registry_id: None,
                 name,
             });
         }

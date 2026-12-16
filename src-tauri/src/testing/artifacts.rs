@@ -333,7 +333,7 @@ pub(super) fn matches_fixture_gpu(h: &Harness, request: &ooo_splat_inference::Re
         return false;
     };
     if let Some(binding) = &request.webgpu_binding {
-        return adapter.pci_bus_id.as_ref() == Some(&binding.pci_bus_id)
+        return adapter.dawn_pci_bus_id() == Some(binding.pci_bus_id.as_str())
             && adapter.vendor_id == binding.vendor_id
             && adapter.device_id == binding.device_id
             && request.expected_adapter.as_deref() == Some(adapter.name.as_str());
@@ -428,7 +428,7 @@ pub(super) fn probe_adapter(
             stdout += &format!(
                 "{}\n",
                 json!({"version":1,"jobId":request.job_id,"event":"adapterQualified","adapter":actual.name,"index":index,
-                    "adapterPciBusId":actual.pci_bus_id,"bindingEvidence":"processNode","gpuComputeNodes":1,"provider":"WebGPU"})
+                    "adapterPciBusId":actual.dawn_pci_bus_id(),"bindingEvidence":"processNode","gpuComputeNodes":1,"provider":"WebGPU"})
             );
             (0, "")
         }
@@ -437,7 +437,7 @@ pub(super) fn probe_adapter(
     Ok((code, stdout, selection + stderr))
 }
 
-pub(super) fn geometry_maps(h: &Harness, args: &[String]) -> Result<String> {
+pub(super) fn geometry_maps(h: &Harness, args: &[String]) -> Result<(i32, String, String)> {
     use ooo_splat_inference as inference;
     let request: inference::Request =
         serde_json::from_reader(std::fs::File::open(engine::argument(args, "--request")?)?)?;
@@ -451,12 +451,39 @@ pub(super) fn geometry_maps(h: &Harness, args: &[String]) -> Result<String> {
     if !h.scenario.geometry
         || request.model_id != inference::MOGE2_MODEL_ID
         || request.version != inference::PROTOCOL_VERSION
-        || !((request.device == inference::Device::Cpu && request.expected_adapter.is_none())
-            || matches_fixture_gpu(h, &request))
         || inference::sha256(&request.resource_manifest).map_err(invalid)?
             != request.resource_sha256
     {
         return Err(invalid("invalid geometry request"));
+    }
+    if !(request.device == inference::Device::Cpu && request.expected_adapter.is_none())
+        && !matches_fixture_gpu(h, &request)
+    {
+        // The direct request can be the first native check of a hinted Dawn
+        // index. A well-formed binding can still find a different adapter.
+        if !h.scenario.geometry_bundled
+            || !matches!(request.device, inference::Device::WebGpu { .. })
+            || request.webgpu_binding.is_none()
+            || request.expected_adapter.is_none()
+        {
+            return Err(invalid("invalid geometry device request"));
+        }
+        let observed = dawn_device(h, &request);
+        let reason = if observed.is_some() {
+            "adapter_unconfirmed"
+        } else {
+            "adapter_unavailable"
+        };
+        let mut stderr = String::new();
+        if let Some((index, _)) = observed {
+            let count = h.adapters.iter().filter(|a| a.dawn_index.is_some()).count();
+            stderr = format!("WebGPU EP selected physical adapter index {index} of {count}\n");
+        }
+        stderr.push_str(&format!(
+            "{}\n",
+            json!({"event":"webgpuIncompatible","reason":reason})
+        ));
+        return Ok((inference::GPU_INCOMPATIBLE_EXIT, String::new(), stderr));
     }
     let inference::ModelRequest::Moge2 { images, normals } = &request.model;
     if super::engine::is_capability_path(&request.input_root) {
@@ -620,11 +647,11 @@ pub(super) fn geometry_maps(h: &Harness, args: &[String]) -> Result<String> {
         format!(
             "{}\n",
             json!({"version":1,"jobId":request.job_id,"event":"backendVerified","provider":"WebGPU",
-                "gpuComputeNodes":1,"adapter":actual.name,"index":index,"adapterPciBusId":actual.pci_bus_id,
+                "gpuComputeNodes":1,"adapter":actual.name,"index":index,"adapterPciBusId":actual.dawn_pci_bus_id(),
                 "bindingEvidence":"processNode"})
         )
     });
-    Ok(backend
+    let stdout = backend
         .into_iter()
         .chain((1..=images.len()).map(|current| {
             format!(
@@ -638,7 +665,8 @@ pub(super) fn geometry_maps(h: &Harness, args: &[String]) -> Result<String> {
                 })
             )
         }))
-        .collect())
+        .collect();
+    Ok((0, stdout, String::new()))
 }
 pub(super) fn features(args: &[String]) -> Result<String> {
     let database = engine::argument(args, "--database_path")?;

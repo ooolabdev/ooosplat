@@ -1263,6 +1263,50 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
+    #[tokio::test]
+    async fn desktop_mcp_shares_the_import_admission_gate_and_refuses_active_imports() {
+        use super::{ImportController, ImportSession, ModelCandidate, Uuid};
+        use crate::mcp::generation_admission;
+        let imports = ImportController::default();
+        let held = imports.admission().await;
+        let pending = generation_admission(Some(&imports));
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("MCP bypassed the desktop import gate"),
+            _ = std::future::ready(()) => {}
+        }
+        *imports.active.lock().await = Some(ImportSession {
+            id: Uuid::new_v4(),
+            model: ModelCandidate {
+                id: Uuid::new_v4(),
+                path: "model.ply".into(),
+                format: ImportedGaussianFormat::Ply,
+                file_size: 0,
+                entry_size: 0,
+                direct_ply: true,
+                splat_count: None,
+                allowed_files: vec![],
+            },
+            colmap: None,
+            project_name: String::new(),
+            project_path: Default::default(),
+            staging_path: Default::default(),
+            output_temporary: Default::default(),
+            output_written: 0,
+            cancellation: Default::default(),
+            completing: false,
+        });
+        drop(held);
+        assert_eq!(pending.await.unwrap_err().code, "TASK_BUSY");
+        assert!(generation_admission(None).await.unwrap().is_none());
+        *imports.active.lock().await = None;
+        let admission = generation_admission(Some(&imports)).await.unwrap().unwrap();
+        assert!(imports.admission.try_lock().is_err());
+        drop(admission);
+        assert!(imports.admission.try_lock().is_ok());
+    }
+
     #[test]
     fn new_gaussian_import_ignores_colmap_sidecars() {
         let root = tempdir().unwrap();

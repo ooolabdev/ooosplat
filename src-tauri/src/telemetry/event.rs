@@ -896,6 +896,48 @@ mod tests {
     }
 
     #[test]
+    fn preflight_timeout_uses_existing_anonymous_probe_categories() {
+        for (local, category) in [
+            ("webgpu_preflight_timeout", "probe_failed"),
+            ("webgpu_probe_timeout", "probe_failed"),
+            ("webgpu_preflight_start", "probe_failed"),
+            ("webgpu_preflight_output", "probe_failed"),
+            ("webgpu_preflight_capacity", "probe_resource_exhausted"),
+            ("moge_probe_resource_exhausted", "probe_resource_exhausted"),
+        ] {
+            let mut run = RunObservations::default();
+            run.apply(Fact::Fallback(
+                Work::Inference,
+                FallbackReason::from_code(local).unwrap(),
+            ));
+            run.apply(Fact::WorkStarted(Work::Inference));
+            run.apply(Fact::Verified(Work::Inference, Backend::Cpu));
+            let saved = serde_json::to_value(&run).unwrap();
+            assert_eq!(saved["inference"]["fallback"], category);
+            let report = serde_json::to_value(PlannerGeometryAssistance::from(&run)).unwrap();
+            assert_eq!(
+                report["inference"],
+                serde_json::json!({
+                    "fallbackReason":category, "backend":"cpu", "cacheOnly":false, "elapsedMs":null
+                })
+            );
+            assert!(!report.to_string().contains(local));
+            assert_eq!(
+                FallbackReason::from_code(&format!("{local}: PRIVATE")),
+                None
+            );
+        }
+        for unknown in [
+            "preflight_timeout",
+            "webgpu_preflight_device",
+            "webgpu_preflight_unconfirmed",
+            "webgpu_preflight_other",
+        ] {
+            assert_eq!(FallbackReason::from_code(unknown), None);
+        }
+    }
+
+    #[test]
     fn geometry_wire_does_not_report_reuse_or_failed_qualification_as_new_compute() {
         let mut run = RunObservations::default();
         run.apply(Fact::Fallback(

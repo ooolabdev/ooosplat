@@ -142,6 +142,10 @@ test('keeps a local project alias across refresh and restart and restores the or
   const row = () => app.page.locator(`.project-row[data-task-id="${taskId}"]`);
   const title = (name: string) => row().getByRole('button', { name, exact: true });
   const input = () => row().getByRole('textbox', { name: '记录名称', exact: true });
+  const rename = () => row().getByRole('button', { name: '重命名', exact: true });
+  const save = () => row().getByRole('button', { name: '保存', exact: true });
+  const cancel = () => row().locator('.record-name-editor').getByRole('button', { name: '取消', exact: true });
+  const storedAlias = () => app.page.evaluate(id => localStorage.getItem('ooo-splat-project-alias-v1:' + id), task.project_id);
   const detail = () => app.page.locator('.control-pane > .pane-header').getByRole('heading', { level: 1 });
   const taskCalls = (snapshot: Snapshot) => snapshot.calls.filter(call => call.scope?.taskId === taskId && call.engine !== 'publication');
   const files = ['project.json', 'state.json', 'final.ply'].map(file => path.join(project.path, file));
@@ -161,7 +165,7 @@ test('keeps a local project alias across refresh and restart and restores the or
   await app.selectTask(taskId);
   await expect(title(original)).toBeVisible();
   await expect(detail()).toHaveText(original);
-  await expect(row().getByRole('button', { name: '重命名', exact: true })).toBeVisible();
+  await expect(rename()).toBeVisible();
   await title(original).press('F2');
   await expect(input()).toBeFocused();
   await expect(input()).toHaveValue(original);
@@ -200,14 +204,39 @@ test('keeps a local project alias across refresh and restart and restores the or
   await assertIdentity();
   await info.attach('project-alias-after-restart', { body: await app.page.screenshot(), contentType: 'image/png' });
 
-  await row().getByRole('button', { name: '重命名', exact: true }).click();
+  await rename().click();
+  await expect(row().locator('.record-name-editor button')).toHaveCount(2);
   await expect(input()).toHaveValue(alias);
-  await row().getByRole('button', { name: '恢复原名', exact: true }).click();
-  await expect(input()).toHaveValue(original);
+  await input().fill('点击外部放弃');
+  await detail().click();
+  await expect(input()).toHaveCount(0);
+  await expect(title(alias)).toBeVisible();
+  await expect(title(alias)).not.toBeFocused();
   await expect(detail()).toHaveText(alias);
-  await row().getByRole('button', { name: '保存', exact: true }).click();
+  expect(await storedAlias()).toBe(JSON.stringify(alias));
+
+  await rename().click();
+  await expect(input()).toHaveValue(alias);
+  await input().fill('移出焦点放弃');
+  await input().press('Tab');
+  await expect(save()).toBeFocused();
+  await save().press('Tab');
+  await expect(cancel()).toBeFocused();
+  await expect(input()).toHaveValue('移出焦点放弃');
+  await cancel().press('Tab');
+  await expect(input()).toHaveCount(0);
+  await expect(title(alias)).not.toBeFocused();
+  expect(await storedAlias()).toBe(JSON.stringify(alias));
+  await assertIdentity();
+
+  await rename().click();
+  await expect(input()).toHaveValue(alias);
+  await input().fill(original);
+  await expect(detail()).toHaveText(alias);
+  await save().click();
   await expect(title(original)).toBeFocused();
   await expect(detail()).toHaveText(original);
+  expect(await storedAlias()).toBeNull();
   await app.page.reload();
   await expect(app.page.locator('.workspace[data-history-ready="true"]')).toBeVisible();
   await app.selectTask(taskId);

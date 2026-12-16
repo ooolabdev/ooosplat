@@ -10,9 +10,26 @@ use super::{BrushDensificationPreset, BrushTrainingProfile, Quality};
 pub const PIPELINE_CONFIG_ENV: &str = "OOOSPLAT_PIPELINE_CONFIG";
 const EMBEDDED_CONFIG: &str = include_str!("../../../config/pipeline-optimization.json");
 
+// A registry may contain both production tasks and old internal experiments.
+// Preserve only the two original values. They must never run as unlimited.
+fn saved_loop_limit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    match u32::deserialize(d)? {
+        n @ (2048 | 4096) => Ok(Some(n)),
+        _ => Err(serde::de::Error::custom(
+            "unsupported video loop feature limit",
+        )),
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PipelineOptimizationConfig {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "saved_loop_limit"
+    )]
+    video_loop_max_features: Option<u32>,
     /// Missing in historical snapshots: keep their original RGB training.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geometry: Option<crate::reconstruction::geometry::GeometryConfig>,
@@ -262,11 +279,23 @@ fn embedded_config() -> PipelineOptimizationConfig {
 fn parse_and_validate(json: &str) -> Result<PipelineOptimizationConfig, String> {
     let config: PipelineOptimizationConfig =
         serde_json::from_str(json).map_err(|error| error.to_string())?;
+    if config.video_loop_max_features.is_some() {
+        return Err("videoLoopMaxFeatures is reserved for saved work orders".into());
+    }
     config.validate()?;
     Ok(config)
 }
 
 impl PipelineOptimizationConfig {
+    pub(crate) fn ensure_executable(&self) -> serde_json::Result<()> {
+        if self.video_loop_max_features.is_some() {
+            return Err(serde::de::Error::custom(
+                "Invalid saved generation parameters",
+            ));
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), String> {
         if let Some(geometry) = self.geometry {
             geometry.validate()?;
@@ -471,6 +500,25 @@ impl BrushDensificationPreset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_loop_limits_round_trip_but_cannot_be_configured_or_run() {
+        let config = embedded_config();
+        config.ensure_executable().unwrap();
+        let ordinary = serde_json::to_string(&config).unwrap();
+        assert!(!ordinary.contains("videoLoopMaxFeatures"));
+        for limit in [2048, 4096] {
+            let saved = format!(r#"{{"videoLoopMaxFeatures":{limit},{}"#, &ordinary[1..]);
+            let restored: PipelineOptimizationConfig = serde_json::from_str(&saved).unwrap();
+            assert_eq!(serde_json::to_string(&restored).unwrap(), saved);
+            assert!(restored.ensure_executable().is_err());
+            assert!(parse_and_validate(&saved).is_err());
+        }
+        for bad in ["null", "-1", "0", "3000", "8192", "2048.0", r#""4096""#] {
+            let invalid = format!(r#"{{"videoLoopMaxFeatures":{bad},{}"#, &ordinary[1..]);
+            assert!(serde_json::from_str::<PipelineOptimizationConfig>(&invalid).is_err());
+        }
+    }
 
     #[test]
     fn embedded_configuration_is_valid() {

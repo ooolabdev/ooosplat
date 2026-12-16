@@ -1,6 +1,6 @@
 use std::{env, fs, path::PathBuf};
 
-fn inference_manifest_bytes(manifest_dir: &std::path::Path) -> Vec<u8> {
+fn inference_manifest_bytes(manifest_dir: &std::path::Path) -> (PathBuf, Vec<u8>) {
     #[cfg(feature = "e2e")]
     {
         const ROOT: &str = "OOOSPLAT_E2E_BUNDLED_ENGINES_ROOT";
@@ -21,9 +21,9 @@ fn inference_manifest_bytes(manifest_dir: &std::path::Path) -> Vec<u8> {
                 );
                 let path = root.join("inference/bundle/resources.json");
                 println!("cargo:rerun-if-changed={}", path.display());
-                let bytes = fs::read(path).expect("failed to read E2E bundled inference manifest");
+                let bytes = fs::read(&path).expect("failed to read E2E bundled inference manifest");
                 assert!(!bytes.is_empty(), "empty E2E bundled inference manifest");
-                return bytes;
+                return (path, bytes);
             }
             _ => panic!("{ROOT} and {SHA} must be set together"),
         }
@@ -39,23 +39,49 @@ fn inference_manifest_bytes(manifest_dir: &std::path::Path) -> Vec<u8> {
         manifest_dir.join("../engines/inference")
     };
     println!("cargo:rerun-if-changed={}", watch.display());
-    match fs::read(&inference_manifest) {
+    let bytes = match fs::read(&inference_manifest) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => panic!("failed to read bundled inference manifest: {error}"),
-    }
+    };
+    (inference_manifest, bytes)
 }
 
 fn main() {
     let manifest_dir = PathBuf::from(
         env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set by Cargo"),
     );
-    fs::write(
-        PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"))
-            .join("bundled-inference-manifest.json"),
-        inference_manifest_bytes(&manifest_dir),
-    )
-    .expect("failed to embed inference manifest");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
+    let (manifest_path, manifest) = inference_manifest_bytes(&manifest_dir);
+    fs::write(out.join("bundled-inference-manifest.json"), manifest)
+        .expect("failed to embed inference manifest");
+    if matches!(
+        (
+            env::var("CARGO_CFG_TARGET_OS").as_deref(),
+            env::var("CARGO_CFG_TARGET_ARCH").as_deref()
+        ),
+        (Ok("linux"), Ok("x86_64")) | (Ok("macos"), Ok("aarch64"))
+    ) {
+        // A diagnostic pack can have identical resources.json. Bind the
+        // release provenance independently. Missing proof leaves CPU usable.
+        let info = manifest_path.with_file_name("BUILD-INFO.json");
+        if info.exists() || manifest_path.exists() {
+            let watch = if info.exists() {
+                &info
+            } else {
+                info.parent().unwrap()
+            };
+            println!("cargo:rerun-if-changed={}", watch.display());
+        }
+        let bytes = info
+            .symlink_metadata()
+            .ok()
+            .filter(|m| m.is_file() && m.len() <= 64 * 1024)
+            .and_then(|_| fs::read(&info).ok())
+            .unwrap_or_default();
+        fs::write(out.join("native-inference-build-info.json"), bytes)
+            .expect("failed to embed native inference provenance");
+    }
     let endpoint_path = manifest_dir.join("../config/telemetry-endpoint.txt");
     println!("cargo:rerun-if-changed={}", endpoint_path.display());
 

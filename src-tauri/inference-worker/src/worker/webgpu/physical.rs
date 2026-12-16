@@ -1,25 +1,10 @@
 //! Query this isolated process, not system-wide GPU activity. Refuse unknown
 //! or ambiguous hardware rather than trusting another API's enumeration order.
-#[cfg(any(not(windows), test))]
-pub(super) type Inventory = std::collections::BTreeMap<String, (String, u64)>;
-
-#[cfg(any(not(windows), test))]
-pub(super) fn confirmed(before: &Inventory, after: &Inventory, expected: &str) -> bool {
-    let same = |name: &str| name.trim().eq_ignore_ascii_case(expected.trim());
-    if before.len() != after.len()
-        || before.keys().ne(after.keys())
-        || after.values().filter(|(name, _)| same(name)).count() != 1
-    {
-        return false;
-    }
-    let mut active = after
-        .iter()
-        .filter(|(key, (_, bytes))| before[*key].1 < *bytes);
-    active.next().is_some_and(|(_, (name, _))| same(name)) && active.next().is_none()
-}
-
-#[cfg(windows)]
+#[cfg(any(test, not(windows)))]
+mod native;
 use crate::{PhysicalAdapter, WebGpuBinding};
+#[cfg(not(windows))]
+pub(in crate::worker) use native::{Snapshot, Target};
 
 #[cfg(windows)]
 #[derive(Clone, Copy, Default)]
@@ -218,110 +203,4 @@ fn same_model(left: &str, right: &str) -> bool {
             .collect::<String>()
     };
     !left.is_empty() && key(left) == key(right)
-}
-
-#[cfg(target_os = "macos")]
-pub(super) fn inventory() -> Option<Inventory> {
-    use objc2::{msg_send, rc::Retained, runtime::AnyObject};
-    use objc2_foundation::{NSArray, NSString};
-    #[link(name = "Metal", kind = "framework")]
-    extern "C" {
-        fn MTLCopyAllDevices() -> *mut NSArray<AnyObject>;
-    }
-    let mut result = Inventory::new();
-    unsafe {
-        let devices = Retained::from_raw(MTLCopyAllDevices())?;
-        for i in 0..devices.count() {
-            let d = devices.objectAtIndex(i);
-            let name: Retained<NSString> = msg_send![&*d, name];
-            let id: u64 = msg_send![&*d, registryID];
-            let usage: usize = msg_send![&*d, currentAllocatedSize];
-            result.insert(id.to_string(), (name.to_string(), usage as u64));
-        }
-    }
-    Some(result)
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn inventory() -> Option<Inventory> {
-    use std::fs;
-    let mut result = Inventory::new();
-    for entry in fs::read_dir("/sys/class/drm").ok()? {
-        let entry = entry.ok()?;
-        if !entry.file_name().to_str()?.starts_with("renderD") {
-            continue;
-        }
-        let dev = entry.path().join("device").canonicalize().ok()?;
-        let bdf = dev.file_name()?.to_str()?.to_owned();
-        let name = fs::read_to_string(dev.join("product_name"))
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .or_else(|| {
-                fs::read_to_string(format!("/proc/driver/nvidia/gpus/{bdf}/information"))
-                    .ok()
-                    .and_then(|s| {
-                        s.lines()
-                            .find_map(|l| l.strip_prefix("Model:").map(|s| s.trim().to_owned()))
-                    })
-            })
-            .unwrap_or_default();
-        result.insert(bdf, (name, 0u64));
-    }
-    // DRM fdinfo identifies the PCI device used by this process. Unrelated
-    // fds and duplicate descriptors do not count as evidence of GPU allocation.
-    for fd in fs::read_dir("/proc/self/fdinfo").ok()? {
-        let Ok(info) = fs::read_to_string(fd.ok()?.path()) else {
-            continue;
-        };
-        let Some(bdf) = info.lines().find_map(|l| l.strip_prefix("drm-pdev:")) else {
-            continue;
-        };
-        if let Some((_, usage)) = result.get_mut(bdf.trim()) {
-            let bytes = info
-                .lines()
-                .filter(|l| l.starts_with("drm-memory-") || l.starts_with("drm-resident-"))
-                .filter_map(|l| {
-                    l.split_once(':')?
-                        .1
-                        .split_whitespace()
-                        .next()?
-                        .parse::<u64>()
-                        .ok()
-                })
-                .max()
-                .unwrap_or(0);
-            *usage = (*usage).max(bytes);
-        }
-    }
-    Some(result)
-}
-
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-pub(super) fn inventory() -> Option<Inventory> {
-    None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn only_a_unique_named_and_active_physical_adapter_can_be_claimed() {
-        let snapshot = |second: &str, a, b| {
-            Inventory::from([
-                ("a".into(), ("GPU A".into(), a)),
-                ("b".into(), (second.to_owned(), b)),
-            ])
-        };
-        let before = snapshot("GPU B", 14, 30);
-        assert!(confirmed(&before, &snapshot("GPU B", 15, 30), "GPU A"));
-        assert!(!confirmed(&before, &snapshot("GPU B", 14, 31), "GPU A"));
-        assert!(!confirmed(&before, &snapshot("GPU B", 15, 31), "GPU A"));
-        assert!(!confirmed(&before, &before, "GPU A"));
-        assert!(!confirmed(
-            &snapshot("GPU A", 0, 0),
-            &snapshot("GPU A", 0, 10),
-            "GPU A"
-        ));
-        assert!(!confirmed(&Inventory::new(), &before, "GPU A"));
-    }
 }

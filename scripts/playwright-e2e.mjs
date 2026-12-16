@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import net from 'node:net';
+import { runAndFinish, withBuildEvidence } from './playwright-e2e-evidence.mjs';
 
 const root = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const mode = process.argv[2] ?? 'run';
@@ -35,7 +36,11 @@ if (mode === 'report') {
     env.OOOSPLAT_E2E_REQUIRE_PREVIEW = '1';
   }
   const config = await readFile(path.join(root, 'src-tauri/tauri.e2e.conf.json'), 'utf8');
-  await run('cargo', ['build', '--manifest-path', 'src-tauri/Cargo.toml', '--features', 'e2e', '--bin', 'ooo-splat-e2e', '--bin', 'splatstudio-e2e'], { TAURI_CONFIG: config });
+  await run('cargo', ['build', '--locked', '--manifest-path', 'src-tauri/Cargo.toml', '--features', 'e2e', '--bin', 'ooo-splat-e2e', '--bin', 'splatstudio-e2e'], { TAURI_CONFIG: config });
+  await withBuildEvidence(root, runId, env, () => runPlaywright(runId));
+}
+
+async function runPlaywright(runId) {
   // Refuse another frontend, including another E2E run. Never connect to it or
   // terminate it. The real application uses a different port and identifier.
   const portCheck = net.createServer();
@@ -46,11 +51,18 @@ if (mode === 'report') {
   await new Promise(resolve => portCheck.close(resolve));
   // Spawn Node directly: Playwright's shell-based webServer can leave a Vite
   // grandchild alive on Windows after test discovery or setup fails.
-  const vite = spawn(node, ['node_modules/vite/bin/vite.js', '--host', '127.0.0.1', '--port', '1429', '--strictPort'], { cwd: root, env: { ...env, OOOSPLAT_E2E_FRONTEND: '1' }, stdio: 'inherit', windowsHide: true });
-  try {
+  // Load the E2E config in memory so even the config loader uses no shared Vite cache.
+  const vite = spawn(node, [
+    'node_modules/vite/bin/vite.js', '--config', 'tests/e2e/vite.e2e.config.mjs', '--configLoader', 'runner',
+    '--host', '127.0.0.1', '--port', '1429', '--strictPort',
+  ], { cwd: root, env: { ...env, OOOSPLAT_E2E_FRONTEND: '1' }, stdio: 'inherit', windowsHide: true });
+  let launchError;
+  vite.once('error', error => { launchError = error; });
+  await runAndFinish(async () => {
     let ready = false;
     for (let n = 0; n < 200; n++) {
-      if (vite.exitCode != null) throw new Error('The isolated E2E frontend could not bind port 1429. Do not reuse another service.');
+      if (launchError) throw launchError;
+      if (vite.exitCode != null || vite.signalCode != null) throw new Error('The isolated E2E frontend could not bind port 1429. Do not reuse another service.');
       try { ready = (await fetch('http://127.0.0.1:1429', { signal: AbortSignal.timeout(1000) })).ok; } catch {}
       if (ready) break;
       await new Promise(resolve => setTimeout(resolve, 100));
@@ -58,13 +70,13 @@ if (mode === 'report') {
     if (!ready) throw new Error('E2E frontend startup timed out');
     await writeFile(path.join(root, '.cache/e2e/latest.json'), JSON.stringify({ runId }));
     await run(node, [cli, 'test', '--config=playwright.config.ts', ...(mode === 'debug' ? ['--debug'] : []), ...process.argv.slice(3)]);
-  } finally {
-    if (vite.exitCode == null) {
+  }, async () => {
+    if (vite.pid != null && vite.exitCode == null && vite.signalCode == null) {
       const exited = new Promise(resolve => vite.once('exit', resolve));
       vite.kill();
       await Promise.race([exited, new Promise((_, reject) => {
         const timer = setTimeout(() => reject(new Error(`E2E-owned frontend ${vite.pid} did not stop`)), 5000); timer.unref();
       })]);
     }
-  }
+  });
 }

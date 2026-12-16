@@ -10,31 +10,34 @@ k_erp = Fast: 0.6, Balanced: 0.8, Detailed: 1.0
 t_mean = valid observations / points with valid tracks
 C = 2462476 × 0.063362106
 requested = round(sqrt(C × (k_ordinary² × X_ordinary + k_erp² × X_erp) / t_mean))
-hardwareCap = floor(trusted GPU memory in MiB × 500000 / 1024) when automatic retry is enabled
-              (1000000 if capacity is unknown; no hardware cap when disabled)
-effective maximum = max(initial count, min(requested, hardwareCap, authorized retry cap if any))
+normal maximum = max(initial count, requested)                   # quant16-m8
+effective maximum = min(normal maximum, authorized retry cap if any)
 ```
 
 纯普通或纯 ERP 时退化为原来的单一系数公式。这是 TangoGS 静态预算的应用侧改编，不实现其动态增密／剔除控制。继续沿用 v8 的实际加载分辨率：普通快速／均衡默认 1600／1920、精细原始训练尺寸，全景沿用各档六面尺寸。学习率、增密日程、训练步数及自动重试规则不变。最大点数不等同最终点数、画质或显存峰值保证。
 
 `X_eff` 为本次最终模型中已注册的实际训练图片有效像素总数。逐张统计，不抽样；完全透明的像素排除，Alpha 大于零的像素全部计入，包括半透明边缘。快速／均衡新增预算按真正传入 Brush 的加载分辨率及其缩图规则统计；旧精细档版本1预算的统计和序列化保持兼容。普通不透明图片的黑色背景不当作遮蔽，不使用 COLMAP 的 Alpha ≥ 0.5 特征蒙版代替训练有效区域。当前普通训练没有额外独立的 Brush 排除蒙版。
 
-`X_erp` 只统计实际 Brush 加载的六面图中央 90° 区域，按内参排除 92° 面的重叠边缘，并排除零 Alpha。不透明素材经过已验证的不透明证据直接计算面积。原权威 ERP 模型提供真实父图轨迹；六面派生模型刻意不保存原球面观测，不能将六面视为六个独立相机。普通观测来自实际普通训练模型，混合场景按同一稀疏点合并两种有效观测，每个物理父图最多计一次。无有效轨迹的点不参与平均值。合法外部 ERP 缺少原始轨迹时使用明确记录的旧兼容请求值，且与其他素材一样仅在自动重试开启时应用显存保护；其他损坏和来源错误不猜测预算。
+`X_erp` 只统计实际 Brush 加载的六面图中央 90° 区域，按内参排除 92° 面的重叠边缘，并排除零 Alpha。不透明素材经过已验证的不透明证据直接计算面积。原权威 ERP 模型提供真实父图轨迹；六面派生模型刻意不保存原球面观测，不能将六面视为六个独立相机。普通观测来自实际普通训练模型，混合场景按同一稀疏点合并两种有效观测，每个物理父图最多计一次。无有效轨迹的点不参与平均值。合法外部 ERP 缺少原始轨迹时使用明确记录的旧兼容请求值，并遵循同一训练模式的上限规则；其他损坏和来源错误不猜测预算。
 
 统计在重建后、训练启动前执行，不加入素材快速检测。透明图片逐张只读解码，单幅保持512 MiB安全限制；不透明图片只读取头部。支持8／16位 RGBA／灰度 Alpha、混合尺寸及多相机补拍。支持取消；错误、全零有效像素、无有效轨迹、溢出或缺失文件时明确失败，不猜测预算或静默恢复40倍。
 
-## 保存与兼容
+## 训练模式、保存与兼容
+
+- 新任务在首次确定预算时检查 Brush 的训练参数。支持时默认使用 `--sh-storage quant16-m8`，排序缓冲预算为 32 MiB。不再按显存容量截断公式结果，自动重试开关也不改变首训点数。仍校验初始化点数和数值范围；低显存模式不能保证训练不溢出。
+- 新执行选项版本 2 在 `current.protection.storage` 保存 `quant16-m8` 或 `fp32`。不支持低显存的旧引擎使用 FP32。继续生成和回退沿用已确定的模式；已选择低显存的任务遇到不兼容的引擎会停止，旧任务缺少该字段时仍按 FP32 处理。
 
 - 沿用可选 `brushTraining.fineSplatBudget` 字段名。v3 快照额外记录普通／ERP 像素分项、真实 ERP 父图和面数、两种系数、档位、实际加载分辨率、可信设备容量（未知为空）、硬上限（关闭保护时 `hardwareCap: null`）、真实初始化点数与执行上限；历史数字上限仍按原记录校验，旧预算及可信候选身份不改写。
-- 每次真正启动 Brush（包括旧版本任务的继续生成）更新点数预算；其他保存策略、分辨率、初始化来源及已消耗次数不变。已验证 SfM、可信候选和已提交发布优先复用，不因更新预算重新匹配、重建或训练。
-- 显存保护仅在任务保存的自动重试开启时生效（旧无策略任务沿用其原 planner 授权）。仅使用实际绑定 Brush 的可信显存容量，不借用其他显卡／COLMAP 设备。未知容量采用保守固定100万点。4／6／8／12／16／24 GiB 分别为200／300／400／600／800／1200万点。开启保护时初始化超过硬上限则停止，不能提高上限、删点或换卡；关闭时按公式和真实初始化点数确定上限，不自动补救 OOM。两种模式均保留已消费 OOM 的降点约束；有授权且计数可信的 OOM 重试仍使用失败进程点数的80%，不返还次数。
+- 已解析的任务复核并沿用保存的训练配方；需要重新准备输入时，按适用的预算版本校验实际数据。已验证 SfM、可信候选和已提交发布优先复用，不因引擎升级重新匹配、重建或训练。
+- 仅 FP32 兼容路径保留原显存策略：开启自动重试时，按所选 Brush 设备可信显存计算 `floor(MiB × 500000 / 1024)`，容量未知时取 100 万点；关闭时不加此限制。受限时先将公式请求截到该上限，初始化本身超过上限则停止。历史已记录的上限仍按原值执行。
+- 两种模式均保留已消费的降点约束。只有已授权且有终态点数确认的真实 GPU OOM 可重试一次，降至失败时点数的 80%（向下取整）。降点后无法容纳初始化或不能实际降点时不重试。
 - 不修改项目 schema、云端字段、版本号或已有模型；技术日志仅记录计算摘要，不输出逐图路径、GPS或像素数据。
 
 ## English
 
-Policy v9 and budget v3 use the formula above for ordinary, ERP, mixed and imported inputs, including reshoots. Ordinary coefficients are 0.2/0.3/0.4; ERP coefficients are 0.6/0.8/1.0. Only registered views and positive-alpha training pixels at the actual load dimensions contribute. The central 90° region of each 92° ERP face avoids overlapping edges; the original authoritative spherical tracks count physical parent views, not six independent cameras. Mixed tracks are merged by the same sparse point. A valid external ERP model with no original track evidence retains an explicit compatibility request with the same conditional memory protection.
+Policy v9 and budget v3 use the formula above for ordinary, ERP, mixed and imported inputs, including reshoots. Ordinary coefficients are 0.2/0.3/0.4; ERP coefficients are 0.6/0.8/1.0. Only registered views and positive-alpha training pixels at the actual load dimensions contribute. The central 90° region of each 92° ERP face avoids overlapping edges; the original authoritative spherical tracks count physical parent views, not six independent cameras. Mixed tracks are merged by the same sparse point. A valid external ERP model with no original track evidence retains an explicit compatibility request under the same storage-specific rules.
 
-When the saved automatic retry setting is enabled, the selected Brush adapter's trustworthy memory determines the ceiling of 500,000 splats per GiB (rounded down); unknown capacity uses a conservative 1,000,000-splat ceiling. Initialization above that limit stops before training. When disabled, the formula and actual initialization count determine the limit without this memory cap or automatic OOM retry. Actual training launches, including continuation of older tasks, recompute the point budget; other saved recipe/settings and valid SfM remain intact. Recorded OOM reductions and spent allowances remain binding. Trusted candidates and committed publication recover without additional training. The calculation does not change resolution, SfM, learning rates, steps or densification, and it does not certify quality or peak VRAM usage.
+New jobs use quant16-m8 by default when Brush supports it. This removes the VRAM-based point ceiling without changing the formula, resolution, steps or densification. Legacy FP32 jobs retain their recorded limits. For new FP32 jobs, automatic retry also limits the request to 500,000 splats per GiB of the selected GPU (1,000,000 if unknown). Initialization above that ceiling stops before training. Both modes retain any consumed OOM reduction. A confirmed GPU OOM can authorize one retry at 80% of the observed count if it fits the initialization. Resuming never silently changes storage mode. These limits do not guarantee peak VRAM usage or quality.
 
 ## 验证 / Verification
 

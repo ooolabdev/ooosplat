@@ -120,6 +120,8 @@ pub fn sanitize(text: &str, private: &[String]) -> String {
                 "serial",
                 "uuid",
                 "luid",
+                "registryid",
+                "registry_id",
                 "install_id",
                 "installid",
             ]
@@ -180,6 +182,8 @@ pub(super) fn report_text(text: &str, private: &[String]) -> String {
             "pci_bus_id",
             "bindingevidence",
             "adapterluid",
+            "registryid",
+            "registry_id",
             "deviceuuid",
             "webgpubinding",
         ]
@@ -272,6 +276,20 @@ pub fn bounded(text: &str, bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_metal_receipts_and_bare_registry_ids_remain_local() {
+        for label in [
+            "adapterRegistryId",
+            "registryId",
+            "registry_id",
+            "registryID",
+        ] {
+            let line = format!("{label}\":987654321,");
+            assert_eq!(report_text(&line, &[]), "");
+            assert!(!sanitize(&line, &[]).contains("987654321"));
+        }
+    }
 
     #[test]
     fn report_omits_worker_identifiers_and_progress_but_keeps_the_actual_os_error() {

@@ -3,15 +3,22 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { brushRelease } from "./brush-release.mjs";
 
 export const workspace = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-export const brushCommit = "9a811038d3727917220a8d26f251f13364fc7ba8";
-export const brushTag = "ooo-v1.2.0";
+export const brushCommit = brushRelease.commit;
+export const brushTag = `ooo-v${brushRelease.version}`;
+// The upstream CLI version does not identify the fork release.
 export const brushVersion = "brush-cli 1.0.0";
-export const requiredBrushFlags = ["--total-train-iters", "--max-resolution", "--refine-every", "--max-splats",
+// The installer and GPU smoke test must require the same storage modes.
+export const brushStorageModes = new Map([
+  ["1.2.0", Object.freeze(["fp32"])],
+  ["1.3.0", Object.freeze(["fp32", "quant16-m8"])],
+]).get(brushRelease.version);
+export const requiredBrushFlags = Object.freeze(["--total-train-iters", "--max-resolution", "--refine-every", "--max-splats",
   "--growth-grad-threshold", "--growth-select-fraction", "--growth-stop-iter", "--growth-start-iter", "--sh-degree", "--export-every", "--export-path", "--export-name",
   "--geometry-supervision", "--geometry-orientation", "--geometry-free-space", "--geometry-depth-distortion",
-  "--geometry-orientation-weight", "--geometry-free-space-weight", "--geometry-depth-distortion-weight", "--foreground-masks"];
+  "--geometry-orientation-weight", "--geometry-free-space-weight", "--geometry-depth-distortion-weight", "--foreground-masks"]);
 const metadataFiles = ["LICENSE", "BUILDINFO.json", "UPSTREAM-SHA256SUMS", "UPSTREAM-README.md", "INSTALL-INFO.json"];
 const platforms = {
   windows: { host: "win32", arch: "x64", target: "x86_64-pc-windows-msvc", sourceBinary: "brush-cli.exe", viewer: "brush.exe",
@@ -29,17 +36,31 @@ export function hostPlatform(platform = process.platform, arch = process.arch) {
   if (!key) throw new Error(`OOOBrush has no locked runtime for ${platform}/${arch}`);
   return key;
 }
+function assertBrushRelease(lock) {
+  if (lock.version !== brushRelease.version || lock.releaseTag !== brushTag || lock.commit !== brushCommit
+      || !/^[a-f0-9]{40}$/.test(brushCommit) || !brushStorageModes) {
+    throw new Error(`Invalid pinned OOOBrush identity in ${lock.manifest}`);
+  }
+}
 export function brushLock(platform, base = workspace) {
   const details = platforms[platform];
   if (!details) throw new Error(`Unsupported Brush platform: ${platform}`);
   const manifest = JSON.parse(fs.readFileSync(path.join(base, details.manifest), "utf8"));
-  const entry = platform === "linux" ? manifest.brush : manifest.engines.find(engine => engine.name === "Brush");
-  const lock = { ...details, ...entry, archiveSha256: entry.archiveSha256 ?? entry.sourceSha256 };
-  if (lock.version !== "1.2.0" || lock.releaseTag !== brushTag || lock.commit !== brushCommit || lock.target !== details.target) {
-    throw new Error(`Invalid pinned OOOBrush identity in ${details.manifest}`);
+  const entries = platform === "linux" ? [manifest.brush] : manifest.engines.filter(engine => engine.name === "Brush");
+  const [entry] = entries;
+  if (entries.length !== 1 || entry?.target !== details.target
+      || Object.keys(details).some(key => Object.hasOwn(entry, key) && entry[key] !== details[key])) {
+    throw new Error(`Invalid pinned OOOBrush platform in ${details.manifest}`);
   }
+  const archiveSha256 = platform === "macos" ? entry.sourceSha256 : entry.archiveSha256;
+  const lock = { ...entry, ...details, archiveSha256 };
+  assertBrushRelease(lock);
   for (const key of ["archiveSha256", "binarySha256", "runtimeBinarySha256", "buildInfoSha256", "licenseSha256"]) {
-    if (!/^[a-f0-9]{64}$/i.test(lock[key] ?? "")) throw new Error(`Missing Brush ${key} in ${details.manifest}`);
+    if (typeof lock[key] !== "string" || !/^[a-f0-9]{64}$/i.test(lock[key])) throw new Error(`Missing Brush ${key} in ${details.manifest}`);
+  }
+  const otherHash = platform === "macos" ? entry.archiveSha256 : entry.sourceSha256;
+  if (otherHash !== undefined && (typeof otherHash !== "string" || otherHash.toLowerCase() !== archiveSha256.toLowerCase())) {
+    throw new Error(`Conflicting Brush archive hashes in ${details.manifest}`);
   }
   if (JSON.stringify(lock.nativeColmapModelIds) !== JSON.stringify([0, 1, 2, 3, 4, 6])) {
     throw new Error(`Brush native COLMAP capabilities require review in ${details.manifest}`);
@@ -51,6 +72,7 @@ export function brushLock(platform, base = workspace) {
   if (lock.archiveName !== expectedArchive || lock.sourceUrl !== `https://github.com/ooolabdev/OOOBrush/releases/download/${brushTag}/${expectedArchive}`) {
     throw new Error(`OOOBrush source must be the locked Release asset: ${details.manifest}`);
   }
+  if (platform === "macos") lock.bundleIntegritySha256 = manifest.distribution?.integritySha256;
   return lock;
 }
 
@@ -65,17 +87,49 @@ function assertHash(file, expected, description) {
 function checkBuildInfo(file, lock) {
   assertHash(file, lock.buildInfoSha256, "Brush BUILDINFO");
   const info = JSON.parse(fs.readFileSync(file, "utf8"));
-  if (info.commit !== brushCommit || info.target !== lock.target || info.versions?.["brush-cli"] !== brushVersion) {
+  if (info.commit !== lock.commit || info.target !== lock.target || info.versions?.["brush-cli"] !== brushVersion) {
     throw new Error("Brush build commit, architecture or CLI version mismatch");
   }
 }
+function verifyBrushHelp(help) {
+  // Clap wraps descriptions and value lists onto indented lines. Bound each
+  // option by the next switch or heading so nearby options cannot supply it.
+  const blocks = help.split(/^(?=\S|[ \t]*-)/m);
+  const options = new Map();
+  for (const block of blocks) {
+    const match = block.trim().match(/^(?:-\w,\s+)?(--[\w-]+)(?=\s|$)/);
+    if (!match) continue;
+    const flag = match[1];
+    if (options.has(flag)) throw new Error(`Duplicate OOOBrush CLI option ${flag}`);
+    options.set(flag, block.trim().slice(match[0].length).trim().replace(/\s+/g, " "));
+  }
+  for (const flag of requiredBrushFlags) {
+    if (!options.has(flag)) throw new Error(`OOOBrush CLI is missing ${flag}`);
+  }
+  if (!brushStorageModes.includes("quant16-m8")) return;
+
+  if (!blocks.some(block => block.startsWith("Commands:") && /^[ \t]+export-depth(?=\s|$)/m.test(block))) {
+    throw new Error("OOOBrush CLI is missing the export-depth command");
+  }
+  for (const flag of ["--compact-sh-gradients", "--foreground-masks"]) {
+    if (!options.has(flag) || /^\[?</.test(options.get(flag))) {
+      throw new Error(`OOOBrush CLI requires the ${flag} switch`);
+    }
+  }
+  const storage = options.get("--sh-storage") ?? "";
+  const defaults = [...storage.matchAll(/\[default: ([^\]]*)\]/g)];
+  const lists = [...storage.matchAll(/\[possible values: ([^\]]*)\]/g)];
+  const values = lists[0]?.[1].split(",").map(value => value.trim()) ?? [];
+  if (!/^<SH_STORAGE> /.test(storage) || defaults.length !== 1 || defaults[0][1] !== "fp32"
+      || lists.length !== 1 || !brushStorageModes.every(mode => values.includes(mode))) {
+    throw new Error("OOOBrush --sh-storage must default to fp32 and offer fp32 and quant16-m8");
+  }
+}
 export function verifyBrushCli(binary, lock, run = runCommand) {
+  assertBrushRelease(lock);
   const version = run(binary, ["--version"]).trim();
   if (version !== brushVersion) throw new Error(`Expected ${brushVersion}, got ${version}`);
-  const help = run(binary, ["--help"]);
-  for (const flag of requiredBrushFlags) {
-    if (!new RegExp(`${flag}(?=[\\s=,]|$)`).test(help)) throw new Error(`OOOBrush CLI is missing ${flag}`);
-  }
+  verifyBrushHelp(run(binary, ["--help"]));
   // Release binaries are self-contained apart from platform/driver libraries.
   // Unexpected private runtime dependencies must block installation, not disappear.
   if (lock.host === "linux") {
@@ -96,9 +150,29 @@ export function verifyBrushCli(binary, lock, run = runCommand) {
   }
 }
 
+function verifyMacosBrushBundle(root, lock, run) {
+  // Authenticate the containing bundle before permitting re-signed bytes.
+  const inventory = path.join(root, "SHA256SUMS");
+  assertHash(inventory, lock.bundleIntegritySha256 ?? "", "macOS bundle inventory");
+  run("shasum", ["-a", "256", "-c", "SHA256SUMS"], { cwd: root });
+  const entries = new Set(fs.readFileSync(inventory, "utf8").split(/\r?\n/).map(line => line.match(/^[a-f0-9]{64}\s+\*?(.+)$/i)?.[1]));
+  for (const relative of ["BUILD-INFO.json", lock.binary, ...metadataFiles.map(name => `${lock.metadata}/${name}`)]) {
+    if (!entries.has(relative)) throw new Error(`macOS bundle does not authenticate ${relative}`);
+  }
+  const info = JSON.parse(fs.readFileSync(path.join(root, "BUILD-INFO.json"), "utf8"));
+  const sources = info.sources?.filter(source => source.name === "Brush") ?? [];
+  const [brush] = sources;
+  if (sources.length !== 1 || brush.version !== lock.version || brush.commit !== lock.commit
+      || brush.sourceUrl !== lock.sourceUrl || brush.sourceSha256?.toLowerCase() !== lock.archiveSha256.toLowerCase()) {
+    throw new Error("macOS bundle Brush source provenance mismatch");
+  }
+}
+
 export function verifyBrushRuntime(root, lock, { run = runCommand, transformed = false } = {}) {
+  assertBrushRelease(lock);
   const metadata = path.join(root, lock.metadata), binary = path.join(root, lock.binary);
   if (transformed && lock.host !== "darwin") throw new Error("Only a verified macOS mixed bundle may contain a re-signed Brush");
+  if (transformed) verifyMacosBrushBundle(root, lock, run);
   assertHash(binary, transformed ? lock.runtimeBinarySha256 : lock.binarySha256,
     transformed ? "Transformed Brush CLI" : "Brush CLI");
   if (lock.metadata === ".") {
@@ -111,7 +185,8 @@ export function verifyBrushRuntime(root, lock, { run = runCommand, transformed =
     if (!fs.lstatSync(path.join(metadata, relative)).isFile()) throw new Error(`Missing Brush metadata: ${relative}`);
   }
   const installed = JSON.parse(fs.readFileSync(path.join(metadata, "INSTALL-INFO.json"), "utf8"));
-  if (installed.releaseTag !== brushTag || installed.version !== lock.version || installed.commit !== brushCommit
+  if (installed.releaseTag !== lock.releaseTag || installed.version !== lock.version || installed.commit !== lock.commit
+      || installed.sourceUrl !== lock.sourceUrl
       || installed.binarySha256 !== lock.binarySha256.toLowerCase() || installed.sourceArchiveSha256 !== lock.archiveSha256.toLowerCase()
       || installed.target !== lock.target || installed.sourceBinary !== lock.sourceBinary || installed.installedBinary !== lock.binary
       || installed.runtimeBinarySha256 !== lock.runtimeBinarySha256.toLowerCase()
@@ -122,6 +197,7 @@ export function verifyBrushRuntime(root, lock, { run = runCommand, transformed =
 }
 
 export function verifyExtractedBrush(directory, lock) {
+  assertBrushRelease(lock);
   const expected = [lock.sourceBinary, lock.viewer, "BUILDINFO.json", "LICENSE", "README.md", "SHA256SUMS"].sort();
   const names = fs.readdirSync(directory).sort();
   if (JSON.stringify(names) !== JSON.stringify(expected)) throw new Error("Unexpected OOOBrush archive contents (review required)");
@@ -284,18 +360,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       const transformed = action === "verify-macos-bundle";
       if (transformed && platform !== "macos") throw new Error("Only macOS has a transformed mixed runtime");
       const root = path.resolve(args[0] ?? path.join(workspace, lock.root));
-      if (transformed) {
-        // Authenticate the containing bundle before permitting re-signed bytes.
-        // Build verification is constrained to the existing explicit local-archive mode.
-        const manifest = JSON.parse(fs.readFileSync(path.join(workspace, lock.manifest), "utf8"));
-        const expected = process.env.OOOSPLAT_ENGINE_BUILD_VERIFY === "1" && process.env.OOOSPLAT_MACOS_ENGINE_ARCHIVE
-          ? fileSha256(path.join(root, "SHA256SUMS")) : manifest.distribution.integritySha256;
-        assertHash(path.join(root, "SHA256SUMS"), expected ?? "", "macOS bundle inventory");
-        runCommand("shasum", ["-a", "256", "-c", "SHA256SUMS"], { cwd: root });
-        const entries = fs.readFileSync(path.join(root, "SHA256SUMS"), "utf8").split(/\r?\n/).map(line => line.replace(/^[a-f0-9]{64}\s+\*?/i, ""));
-        for (const relative of [lock.binary, ...metadataFiles.map(name => `${lock.metadata}/${name}`)]) {
-          if (!entries.includes(relative)) throw new Error(`macOS bundle does not authenticate ${relative}`);
-        }
+      // Only the explicit local-archive build command can verify a pre-release inventory.
+      if (transformed && process.env.OOOSPLAT_ENGINE_BUILD_VERIFY === "1" && process.env.OOOSPLAT_MACOS_ENGINE_ARCHIVE) {
+        lock.bundleIntegritySha256 = fileSha256(path.join(root, "SHA256SUMS"));
       }
       verifyBrushRuntime(root, lock, { transformed });
       console.log(`Verified OOOBrush ${brushTag} (${lock.target}) CLI, provenance, license and dependencies.`);

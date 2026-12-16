@@ -1,0 +1,44 @@
+{
+  "architecture": "x86_64",
+  "brushSha256": "cb66cd2875cc5e4f45ce05b8a935f730011389297d9a7184c2b0d40c957151ee",
+  "bundled": true,
+  "cuda": false,
+  "directml": false,
+  "geometryComputeProtocol": 3,
+  "models": {
+    "moge2-vitb-normal": {
+      "graphs": {
+        "geometry": {
+          "path": "models/moge2-vitb-normal/model.onnx",
+          "sha256": "bbf14e07a30f11e69d36ab861590123f5598ababcbc8946a063eb4a966f35a21"
+        }
+      }
+    }
+  },
+  "platform": "linux",
+  "runtime": {
+    "path": "runtime/libonnxruntime.so.1.24.4",
+    "sha256": "2d518e11c7767f9fdc4413bdbeb45acf30db504ff76a82fc19d9238a3f9f6c24"
+  },
+  "runtimeLibraries": [
+    {
+      "path": "runtime/libonnxruntime_providers_shared.so",
+      "sha256": "086ec1d5388f64153d9c63470d126693db9a182c8ce236d3a1119068471b8a0d"
+    }
+  ],
+  "runtimeVersion": "1.24.4",
+  "version": 1,
+  "webgpu": {
+    "adapters": {},
+    "autoBind": false,
+    "dawnBackend": "Vulkan",
+    "plugin": {
+      "path": "runtime/libonnxruntime_providers_webgpu.so",
+      "sha256": "5b711b9dcececc2d08ffb33d3847df4c7d24804c2d1ff93aa26d2d11891c9916"
+    }
+  },
+  "worker": {
+    "path": "runtime/ooo-splat-inference-webgpu",
+    "sha256": "f5b27e0e18860d61ecc76e8ee743ee5acb4e67284ec67f97994e640907da69f1"
+  }
+}

@@ -1,6 +1,151 @@
 use super::*;
 
 #[tokio::test]
+async fn cancellation_only_invalidates_gui_requests_from_the_current_submission_epoch() {
+    let (_root, service, _) = fixture().await;
+    let mcp = service.clone();
+    let old = service.gui_submission();
+    let pending = old.clone();
+    old.check_gui_submission().unwrap();
+    service.cancel_gui_submission();
+    for request in [old, pending] {
+        assert_eq!(
+            request.check_gui_submission().unwrap_err().code,
+            "cancelled"
+        );
+    }
+    service.check_gui_submission().unwrap();
+    mcp.check_gui_submission().unwrap();
+    service.gui_submission().check_gui_submission().unwrap();
+}
+
+#[tokio::test]
+async fn a_suspended_admission_releases_the_gate_and_rechecks_creation_identity() {
+    let (root, service, task) = fixture().await;
+    let guard = service.gate.lock().await;
+    let key = "during-admission";
+    let parameters = Some(serde_json::json!({"quality":"balanced"}));
+    let intent = Some(normalize_generation_parameters(parameters.clone(), false).unwrap());
+    assert!(service
+        .existing_creation(None, Some(key), &intent, false)
+        .unwrap()
+        .is_none());
+    let (finish, blocked) = tokio::sync::oneshot::channel::<()>();
+    let admission = service.outside_gate(guard, blocked);
+    tokio::pin!(admission);
+    tokio::select! {
+        biased;
+        _ = &mut admission => panic!("admission unexpectedly finished"),
+        _ = std::future::ready(()) => {}
+    }
+    drop(
+        service
+            .gate
+            .try_lock()
+            .expect("ordinary work must not wait for auxiliary admission"),
+    );
+    let created = service
+        .create(
+            None,
+            task.input_path.clone(),
+            Quality::Balanced,
+            root.path().join("projects"),
+            false,
+            "mcp",
+            Some(key.into()),
+            parameters.clone(),
+        )
+        .await
+        .unwrap();
+    finish.send(()).unwrap();
+    let (_guard, result) = admission.await;
+    result.unwrap();
+    assert!(service.gate.try_lock().is_err());
+    let existing = service
+        .existing_creation(None, Some(key), &intent, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(existing.task_id, created.task_id);
+    assert_eq!(
+        service
+            .existing_creation(Some(created.task_id), None, &None, false)
+            .unwrap()
+            .unwrap()
+            .task_id,
+        created.task_id
+    );
+    let conflict = Some(
+        normalize_generation_parameters(Some(serde_json::json!({"quality":"high"})), false)
+            .unwrap(),
+    );
+    assert_eq!(
+        service
+            .existing_creation(None, Some(key), &conflict, false)
+            .unwrap_err()
+            .code,
+        "IDEMPOTENCY_CONFLICT"
+    );
+    assert_eq!(service.records().tasks.len(), 2);
+}
+
+#[tokio::test]
+async fn admission_rejects_changed_selection_revision_or_active_task_after_relocking() {
+    use crate::engines::gpu_selection::{BrushDeviceKind, GpuSelection, SelectionConfidence};
+    let (_root, service, before) = fixture().await;
+    let gate = service.gate.lock().await;
+    assert!(service
+        .check_start_snapshot(&before, false, None)
+        .unwrap()
+        .is_none());
+    let (_guard, ()) = service
+        .outside_gate(gate, async {
+            let _concurrent = service.gate.try_lock().unwrap();
+            service
+                .records()
+                .tasks
+                .get_mut(&before.task_id)
+                .unwrap()
+                .gpu_selection = Some(GpuSelection {
+                local_device_id: "different".into(),
+                device_kind: BrushDeviceKind::DiscreteGpu,
+                selection_confidence: SelectionConfidence::PciIdentity,
+            });
+        })
+        .await;
+    let check = || service.check_start_snapshot(&before, false, None);
+    assert_eq!(check().unwrap_err().code, "STALE_RUN_ID");
+    {
+        let mut records = service.records();
+        let task = records.tasks.get_mut(&before.task_id).unwrap();
+        task.gpu_selection = before.gpu_selection.clone();
+        task.revision += 1;
+    }
+    assert_eq!(check().unwrap_err().code, "STALE_RUN_ID");
+    let mut other = before.clone();
+    other.task_id = Uuid::new_v4();
+    let other_id = other.task_id;
+    {
+        let mut records = service.records();
+        records.tasks.insert(before.task_id, before.clone());
+        records.tasks.insert(other_id, other);
+    }
+    notification_run(&service, other_id);
+    assert_eq!(check().unwrap_err().code, "TASK_BUSY");
+    service.records().tasks.remove(&other_id);
+    let run = notification_run(&service, before.task_id);
+    let existing = check().unwrap().unwrap();
+    assert!(!existing.accepted);
+    assert_eq!(existing.run_id, Some(run));
+    assert_eq!(
+        service
+            .check_start_snapshot(&before, true, Some(Uuid::new_v4()))
+            .unwrap_err()
+            .code,
+        "STALE_RUN_ID"
+    );
+}
+
+#[tokio::test]
 async fn new_colmap_tasks_are_rejected_without_registering_an_execution() {
     let root = tempfile::tempdir().unwrap();
     let model = root.path().join("model");
@@ -123,6 +268,146 @@ async fn colmap_import_disable_does_not_block_saved_preproject_continuation_or_i
     let stopped = service.wait(task.task_id).await.unwrap();
     assert_eq!(stopped.status, TaskStatus::Cancelled);
     assert_eq!(stopped.runs[1].kind, "continue");
+}
+
+fn saved_loop_config(task: &TaskRecord, limit: u32) -> PipelineOptimizationConfig {
+    let mut value = serde_json::to_value(&task.configuration).unwrap();
+    value["videoLoopMaxFeatures"] = serde_json::json!(limit);
+    serde_json::from_value(value).unwrap()
+}
+
+#[tokio::test]
+async fn saved_loop_limits_preserve_mixed_registry_results_and_creation_identities() {
+    use crate::project::creation::ProjectCreationIntent;
+    use sha2::{Digest, Sha256};
+
+    let (root, service, task) = fixture().await;
+    let ordinary = serde_json::to_value(&task.configuration).unwrap();
+    assert!(ordinary.get("videoLoopMaxFeatures").is_none());
+    let identity = |record: &TaskRecord| {
+        ProjectCreationIntent::reserve(record, Uuid::new_v4())
+            .unwrap()
+            .request_identity
+    };
+    let old_bytes = serde_json::to_vec(&serde_json::json!({
+        "input": task.input_path, "request": task.request_parameters, "quality": task.quality,
+        "configuration": ordinary, "source": task.source_project_id, "root": task.projects_root,
+        "planner": task.planner_enabled, "brushExecutionOptions": task.brush_execution_options,
+        "baPolicyVersion": task.ba_policy_version,
+        "cameraGroupingPolicyVersion": task.camera_grouping_policy_version,
+        "ordinaryImagePreparationVersion": task.ordinary_image_preparation_version,
+    }))
+    .unwrap();
+    assert_eq!(identity(&task), format!("{:x}", Sha256::digest(old_bytes)));
+
+    let mut completed = task.clone();
+    completed.task_id = Uuid::new_v4();
+    completed.client_request_id = None;
+    completed.status = TaskStatus::Completed;
+    completed.run_id = Some(Uuid::new_v4());
+    completed.result = Some(serde_json::json!({"vertices": 17}));
+    completed.configuration = saved_loop_config(&task, 2048);
+    let mut stopped = task.clone();
+    stopped.task_id = Uuid::new_v4();
+    stopped.client_request_id = None;
+    stopped.status = TaskStatus::Interrupted;
+    stopped.run_id = Some(Uuid::new_v4());
+    stopped.configuration = saved_loop_config(&task, 4096);
+    assert_ne!(identity(&task), identity(&completed));
+    assert_ne!(identity(&completed), identity(&stopped));
+    {
+        let mut records = service.records();
+        for record in [&completed, &stopped] {
+            records.tasks.insert(record.task_id, record.clone());
+        }
+    }
+    service.persist().await.unwrap();
+    let path = service.root.join("tasks.json");
+    let original = std::fs::read(&path).unwrap();
+    let restored = TaskService::at(service.root.clone());
+    assert_eq!(restored.all().await.unwrap().len(), 3);
+    let engines = EnginePaths::from_root(root.path());
+    let receipt = restored
+        .start(completed.task_id, engines, None)
+        .await
+        .unwrap();
+    assert!(!receipt.accepted);
+    assert_eq!(receipt.status, TaskStatus::Completed);
+    for expected in [&task, &completed, &stopped] {
+        let saved = restored.get(expected.task_id).await.unwrap();
+        assert_eq!(identity(&saved), identity(expected));
+        assert_eq!(saved.result, expected.result);
+    }
+    restored.persist().await.unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), original);
+}
+
+#[tokio::test]
+async fn saved_loop_limits_reject_execution_before_binding_or_committing_a_run() {
+    use crate::engines::gpu_selection::{BrushDeviceKind, SelectionConfidence};
+
+    for (status, project_only) in [
+        (TaskStatus::Created, false),
+        (TaskStatus::Failed, false),
+        (TaskStatus::Interrupted, true),
+    ] {
+        let (root, service, task) = fixture().await;
+        let project = root.path().join("project");
+        let config = saved_loop_config(&task, if project_only { 2048 } else { 4096 });
+        let run = (status != TaskStatus::Created).then(Uuid::new_v4);
+        {
+            let mut records = service.records();
+            let saved = records.tasks.get_mut(&task.task_id).unwrap();
+            saved.status = status;
+            saved.run_id = run;
+            if project_only {
+                saved.project_id = Some(Uuid::new_v4());
+                saved.project_path = Some(project.clone());
+            } else {
+                saved.configuration = config.clone();
+            }
+        }
+        let checkpoint = project.join("state.json");
+        if project_only {
+            std::fs::create_dir_all(&project).unwrap();
+            persist_bound_project_metadata(&service, task.task_id).await;
+            let mut state = crate::project::PipelineStateFile::created(task.quality);
+            state.configuration = Some(config);
+            atomic_write_json(&checkpoint, &state).await.unwrap();
+        }
+        let original_state = std::fs::read(&checkpoint).ok();
+        service.persist().await.unwrap();
+        let path = service.root.join("tasks.json");
+        let before = std::fs::read(&path).unwrap();
+        for (expected, code) in [
+            (Some(Uuid::new_v4()), "STALE_RUN_ID"),
+            (run, "INVALID_DATA"),
+        ] {
+            let selection = GpuSelection {
+                local_device_id: "not-probed".into(),
+                device_kind: BrushDeviceKind::DiscreteGpu,
+                selection_confidence: SelectionConfidence::UniqueModel,
+            };
+            let error = service
+                .start_selected(
+                    task.task_id,
+                    expected,
+                    Some(selection),
+                    EnginePaths::from_root(root.path()),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, code);
+            let saved = service.get(task.task_id).await.unwrap();
+            assert!(saved.gpu_selection.is_none() && saved.runs.is_empty());
+            assert_eq!(saved.status, status);
+            assert_eq!(saved.revision, task.revision);
+            assert_eq!(saved.run_id, run);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert_eq!(std::fs::read(&checkpoint).ok(), original_state);
+        }
+    }
 }
 
 #[tokio::test]
@@ -589,37 +874,45 @@ async fn mcp_unbound_continuation_selects_only_when_execution_is_needed() {
         }
         persist_bound_project_metadata(&service, task.task_id).await;
         let engines = EnginePaths::from_root(root.path().join("missing-engines"));
-        if explicit {
-            let gpu = crate::engines::gpu_selection::inventory(&engines, false)
-                .await
-                .unwrap()
-                .devices[0]
-                .selection();
-            service
-                .set_gpu_selection(task.task_id, gpu.clone(), &engines)
-                .await
-                .unwrap();
-            let other = crate::engines::gpu_selection::GpuSelection {
+        let selection = if explicit {
+            Some(
+                crate::engines::gpu_selection::inventory(&engines, false)
+                    .await
+                    .unwrap()
+                    .devices[0]
+                    .selection(),
+            )
+        } else {
+            None
+        };
+        *service.executor.lock().unwrap() = Some(Arc::new(|_, _| {
+            Box::pin(async { Err(crate::error::SplatError::Cancelled) })
+        }));
+        service
+            .start_selected(
+                task.task_id,
+                Some(last),
+                selection.clone(),
+                engines.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+        let stopped = service.wait(task.task_id).await.unwrap();
+        if let Some(gpu) = selection {
+            let other = GpuSelection {
                 local_device_id: "different".into(),
                 ..gpu
             };
             assert_eq!(
                 service
-                    .set_gpu_selection(task.task_id, other, &engines)
+                    .start_selected(task.task_id, stopped.run_id, Some(other), engines, None)
                     .await
                     .unwrap_err()
                     .code,
                 "GPU_SELECTION_CHANGED"
             );
         }
-        *service.executor.lock().unwrap() = Some(Arc::new(|_, _| {
-            Box::pin(async { Err(crate::error::SplatError::Cancelled) })
-        }));
-        service
-            .continue_identified(task.task_id, last, engines, None)
-            .await
-            .unwrap();
-        let stopped = service.wait(task.task_id).await.unwrap();
         assert_eq!(
             stopped
                 .gpu_selection
@@ -837,7 +1130,7 @@ fn generation_entry_future_stays_heap_boxed() {
     let root = tempfile::tempdir().unwrap();
     let service = TaskService::at(root.path().join("registry"));
     let engines = default_engine_paths(None);
-    let start = service.start_inner(Uuid::nil(), engines.clone(), None, false, None);
+    let start = service.start_inner(Uuid::nil(), engines.clone(), None, false, None, None);
     assert!(std::mem::size_of_val(&start) < 64 * 1024);
     let runner = PipelineRunner::new(engines, |_| {});
     let input = root.path().join("input.mp4");
@@ -1091,6 +1384,171 @@ async fn cancelled_reshoot_can_resume_from_verified_snapshot_before_work_frames_
 }
 
 #[tokio::test]
+async fn mcp_checks_all_material_permissions_before_geometry_inspection_or_first_binding() {
+    use serde_json::json;
+    for resume in [false, true] {
+        let (root, service, task) = fixture().await;
+        let allowed = root.path().join("allowed");
+        std::fs::create_dir(&allowed).unwrap();
+        let first = allowed.join("invalid.mp4");
+        let private = root.path().join("private-revoked.mov");
+        // Inspecting the first item would fail before the authorization
+        // error for the second item. Neither is a real video.
+        std::fs::write(&first, b"not video").unwrap();
+        std::fs::write(&private, b"not video").unwrap();
+        let run = resume.then(|| notification_run(&service, task.task_id));
+        {
+            let mut records = service.records();
+            let saved = records.tasks.get_mut(&task.task_id).unwrap();
+            if resume {
+                saved.status = TaskStatus::Failed;
+            }
+            saved.input_path = first.clone();
+            saved.source = Some("mcp".into());
+            saved
+                .generation_policy
+                .get_or_insert_default()
+                .geometry_assistance_enabled = Some(true);
+            saved.request_parameters = Some(json!({
+                "generationPolicy":saved.generation_policy,
+                "inputs":{"mode":"materials","items":[
+                    {"id":"a","source":{"kind":"video","path":first}},
+                    {"id":"b","source":{"kind":"video","path":private}}
+                ]}
+            }));
+            if let Some(run) = run {
+                saved.creation_intent = Some(
+                    crate::project::creation::ProjectCreationIntent::reserve(saved, run).unwrap(),
+                );
+            }
+        }
+        service.persist().await.unwrap();
+        let path = service.root.join("tasks.json");
+        let before = std::fs::read(&path).unwrap();
+        let tools = crate::mcp::McpTools {
+            app: None,
+            tasks: service.clone(),
+            engines: EnginePaths::from_root(root.path().join("missing-engines")),
+            settings: crate::mcp::McpSettings {
+                input_roots: vec![allowed.canonicalize().unwrap()],
+                ..Default::default()
+            },
+            telemetry: None,
+        };
+        let (tool, args) = if resume {
+            (
+                "resume_task",
+                json!({"task_id":task.task_id,"expected_run_id":run}),
+            )
+        } else {
+            ("start_task", json!({"task_id":task.task_id}))
+        };
+        let error = tools.dispatch(tool, args).await.unwrap_err();
+        assert_eq!(error.code, "PATH_NOT_AUTHORIZED");
+        let public = serde_json::to_string(&error).unwrap();
+        assert!(!public.contains("private-revoked") && !public.contains("invalid.mp4"));
+        let unchanged = service.get(task.task_id).await.unwrap();
+        assert!(unchanged.gpu_selection.is_none());
+        assert_eq!(unchanged.run_id, run);
+        assert_eq!(unchanged.revision, task.revision);
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn failed_geometry_admission_does_not_commit_the_first_device() {
+    let (root, service, task) = fixture().await;
+    let engines = EnginePaths::from_root(root.path().join("missing-engines"));
+    let gpu = crate::engines::gpu_selection::inventory(&engines, false)
+        .await
+        .unwrap()
+        .devices[0]
+        .selection();
+    {
+        let mut records = service.records();
+        let saved = records.tasks.get_mut(&task.task_id).unwrap();
+        saved
+            .generation_policy
+            .get_or_insert_default()
+            .geometry_assistance_enabled = Some(true);
+    }
+    service.persist().await.unwrap();
+    let path = service.root.join("tasks.json");
+    let before = std::fs::read(&path).unwrap();
+    let error = service
+        .start_selected(task.task_id, None, Some(gpu), engines, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "GEOMETRY_UNAVAILABLE");
+    let saved = service.get(task.task_id).await.unwrap();
+    assert!(saved.run_id.is_none() && saved.gpu_selection.is_none());
+    assert_eq!(saved.revision, task.revision);
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_first_gpu_binding_and_run_commit_together_without_changing_the_reserved_request() {
+    let (root, service, task) = fixture().await;
+    let engines = EnginePaths::from_root(root.path().join("missing-engines"));
+    let gpu = crate::engines::gpu_selection::inventory(&engines, false)
+        .await
+        .unwrap()
+        .devices[0]
+        .selection();
+    *service.executor.lock().unwrap() = Some(Arc::new(|_, _| {
+        Box::pin(async { Err(crate::error::SplatError::Cancelled) })
+    }));
+    service
+        .start(task.task_id, engines.clone(), None)
+        .await
+        .unwrap();
+    let before = service.wait(task.task_id).await.unwrap();
+    assert!(before.creation_intent.is_some() && before.gpu_selection.is_none());
+    let registry = service.root.join("tasks.json");
+    let persisted = std::fs::read(&registry).unwrap();
+    let start = |service: TaskService| {
+        let engines = engines.clone();
+        let gpu = gpu.clone();
+        async move {
+            service
+                .start_selected(task.task_id, before.run_id, Some(gpu), engines, None)
+                .await
+        }
+    };
+    // The registry is already loaded. Point this clone's save at a regular
+    // file to fail the single Starting write after selection succeeded.
+    let mut cannot_save = service.clone();
+    cannot_save.root = task.input_path.clone();
+    assert_eq!(start(cannot_save).await.unwrap_err().code, "IO_ERROR");
+    assert_eq!(
+        serde_json::to_value(service.get(task.task_id).await.unwrap()).unwrap(),
+        serde_json::to_value(&before).unwrap()
+    );
+    assert_eq!(std::fs::read(&registry).unwrap(), persisted);
+
+    let (a, b) = tokio::join!(start(service.clone()), start(service.clone()));
+    let (accepted, stale) = match (a, b) {
+        (Ok(a), Err(b)) | (Err(b), Ok(a)) => (a, b),
+        other => panic!("expected exactly one continuation: {other:?}"),
+    };
+    assert!(accepted.accepted);
+    assert_eq!(accepted.revision, before.revision + 1);
+    assert_eq!(stale.code, "STALE_RUN_ID");
+    let after = service.wait(task.task_id).await.unwrap();
+    assert_eq!(after.run_id, accepted.run_id);
+    assert_eq!(after.runs.len(), before.runs.len() + 1);
+    assert_eq!(after.gpu_selection.as_ref(), Some(&gpu));
+    assert_eq!(after.request_parameters, before.request_parameters);
+    assert_eq!(after.creation_intent, before.creation_intent);
+    let reopened = TaskService::at(service.root.clone())
+        .get(task.task_id)
+        .await
+        .unwrap();
+    assert_eq!(reopened.gpu_selection, Some(gpu));
+    assert_eq!(reopened.creation_intent, before.creation_intent);
+}
+
+#[tokio::test]
 async fn gui_project_retry_requires_the_current_failed_run() {
     let root = tempfile::tempdir().unwrap();
     let input = root.path().join("clip.mp4");
@@ -1128,6 +1586,29 @@ async fn gui_project_retry_requires_the_current_failed_run() {
         saved.status = TaskStatus::Failed;
     }
     persist_bound_project_metadata(&service, task.task_id).await;
+    let engines = EnginePaths::from_root(root.path().join("missing-engines"));
+    let gpu = crate::engines::gpu_selection::inventory(&engines, false)
+        .await
+        .unwrap()
+        .devices[0]
+        .selection();
+    let before = service.get(task.task_id).await.unwrap();
+    let registry = std::fs::read(service.root.join("tasks.json")).unwrap();
+    assert_eq!(
+        service
+            .resume_project_selected(project, Some(Uuid::new_v4()), Some(gpu), engines, None)
+            .await
+            .unwrap_err()
+            .code,
+        "STALE_RUN_ID"
+    );
+    let unchanged = service.get(task.task_id).await.unwrap();
+    assert_eq!(unchanged.revision, before.revision);
+    assert_eq!(unchanged.gpu_selection, before.gpu_selection);
+    assert_eq!(
+        std::fs::read(service.root.join("tasks.json")).unwrap(),
+        registry
+    );
     assert_eq!(
         service
             .resume_project_identified(project, Uuid::new_v4(), default_engine_paths(None), None,)
@@ -1506,6 +1987,160 @@ async fn all_stop_reasons_continue_with_saved_actual_recipe_and_spent_allowances
     }
 }
 
+// Reconstruct the schema-1 MCP writes from 0.7.0 create_inner and the
+// pre-project Starting commit. IDs, times and paths are private test data.
+async fn check_pre_policy_start(v06: bool, previous_run: Option<Uuid>) {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.mp4");
+    std::fs::write(&input, b"synthetic").unwrap();
+    let id = Uuid::new_v4();
+    let now = Utc::now();
+    let parameters = serde_json::json!({"input_path":input,"quality":"balanced"});
+    let current: PipelineOptimizationConfig =
+        serde_json::from_str(include_str!("../../../config/pipeline-optimization.json")).unwrap();
+    let mut configuration = serde_json::to_value(&current).unwrap();
+    configuration.as_object_mut().unwrap().remove("geometry");
+    let mut record = serde_json::json!({
+        "schema_version":1, "task_id":id, "run_id":previous_run,
+        "project_id":null, "project_path":null, "input_path":input.canonicalize().unwrap(),
+        "input_type":"video", "project_deleted":false, "quality":"balanced", "source":"mcp",
+        "configuration_inferred":false, "task_kind":"generation", "source_project_id":null,
+        "planner_enabled":false, "projects_root":dir.path().join("projects"),
+        "configuration":configuration, "actual_configuration":null,
+        "status":"created", "stage":null, "substage":null, "operation":null,
+        "revision":1, "sequence":0, "created_at":now, "updated_at":now,
+        "elapsed_ms":0, "elapsed_offset_ms":0, "runtime":null, "progress":null,
+        "estimated_progress":null, "current":null, "total":null, "unit":null,
+        "eta_seconds":null, "error":null, "result":null, "runs":[],
+        "client_request_id":"legacy", "request_parameters":parameters, "recent_events":[]
+    });
+    if v06 {
+        // 0.6 predates both operation tracking and the panorama/loop fields.
+        let fields = record.as_object_mut().unwrap();
+        fields.remove("substage");
+        fields.remove("operation");
+        let config = &mut record["configuration"];
+        config.as_object_mut().unwrap().remove("panoramaTraining");
+        for tier in ["fast", "balanced", "high"] {
+            config["qualities"][tier]["automaticOptimizationOn"]
+                .as_object_mut()
+                .unwrap()
+                .remove("loopDetection");
+        }
+    }
+    if let Some(run) = previous_run {
+        record["status"] = "starting".into();
+        record["revision"] = 2.into();
+        record["runs"] = serde_json::json!([{
+            "run_id":run, "kind":"generation", "started_at":now, "ended_at":null,
+            "logs":{}, "error":null, "last_engine":null, "last_exit_code":null
+        }]);
+    }
+    let service = TaskService::at(dir.path().join("registry"));
+    let registry = serde_json::json!({"tasks":{(id.to_string()):record}});
+    service.persist_registry_snapshot(registry).await.unwrap();
+    let saved = service.get(id).await.unwrap();
+    let continuing = previous_run.is_some();
+    let original = if continuing {
+        TaskStatus::Interrupted
+    } else {
+        TaskStatus::Created
+    };
+    assert_eq!(saved.status, original);
+    assert_eq!(saved.run_id, previous_run);
+    assert!(!saved.planner_enabled);
+    assert!(saved.generation_policy.is_none());
+    assert!(saved.configuration.geometry.is_none());
+    assert_eq!(saved.request_parameters.as_ref(), Some(&parameters));
+
+    // Capture the effective runner configuration and the durable Starting
+    // record before returning cancellation, without invoking any engine.
+    let path = service.root.join("tasks.json");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    *service.executor.lock().unwrap() = Some(Arc::new(move |task, _| {
+        let path = path.clone();
+        let tx = tx.clone();
+        Box::pin(async move {
+            let disk: Registry = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let config = crate::presets::pipeline_optimization_config();
+            tx.send((task, config, disk.tasks[&id].clone())).unwrap();
+            Err(crate::error::SplatError::Cancelled)
+        })
+    }));
+    // Do not resolve a development override or discover an installed engine.
+    let root = dir.path().join("absent-engines");
+    let engines = EnginePaths {
+        ffmpeg: root.join("ffmpeg"),
+        ffprobe: root.join("ffprobe"),
+        colmap: root.join("colmap"),
+        brush: root.join("brush"),
+        root,
+    };
+    let receipt = crate::presets::with_pipeline_config(
+        current.clone(),
+        Box::pin(service.start_inner(id, engines, None, continuing, previous_run, None)),
+    )
+    .await
+    .unwrap();
+    assert!(receipt.accepted);
+    assert_ne!(receipt.run_id, previous_run);
+    assert_eq!(
+        service.wait(id).await.unwrap().status,
+        TaskStatus::Cancelled
+    );
+    let (execution, effective, starting) = rx.try_recv().unwrap();
+    let reloaded = TaskService::at(service.root.clone()).get(id).await.unwrap();
+    assert_eq!(starting.status, TaskStatus::Starting);
+    assert_eq!(reloaded.status, TaskStatus::Cancelled);
+    let expected_config = if continuing {
+        &saved.configuration
+    } else {
+        &current
+    };
+    let expected_config = serde_json::to_value(expected_config).unwrap();
+    assert_eq!(serde_json::to_value(&*effective).unwrap(), expected_config);
+    let policy = (!continuing).then(crate::pipeline::generation_policy::GenerationPolicy::default);
+    let mut expected_parameters = parameters;
+    if let Some(policy) = policy {
+        assert!(policy.auto_retry_enabled);
+        assert!(policy.geometry_assistance_enabled.is_none());
+        expected_parameters["generationPolicy"] = serde_json::to_value(policy).unwrap();
+    }
+    for task in [&execution, &starting, &reloaded] {
+        assert_eq!(task.planner_enabled, !continuing);
+        assert_eq!(
+            serde_json::to_value(&task.configuration).unwrap(),
+            expected_config
+        );
+        assert_eq!(task.request_parameters.as_ref(), Some(&expected_parameters));
+        assert!(task.project_id.is_none() && task.project_path.is_none());
+        assert!(task.brush_execution_options.is_none());
+        assert!(!task.automatically_retried);
+    }
+    for task in [&starting, &reloaded] {
+        assert_eq!(task.generation_policy, policy);
+        assert_eq!(task.run_id, receipt.run_id);
+        assert_eq!(task.runs.len(), 1 + usize::from(continuing));
+        let run = task.runs.last().unwrap();
+        assert_eq!(run.continued_from_status, continuing.then_some(original));
+        assert_eq!(run.kind, if continuing { "continue" } else { "generation" });
+    }
+}
+
+#[tokio::test]
+async fn pre_policy_created_tasks_adopt_current_configuration_on_first_start() {
+    for v06 in [false, true] {
+        check_pre_policy_start(v06, None).await;
+    }
+}
+
+#[tokio::test]
+async fn pre_policy_interrupted_tasks_without_projects_keep_their_original_configuration() {
+    for v06 in [false, true] {
+        check_pre_policy_start(v06, Some(Uuid::new_v4())).await;
+    }
+}
+
 #[tokio::test]
 async fn stopped_tasks_without_a_project_continue_the_original_request_even_without_work() {
     for status in [
@@ -1626,7 +2261,14 @@ async fn current_failure_status_and_classification_survive_task_restart() {
         })
     }));
     service
-        .start_inner(task.task_id, default_engine_paths(None), None, false, None)
+        .start_inner(
+            task.task_id,
+            default_engine_paths(None),
+            None,
+            false,
+            None,
+            None,
+        )
         .await
         .unwrap();
     let finished = tokio::time::timeout(
@@ -3334,7 +3976,14 @@ async fn changed_video_identity_is_rejected_before_starting_a_run() {
         .unwrap();
     std::fs::write(&input, b"changed input size").unwrap();
     let error = service
-        .start_inner(task.task_id, default_engine_paths(None), None, false, None)
+        .start_inner(
+            task.task_id,
+            default_engine_paths(None),
+            None,
+            false,
+            None,
+            None,
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code, "INPUT_CHANGED");
@@ -4082,6 +4731,7 @@ async fn task_start_reports_runner_metrics_for_generation_resume_and_reshoot() {
                 Some(telemetry.clone()),
                 resume,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -4286,6 +4936,7 @@ async fn accepted_image_collections_emit_terminal_metrics_even_without_a_scalar_
                     Some(telemetry.clone()),
                     continuing,
                     None,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -4438,6 +5089,7 @@ async fn continuation_reports_saved_mixed_input_and_only_current_run_geometry() 
             Some(telemetry),
             true,
             Some(old_run),
+            None,
         )
         .await
         .unwrap();

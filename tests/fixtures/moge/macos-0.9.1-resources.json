@@ -1,0 +1,39 @@
+{
+  "architecture": "aarch64",
+  "brushSha256": "f1bfdb43260268f7e8a1ea28f8e9edb3aac6498c03399ee9d8c1ffecb06db020",
+  "bundled": true,
+  "cuda": false,
+  "directml": false,
+  "geometryComputeProtocol": 3,
+  "models": {
+    "moge2-vitb-normal": {
+      "graphs": {
+        "geometry": {
+          "path": "models/moge2-vitb-normal/model.onnx",
+          "sha256": "bbf14e07a30f11e69d36ab861590123f5598ababcbc8946a063eb4a966f35a21"
+        }
+      }
+    }
+  },
+  "platform": "macos",
+  "runtime": {
+    "path": "runtime/libonnxruntime.1.24.4.dylib",
+    "sha256": "41d4f6a11df14d207535fe5952408ff5e24655dabb5d2bb3826fc32e0e85fa2e"
+  },
+  "runtimeLibraries": [],
+  "runtimeVersion": "1.24.4",
+  "version": 1,
+  "webgpu": {
+    "adapters": {},
+    "autoBind": false,
+    "dawnBackend": "Metal",
+    "plugin": {
+      "path": "runtime/libonnxruntime_providers_webgpu.dylib",
+      "sha256": "8a5fab893c3e30de5f7cbf0cb29cff16935b96a28939d397312121800a420b33"
+    }
+  },
+  "worker": {
+    "path": "runtime/ooo-splat-inference-webgpu",
+    "sha256": "aeeba34d793ab054e6bde3f567762aa27fd9d7346a94f52108c5a06fd642eab9"
+  }
+}

@@ -9,7 +9,7 @@ mod tests;
 pub use notifications::TaskView;
 
 use crate::{
-    engines::EnginePaths,
+    engines::{gpu_selection::GpuSelection, EnginePaths},
     pipeline::{
         effectiveness::PlannerEffectivenessTracker,
         retry_preparation::{
@@ -35,6 +35,7 @@ use std::{
     sync::{Arc, Mutex as SyncMutex},
 };
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +225,20 @@ pub struct TaskRecord {
     #[serde(default)]
     pub recent_events: Vec<PipelineEvent>,
 }
+impl TaskRecord {
+    fn saved_gpu(&self) -> Option<GpuSelection> {
+        self.gpu_selection
+            .clone()
+            .or_else(|| self.resolved_hardware.as_ref().map(|h| h.selection.clone()))
+            .or_else(|| {
+                self.request_parameters
+                    .as_ref()
+                    .filter(|_| self.project_id.is_none())
+                    .and_then(|p| p.get("gpuSelection"))
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+            })
+    }
+}
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskUpdate {
     pub task: TaskView,
@@ -261,6 +276,10 @@ pub struct ServiceError {
     pub details: Option<Value>,
 }
 impl ServiceError {
+    fn path_not_authorized() -> Self {
+        Self::new("PATH_NOT_AUTHORIZED", "素材路径不在设置中授权的目录内")
+    }
+
     pub fn new(code: &str, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),
@@ -300,6 +319,9 @@ impl From<crate::error::SplatError> for ServiceError {
             return error;
         }
         if let crate::error::SplatError::Process(message) = &e {
+            if message.starts_with("PATH_NOT_AUTHORIZED: ") {
+                return Self::path_not_authorized();
+            }
             for code in ["INPUT_CHANGED", "CONFIRMATION_REQUIRED"] {
                 if message.starts_with(code) {
                     return Self::new(code, message.clone());
@@ -476,6 +498,10 @@ pub struct TaskService {
     invocation_access: Option<crate::pipeline::access::InvocationAccess>,
     registry: Arc<SyncMutex<Registry>>,
     gate: Arc<Mutex<()>>,
+    // The GUI's pending generation can be cancelled before a run ID exists.
+    // No MCP, CLI or checkpoint service clone inherits a GUI submission.
+    gui_epoch: Arc<SyncMutex<CancellationToken>>,
+    gui_submission: Option<CancellationToken>,
     root: PathBuf,
     run_lock_path: PathBuf,
     run_lock: Arc<SyncMutex<Option<(Uuid, std::fs::File)>>>,
@@ -505,6 +531,8 @@ impl TaskService {
             run_lock: Arc::new(SyncMutex::new(None)),
             registry: Arc::new(SyncMutex::new(Registry::default())),
             gate: Arc::new(Mutex::new(())),
+            gui_epoch: Arc::default(),
+            gui_submission: None,
             root,
             active: Arc::new(Mutex::new(None)),
             diagnostics: Arc::new(Default::default()),
@@ -517,6 +545,37 @@ impl TaskService {
             continuation_index_path: None,
         }
     }
+    pub(crate) fn gui_submission(&self) -> Self {
+        let mut request = self.clone();
+        request.gui_submission = Some(
+            self.gui_epoch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .child_token(),
+        );
+        request
+    }
+
+    pub(crate) fn cancel_gui_submission(&self) {
+        let previous =
+            std::mem::take(&mut *self.gui_epoch.lock().unwrap_or_else(|e| e.into_inner()));
+        previous.cancel();
+    }
+
+    fn check_gui_submission(&self) -> Result<()> {
+        if self
+            .gui_submission
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(ServiceError::new(
+                "cancelled",
+                crate::error::SplatError::Cancelled.to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// CLI uses its own registry, but shares the desktop's OS-owned execution lock.
     pub fn with_run_lock(mut self, path: PathBuf) -> Self {
         self.run_lock_path = path;
@@ -1018,113 +1077,70 @@ impl TaskService {
         self.records().tasks.values().cloned().collect()
     }
 
-    pub async fn set_gpu_selection(
-        &self,
-        id: Uuid,
-        selection: crate::engines::gpu_selection::GpuSelection,
+    // A request may propose a first binding, but only Starting can commit it.
+    // Never change the frozen parameters covered by a creation intent.
+    async fn start_gpu(
         engines: &EnginePaths,
-    ) -> Result<()> {
-        let _gate = self.gate.lock().await;
-        self.load_locked().await?;
-        let task = self
-            .records()
-            .tasks
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| ServiceError::new("TASK_NOT_FOUND", "Task does not exist"))?;
-        if task.status.active() {
-            return Err(ServiceError::new("TASK_BUSY", "Task is already running"));
-        }
-        let conflict = || {
-            ServiceError::new(
-                "GPU_SELECTION_CHANGED",
-                "The task already has a different GPU binding",
-            )
-        };
-        if let Some(root) = task
-            .project_path
-            .as_ref()
-            .filter(|_| task.project_id.is_some())
-        {
-            let bytes = read_durable_json_bytes(root.join("state.json")).await?;
-            let saved: crate::project::PipelineStateFile = serde_json::from_slice(&bytes)?;
-            if let Some(original) = saved
-                .gpu_selection
-                .as_ref()
-                .or_else(|| saved.resolved_hardware.as_ref().map(|h| &h.selection))
-            {
-                return if crate::engines::gpu_selection::equivalent(engines, original, &selection)
-                    .await?
-                {
-                    Ok(())
-                } else {
-                    Err(conflict())
-                };
+        bound: Option<&GpuSelection>,
+        requested: Option<&GpuSelection>,
+        first_mcp_choice: bool,
+    ) -> Result<Option<GpuSelection>> {
+        if let Some(original) = bound {
+            if let Some(selection) = requested {
+                if !crate::engines::gpu_selection::equivalent(engines, original, selection).await? {
+                    return Err(ServiceError::new(
+                        "GPU_SELECTION_CHANGED",
+                        "The task already has a different GPU binding",
+                    ));
+                }
             }
+            return Ok(Some(original.clone()));
         }
-        if let Some(original) = task
-            .gpu_selection
-            .as_ref()
-            .or_else(|| task.resolved_hardware.as_ref().map(|h| &h.selection))
-        {
-            return if crate::engines::gpu_selection::equivalent(engines, original, &selection)
-                .await?
-            {
-                Ok(())
-            } else {
-                Err(conflict())
-            };
+        if let Some(selection) = requested {
+            let inventory = crate::engines::gpu_selection::inventory(engines, true).await?;
+            return inventory
+                .find(selection)
+                .map(|device| Some(device.selection()))
+                .ok_or_else(|| {
+                    ServiceError::new(
+                        "GPU_SELECTION_UNAVAILABLE",
+                        "The selected GPU is unavailable",
+                    )
+                });
         }
-        let inventory = crate::engines::gpu_selection::inventory(engines, true).await?;
-        let selection = inventory
-            .find(&selection)
-            .ok_or_else(|| {
-                ServiceError::new(
-                    "GPU_SELECTION_UNAVAILABLE",
-                    "The selected GPU is unavailable",
-                )
-            })?
-            .selection();
-        {
-            let mut records = self.records();
-            let task = records
-                .tasks
-                .get_mut(&id)
-                .ok_or_else(|| ServiceError::new("TASK_NOT_FOUND", "Task does not exist"))?;
-            if task.status.active() {
-                return Err(ServiceError::new("TASK_BUSY", "Task is already running"));
-            }
-            task.gpu_selection = Some(selection.clone());
-            let parameters = task
-                .request_parameters
-                .get_or_insert_with(|| serde_json::json!({}));
-            let object = parameters
-                .as_object_mut()
-                .ok_or_else(|| ServiceError::new("INVALID_DATA", "Invalid task parameters"))?;
-            object.insert("gpuSelection".into(), serde_json::to_value(selection)?);
-            task.updated_at = Utc::now();
-            task.revision += 1;
+        if first_mcp_choice {
+            return crate::mcp::first_task_gpu(engines).await.map(Some);
         }
-        self.persist().await
+        Ok(None)
     }
 
-    pub async fn set_project_gpu_selection(
+    async fn existing_start(
         &self,
-        project: Uuid,
-        selection: crate::engines::gpu_selection::GpuSelection,
+        gate: tokio::sync::MutexGuard<'_, ()>,
+        receipt: StartReceipt,
         engines: &EnginePaths,
-    ) -> Result<()> {
-        self.initialize().await?;
-        let id = self
-            .records()
-            .tasks
-            .values()
-            .filter(|task| task.project_id == Some(project))
-            .max_by_key(|task| task.updated_at)
-            .map(|task| task.task_id)
-            .ok_or_else(|| ServiceError::new("TASK_NOT_FOUND", "Task does not exist"))?;
-        self.set_gpu_selection(id, selection, engines).await
+        requested: Option<&GpuSelection>,
+    ) -> Result<StartReceipt> {
+        if let Some(selection) = requested {
+            let bound = self
+                .records()
+                .tasks
+                .get(&receipt.task_id)
+                .and_then(TaskRecord::saved_gpu)
+                .ok_or_else(|| {
+                    ServiceError::new(
+                        "GPU_SELECTION_CHANGED",
+                        "Cannot confirm the existing GPU binding",
+                    )
+                })?;
+            // This is a read-only receipt. A possible device alias lookup
+            // must not hold up cancellation of the active run.
+            drop(gate);
+            Self::start_gpu(engines, Some(&bound), Some(selection), false).await?;
+        }
+        Ok(receipt)
     }
+
     pub async fn running(&self) -> Result<Option<TaskRecord>> {
         self.initialize().await?;
         self.refresh_activity_logs();
@@ -1197,6 +1213,30 @@ impl TaskService {
         .map_err(|error| ServiceError::new("CREATE_FAILED", error.to_string()))?
     }
 
+    fn authorized_start_inputs(
+        &self,
+        task: &TaskRecord,
+    ) -> Result<Option<crate::pipeline::inputs::GenerationInputs>> {
+        let inputs = task
+            .request_parameters
+            .as_ref()
+            .and_then(|p| p.get("inputs"))
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?;
+        if let Some(access) = &self.invocation_access {
+            if let Some(inputs) = &inputs {
+                access.authorize_inputs(inputs)?;
+            } else {
+                access.authorize(&task.input_path)?;
+                if task.input_path.is_dir() {
+                    access.authorize_image_directory(&task.input_path)?;
+                }
+            }
+        }
+        Ok(inputs)
+    }
+
     async fn admission_normals_only(
         &self,
         engines: &EnginePaths,
@@ -1238,6 +1278,71 @@ impl TaskService {
         Ok(false)
     }
 
+    // The registry is never held across optional model validation or native
+    // qualification. Callers revalidate their snapshot under the returned guard
+    // before observing even an error from the unlocked operation.
+    async fn outside_gate<'a, T>(
+        &'a self,
+        guard: tokio::sync::MutexGuard<'a, ()>,
+        work: impl std::future::Future<Output = T>,
+    ) -> (tokio::sync::MutexGuard<'a, ()>, T) {
+        drop(guard);
+        let result = work.await;
+        (self.gate.lock().await, result)
+    }
+
+    fn existing_creation(
+        &self,
+        id: Option<Uuid>,
+        key: Option<&str>,
+        parameters: &Option<Value>,
+        geometry_explicit: bool,
+    ) -> Result<Option<TaskRecord>> {
+        if let Some(key) = key {
+            if key.is_empty() || key.len() > 256 {
+                return Err(ServiceError::new(
+                    "INVALID_ARGUMENT",
+                    "client_request_id 必须为 1–256 字节",
+                ));
+            }
+            if let Some(old) = self
+                .records()
+                .tasks
+                .values()
+                .find(|t| t.client_request_id.as_deref() == Some(key))
+                .cloned()
+            {
+                let saved = camera_grouping_request_intent(&old.request_parameters);
+                return if &saved == parameters
+                    || saved
+                        .as_ref()
+                        .zip(parameters.as_ref())
+                        .is_some_and(|(saved, current)| {
+                            crate::pipeline::generation_policy::matches_creation_intent(
+                                saved,
+                                current,
+                                "generationPolicy",
+                                geometry_explicit,
+                            )
+                        })
+                {
+                    Ok(Some(old))
+                } else {
+                    Err(ServiceError::new(
+                        "IDEMPOTENCY_CONFLICT",
+                        "相同 client_request_id 已用于不同参数",
+                    ))
+                };
+            }
+        }
+        if let Some(id) = id {
+            if let Some(t) = self.records().tasks.get(&id).cloned() {
+                return Ok(Some(t));
+            }
+        }
+        Ok(None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn create_inner(
         &self,
@@ -1275,49 +1380,13 @@ impl TaskService {
         sync_saved_ordinary_image_preparation(&mut parameters, None)?;
         let _legacy_planner_enabled = planner_enabled;
         let planner_enabled = true;
-        let _gate = self.gate.lock().await;
+        let gate = self.gate.lock().await;
         self.load_locked().await?;
-        if let Some(key) = &key {
-            if key.is_empty() || key.len() > 256 {
-                return Err(ServiceError::new(
-                    "INVALID_ARGUMENT",
-                    "client_request_id 必须为 1–256 字节",
-                ));
-            }
-            if let Some(old) = self
-                .records()
-                .tasks
-                .values()
-                .find(|t| t.client_request_id.as_ref() == Some(key))
-                .cloned()
-            {
-                let saved = camera_grouping_request_intent(&old.request_parameters);
-                return if saved == parameters
-                    || saved
-                        .as_ref()
-                        .zip(parameters.as_ref())
-                        .is_some_and(|(saved, current)| {
-                            crate::pipeline::generation_policy::matches_creation_intent(
-                                saved,
-                                current,
-                                "generationPolicy",
-                                geometry_explicit,
-                            )
-                        })
-                {
-                    Ok(old)
-                } else {
-                    Err(ServiceError::new(
-                        "IDEMPOTENCY_CONFLICT",
-                        "相同 client_request_id 已用于不同参数",
-                    ))
-                };
-            }
-        }
-        if let Some(id) = id {
-            if let Some(t) = self.records().tasks.get(&id).cloned() {
-                return Ok(t);
-            }
+        self.check_gui_submission()?;
+        if let Some(existing) =
+            self.existing_creation(id, key.as_deref(), &parameters, geometry_explicit)?
+        {
+            return Ok(existing);
         }
         sync_saved_camera_grouping_policy(
             &mut parameters,
@@ -1430,6 +1499,7 @@ impl TaskService {
             ));
         }
         let configuration = (*crate::presets::pipeline_optimization_config()).clone();
+        configuration.ensure_executable()?;
         let requested_gpu = parameters
             .as_ref()
             .and_then(|p| p.get("gpuSelection"))
@@ -1437,27 +1507,49 @@ impl TaskService {
             .cloned()
             .map(serde_json::from_value)
             .transpose()?;
-        let normals_only = if policy.geometry_assistance_enabled == Some(true) {
-            self.admission_normals_only(
-                &engines,
-                inputs.as_ref(),
-                quality,
-                policy,
-                source_project_id,
-            )
-            .await?
+        let (_gate, geometry_admission) = if policy.geometry_assistance_enabled == Some(true) {
+            let (gate, admission) = self
+                .outside_gate(
+                    gate,
+                    Box::pin(async {
+                        let normals_only = self
+                            .admission_normals_only(
+                                &engines,
+                                inputs.as_ref(),
+                                quality,
+                                policy,
+                                source_project_id,
+                            )
+                            .await?;
+                        Ok::<_, ServiceError>(
+                            crate::pipeline::geometry_supervision::require_admission(
+                                Some(policy),
+                                configuration.geometry,
+                                &engines,
+                                requested_gpu.as_ref(),
+                                normals_only,
+                                &self.run_lock_path,
+                                self.gui_submission.as_ref(),
+                            )
+                            .await?,
+                        )
+                    }),
+                )
+                .await;
+            self.check_gui_submission()?;
+            let intent = camera_grouping_request_intent(&parameters);
+            if let Some(existing) =
+                self.existing_creation(id, key.as_deref(), &intent, geometry_explicit)?
+            {
+                return Ok(existing);
+            }
+            if let Some(inputs) = &inputs {
+                inputs.check_identities()?;
+            }
+            (gate, admission?)
         } else {
-            false
+            (gate, None)
         };
-        let geometry_admission = crate::pipeline::geometry_supervision::require_admission(
-            Some(policy),
-            configuration.geometry,
-            &engines,
-            requested_gpu.as_ref(),
-            normals_only,
-            &self.run_lock_path,
-        )
-        .await?;
         let now = Utc::now();
         let task = TaskRecord {
             ordinary_image_preparation_version:
@@ -2000,10 +2092,29 @@ impl TaskService {
         engines: EnginePaths,
         telemetry: Option<TelemetryService>,
     ) -> Result<StartReceipt> {
+        self.start_selected(id, None, None, engines, telemetry)
+            .await
+    }
+
+    pub(crate) async fn start_selected(
+        &self,
+        id: Uuid,
+        expected_run: Option<Uuid>,
+        requested_gpu: Option<GpuSelection>,
+        engines: EnginePaths,
+        telemetry: Option<TelemetryService>,
+    ) -> Result<StartReceipt> {
         let service = self.clone();
         tokio::spawn(async move {
             service
-                .start_inner(id, engines, telemetry, false, None)
+                .start_inner(
+                    id,
+                    engines,
+                    telemetry,
+                    expected_run.is_some(),
+                    expected_run,
+                    requested_gpu,
+                )
                 .await
         })
         .await
@@ -2022,23 +2133,17 @@ impl TaskService {
             .await
     }
 
-    async fn start_inner(
+    fn check_start_snapshot(
         &self,
-        id: Uuid,
-        engines: EnginePaths,
-        telemetry: Option<TelemetryService>,
+        before: &TaskRecord,
         continuing: bool,
         expected_run: Option<Uuid>,
-    ) -> Result<StartReceipt> {
-        let _gate = self.gate.lock().await;
-        self.load_locked().await?;
-        let mut task = self
-            .records()
+    ) -> Result<Option<StartReceipt>> {
+        let records = self.records();
+        let task = records
             .tasks
-            .get(&id)
-            .cloned()
+            .get(&before.task_id)
             .ok_or_else(|| ServiceError::new("TASK_NOT_FOUND", "任务不存在"))?;
-        let original_task = task.clone();
         if let Some(expected) = expected_run {
             if task.run_id != Some(expected) {
                 return Err(ServiceError::new(
@@ -2054,13 +2159,65 @@ impl TaskService {
             ));
         }
         if task.status.active() || (!continuing && task.status != TaskStatus::Created) {
-            return Ok(StartReceipt::existing(&task));
+            return Ok(Some(StartReceipt::existing(task)));
         }
         // An execution conflict is not evidence that this stopped task's files
         // are unreadable. Reject it before touching project preparation data.
-        if let Some(active) = self.records().tasks.values().find(|t| t.status.active()) {
+        if let Some(active) = records.tasks.values().find(|t| t.status.active()) {
             return Err(ServiceError::task_busy(active));
         }
+        // Another caller can bind a GPU without starting a run. Never commit
+        // an admission against a changed task, even if its run ID is still null.
+        if task.revision != before.revision
+            || task.run_id != before.run_id
+            || task.created_at != before.created_at
+            || task.status != before.status
+            || task.gpu_selection != before.gpu_selection
+            || task.resolved_hardware != before.resolved_hardware
+            || task.creation_intent != before.creation_intent
+            || task.project_id != before.project_id
+            || task.source_project_id != before.source_project_id
+            || task.task_kind != before.task_kind
+            || task.request_parameters != before.request_parameters
+        {
+            return Err(ServiceError::new(
+                "STALE_RUN_ID",
+                "The task execution has changed",
+            ));
+        }
+        Ok(None)
+    }
+
+    async fn start_inner(
+        &self,
+        id: Uuid,
+        engines: EnginePaths,
+        telemetry: Option<TelemetryService>,
+        continuing: bool,
+        expected_run: Option<Uuid>,
+        requested_gpu: Option<GpuSelection>,
+    ) -> Result<StartReceipt> {
+        let gate = self.gate.lock().await;
+        self.load_locked().await?;
+        self.check_gui_submission()?;
+        let mut task = self
+            .records()
+            .tasks
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| ServiceError::new("TASK_NOT_FOUND", "任务不存在"))?;
+        // Do not carry a second full work order inline across every await.
+        let original_task = Box::new(task.clone());
+        if let Some(receipt) =
+            self.check_start_snapshot(&original_task, continuing, expected_run)?
+        {
+            return self
+                .existing_start(gate, receipt, &engines, requested_gpu.as_ref())
+                .await;
+        }
+        task.configuration.ensure_executable()?;
+        task.gpu_selection = original_task.saved_gpu();
+        let mut first_mcp_choice = self.invocation_access.is_some() && task.project_id.is_none();
         let mut continuation_state: Option<Box<crate::project::PipelineStateFile>> = None;
         if let Some(project_id) = task.project_id.filter(|_| continuing) {
             // The project state is authoritative for all continuations. Read
@@ -2096,6 +2253,10 @@ impl TaskService {
                         .await);
                 }
             };
+            if let Some(configuration) = saved.configuration.as_ref() {
+                configuration.ensure_executable()?;
+                task.configuration = configuration.clone();
+            }
             if let Err(error) = preparation
                 .step(
                     RetryPreparationOperation::ReadRetryProject,
@@ -2144,7 +2305,7 @@ impl TaskService {
             // An old unbound MCP task still needs the same first-choice
             // confirmation as a new one. Defer if publication may finish
             // without engines. The runner enforces selection on any rebuild.
-            if cfg!(windows)
+            first_mcp_choice = cfg!(windows)
                 && self.invocation_access.is_some()
                 && task.gpu_selection.is_none()
                 && !saved.brush_complete
@@ -2152,77 +2313,87 @@ impl TaskService {
                 && !root
                     .join("work")
                     .join(crate::pipeline::publication::TRANSACTION_FILE_NAME)
-                    .try_exists()?
-            {
-                task.gpu_selection = Some(crate::mcp::first_task_gpu(&engines).await?);
-            }
-            if let Some(configuration) = saved.configuration.as_ref() {
-                task.configuration = configuration.clone();
-            }
+                    .try_exists()?;
             task.generation_policy = saved.generation_policy;
             sync_saved_generation_policy(&mut task.request_parameters, saved.generation_policy)?;
             task.automatically_retried |= saved.automatically_retried();
             task.actual_configuration = Some(actual_snapshot(serde_json::to_value(&saved)?));
             continuation_state = Some(saved);
         }
-        let mut geometry_admission = None;
-        if !continuing || task.project_id.is_none() {
-            let policy = task.generation_policy.unwrap_or_default();
-            let normals_only = if policy.geometry_assistance_enabled == Some(true) {
-                let inputs = task
-                    .request_parameters
-                    .as_ref()
-                    .and_then(|v| v.get("inputs"))
-                    .cloned()
-                    .map(serde_json::from_value)
-                    .transpose()?;
-                self.admission_normals_only(
-                    &engines,
-                    inputs.as_ref(),
-                    task.quality,
-                    policy,
-                    task.source_project_id,
+        let needs_admission = !continuing || task.project_id.is_none();
+        let needs_geometry = needs_admission
+            && task
+                .generation_policy
+                .is_some_and(|p| p.geometry_assistance_enabled == Some(true));
+        let (_gate, geometry_admission) = if needs_geometry
+            || requested_gpu.is_some()
+            || (first_mcp_choice && task.gpu_selection.is_none())
+        {
+            let (gate, admission) = self
+                .outside_gate(
+                    gate,
+                    Box::pin(async {
+                        // Alpha inspection reads real inputs. Check the entire
+                        // collection before inspecting even its first member.
+                        let inputs = if needs_geometry {
+                            self.authorized_start_inputs(&task)?
+                        } else {
+                            None
+                        };
+                        task.gpu_selection = Self::start_gpu(
+                            &engines,
+                            task.gpu_selection.as_ref(),
+                            requested_gpu.as_ref(),
+                            first_mcp_choice,
+                        )
+                        .await?;
+                        if !needs_geometry {
+                            return Ok(None);
+                        }
+                        let policy = task.generation_policy.unwrap_or_default();
+                        let normals_only = self
+                            .admission_normals_only(
+                                &engines,
+                                inputs.as_ref(),
+                                task.quality,
+                                policy,
+                                task.source_project_id,
+                            )
+                            .await?;
+                        Ok::<_, ServiceError>(
+                            crate::pipeline::geometry_supervision::require_admission(
+                                task.generation_policy,
+                                task.configuration.geometry,
+                                &engines,
+                                task.gpu_selection.as_ref(),
+                                normals_only,
+                                &self.run_lock_path,
+                                self.gui_submission.as_ref(),
+                            )
+                            .await?,
+                        )
+                    }),
                 )
-                .await?
-            } else {
-                false
-            };
-            geometry_admission = crate::pipeline::geometry_supervision::require_admission(
-                task.generation_policy,
-                task.configuration.geometry,
-                &engines,
-                task.gpu_selection.as_ref(),
-                normals_only,
-                &self.run_lock_path,
-            )
-            .await?;
+                .await;
+            self.check_gui_submission()?;
+            if let Some(receipt) =
+                self.check_start_snapshot(&original_task, continuing, expected_run)?
+            {
+                return self
+                    .existing_start(gate, receipt, &engines, requested_gpu.as_ref())
+                    .await;
+            }
+            (gate, admission?)
+        } else {
+            (gate, None)
+        };
+        if needs_admission {
             if let Some(route) = geometry_admission.as_ref() {
                 task.gpu_selection = Some(route.selection.clone());
             }
-            if task
-                .request_parameters
-                .as_ref()
-                .and_then(|p| p.get("inputs"))
-                .is_none()
-            {
-                if let Some(access) = &self.invocation_access {
-                    if task.input_path.is_dir() {
-                        access.authorize_image_directory(&task.input_path)?;
-                    } else {
-                        access.authorize(&task.input_path)?;
-                    }
-                }
-            }
-            if let Some(inputs) = task
-                .request_parameters
-                .as_ref()
-                .and_then(|p| p.get("inputs"))
-            {
-                let inputs: crate::pipeline::inputs::GenerationInputs =
-                    serde_json::from_value(inputs.clone())?;
-                if let Some(access) = &self.invocation_access {
-                    access.authorize_inputs(&inputs)?;
-                }
+            // Recheck after any unlocked device or capability wait. Existing
+            // projects still authorize originals only if recovery needs them.
+            if let Some(inputs) = self.authorized_start_inputs(&task)? {
                 let policy = task.generation_policy.unwrap_or_default();
                 crate::pipeline::inputs::validate_for_camera_policy(
                     &engines,
@@ -2288,6 +2459,7 @@ impl TaskService {
         }
         let preview_guard =
             crate::pipeline::geometry_supervision::capability::quiesce_preview().await;
+        self.check_gui_submission()?;
         let run_lock = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -2388,17 +2560,7 @@ impl TaskService {
             .with_camera_grouping_policy_version(task.camera_grouping_policy_version)
             .with_ordinary_image_preparation_version(task.ordinary_image_preparation_version)
             .with_geometry_admission(geometry_admission)
-            .with_gpu_selection(if continuation_state.is_some() {
-                task.gpu_selection.clone()
-            } else {
-                task.gpu_selection.clone().or_else(|| {
-                    task.request_parameters
-                        .as_ref()
-                        .and_then(|parameters| parameters.get("gpuSelection"))
-                        .cloned()
-                        .and_then(|value| serde_json::from_value(value).ok())
-                })
-            })
+            .with_gpu_selection(task.gpu_selection.clone())
             .with_generation_policy(if !continuing || task.project_id.is_none() {
                 policy
             } else {
@@ -2457,11 +2619,11 @@ impl TaskService {
             t.request_parameters = task.request_parameters.clone();
             t.generation_policy = policy;
             t.actual_configuration = task.actual_configuration.clone();
+            t.gpu_selection = task.gpu_selection.clone();
             if !continuing {
                 t.automatically_retried = false;
             } else {
                 t.automatically_retried = task.automatically_retried;
-                t.gpu_selection = task.gpu_selection.clone();
             }
             t.run_id = Some(run_id);
             t.status = TaskStatus::Starting;
@@ -2515,7 +2677,7 @@ impl TaskService {
             t.clone()
         };
         if let Err(e) = self.persist().await {
-            self.records().tasks.insert(id, original_task);
+            self.records().tasks.insert(id, *original_task);
             *self.active.lock().await = None;
             return Err(e);
         }
@@ -3163,6 +3325,31 @@ impl TaskService {
         engines: EnginePaths,
         telemetry: Option<TelemetryService>,
     ) -> Result<StartReceipt> {
+        self.resume_project_selected(project, None, None, engines, telemetry)
+            .await
+    }
+
+    pub async fn resume_project_identified(
+        &self,
+        project: Uuid,
+        expected_run: Uuid,
+        engines: EnginePaths,
+        telemetry: Option<TelemetryService>,
+    ) -> Result<StartReceipt> {
+        self.resume_project_selected(project, Some(expected_run), None, engines, telemetry)
+            .await
+    }
+
+    pub(crate) async fn resume_project_selected(
+        &self,
+        project: Uuid,
+        expected_run: Option<Uuid>,
+        requested_gpu: Option<GpuSelection>,
+        engines: EnginePaths,
+        telemetry: Option<TelemetryService>,
+    ) -> Result<StartReceipt> {
+        // Resolve the project once. The run and GPU must belong to that same
+        // record, including projects imported from the legacy catalog.
         let tasks = self.all().await?;
         let mut task = tasks
             .iter()
@@ -3172,7 +3359,8 @@ impl TaskService {
             if let Some(active) = tasks.iter().find(|task| task.status.active()) {
                 return Err(ServiceError::task_busy(active));
             }
-            self.preflight_catalog_continuation(project, None).await?;
+            self.preflight_catalog_continuation(project, expected_run)
+                .await?;
             self.import_projects().await?;
             task = self
                 .all()
@@ -3181,52 +3369,13 @@ impl TaskService {
                 .find(|t| t.project_id == Some(project));
         }
         let task = task.ok_or_else(|| ServiceError::new("TASK_NOT_FOUND", "项目任务不存在"))?;
-        let expected_run = task.run_id.ok_or_else(|| {
+        let run = expected_run.or(task.run_id).ok_or_else(|| {
             ServiceError::new(
                 "INVALID_DATA",
                 "The saved task execution identity is missing",
             )
         })?;
-        self.continue_identified(task.task_id, expected_run, engines, telemetry)
-            .await
-    }
-
-    /// Continue the saved work order associated with a project.
-    ///
-    /// GUI project actions use the same run identity guard as MCP actions. The
-    /// legacy project-only entry point remains available for old callers that
-    /// do not have a task/run identity.
-    pub async fn resume_project_identified(
-        &self,
-        project: Uuid,
-        expected_run: Uuid,
-        engines: EnginePaths,
-        telemetry: Option<TelemetryService>,
-    ) -> Result<StartReceipt> {
-        // A GUI action already carries the workspace task/run identity. Prefer
-        // that durable local record and consult the project catalog only when
-        // this registry does not know the project yet. This also preserves the
-        // stale-run response when an unrelated catalog entry is unreadable.
-        let tasks = self.all().await?;
-        let mut task = tasks
-            .iter()
-            .find(|task| task.project_id == Some(project))
-            .cloned();
-        if task.is_none() {
-            if let Some(active) = tasks.iter().find(|task| task.status.active()) {
-                return Err(ServiceError::task_busy(active));
-            }
-            self.preflight_catalog_continuation(project, Some(expected_run))
-                .await?;
-            self.import_projects().await?;
-            task = self
-                .all()
-                .await?
-                .into_iter()
-                .find(|task| task.project_id == Some(project));
-        }
-        let task = task.ok_or_else(|| ServiceError::new("TASK_NOT_FOUND", "项目任务不存在"))?;
-        self.continue_identified(task.task_id, expected_run, engines, telemetry)
+        self.start_selected(task.task_id, Some(run), requested_gpu, engines, telemetry)
             .await
     }
 
@@ -3250,14 +3399,8 @@ impl TaskService {
         engines: EnginePaths,
         telemetry: Option<TelemetryService>,
     ) -> Result<StartReceipt> {
-        let service = self.clone();
-        tokio::spawn(async move {
-            service
-                .start_inner(id, engines, telemetry, true, Some(expected_run))
-                .await
-        })
-        .await
-        .map_err(|e| ServiceError::new("START_FAILED", e.to_string()))?
+        self.start_selected(id, Some(expected_run), None, engines, telemetry)
+            .await
     }
 
     pub async fn mark_reshoot(&self, id: Uuid, source: Uuid) -> Result<()> {
@@ -3388,10 +3531,7 @@ pub fn authorize_input(path: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
         })
         .any(|r| path.starts_with(r))
     {
-        return Err(ServiceError::new(
-            "PATH_NOT_AUTHORIZED",
-            "素材路径不在设置中授权的目录内",
-        ));
+        return Err(ServiceError::path_not_authorized());
     }
     Ok(path)
 }

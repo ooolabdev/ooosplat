@@ -10,7 +10,7 @@ import {FrameFpsControl} from './FrameFpsControl';
 import { GeometryAssistanceSwitch } from './GeometryAssistanceSwitch';
 import { HistoricalHardwarePanel } from './GenerationHardwarePanel';
 import { useState, type ReactNode } from 'react';
-import type { ColmapAccelerationStatus, DeviceGeometryCapability, FramePlan, GeometryRunObservation, ImageSequenceInfo, InputType, Quality, ResolvedHardwareSummary, RuntimeEstimate, VideoInfo } from '../types/pipeline';
+import type { ColmapAccelerationStatus, DeviceGeometryCapability, FramePlan, GeometryRunObservation, GpuSelection, ImageSequenceInfo, InputType, Quality, ResolvedHardwareSummary, RuntimeEstimate, VideoInfo } from '../types/pipeline';
 
 interface Props {
   inputs?:import('../types/inputs').SavedInputs|null;
@@ -27,6 +27,7 @@ interface Props {
   active?: boolean;
   acceleration: ColmapAccelerationStatus | null;
   resolvedHardware?: ResolvedHardwareSummary | null;
+  savedSelection?: GpuSelection | null;
   geometryObservation?: GeometryRunObservation | null;
   geometryCapability?: DeviceGeometryCapability | null;
   onGeometryRefresh?: () => void;
@@ -42,7 +43,7 @@ interface Props {
   reshootRecipe?: import('../types/pipeline').ReshootRecipeSummary | null;
 }
 
-function savedNormalsOnly(inputs: Props['inputs'], observation: Props['geometryObservation'], video: Props['video'], imageSequence: Props['imageSequence']) {
+export function savedNormalsOnly(inputs: Props['inputs'], observation: Props['geometryObservation'], video: Props['video'], imageSequence: Props['imageSequence']) {
   if (observation?.geometryMode === 'normals_only') return true;
   if (observation?.geometryMode === 'full') return false;
   if (inputs?.request.mode === 'materials') {
@@ -76,7 +77,7 @@ function savedFramePlan(frames: import('../types/inputs').SavedInputs['sources']
   };
 }
 
-export function TaskConfiguration({ inputs,gpsAssistance = inputs?.gpsAssistance,generationPolicy, geometryAssistanceEffective, automaticallyRetried, sourcePath, projectsRoot, inputType, quality, plannerEnabled, completed, active = false, acceleration, resolvedHardware, geometryObservation, geometryCapability, onGeometryRefresh, hardwareSelector, selectionAcceleration, video, imageSequence, inheritedFrom, videoProjection, inputProjection, reshootRecipe }: Props) {
+export function TaskConfiguration({ inputs,gpsAssistance = inputs?.gpsAssistance,generationPolicy, geometryAssistanceEffective, automaticallyRetried, sourcePath, projectsRoot, inputType, quality, plannerEnabled, completed, active = false, acceleration, resolvedHardware, savedSelection, geometryObservation, geometryCapability, onGeometryRefresh, hardwareSelector, selectionAcceleration, video, imageSequence, inheritedFrom, videoProjection, inputProjection, reshootRecipe }: Props) {
   const { t } = useI18n();
   const [samplingOpen,setSamplingOpen]=useState(false);
   const geometryEnabled = geometryAssistanceEffective ?? generationPolicy?.geometryAssistanceEnabled;
@@ -126,7 +127,7 @@ export function TaskConfiguration({ inputs,gpsAssistance = inputs?.gpsAssistance
         {completed && automaticallyRetried && <p className="field-note">{t('retry.used')}</p>}
       </div>
     </div>
-    <HistoricalHardwarePanel completed={completed} resolved={resolvedHardware} status={acceleration}
+    <HistoricalHardwarePanel completed={completed} resolved={resolvedHardware} savedSelection={savedSelection} status={acceleration}
       observation={geometryObservation} selector={hardwareSelector} selectionAcceleration={selectionAcceleration}
       geometryCapability={geometryCapability} normalsOnly={onlyNormals} onGeometryRefresh={onGeometryRefresh} active={active} />
   </div>;

@@ -3,7 +3,7 @@
 use crate::{
     error::{Result, SplatError},
     presets::Quality,
-    process::{ProcessManager, ProcessSpec, ProcessStream, ProcessUpdate},
+    process::{ProcessManager, ProcessSpec},
     video::{FramePlan, PlannedFrame, VideoInfo},
 };
 use serde::{Deserialize, Serialize};
@@ -12,8 +12,9 @@ use std::{
     fs::{self, File},
     io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
 };
+
+mod frame_probe;
 
 pub const CONVERSION_VERSION: u32 = 1;
 pub const FOV_DEGREES: f64 = 92.0;
@@ -323,72 +324,18 @@ const INVALID_TIMES: &str = "视频帧时间戳不可用、非单调或超出 10
 pub(crate) async fn read_actual_frame_times(
     ffprobe: &Path,
     input: &Path,
+    video: &VideoInfo,
     manager: &ProcessManager,
     timing: FrameTiming,
 ) -> Result<Vec<FrameTime>> {
-    let times = Arc::new(Mutex::new(Vec::<FrameTime>::new()));
-    let target = times.clone();
-    let probe = manager
-        .child_process_manager()
-        .with_output_capture_limit(4096);
-    let stop_probe = probe.clone();
-    let observer = Arc::new(move |update| {
-        if let ProcessUpdate::Line {
-            line,
-            stream: ProcessStream::Stdout,
-            ..
-        } = update
-        {
-            // The section marker preserves the decoder ordinal even when a
-            // frame has no timestamp fields; never silently shift later IDs.
-            if line != "frame" && !line.starts_with("frame|") {
-                return;
-            }
-            let mut values = target.lock().unwrap();
-            if values.len() >= FRAME_LIMIT {
-                return;
-            }
-            let index = values.len() as u64;
-            values.push(parse_frame_time(&line, index));
-            if values.len() == FRAME_LIMIT {
-                stop_probe.cancel();
-            }
-        }
-    });
-    let result = probe
-        .run(ProcessSpec {
-            executable: ffprobe.into(),
-            args: vec![
-                "-v".into(),
-                "error".into(),
-                "-select_streams".into(),
-                "v:0".into(),
-                "-show_frames".into(),
-                "-show_entries".into(),
-                "frame=best_effort_timestamp,best_effort_timestamp_time".into(),
-                "-of".into(),
-                "compact=p=1:nk=0".into(),
-                input.into(),
-            ],
-            working_directory: None,
-            log_path: None,
-            observer: Some(observer),
-        })
-        .await;
-    if manager.child_token().is_cancelled() {
-        return Err(SplatError::Cancelled);
-    }
-    if times.lock().unwrap().len() >= FRAME_LIMIT {
-        tracing::warn!(limit = FRAME_LIMIT, "Video frame probe limit reached");
-        return Err(process_error(INVALID_TIMES));
-    }
-    let result = result?;
-    if !result.success {
-        tracing::warn!(exit_code = ?result.exit_code, "Video frame probe failed");
-        return Err(process_error(result.failure_detail()));
-    }
-    let mut times = std::mem::take(&mut *times.lock().unwrap());
-    normalize_frame_times(&mut times, timing)?;
+    let threads = frame_probe::threads(video);
+    let (times, fallback) = frame_probe::read(ffprobe, input, manager, timing, threads).await?;
+    tracing::debug!(
+        ?threads,
+        fallback,
+        frames = times.len(),
+        "Video frame probe complete"
+    );
     Ok(times)
 }
 
@@ -1401,6 +1348,43 @@ pub fn prepare_training_cache(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "Read-only comparison using OOOSPLAT_P115_FFPROBE and OOOSPLAT_P115_INPUT"]
+    async fn native_frame_probe_thread_parity() {
+        let ffprobe = PathBuf::from(std::env::var_os("OOOSPLAT_P115_FFPROBE").unwrap());
+        let input = PathBuf::from(std::env::var_os("OOOSPLAT_P115_INPUT").unwrap());
+        assert!(ffprobe.is_absolute() && input.is_absolute());
+        let manager = ProcessManager::new();
+        let video = crate::engines::ffprobe::probe_video(&ffprobe, &input, None, &manager)
+            .await
+            .unwrap();
+        let start = std::time::Instant::now();
+        let (baseline, _) =
+            frame_probe::read(&ffprobe, &input, &manager, FrameTiming::ByIndex, None)
+                .await
+                .unwrap();
+        let baseline_ms = start.elapsed().as_millis();
+        let start = std::time::Instant::now();
+        let threads = frame_probe::threads(&video);
+        let (adaptive, fallback) =
+            frame_probe::read(&ffprobe, &input, &manager, FrameTiming::ByIndex, threads)
+                .await
+                .unwrap();
+        println!("planned_threads={} fallback={fallback} baseline_records={} adaptive_records={} baseline_elapsed_ms={baseline_ms} adaptive_elapsed_ms={}",
+            threads.unwrap_or(1), baseline.len(), adaptive.len(), start.elapsed().as_millis());
+        assert_eq!(baseline.len(), adaptive.len());
+        let record = |f: &FrameTime| {
+            (
+                f.source_frame_index,
+                f.pts,
+                f.timestamp_seconds.map(f64::to_bits),
+            )
+        };
+        for (i, (left, right)) in baseline.iter().zip(&adaptive).enumerate() {
+            assert_eq!(record(left), record(right), "frame {i}");
+        }
+    }
 
     #[test]
     fn training_cache_above_twenty_gib_keeps_decode_and_count_guards() {

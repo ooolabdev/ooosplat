@@ -25,13 +25,17 @@ const inventory: GpuInventory = {
 
 describe("GenerationHardwarePanel", () => {
   const mounted: Array<{ root: ReturnType<typeof createRoot>; container: HTMLDivElement }> = [];
-  beforeEach(() => localStorage.setItem("ooo-splat-language", "en"));
+  beforeEach(() => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    localStorage.setItem("ooo-splat-language", "en");
+  });
   afterEach(async () => {
     for (const item of mounted.splice(0)) {
       await act(async () => item.root.unmount());
       item.container.remove();
     }
     localStorage.clear();
+    vi.unstubAllGlobals();
   });
 
   it("uses the recommendation and returns one concrete device without a modal", async () => {

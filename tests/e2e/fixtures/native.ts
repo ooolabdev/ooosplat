@@ -13,24 +13,26 @@ export interface Media {
   probeTimestampOverrides?: Record<number, { kind: 'unavailable' | 'missing' } | { kind: 'seconds'; seconds: number }>;
 }
 export interface GpuFixture {
-  id: string; name: string; vendorId: number; deviceId: number; pciBusId?: string;
+  id: string; name: string; vendorId: number; deviceId: number; pciBusId?: string; luid?: number;
   kind?: 'discreteGpu' | 'integratedGpu'; brushIndex?: number; cudaIndex?: number;
-  dawnIndex?: number; preferredDawnIndex?: number; recommended?: boolean;
+  dawnIndex?: number; dawnPciBusId?: string; preferredDawnIndex?: number; recommended?: boolean;
   probeFailure?: 'dxc' | 'queue_oom' | 'fail_fast' | 'crash';
 }
 export interface Scenario {
   name: string; inputs: Media[]; allowedOperations?: string[]; multipleGpus?: boolean; cpuColmap?: boolean; sharedJsonReaders?: boolean;
   gpuMemoryMib?: (number | null)[];
+  legacyBrush?: boolean;
   gpuAdapters?: GpuFixture[];
   gpuAdaptersAfterRestart?: GpuFixture[];
   geometry?: boolean; geometryWebgpu?: boolean; geometryBundled?: boolean; geometryCompute?: boolean;
+  bundledBrushQuant16M8?: boolean;
   sogSh3Fixture?: boolean;
   assistanceUnavailable?: boolean;
   startupWhileChecking?: boolean;
   faults?: { operation: string; occurrence: number; outcome: 'success' | 'geometry' | 'mapper_bad_pair' | 'mapper_rejected_success'
     | 'mapper_empty_then_valid' | 'mapper_empty_only' | 'mapper_dangling_empty' | 'mapper_broken_nonempty'
     | 'truncated_matrix' | 'damaged_prior_group'
-    | 'disconnected_matches' | 'oom' | 'oom_unknown' | 'oom_legacy' | 'export' | 'crash' | 'io' | 'zero' | 'webgpu_incompatible' | 'geometry_incompatible' | 'geometry_oom' | 'dxc' | 'queue_oom' | 'fail_fast' | 'native_failed' | 'io_then_incompatible'; gate?: string; cpuPreflightMs?: number; registered?: number; task?: number; source?: string; registeredBySource?: Record<string, number> }[];
+    | 'disconnected_matches' | 'oom' | 'oom_unknown' | 'oom_legacy' | 'export' | 'crash' | 'io' | 'zero' | 'webgpu_incompatible' | 'geometry_incompatible' | 'geometry_oom' | 'dxc' | 'queue_oom' | 'fail_fast' | 'native_failed' | 'io_then_incompatible'; gate?: string; cpuPreflightMs?: number; gpuProbeMs?: number; registered?: number; task?: number; source?: string; registeredBySource?: Record<string, number> }[];
   barriers?: BarrierRule[];
   lateEvent?: { id: string; task: number; operation: string };
 }
@@ -46,7 +48,7 @@ export interface GpuProof {
 }
 export interface Call {
   sequence: number; engine: string; operation: string; args: string[]; environment: [string, string][];
-  outcome: string; datasetInitFiles: string[];
+  outcome: string; datasetInitFiles: string[]; workingDirectory?: string | null;
   datasetInitSha256?: [string, string][];
   runId?: string; pipelineOperation?: { id: number; attempt: number; sourceId?: string };
   scope?: Scope;
@@ -55,6 +57,8 @@ export interface Call {
   gpuProof?: GpuProof[];
   startedAtMs?: number;
   finishedAtMs?: number;
+  exitCode?: number;
+  webgpuIncompatible?: { event: 'webgpuIncompatible'; reason: string };
 }
 export interface Snapshot {
   inputs: string[]; calls: Call[]; pending: string[];
@@ -124,7 +128,8 @@ export class NativeApp {
       if (this.process?.exitCode != null) throw new Error(`E2E application exited ${this.process.exitCode}: ${this.output}`);
       try { return (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1000) })).ok; } catch { return false; }
     }, { timeout: 60_000, message: 'Test WebView2 must expose its local CDP endpoint' }).toBe(true);
-    this.browser = await this.playwright.connectOverCDP(`http://127.0.0.1:${port}`);
+    // Keep the default context settings owned by the real WebView2 window.
+    this.browser = await this.playwright.connectOverCDP(`http://127.0.0.1:${port}`, { noDefaults: true });
     await expect.poll(() => this.browser!.contexts()[0]?.pages().length ?? 0).toBeGreaterThan(0);
     this.page = this.browser.contexts()[0].pages()[0];
     await this.page.waitForURL('http://127.0.0.1:1429/**');

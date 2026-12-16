@@ -7,7 +7,7 @@ import { taskCanContinue, taskIsActive, type SharedTask } from '../types/tasks';
 import type { ColmapAccelerationStatus, DeviceGeometryCapability, GpuSelection, ProjectSummary } from '../types/pipeline';
 import { useI18n } from '../i18n';
 import { taskProjectSummary } from '../app/taskPresentation';
-import { useTaskProjectDetail } from '../app/useTaskProjectDetail';
+import { savedTaskInputs, useTaskProjectDetail } from '../app/useTaskProjectDetail';
 import { useProgressMessage } from '../app/useProgressMessage';
 import { isProgressEvent } from '../lib/progressState';
 import { useTaskElapsed } from '../app/useTaskElapsed';
@@ -28,7 +28,9 @@ interface Props {
   showRuntimePanel?: boolean;
   canStart?: boolean;
   canContinue?: boolean;
-  onBeforeStart?: () => void;
+  projectDetail?: ReturnType<typeof useTaskProjectDetail>;
+  onBeforeStart?: () => boolean | void;
+  onAfterStart?: () => void;
   onBeforeContinue?: () => void;
   externalError?: string | null;
   gpuSelection?: GpuSelection;
@@ -37,12 +39,13 @@ interface Props {
   onGeometryRefresh?: () => void;
 }
 
-export function SharedTaskDetail({ task, project: metadata, acceleration = null, onResume, showRuntimePanel = true, canStart = true, canContinue = canStart, onBeforeStart, onBeforeContinue, externalError, gpuSelection, hardwareSelector, geometryCapability, onGeometryRefresh }: Props) {
+export function SharedTaskDetail({ task, project: metadata, projectDetail, acceleration = null, onResume, showRuntimePanel = true, canStart = true, canContinue = canStart, onBeforeStart, onAfterStart, onBeforeContinue, externalError, gpuSelection, hardwareSelector, geometryCapability, onGeometryRefresh }: Props) {
   const { locale, t } = useI18n();
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const detail = useTaskProjectDetail(task);
-  const savedInputs = detail?.inputs ?? (task.saved_mask_inputs ? { request: task.saved_mask_inputs, sources: [], importedReconstruction: task.saved_mask_inputs.mode === 'colmap', unused: [] } : undefined);
+  const fallbackDetail = useTaskProjectDetail(projectDetail === undefined ? task : null);
+  const detail = projectDetail === undefined ? fallbackDetail : projectDetail;
+  const savedInputs = savedTaskInputs(task, detail);
   const project = taskProjectSummary(task, metadata ?? detail?.project);
   const active = taskIsActive(task);
   const elapsedMs = useTaskElapsed(task);
@@ -52,6 +55,18 @@ export function SharedTaskDetail({ task, project: metadata, acceleration = null,
     setBusy(true); setActionError(null);
     try { await fn(); } catch (error) { setActionError(pipelineErrorMessage(error) ?? t('error.generic')); }
     finally { setBusy(false); }
+  };
+  // Project-backed continuations go through App.resume, which owns its gate.
+  const startDirect = async (priorRun?: string) => {
+    if (onBeforeStart?.() === false) return;
+    try {
+      if (priorRun) onBeforeContinue?.();
+      if (gpuSelection) await startGuiTask(task.task_id, priorRun, gpuSelection);
+      else if (priorRun) await startGuiTask(task.task_id, priorRun);
+      else await startGuiTask(task.task_id);
+    } finally {
+      onAfterStart?.();
+    }
   };
   const runtime = task.runtime;
   const stage = task.error?.failed_stage ?? (['failed', 'cancelled', 'interrupted'].includes(task.status)
@@ -78,12 +93,13 @@ export function SharedTaskDetail({ task, project: metadata, acceleration = null,
       {mapperHintRun && <MapperConnectionHint key={`${task.task_id}:${mapperHintRun}`} taskId={task.task_id} runId={mapperHintRun} />}
     </div>}
     {task.status === 'completed' && project && <ProjectResultStats project={project} detail={detail} inputImages={task.result?.inputImages} registeredImages={task.result?.registeredImages} />}
-    <TaskConfiguration inputs={savedInputs} gpsAssistance={task.gps_assistance ?? detail?.inputs?.gpsAssistance} generationPolicy={savedPolicy} geometryAssistanceEffective={actualAssistance} automaticallyRetried={task.automatically_retried ?? detail?.automaticallyRetried} active={active} reshootRecipe={detail?.reshootRecipe} sourcePath={task.input_path} projectsRoot={task.projects_root} inputType={task.input_type ?? detail?.inputType ?? (/\.(mp4|mov)$/i.test(task.input_path) ? 'video' : 'images')} quality={task.quality} plannerEnabled={task.planner_enabled} completed={task.status === 'completed'} inheritedFrom={task.task_kind === 'reshoot' ? 'reshoot' : inheritedRun && ['continue', 'resume', 'retry'].includes(inheritedRun) ? 'resume' : null} acceleration={recordedAcceleration} resolvedHardware={task.resolved_hardware ?? detail?.resolvedHardware} geometryObservation={geometryObservation} geometryCapability={geometryCapability} onGeometryRefresh={onGeometryRefresh} hardwareSelector={hardwareSelector} selectionAcceleration={acceleration} videoProjection={detail?.videoProjection} inputProjection={detail?.inputProjection} video={detail?.video} imageSequence={detail?.imageSequence} estimatedFrames={detail?.estimatedFrames} />
+    <TaskConfiguration inputs={savedInputs} gpsAssistance={task.gps_assistance ?? detail?.inputs?.gpsAssistance} generationPolicy={savedPolicy} geometryAssistanceEffective={actualAssistance} automaticallyRetried={task.automatically_retried ?? detail?.automaticallyRetried} active={active} reshootRecipe={detail?.reshootRecipe} sourcePath={task.input_path} projectsRoot={task.projects_root} inputType={task.input_type ?? detail?.inputType ?? (/\.(mp4|mov)$/i.test(task.input_path) ? 'video' : 'images')} quality={task.quality} plannerEnabled={task.planner_enabled} completed={task.status === 'completed'} inheritedFrom={task.task_kind === 'reshoot' ? 'reshoot' : inheritedRun && ['continue', 'resume', 'retry'].includes(inheritedRun) ? 'resume' : null} acceleration={recordedAcceleration} resolvedHardware={task.resolved_hardware ?? detail?.resolvedHardware}
+      savedSelection={task.gpu_selection ?? detail?.gpuSelection} geometryObservation={geometryObservation} geometryCapability={geometryCapability} onGeometryRefresh={onGeometryRefresh} hardwareSelector={hardwareSelector} selectionAcceleration={acceleration} videoProjection={detail?.videoProjection} inputProjection={detail?.inputProjection} video={detail?.video} imageSequence={detail?.imageSequence} estimatedFrames={detail?.estimatedFrames} />
     {project?.taskKind !== "import" && project?.registeredRatio != null && project.registeredRatio < 0.8 && <p className="project-quality-warning" role="status"><CircleAlert size={13} />{t('result.lowRegistration', { value: (project.registeredRatio * 100).toFixed(1) })}</p>}
     <InputAdoptionWarning inputs={detail?.inputs} warning={task.result?.warning} />
     {task.status === 'completed' && errorBanner}
-    {task.status === 'created' && <button className="primary-action" type="button" disabled={busy || !canStart} onClick={() => { onBeforeStart?.(); void action(() => gpuSelection ? startGuiTask(task.task_id, undefined, gpuSelection) : startGuiTask(task.task_id)); }}>{busy ? <LoaderCircle className="spin" size={16} /> : <Play size={16} fill="currentColor" />}{t('generate.start')}</button>}
-    {continuable && !task.project_id && task.run_id && <button className="primary-action" type="button" disabled={busy || !canContinue} onClick={() => { onBeforeContinue?.(); void action(() => gpuSelection ? startGuiTask(task.task_id, task.run_id!, gpuSelection) : startGuiTask(task.task_id, task.run_id!)); }}>{busy ? <LoaderCircle className="spin" size={16} /> : <Play size={16} fill="currentColor" />}{t('project.continue')}</button>}
+    {task.status === 'created' && <button className="primary-action" type="button" disabled={busy || !canStart} onClick={() => void action(() => startDirect())}>{busy ? <LoaderCircle className="spin" size={16} /> : <Play size={16} fill="currentColor" />}{t('generate.start')}</button>}
+    {continuable && !task.project_id && task.run_id && <button className="primary-action" type="button" disabled={busy || !canContinue} onClick={() => void action(() => startDirect(task.run_id!))}>{busy ? <LoaderCircle className="spin" size={16} /> : <Play size={16} fill="currentColor" />}{t('project.continue')}</button>}
     {continuable && project && onResume && task.run_id && <button className="primary-action" type="button" disabled={busy || !canContinue} onClick={() => { onBeforeContinue?.(); void action(() => onResume(project, task.run_id!)); }}>{busy ? <LoaderCircle className="spin" size={16} /> : <Play size={16} fill="currentColor" />}{t('project.continue')}</button>}
     <TaskProgress importedReconstruction={detail?.inputs?.importedReconstruction ?? task.imported_reconstruction} progressKey={`${task.task_id}:${task.run_id ?? 'pending'}`} operationAttempt={task.operation?.attempt} substage={task.substage} progressUnit={task.unit} status={task.status} stage={stage} progress={task.display_progress ?? task.estimated_progress} stageProgress={task.progress} elapsedMs={elapsedMs} message={message} runtime={runtime} showRuntimePanel={showRuntimePanel} remainingSeconds={active ? liveTrainingRemainingSeconds(runtime ?? null, true, Date.now()) : null} logs={activity.logs} rawLogs={activity.rawLogs} logsUnavailable={activity.unavailable} logsTruncated={activity.journalPersisted && ((task.dropped_event_count ?? 0) > 0 || activity.truncated)} cancelling={busy || task.status === 'cancelling'} onCancel={task.run_id ? () => void action(() => cancelSharedTask(task.task_id, task.run_id!)) : undefined} />
   </section>;

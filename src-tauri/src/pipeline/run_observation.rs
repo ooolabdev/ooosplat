@@ -57,6 +57,14 @@ pub enum FallbackReason {
 }
 impl FallbackReason {
     pub(crate) fn from_code(s: &str) -> Option<Self> {
+        match s {
+            "webgpu_preflight_timeout"
+            | "webgpu_probe_timeout"
+            | "webgpu_preflight_start"
+            | "webgpu_preflight_output" => return Some(Self::ProbeFailed),
+            "webgpu_preflight_capacity" => return Some(Self::ProbeResourceExhausted),
+            _ => {}
+        }
         Some(match s.strip_prefix("webgpu_").unwrap_or(s) {
             "adapter_unconfirmed" | "AdapterUnconfirmed" => Self::AdapterUnconfirmed,
             "adapter_unavailable" | "AdapterUnavailable" => Self::AdapterUnavailable,
@@ -235,8 +243,87 @@ pub enum EngineRelease {
     Brush110,
     #[serde(rename = "ooo-v1.2.0")]
     Brush120,
+    #[serde(rename = "ooo-v1.3.0")]
+    Brush130,
     #[serde(rename = "colmap-4.2.1-runtime.2")]
     Colmap421Runtime2,
+    #[serde(rename = "colmap-4.2.1-runtime.3")]
+    Colmap421Runtime3,
+}
+
+// Older apps deserialize the whole registry with closed release enums.
+// Keep the original keys for their known versions. They ignore the runtime
+// keys, while MCP always reads one typed release for each engine.
+mod colmap_record {
+    use super::EngineRelease;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        release: &Option<EngineRelease>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let key = match release {
+            None | Some(EngineRelease::Colmap421Runtime2) => "colmapRelease",
+            Some(EngineRelease::Colmap421Runtime3) => "colmapRuntime",
+            _ => return Err(serde::ser::Error::custom("Invalid COLMAP release")),
+        };
+        serializer.collect_map([(key, release)])
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<EngineRelease>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Fields {
+            colmap_release: Option<EngineRelease>,
+            colmap_runtime: Option<EngineRelease>,
+        }
+        let fields = Fields::deserialize(deserializer)?;
+        match (fields.colmap_release, fields.colmap_runtime) {
+            (None, None) => Ok(None),
+            (Some(EngineRelease::Colmap421Runtime2), None) => Ok(fields.colmap_release),
+            (None, Some(EngineRelease::Colmap421Runtime3)) => Ok(fields.colmap_runtime),
+            _ => Err(serde::de::Error::custom("Invalid COLMAP release")),
+        }
+    }
+}
+
+mod brush_record {
+    use super::EngineRelease;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        release: &Option<EngineRelease>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let key = match release {
+            None | Some(EngineRelease::Brush110 | EngineRelease::Brush120) => "brushRelease",
+            Some(EngineRelease::Brush130) => "brushRuntime",
+            _ => return Err(serde::ser::Error::custom("Invalid Brush release")),
+        };
+        serializer.collect_map([(key, release)])
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<EngineRelease>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Fields {
+            brush_release: Option<EngineRelease>,
+            brush_runtime: Option<EngineRelease>,
+        }
+        let fields = Fields::deserialize(deserializer)?;
+        match (fields.brush_release, fields.brush_runtime) {
+            (None, None) => Ok(None),
+            (Some(EngineRelease::Brush110 | EngineRelease::Brush120), None) => {
+                Ok(fields.brush_release)
+            }
+            (None, Some(EngineRelease::Brush130)) => Ok(fields.brush_runtime),
+            _ => Err(serde::de::Error::custom("Invalid Brush release")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -258,7 +345,9 @@ pub struct RunObservations {
     pub inference: Option<WorkSummary>,
     pub free_space: Option<WorkSummary>,
     pub sfm: Option<SfmSummary>,
+    #[serde(flatten, with = "colmap_record")]
     pub colmap_release: Option<EngineRelease>,
+    #[serde(flatten, with = "brush_record")]
     pub brush_release: Option<EngineRelease>,
     pub brush_starts: u32,
     pub oom_retry_starts: u32,
@@ -368,12 +457,14 @@ impl RunObservations {
                 *n = n.saturating_add(1);
             }
             Fact::Expansion(e) => self.sfm.get_or_insert_with(Default::default).expansion = Some(e),
-            Fact::Release(release @ (EngineRelease::Brush110 | EngineRelease::Brush120)) => {
-                self.brush_release = Some(release)
-            }
-            Fact::Release(EngineRelease::Colmap421Runtime2) => {
-                self.colmap_release = Some(EngineRelease::Colmap421Runtime2)
-            }
+            Fact::Release(
+                release @ (EngineRelease::Brush110
+                | EngineRelease::Brush120
+                | EngineRelease::Brush130),
+            ) => self.brush_release = Some(release),
+            Fact::Release(
+                release @ (EngineRelease::Colmap421Runtime2 | EngineRelease::Colmap421Runtime3),
+            ) => self.colmap_release = Some(release),
             Fact::BrushStarted {
                 oom_retry,
                 cap,
@@ -419,6 +510,126 @@ impl RunObservations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colmap_release_round_trips_without_breaking_legacy_registry_readers() {
+        #[derive(Deserialize)]
+        enum LegacyRelease {
+            #[serde(rename = "colmap-4.2.1-runtime.2")]
+            Colmap421Runtime2,
+        }
+        #[derive(Default, Deserialize)]
+        #[serde(default, rename_all = "camelCase")]
+        struct LegacyObservations {
+            colmap_release: Option<LegacyRelease>,
+        }
+        let mut observations: RunObservations = serde_json::from_value(serde_json::json!({
+            "colmapRelease": "colmap-4.2.1-runtime.2", "brushRelease": "ooo-v1.2.0"
+        }))
+        .unwrap();
+        let old = serde_json::to_value(&observations).unwrap();
+        assert_eq!(old["colmapRelease"], "colmap-4.2.1-runtime.2");
+        assert!(old.get("colmapRuntime").is_none());
+        let mut records = vec![old.clone()];
+        for release in [
+            EngineRelease::Colmap421Runtime3,
+            EngineRelease::Colmap421Runtime2,
+        ] {
+            observations.apply(Fact::Release(release));
+            let record = serde_json::to_value(&observations).unwrap();
+            assert_eq!(record["brushRelease"], "ooo-v1.2.0");
+            observations = serde_json::from_value(record.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&observations).unwrap(), record);
+            records.push(record);
+        }
+        assert_eq!(records[1]["colmapRuntime"], "colmap-4.2.1-runtime.3");
+        assert!(records[1].get("colmapRelease").is_none());
+        assert_eq!(records[2], old);
+        let legacy: Vec<LegacyObservations> =
+            serde_json::from_slice(&serde_json::to_vec(&records).unwrap()).unwrap();
+        assert!(legacy[0].colmap_release.is_some());
+        assert!(legacy[1].colmap_release.is_none());
+        assert!(legacy[2].colmap_release.is_some());
+        assert!(serde_json::from_str::<LegacyObservations>(
+            r#"{"colmapRelease":"colmap-4.2.1-runtime.3"}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn colmap_release_rejects_unknown_and_conflicting_versions() {
+        for invalid in [
+            r#"{"colmapRelease":"colmap-4.2.1-runtime.4"}"#,
+            r#"{"colmapRuntime":"colmap-4.2.1-runtime.4"}"#,
+            r#"{"colmapRelease":"colmap-4.2.1-runtime.2","colmapRuntime":"colmap-4.2.1-runtime.3"}"#,
+            r#"{"colmapRuntime":"ooo-v1.2.0"}"#,
+        ] {
+            assert!(serde_json::from_str::<RunObservations>(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn both_new_releases_round_trip_without_breaking_the_previous_task_reader() {
+        #[derive(Deserialize)]
+        enum OldRelease {
+            #[serde(rename = "ooo-v1.1.0")]
+            Brush110,
+            #[serde(rename = "ooo-v1.2.0")]
+            Brush120,
+            #[serde(rename = "colmap-4.2.1-runtime.2")]
+            Colmap421Runtime2,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct OldRun {
+            brush_release: Option<OldRelease>,
+            colmap_release: Option<OldRelease>,
+            brush_starts: u32,
+        }
+        let mut run: RunObservations = serde_json::from_value(serde_json::json!({
+            "brushRelease":"ooo-v1.2.0","colmapRelease":"colmap-4.2.1-runtime.2","brushStarts":1
+        }))
+        .unwrap();
+        let original = run.clone();
+        run.apply(Fact::Release(EngineRelease::Brush130));
+        run.apply(Fact::Release(EngineRelease::Colmap421Runtime3));
+        let json = serde_json::to_vec(&[original, run]).unwrap();
+        let records: Vec<RunObservations> = serde_json::from_slice(&json).unwrap();
+        assert_eq!(serde_json::to_vec(&records).unwrap(), json);
+        let modern = serde_json::to_value(&records[1]).unwrap();
+        assert_eq!(modern["brushRuntime"], "ooo-v1.3.0");
+        assert_eq!(modern["colmapRuntime"], "colmap-4.2.1-runtime.3");
+        assert!(modern.get("brushRelease").is_none() && modern.get("colmapRelease").is_none());
+        let old: Vec<OldRun> = serde_json::from_slice(&json).unwrap();
+        assert!(matches!(old[0].brush_release, Some(OldRelease::Brush120)));
+        assert!(matches!(
+            old[0].colmap_release,
+            Some(OldRelease::Colmap421Runtime2)
+        ));
+        assert!(old[1].brush_release.is_none() && old[1].colmap_release.is_none());
+        assert_eq!(old[1].brush_starts, 1);
+        assert!(
+            serde_json::from_str::<OldRun>(r#"{"brushRelease":"ooo-v1.3.0","brushStarts":1}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn brush_release_rejects_unrecognized_misplaced_or_conflicting_versions() {
+        for invalid in [
+            r#"{"brushRelease":"ooo-v1.3.0"}"#,
+            r#"{"brushRuntime":"ooo-v1.2.0"}"#,
+            r#"{"brushRuntime":"ooo-v1.3.1"}"#,
+            r#"{"brushRelease":"ooo-v1.2.0","brushRuntime":"ooo-v1.3.0"}"#,
+            r#"{"brushRuntime":"colmap-4.2.1-runtime.3"}"#,
+            r#"{"colmapRuntime":"ooo-v1.3.0"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<RunObservations>(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+    }
 
     #[test]
     fn brush_release_observation_preserves_old_records_and_records_new_runtime() {

@@ -311,6 +311,23 @@ impl std::fmt::Display for ProcessTermination {
     }
 }
 
+pub(crate) fn private_adapter_line(line: &str) -> bool {
+    [
+        "AdapterInfo {",
+        "adapterPciBusId",
+        "device_pci_bus_id",
+        "adapterRegistryId",
+        "RegistryId",
+        "RegistryID",
+        "registryId",
+        "registryID",
+        "registry_id",
+        "webgpuBinding",
+    ]
+    .iter()
+    .any(|key| line.contains(key))
+}
+
 impl ProcessOutput {
     /// Returns a bounded tail of the engine output so command errors retain the
     /// useful cause without sending an unbounded log through the Tauri bridge.
@@ -322,17 +339,10 @@ impl ProcessOutput {
             self.stderr.trim()
         };
         let safe;
-        let source = if source.contains("AdapterInfo {")
-            || source.contains("adapterPciBusId")
-            || source.contains("device_pci_bus_id")
-        {
+        let source = if private_adapter_line(source) {
             safe = source
                 .lines()
-                .filter(|line| {
-                    !["AdapterInfo {", "adapterPciBusId", "device_pci_bus_id"]
-                        .iter()
-                        .any(|key| line.contains(key))
-                })
+                .filter(|line| !private_adapter_line(line))
                 .collect::<Vec<_>>()
                 .join("\n");
             safe.as_str()
@@ -348,6 +358,7 @@ impl ProcessOutput {
 #[derive(Clone, Default)]
 pub struct ProcessManager {
     short_probe: bool,
+    interruptible_drain: bool,
     output_capture_limit: Option<usize>,
     complete_stdout_limit: Option<usize>,
     lifecycle: Option<ProcessObserver>,
@@ -375,6 +386,7 @@ impl ProcessManager {
     pub fn new() -> Self {
         Self {
             short_probe: false,
+            interruptible_drain: false,
             output_capture_limit: None,
             complete_stdout_limit: None,
             cancellation: CancellationToken::new(),
@@ -443,6 +455,15 @@ impl ProcessManager {
     pub(crate) fn short_probe(&self) -> Self {
         Self {
             short_probe: true,
+            ..self.child_process_manager()
+        }
+    }
+
+    /// A separately cancellable worker with normal lifecycle, resource and
+    /// heartbeat observers. Cancellation also bounds inherited output pipes.
+    pub(crate) fn watched_worker(&self) -> Self {
+        Self {
+            interruptible_drain: true,
             ..self.child_process_manager()
         }
     }
@@ -647,6 +668,10 @@ impl ProcessManager {
             finished: finished.clone(),
             handles: stream_handles,
         };
+        let stdout_abort = stdout_task.abort_handle();
+        let stderr_abort = stderr_task.abort_handle();
+        let drain = async { tokio::join!(stdout_task, stderr_task) };
+        tokio::pin!(drain);
         let status = tokio::select! {
             status = child.wait() => status?,
             _ = self.cancellation.cancelled() => {
@@ -671,12 +696,16 @@ impl ProcessManager {
                 }
                 finished.store(true, Ordering::Relaxed);
                 drop(resource_task);
-                stdout_task.abort();
-                stderr_task.abort();
-                if self.short_probe {
-                    let _=tokio::join!(stdout_task,stderr_task);
-                }
                 if let Some(task) = heartbeat_task { task.abort(); }
+                if self.interruptible_drain {
+                    finish_readers(&mut drain, stdout_abort, stderr_abort).await?;
+                } else {
+                    stdout_abort.abort();
+                    stderr_abort.abort();
+                    if self.short_probe {
+                        let _ = drain.await;
+                    }
+                }
                 if let Some(log_path) = &spec.log_path {
                     let note = async {
                         if let Some(parent) = log_path.parent() { fs::create_dir_all(parent).await?; }
@@ -705,20 +734,18 @@ impl ProcessManager {
 
         // A worker can exit while a descendant still owns either pipe. Keep
         // cancellation live until both EOFs, without truncating normal output.
-        let stdout_abort = stdout_task.abort_handle();
-        let stderr_abort = stderr_task.abort_handle();
-        let drain = async { tokio::join!(stdout_task, stderr_task) };
-        tokio::pin!(drain);
         let (stdout, stderr) = tokio::select! {
             streams=&mut drain=>streams,
-            _=self.cancellation.cancelled(), if self.short_probe=>{
+            _=self.cancellation.cancelled(), if self.short_probe || self.interruptible_drain=>{
                 #[cfg(windows)]
                 job.terminate();
                 #[cfg(unix)]
                 let _=signal_process_group(process_id,libc::SIGKILL);
                 // Keep the same pinned join across cancellation: one reader
                 // may have reached EOF while the other pipe was inherited.
-                if tokio::time::timeout(Duration::from_millis(200),&mut drain).await.is_err(){
+                if self.interruptible_drain {
+                    finish_readers(&mut drain, stdout_abort, stderr_abort).await?;
+                } else if tokio::time::timeout(Duration::from_millis(200),&mut drain).await.is_err(){
                     stdout_abort.abort();
                     stderr_abort.abort();
                     let _=drain.await;
@@ -799,6 +826,33 @@ impl ProcessManager {
     }
 }
 
+type ReaderResult<T> = std::result::Result<std::io::Result<T>, tokio::task::JoinError>;
+
+// Preserve I/O failures already observed by a reader, even when the other
+// pipe is held by a descendant. Only our own reader aborts are expected.
+async fn finish_readers<A, B>(
+    mut drain: impl std::future::Future<Output = (ReaderResult<A>, ReaderResult<B>)> + Unpin,
+    stdout: tokio::task::AbortHandle,
+    stderr: tokio::task::AbortHandle,
+) -> Result<()> {
+    let (out, err) = match tokio::time::timeout(Duration::from_millis(200), &mut drain).await {
+        Ok(done) => done,
+        Err(_) => {
+            stdout.abort();
+            stderr.abort();
+            drain.await
+        }
+    };
+    for result in [out.map(|r| r.map(drop)), err.map(|r| r.map(drop))] {
+        match result {
+            Ok(r) => r?,
+            Err(e) if e.is_cancelled() => {}
+            Err(e) => return Err(SplatError::Process(e.to_string())),
+        }
+    }
+    Ok(())
+}
+
 struct CapturedStdout {
     bytes: Vec<u8>,
     total_bytes: u64,
@@ -866,6 +920,44 @@ async fn pump_stream<R: AsyncRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn watched_worker_keeps_observers_and_drains_inherited_pipes_without_losing_io() {
+        let parent = ProcessManager::new().with_lifecycle(Arc::new(|_| {}));
+        let child = parent.watched_worker();
+        assert!(child.interruptible_drain && child.lifecycle.is_some() && !child.short_probe);
+        assert!(!parent.interruptible_drain && !parent.short_probe);
+        child.cancel();
+        assert!(!parent.child_token().is_cancelled());
+        for failed in [true, false] {
+            let out = tokio::spawn(async move {
+                if failed {
+                    Err(std::io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(())
+                }
+            });
+            let err = tokio::spawn(std::future::pending::<std::io::Result<()>>());
+            let stdout = out.abort_handle();
+            let stderr = err.abort_handle();
+            let drain = async { tokio::join!(out, err) };
+            tokio::pin!(drain);
+            let result = tokio::time::timeout(
+                Duration::from_secs(3),
+                finish_readers(&mut drain, stdout.clone(), stderr.clone()),
+            )
+            .await
+            .unwrap();
+            assert!(stdout.is_finished() && stderr.is_finished());
+            if failed {
+                assert!(
+                    matches!(result, Err(SplatError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied)
+                );
+            } else {
+                result.unwrap();
+            }
+        }
+    }
 
     #[tokio::test]
     async fn complete_stdout_preserves_document_bytes_and_limit_boundary() {
@@ -1290,6 +1382,12 @@ mod tests {
         assert!(detail.ends_with("early eof"));
         assert_eq!(detail.chars().count(), 4_096);
         assert!(!detail.contains("less useful stdout"));
+        let output = ProcessOutput {
+            stderr: "adapterRegistryId\":98765\nregistryId=98765\nregistry_id: 98765\nfailed"
+                .into(),
+            ..output
+        };
+        assert_eq!(output.failure_detail(), "failed");
     }
 
     #[tokio::test]

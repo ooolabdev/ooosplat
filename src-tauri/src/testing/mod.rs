@@ -101,6 +101,7 @@ pub struct Fault {
     /// Simulate a bounded CPU capability workload for the deadline case.
     #[serde(default)]
     pub cpu_preflight_ms: Option<u64>,
+    pub gpu_probe_ms: Option<u64>,
     #[serde(default)]
     pub registered: Option<usize>,
     #[serde(default)]
@@ -133,11 +134,15 @@ pub struct Scenario {
     #[serde(default)]
     pub shared_json_readers: bool,
     #[serde(default)]
+    pub legacy_brush: bool,
+    #[serde(default)]
     pub geometry: bool,
     #[serde(default)]
     pub geometry_webgpu: bool,
     #[serde(default)]
     pub geometry_bundled: bool,
+    #[serde(default)]
+    pub bundled_brush_quant16_m8: bool,
     #[serde(default)]
     pub geometry_compute: bool,
     #[serde(default)]
@@ -177,6 +182,10 @@ pub struct Invocation {
     pub started_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webgpu_incompatible: Option<serde_json::Value>,
 }
 pub(super) struct Harness {
     pub root: PathBuf,
@@ -296,6 +305,8 @@ pub async fn publication_checkpoint(path: &Path, phase: &str) -> Result<()> {
             gpu_proof: Vec::new(),
             started_at_ms: None,
             finished_at_ms: None,
+            exit_code: None,
+            webgpu_incompatible: None,
         });
         save_evidence(&h.root.join("invocations.json"), &*calls)?;
         (sequence, fault)
@@ -343,6 +354,25 @@ pub fn geometry_manifest() -> Option<PathBuf> {
         .filter(|h| h.scenario.geometry)
         .map(|h| h.root.join("engines/geometry/resources.json"))
 }
+
+pub(crate) async fn before_geometry_model_health(refresh: bool) {
+    if HARNESS.get().is_some_and(|h| {
+        h.scenario
+            .barriers
+            .iter()
+            .any(|rule| rule.operation == lifecycle::GEOMETRY_MODEL_HEALTH)
+    }) {
+        lifecycle::at_scope(
+            lifecycle::Scope::default(),
+            lifecycle::GEOMETRY_MODEL_HEALTH,
+            "entered",
+            json!({ "refresh": refresh }),
+        )
+        .await
+        .expect("E2E geometry resource barrier failed");
+    }
+}
+
 /// The ordinary no-engine E2E scenarios own a deterministic mock model rather
 /// than the distributable MoGe weights. Recheck its actual bytes and identity
 /// when the host decides whether an inference failure is safe to isolate.
@@ -488,15 +518,20 @@ pub fn initialize() -> Result<()> {
     {
         return Err(invalid("empty or oversized scenario"));
     }
-    if scenario.faults.iter().any(|fault| {
-        fault.cpu_preflight_ms.is_some_and(|millis| {
-            fault.operation != "inference:check-predict"
-                || fault.outcome != "success"
-                || fault.gate.is_some()
-                || !(1..=9500).contains(&millis)
-        })
-    }) {
-        return Err(invalid("invalid timed CPU capability fixture"));
+    for fault in &scenario.faults {
+        for (delay, operation, limit) in [
+            (fault.cpu_preflight_ms, "inference:check-predict", 30_000),
+            (fault.gpu_probe_ms, "inference:check-probe", 5_000),
+        ] {
+            if delay.is_some_and(|millis| {
+                fault.operation != operation
+                    || fault.outcome != "success"
+                    || fault.gate.is_some()
+                    || !(1..=limit).contains(&millis)
+            }) {
+                return Err(invalid("invalid timed capability fixture"));
+            }
+        }
     }
     let mut calls: Vec<Invocation> = match std::fs::read(root.join("invocations.json")) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
@@ -552,6 +587,7 @@ pub fn inventory() -> Result<GpuInventory> {
     Ok(GpuInventory {
         devices,
         recommended_device_id,
+        single_render_device: h.adapters.len() == 1,
     })
 }
 pub fn acceleration() -> Result<crate::engines::ColmapAccelerationStatus> {

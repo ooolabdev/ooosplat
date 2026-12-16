@@ -614,6 +614,7 @@ pub async fn start_gui_inputs(
     gpu_selection: Option<crate::engines::gpu_selection::GpuSelection>,
 ) -> std::result::Result<crate::tasks::StartReceipt, crate::tasks::ServiceError> {
     crate::pipeline::input_admission::ensure_new_inputs_supported(&inputs)?;
+    let state = state.gui_submission();
     let _admission = imports.admission().await;
     if imports.is_active().await {
         return Err(crate::tasks::ServiceError::new(
@@ -860,18 +861,47 @@ pub(crate) fn paths_for_app(app: &tauri::AppHandle) -> EnginePaths {
 
 #[tauri::command]
 pub async fn check_engines(app: tauri::AppHandle) -> Vec<EngineStatus> {
-    let paths = paths_for_app(&app);
-    let (mut statuses, model) = tokio::join!(
-        paths.check_all(),
-        crate::pipeline::geometry_supervision::check_model_health(&paths.brush),
+    // This reply unlocks standard generation. Optional resources have their
+    // own IPC so neither a slow disk nor a missing model can delay it.
+    let started = std::time::Instant::now();
+    let engines = paths_for_app(&app).check_all().await;
+    let outcome = if engines.iter().all(|engine| engine.can_start) {
+        "ready"
+    } else {
+        "unavailable"
+    };
+    crate::auxiliary_log::record("core", outcome, started.elapsed());
+    engines
+}
+
+#[tauri::command]
+pub async fn check_geometry_model(
+    app: tauri::AppHandle,
+    refresh: Option<bool>,
+) -> crate::pipeline::geometry_supervision::GeometryModelHealth {
+    use crate::pipeline::geometry_supervision::GeometryModelState;
+    let started = std::time::Instant::now();
+    let refresh = refresh.unwrap_or(false);
+    crate::auxiliary_log::record("resources", "checking", started.elapsed());
+    #[cfg(feature = "e2e")]
+    crate::testing::before_geometry_model_health(refresh).await;
+    let model = crate::pipeline::geometry_supervision::check_display_model_health(
+        &paths_for_app(&app).brush,
+        refresh,
+    )
+    .await;
+    let outcome = match model.state {
+        GeometryModelState::Ready => "ready",
+        GeometryModelState::Invalid => "invalid",
+        GeometryModelState::NotConfigured => "absent",
+    };
+    crate::auxiliary_log::record("resources", outcome, started.elapsed());
+    tracing::debug!(
+        state = ?model.state,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "MoGe resource check completed"
     );
-    if let Some(brush) = statuses
-        .iter_mut()
-        .find(|engine| engine.kind == crate::engines::EngineKind::Brush)
-    {
-        brush.geometry_model = Some(model);
-    }
-    statuses
+    model
 }
 
 #[tauri::command]
@@ -1702,6 +1732,26 @@ pub struct HardwareSettingsView {
     pub settings: crate::project::catalog::HardwareSettings,
     pub inventory: crate::engines::gpu_selection::GpuInventory,
     pub accelerations: std::collections::BTreeMap<String, ColmapAccelerationStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apple_silicon: Option<AppleSilicon>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppleSilicon {
+    pub unified_memory_mb: Option<u64>,
+}
+
+fn apple_silicon() -> Option<AppleSilicon> {
+    // Unified system memory is display-only. Never advertise it as GPU VRAM.
+    cfg!(all(target_os = "macos", target_arch = "aarch64")).then(|| {
+        let mut system = sysinfo::System::new();
+        system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
+        let mb = system.total_memory() / (1024 * 1024);
+        AppleSilicon {
+            unified_memory_mb: (mb != 0).then_some(mb),
+        }
+    })
 }
 
 #[tauri::command]
@@ -1710,8 +1760,16 @@ pub async fn get_gpu_settings(
     refresh: Option<bool>,
 ) -> std::result::Result<HardwareSettingsView, SplatError> {
     let paths = paths_for_app(&app);
+    let started = std::time::Instant::now();
     let inventory =
-        crate::engines::gpu_selection::inventory(&paths, refresh.unwrap_or(false)).await?;
+        crate::engines::gpu_selection::inventory(&paths, refresh.unwrap_or(false)).await;
+    let outcome = match &inventory {
+        Ok(list) if list.devices.is_empty() => "empty",
+        Ok(_) => "ready",
+        Err(_) => "failed",
+    };
+    crate::auxiliary_log::record("inventory", outcome, started.elapsed());
+    let inventory = inventory?;
     let accelerations =
         crate::engines::gpu_selection::preview_accelerations(&paths, &inventory).await;
     let settings = catalog::hardware_settings_for_inventory(&inventory).await?;
@@ -1719,6 +1777,7 @@ pub async fn get_gpu_settings(
         settings,
         inventory,
         accelerations,
+        apple_silicon: apple_silicon(),
     })
 }
 
@@ -1749,6 +1808,7 @@ pub async fn set_gpu_settings(
         settings: settings.hardware,
         inventory,
         accelerations,
+        apple_silicon: apple_silicon(),
     })
 }
 
@@ -1771,6 +1831,7 @@ pub async fn check_geometry_capability(
         refresh.unwrap_or(false),
         Some(&lock),
         true,
+        None,
     )
     .await;
     capability::View::from_result(&result)
@@ -2032,24 +2093,11 @@ pub async fn start_gui_task(
             "已有 Gaussian 导入正在进行，请等待完成后再启动任务",
         ));
     }
-    if let Some(selection) = gpu_selection {
-        state
-            .set_gpu_selection(task_id, selection, &paths_for_app(&app))
-            .await?;
-    }
-    if let Some(failed_run) = retry_failed_run_id {
-        return state
-            .continue_identified(
-                task_id,
-                failed_run,
-                paths_for_app(&app),
-                Some(telemetry.inner().clone()),
-            )
-            .await;
-    }
     state
-        .start(
+        .start_selected(
             task_id,
+            retry_failed_run_id,
+            gpu_selection,
             paths_for_app(&app),
             Some(telemetry.inner().clone()),
         )
@@ -2116,18 +2164,15 @@ pub async fn resume_gui_task(
     }
     let engines = paths_for_app(&app);
     let telemetry = Some(telemetry.inner().clone());
-    if let Some(selection) = gpu_selection {
-        state
-            .set_project_gpu_selection(project_id, selection, &engines)
-            .await?;
-    }
-    if let Some(expected_run) = expected_run_id {
-        state
-            .resume_project_identified(project_id, expected_run, engines, telemetry)
-            .await
-    } else {
-        state.resume(project_id, engines, telemetry).await
-    }
+    state
+        .resume_project_selected(
+            project_id,
+            expected_run_id,
+            gpu_selection,
+            engines,
+            telemetry,
+        )
+        .await
 }
 
 #[tauri::command]
@@ -2195,6 +2240,9 @@ pub async fn resume_pipeline(
 }
 #[tauri::command]
 pub async fn cancel_pipeline(state: State<'_, PipelineController>) -> Result<()> {
+    // Cover the interval before TaskService has published a running task.
+    // If it committed concurrently the existing run-specific path takes over.
+    state.cancel_gui_submission();
     if let Some(task) = state
         .running()
         .await
@@ -3212,6 +3260,36 @@ pub async fn export_ply(source_path: String, destination_path: String) -> Result
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unified_memory_is_separate_from_the_inventory_and_keeps_unknown_as_null() {
+        use super::*;
+        let mut view = HardwareSettingsView {
+            settings: Default::default(),
+            inventory: crate::engines::gpu_selection::GpuInventory {
+                devices: vec![],
+                recommended_device_id: None,
+                single_render_device: false,
+            },
+            accelerations: Default::default(),
+            apple_silicon: None,
+        };
+        assert!(serde_json::to_value(&view)
+            .unwrap()
+            .get("appleSilicon")
+            .is_none());
+        for mb in [None, Some(16384)] {
+            view.apple_silicon = Some(AppleSilicon {
+                unified_memory_mb: mb,
+            });
+            let json = serde_json::to_value(&view).unwrap();
+            assert_eq!(
+                json["appleSilicon"],
+                serde_json::json!({"unifiedMemoryMb": mb})
+            );
+            assert!(json["inventory"].get("unifiedMemoryMb").is_none());
+        }
+    }
+
     #[test]
     fn tier_budget_estimates_stay_unknown_until_training_pixels_are_available() {
         use super::*;

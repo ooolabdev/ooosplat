@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat" alt="License: Apache-2.0"></a>
-  <a href="https://github.com/ooolabdev/ooosplat/tree/main"><img src="https://img.shields.io/badge/version-v0.9.1-blue?style=flat" alt="Version: v0.9.1"></a>
+  <a href="https://github.com/ooolabdev/ooosplat/tree/main"><img src="https://img.shields.io/badge/version-v0.9.2-blue?style=flat" alt="Version: v0.9.2"></a>
   <a href="#system-requirements"><img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue?style=flat" alt="Platforms: Windows, Linux, macOS"></a>
 </p>
 
@@ -24,9 +24,9 @@ Windows and the Apple Silicon macOS Alpha provide FFmpeg, FFprobe, COLMAP, and B
 
 See the [OOOSplat Roadmap](ROADMAP_EN.md) for planned work.
 
-> **0.9.1** improves generation reliability and everyday usability, adds independent background and foreground masks, and refines GPU selection, depth and normal assistance, reconstruction error guidance, previews, and exports.
+> **0.9.2** improves reconstruction and frame extraction. New tasks use low-memory training by default when supported by OOOBrush. Resumed tasks keep their original training settings.
 >
-> This page describes the 0.9.1 source on `main`. See the [Releases](https://github.com/ooolabdev/ooosplat/releases) for available installers and platform support.
+> This page describes the 0.9.2 development build. See the [Releases](https://github.com/ooolabdev/ooosplat/releases) for available installers and platform support.
 
 ## Why OOOSplat
 
@@ -59,8 +59,8 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 - **Image GPS**: Detect embedded location metadata and assist matching and reconstruction on the validated Windows x64 path. Reliable observations provide estimated north orientation and metric scale; otherwise the original workflow is used. [Scope and validation](docs/IMAGE_GPS.md)
 - **External model import**: Import standard/compressed PLY, SOG, SPZ, SPLAT, and KSPLAT from the Completed group for preview, editing, and export. New imports no longer attach accompanying COLMAP data. External files remain read-only.
 - **Three quality presets**: Optimizations and backfill are standard. Fast/Balanced/Detailed retain 6/8/12 FPS by default; advanced settings adjust each video's post-sampling rate. Manually changed clips allow at most 20% extra Bridge frames. Ordinary, panorama, and mixed inputs use point budgets based on effective pixels and reconstruction tracks. Detailed preserves source training resolution.
-- **Automatic retry**: Enabled by default, with a VRAM-based splat limit. It permits a lower point count after GPU OOM and eligible reshoot fallbacks. Turning it off disables this memory-based limit and automatic point-count retries. Completed details mark retries that actually ran.
-- **Depth and normal assistance (Beta)**: Off by default; enable it when needed. The bundled MoGe-2 model and inference runtime help recover shape and reduce floaters without additional downloads, but may increase generation time. Availability is checked at startup. On Windows, verified WebGPU is preferred, with slower CPU inference also supported; the option is disabled when unavailable. Recoverable assistance failures fall back to ordinary generation and are reported in the result. Tasks with active masks or alpha use surface normals only, without floater removal. [Requirements](docs/GENERATION_POLICY.md)
+- **Automatic retry**: Enabled by default. Allows one eligible retry with fewer splats after GPU OOM and eligible reshoot fallbacks. Turning it off does not disable low-memory training on compatible Brush builds. Completed tasks show retries that actually ran.
+- **Depth and normal assistance (Beta)**: Off by default; enable it when needed. The bundled MoGe-2 model and inference runtime help recover shape and reduce floaters without additional downloads, but may increase generation time. Windows and Ubuntu 24.04 x86_64 check inference and geometry processing separately. Each uses WebGPU if verified, or the CPU when available. On macOS, assistance still runs on the CPU. Recoverable assistance failures fall back to ordinary generation and are reported in the result. Tasks with active masks or alpha use surface normals only, without floater removal. [Requirements](docs/GENERATION_POLICY.md)
 - **Floater removal in the preview**: Projects with geometry culling data have a strength slider. Higher values hide more splats and may hide real detail. Set it to 0 to turn automatic removal off without undoing manual deletions.
 - **Transparent media**: Transparent MOV and PNG files retain their original color and Alpha. Ordinary transparent photos use separate Alpha-premultiplied RGB images and grayscale masks for SfM; training keeps the original RGBA images.
 - **Foreground and background masks**: In each input's details, choose a file, folder, or the source alpha channel independently for either mask. Both can be used together. A background mask treats masked areas as transparent; a foreground mask ignores those areas during training without requiring transparency. For external grayscale masks, black marks masked areas and white marks retained areas. A source alpha channel is used as the background mask by default and can be changed.
@@ -115,7 +115,7 @@ Videos or image sets
 
 > The current deliverable is an unsigned, unnotarized `.app`/`.dmg` Alpha for M1 or newer Apple Silicon Macs. Intel Macs and Universal Binaries are not supported.
 
-- Bundles native arm64 FFmpeg 8.1.2, a real standalone FFprobe, COLMAP 4.2.1 Ceres CPU CLI-only, and OOOBrush ooo-v1.2.0 CLI.
+- Bundles native arm64 FFmpeg 8.1.2, a real standalone FFprobe, COLMAP 4.2.1 Ceres CPU CLI-only, and OOOBrush ooo-v1.3.0 CLI.
 - Users do not install Homebrew, and OOOSplat never falls back to a Homebrew or system `PATH` engine.
 - COLMAP always uses CPU in this Alpha. Brush independently selects an available Metal graphics backend, and the UI explains this distinction.
 - Gatekeeper may block the unsigned Alpha on first launch. After confirming the app's source and integrity, follow [Apple's opening instructions](https://support.apple.com/en-us/102445) to use Open Anyway under System Settings → Privacy & Security. [macOS 15 and later no longer support the Control-click override](https://developer.apple.com/news/?id=saqachfa).
@@ -128,7 +128,7 @@ Videos or image sets
 - A graphics backend and driver supported by Brush. Brush officially supports AMD, Intel, and NVIDIA GPUs. Current end-to-end validation used NVIDIA; CPU-only software graphics backends remain unverified but are not artificially blocked by startup checks.
 - Source builds require Node.js 22.12+, Rust stable, and Tauri 2's WebKitGTK development dependencies; `.deb` users do not need these development tools.
 - Ubuntu system `ffmpeg`/`ffprobe`; self-built, hash-locked COLMAP 4.2.1 is bundled, never selected from apt or PATH.
-- OOOBrush ooo-v1.2.0 Linux x86_64 CLI, installed and verified by `npm run setup:engines`.
+- OOOBrush ooo-v1.3.0 Linux x86_64 CLI, installed and verified by `npm run setup:engines`.
 
 Install Ubuntu dependencies with:
 
@@ -142,10 +142,10 @@ sudo apt install -y \
 
 Install a working Vulkan driver for the graphics adapter, such as the proprietary NVIDIA driver or Mesa for AMD/Intel. Bundled COLMAP uses CUDA/Caspar on compatible NVIDIA devices and CPU/Ceres otherwise; Brush selects its graphics backend independently. Fully CPU-only software Vulkan has not yet been validated end to end.
 
-After downloading the `OOOSplat-0.9.1-x64-linux` Artifact from the main-branch GitHub Actions run, install it with:
+After downloading the `OOOSplat-0.9.2-x64-linux` Artifact from the main-branch GitHub Actions run, install it with:
 
 ```bash
-sudo apt install ./OOOSplat-0.9.1-x64-linux.deb
+sudo apt install ./OOOSplat-0.9.2-x64-linux.deb
 ```
 
 The `.deb` installs only FFmpeg/FFprobe through Ubuntu's package manager; pinned COLMAP and Brush runtimes are included.
@@ -154,7 +154,7 @@ The `.deb` installs only FFmpeg/FFprobe through Ubuntu's package manager; pinned
 
 Sample media: [Download from Quark Drive](https://pan.quark.cn/s/1dde892a1324) to test or try the generation workflow.
 
-1. Once the 0.9.1 installers are released: On Windows, run `OOOSplat-0.9.1-x64-windows.exe`. On an Apple Silicon Mac, open `OOOSplat-0.9.1-arm64-macos.dmg` and drag OOOSplat into Applications. On Ubuntu 24.04, run `sudo apt install ./OOOSplat-0.9.1-x64-linux.deb`.
+1. Once the 0.9.2 installers are released: On Windows, run `OOOSplat-0.9.2-x64-windows.exe`. On an Apple Silicon Mac, open `OOOSplat-0.9.2-arm64-macos.dmg` and drag OOOSplat into Applications. On Ubuntu 24.04, run `sudo apt install ./OOOSplat-0.9.2-x64-linux.deb`.
 2. Start OOOSplat and confirm that the bundled engine status in the top bar is healthy. Use the `EN / 中文` action in the upper-right corner to switch the interface language instantly.
 3. Select a draft under “Task List → New Tasks,” or choose Add, then use Add files, Add folders, or drag and drop. Wait for each source's detection; choose ordinary or panorama processing inside that source if the type is uncertain. To use masks, select an input and set its background or foreground mask in the details.
 4. Choose the projects root; OOOSplat remembers the last location.
@@ -187,9 +187,11 @@ Panoramas keep dedicated training recipes but use the effective-pixel budget rul
 
 Short videos target a minimum of 30 selected frames when the source provides enough frames. Initial and candidate sampling rates can therefore exceed the table's targets, but never exceed the source FPS or frame count.
 
-Detailed training resolution no longer uses VRAM tiers. With Automatic retry enabled, the splat budget for every input and preset is capped at 500,000 points per GiB of the selected GPU's verified memory (a conservative one million points when memory capacity is unknown). If initialization exceeds this cap, try a lower quality preset or less input material and generate again. A confirmed GPU OOM permits at most one retry at 80% of the splat count Brush confirms at failure, without lowering resolution or guessing missing counts. Turning Automatic retry off disables this memory-based cap and OOM point-count retries. Backend compatibility fallbacks and frame backfill are independent. The cap does not guarantee that OOM will never occur.
+New tasks automatically use low-memory training on compatible Brush builds. The point budget follows the formulas above, with the initialization count as its floor and no additional VRAM-based ceiling. Detailed resolution is unchanged. Saved tasks retain their recipes. Older Brush builds (including `ooo-v1.2.0`) still use FP32 and, with Automatic retry enabled, limit the budget to 500,000 splats per GiB of verified VRAM (one million if unknown).
 
-Failed, cancelled and interrupted tasks use the same Continue generation action. It validates and reuses completed work while preserving the saved policy, training resolution and steps, reshoot route, and consumed automatic-remedy allowances. When training must run again, the point budget is recalculated using current rules and the selected GPU without lifting an already-consumed OOM reduction or renewing allowances. Valid training candidates only need publication recovery; unfinished training does not resume optimizer state. Source files, published models and edits remain protected.
+Low-memory training can still run out of VRAM. With Automatic retry enabled, an explicit GPU OOM and a confirmed splat count at failure allow at most one retry at 80% of that count, without reducing resolution. There is no retry if the new ceiling would exclude initialization points or would not lower the limit. Backend compatibility fallbacks and frame backfill are independent.
+
+Failed, cancelled and interrupted tasks use the same Continue generation action. It validates and reuses completed work while preserving the saved policy, training resolution and steps, reshoot route, and consumed automatic-remedy allowances. When training must run again, the saved budget and storage mode are checked without lifting an already-consumed OOM reduction or renewing allowances. Valid training candidates only need publication recovery; unfinished training does not resume optimizer state. Source files, published models and edits remain protected.
 
 ## Project and File Locations
 
@@ -243,7 +245,7 @@ What is sent:
 | Field | Description |
 | --- | --- |
 | Install ID | A random UUID generated on first launch. No hardware serial, MAC address, or device fingerprint is read |
-| App version, OS, CPU architecture | For example `0.9.1` / `windows` / `x86_64` |
+| App version, OS, CPU architecture | For example `0.9.2` / `windows` / `x86_64` |
 | Event name | `daily_active`, `generation_started`, `generation_completed`, `generation_failed`, `pipeline_stage_completed`, `planner_evaluation`. `daily_active` is sent at most once a day, and once more on the day the app version changes |
 | Quality preset and input type | Enumerated values such as `balanced` / `video`; image inputs report `images`, and combined image and video inputs report `mixed` |
 | Stage and total durations | Milliseconds |
@@ -268,8 +270,8 @@ Consent is separate and one-time: you can send a report even with anonymous anal
 | Engine | Version/build pinned on `main` | Purpose |
 | --- | --- | --- |
 | FFmpeg / FFprobe | Windows x64 pinned 8.1-series LGPL shared month-end build (n8.1.3-9-g29e619e767); macOS arm64 8.1.2 LGPL shared; Ubuntu system packages | Video analysis and frame extraction |
-| COLMAP | `4.2.1-runtime.2`; Windows/Linux CUDA + Caspar/Ceres; macOS Ceres CPU | Feature extraction, matching, and camera reconstruction; reads pixel focal lengths from PNG XMP without an app-side workaround |
-| Brush | OOOBrush ooo-v1.2.0; Windows/Linux x64, macOS arm64 | Headless Gaussian Splatting training and PLY export |
+| COLMAP | `4.2.1-runtime.3`; Windows/Linux CUDA + Caspar/Ceres; macOS Ceres CPU | Feature extraction, matching, and camera reconstruction; reads pixel focal lengths from PNG XMP without an app-side workaround |
+| Brush | OOOBrush ooo-v1.3.0; Windows/Linux x64, macOS arm64 | Headless Gaussian Splatting training and PLY export |
 
 Windows, Ubuntu, and macOS source and integrity policies are recorded in [`engines/manifest.json`](engines/manifest.json), [`engines/manifest.linux.json`](engines/manifest.linux.json), and [`engines/manifest.macos.json`](engines/manifest.macos.json). Large engine files are not committed to Git; developers restore them with `npm run setup:engines`. Release builds verify sources, hashes, architecture, the dynamic-library closure, and Brush CLI compatibility.
 
@@ -285,7 +287,7 @@ Third-party licenses and notices are in [`licenses/`](licenses/):
 
 On Windows and Ubuntu, `npm run setup:engines` downloads and verifies COLMAP and Brush. Windows also restores pinned FFmpeg/FFprobe; Ubuntu uses system FFmpeg/FFprobe. macOS prepares its runtime through the Apple Silicon development workflow below.
 
-- COLMAP is downloaded from [**ooosplat-colmap**](https://github.com/ooolabdev/ooosplat-colmap).
+- COLMAP is downloaded from [**ooosplat-colmap**](https://github.com/ooolabdev/ooosplat-colmap/releases/tag/colmap-4.2.1-runtime.3).
 - Brush is downloaded from [**OOOBrush**](https://github.com/ooolabdev/OOOBrush).
 
 For manual installation, download the package for your platform from each repository's Releases page. Copy the extracted COLMAP contents into:
@@ -384,7 +386,7 @@ npm run package:windows
 The NSIS installer is written to:
 
 ```text
-dist-artifacts\OOOSplat-0.9.1-x64-windows.exe
+dist-artifacts\OOOSplat-0.9.2-x64-windows.exe
 ```
 
 Run `npm run setup:engines` before the first build and make Python 3.11 available for packaging only. The formal build downloads and verifies the locked MoGe-2 and native inference resources, then reuses the local cache. Installed users need neither Python nor a model download. The full model alone is about 419 MB.

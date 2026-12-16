@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat" alt="License: Apache-2.0"></a>
-  <a href="https://github.com/ooolabdev/ooosplat/tree/main"><img src="https://img.shields.io/badge/version-v0.9.1-blue?style=flat" alt="Version: v0.9.1"></a>
+  <a href="https://github.com/ooolabdev/ooosplat/tree/main"><img src="https://img.shields.io/badge/version-v0.9.2-blue?style=flat" alt="Version: v0.9.2"></a>
   <a href="#系统要求"><img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue?style=flat" alt="Platforms: Windows, Linux, macOS"></a>
 </p>
 
@@ -24,9 +24,9 @@ Windows 和 Apple Silicon macOS Alpha 均随应用提供 FFmpeg、FFprobe、COLM
 
 查看 [OOOSplat Roadmap](ROADMAP.md) 了解后续规划。
 
-> **0.9.1** 改进生成稳定性与操作体验，支持独立的背景、前景遮罩，优化显卡选择、深度与法线辅助、重建失败提示和预览导出。
+> **0.9.2** 改进了重建与抽帧流程。使用支持低显存模式的 OOOBrush 时，新任务默认启用该模式；续跑沿用原任务的训练设置。
 >
-> 本页说明 `main` 的 0.9.1 源码；已发布安装包及平台支持范围以 [Release](https://github.com/ooolabdev/ooosplat/releases) 为准。
+> 本页说明 0.9.2 开发版；已发布安装包及平台支持范围以 [Release](https://github.com/ooolabdev/ooosplat/releases) 为准。
 
 ## 核心优势
 
@@ -59,8 +59,8 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 - **图片 GPS**：识别内嵌定位信息，在通过校验的 Windows x64 路径中辅助匹配与重建，可靠时提供北向与米制尺度；信息不足自动沿用原流程。[范围及验证](docs/IMAGE_GPS.md)
 - **导入外部模型**：可从“已完成”分组导入标准/压缩 PLY、SOG、SPZ、SPLAT 和 KSPLAT，用于预览、编辑和导出；新导入不再关联附带的 COLMAP，外部文件保持只读。
 - **三种质量档位**：默认启用重建优化与自动补帧；快速／均衡／精细默认保留6／8／12 FPS，高级设置可分别调整每段视频的抽帧帧率，手动调整后每段最多额外补20%。普通、全景与混合素材统一按有效像素和重建轨迹计算点数上限；精细档保留原始训练分辨率。
-- **自动重试**：默认开启，附带点数显存保护，显存不足时可减少点数重试，也允许按既有规则调整补拍方案。关闭后不启用该点数保护或自动降点重试；实际重试后在完成详情标记。
-- **深度与法线辅助（Beta）**：默认关闭，需要时可手动开启。内置 MoGe-2 模型和推理运行库，无需额外下载，有助于还原形状、减少浮点，但可能增加耗时。启动时检测可用能力，Windows 优先使用通过检测的 WebGPU，也支持较慢的 CPU 推理；无法使用时不允许开启。辅助阶段出现可恢复错误时，优先完成普通生成并在结果中提示；启用遮罩或含 Alpha 的任务仅辅助表面方向，不做浮点剔除。[使用条件](docs/GENERATION_POLICY.md)
+- **自动重试**：默认开启。显存不足且满足条件时可减少点数重试一次，补拍也可按既有规则切换方案。关闭自动重试不影响新版 Brush 的低显存模式。完成详情只标记实际发生的重试。
+- **深度与法线辅助（Beta）**：默认关闭，需要时可手动开启。内置 MoGe-2 模型和推理运行库，无需额外下载，有助于还原形状、减少浮点，但可能增加耗时。Windows 和 Ubuntu 24.04 x86_64 会分别检测推理与几何计算。通过检测的部分使用 WebGPU，其余部分在可用时使用 CPU。macOS 的辅助计算仍使用 CPU。辅助阶段出现可恢复错误时，优先完成普通生成并在结果中提示；启用遮罩或含 Alpha 的任务仅辅助表面方向，不做浮点剔除。[使用条件](docs/GENERATION_POLICY.md)
 - **预览剔除强度**：有几何剔除数据的项目可以在预览中调整自动隐藏的浮点。数值越大，剔除越多；过强可能隐藏真实细节，调回 0 可关闭自动剔除，不影响手动删除。
 - **透明素材**：支持透明 MOV 和 PNG，保留原始颜色与 Alpha；普通透明图片为 SfM 单独生成 Alpha 预乘 RGB 和灰度 Mask，训练仍使用原 RGBA。
 - **前景与背景遮罩**：每组素材可在详情中独立选择文件、文件夹或本素材的透明通道作为遮罩，两种遮罩可以同时使用。背景遮罩将遮住的区域作为透明背景处理；前景遮罩在训练时忽略这些区域，不要求它们变透明。外部灰度遮罩黑色表示遮住，白色表示保留；自带透明通道默认作为背景，可手动更改。
@@ -115,7 +115,7 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 
 > 当前交付为未签名、未公证的 `.app`/`.dmg` Alpha，仅支持 M1 或更新的 Apple Silicon Mac，不支持 Intel Mac 或 Universal Binary。
 
-- 内置原生 arm64 FFmpeg 8.1.2、独立 FFprobe、COLMAP 4.2.1 Ceres CPU CLI-only 和 OOOBrush ooo-v1.2.0 CLI。
+- 内置原生 arm64 FFmpeg 8.1.2、独立 FFprobe、COLMAP 4.2.1 Ceres CPU CLI-only 和 OOOBrush ooo-v1.3.0 CLI。
 - 用户不需要安装 Homebrew，也不会回退到 Homebrew 或系统 `PATH` 中的同名程序。
 - COLMAP 固定使用 CPU；Brush 独立选择可用的 Metal 图形后端，界面会明确显示该原因。
 - 首次打开未签名版本时，macOS Gatekeeper 可能阻止启动。确认应用来自可信来源且未被修改后，可按 [Apple 官方打开说明](https://support.apple.com/zh-cn/102445)，在“系统设置 → 隐私与安全性”中选择“仍要打开”；[macOS 15 及以上不再支持右键绕过该提示](https://developer.apple.com/news/?id=saqachfa)。
@@ -128,7 +128,7 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 - Brush 支持的图形后端和对应驱动；Brush 官方支持 AMD、Intel 和 NVIDIA GPU。当前端到端验证使用 NVIDIA GPU，CPU-only 软件图形后端尚未验证，但不会被启动检查人为阻止。
 - 从源码构建需要 Node.js 22.12+、Rust stable 和 Tauri 2 的 WebKitGTK 开发依赖；安装 `.deb` 的用户不需要这些开发工具。
 - Ubuntu 24.04 系统 `ffmpeg`、`ffprobe`；COLMAP 4.2.1 使用校验后随应用分发的自编译版本，不使用 apt/PATH COLMAP。
-- OOOBrush ooo-v1.2.0 Linux x86_64 CLI，由 `npm run setup:engines` 下载并校验。
+- OOOBrush ooo-v1.3.0 Linux x86_64 CLI，由 `npm run setup:engines` 下载并校验。
 
 Ubuntu 依赖安装：
 
@@ -142,10 +142,10 @@ sudo apt install -y \
 
 请为显卡安装可用的 Vulkan 驱动（例如 NVIDIA 专有驱动，或 AMD/Intel 的 Mesa 驱动）。内置 COLMAP 在兼容 NVIDIA 设备上使用 CUDA/Caspar，否则使用 CPU/Ceres；Brush 独立选择图形后端。完全 CPU-only 的软件 Vulkan 后端尚未完成端到端验证。
 
-从 main 分支 GitHub Actions 下载 `OOOSplat-0.9.1-x64-linux` Artifact 后，可执行：
+从 main 分支 GitHub Actions 下载 `OOOSplat-0.9.2-x64-linux` Artifact 后，可执行：
 
 ```bash
-sudo apt install ./OOOSplat-0.9.1-x64-linux.deb
+sudo apt install ./OOOSplat-0.9.2-x64-linux.deb
 ```
 
 `.deb` 仅通过 Ubuntu 包管理器安装 FFmpeg/FFprobe；锁定的 COLMAP 和 Brush 已包含在安装包中。
@@ -154,7 +154,7 @@ sudo apt install ./OOOSplat-0.9.1-x64-linux.deb
 
 测试素材：[夸克网盘下载](https://pan.quark.cn/s/1dde892a1324)，可用于测试或体验生成流程。
 
-1. 0.9.1 安装包发布后：Windows 运行 `OOOSplat-0.9.1-x64-windows.exe`；Apple Silicon Mac 打开 `OOOSplat-0.9.1-arm64-macos.dmg` 并将 OOOSplat 拖入“应用程序”；Ubuntu 24.04 使用 `sudo apt install ./OOOSplat-0.9.1-x64-linux.deb`。
+1. 0.9.2 安装包发布后：Windows 运行 `OOOSplat-0.9.2-x64-windows.exe`；Apple Silicon Mac 打开 `OOOSplat-0.9.2-arm64-macos.dmg` 并将 OOOSplat 拖入“应用程序”；Ubuntu 24.04 使用 `sudo apt install ./OOOSplat-0.9.2-x64-linux.deb`。
 2. 启动 OOOSplat，确认顶栏中的内置引擎状态正常；可使用右上角的 `EN / 中文` 按钮即时切换界面语言。
 3. 在右侧“任务列表 → 新任务”中选择草稿或点击“新增”，通过“添加文件”“添加文件夹”或拖放加入素材。等待逐项检测完成；无法确定时，在对应素材内选择普通或全景类型。 如需遮罩，选中素材后在详情中指定背景或前景遮罩。
 4. 选择项目根目录；程序会记住上次使用的位置。
@@ -189,9 +189,11 @@ sudo apt install ./OOOSplat-0.9.1-x64-linux.deb
 
 短视频会尽量保留至少 30 张画面；源帧不足时使用全部可用画面。因此实际初始和候选采样率可能高于表中的目标值，但不会超过源帧率或源素材帧数。
 
-精细档训练分辨率不再按显存分档。开启“自动重试”时，所有素材和档位的点数预算还受所选 GPU 的可信显存约束（每 GiB 最多50万点；容量未知时采用100万点的保守上限）。如果初始化本身超过保护上限，则建议降低档位或减少素材量后重新生成。明确 GPU OOM 后最多重试一次，上限取 Brush 在本次失败时确认点数的80%，不降低分辨率、不猜测未知点数。关闭自动重试时不启用上述显存点数保护或降点重试。兼容后端回退及自动补帧不受此开关控制；点数保护不保证不会显存不足。
+支持低显存模式的 Brush 会为新任务自动启用该模式，不再按显存容量截断点数预算。训练上限仍按上方公式计算，且不低于初始化点数；精细档分辨率不变。旧任务沿用已保存的配方。旧版 Brush（包括 `ooo-v1.2.0`）仍使用 FP32，开启自动重试时保留每 GiB 50 万点的限制（容量未知时为 100 万点）。
 
-失败、取消和中断统一通过“继续生成”处理，校验并复用有效成果，保留原策略、训练分辨率与步数、补拍路线及已消耗的自动补救次数。实际需要重新训练时，会按当前点数公式及所选显卡重新核算预算，并保留已发生的降点约束；不重置补救额度。已有有效训练候选时只恢复发布；未完成训练不属于优化器断点续训。原素材、已发布模型和编辑结果保持不变。
+低显存模式不能保证不会发生显存不足。开启自动重试后，只有 Brush 明确报告 GPU 显存不足并确认失败时的点数，才会尝试把上限降至该点数的 80%，最多重试一次，不降低分辨率。如果新上限不足以容纳初始化点数，或无法有效降点，则不重试。兼容后端回退及自动补帧不受此开关控制。
+
+失败、取消和中断统一通过“继续生成”处理，校验并复用有效成果，保留原策略、训练分辨率与步数、补拍路线及已消耗的自动补救次数。实际需要重新训练时，会校验已保存的预算和存储模式，并保留已发生的降点约束；不重置补救额度。已有有效训练候选时只恢复发布；未完成训练不属于优化器断点续训。原素材、已发布模型和编辑结果保持不变。
 
 ## 项目与文件位置
 
@@ -245,7 +247,7 @@ OOOSplat 默认开启匿名使用统计，用于了解稳定性和各阶段耗�
 | 字段 | 说明 |
 | --- | --- |
 | 安装 ID | 首次启动生成的随机 UUID，不读取硬件序列号、MAC 地址或设备指纹 |
-| 应用版本、操作系统、CPU 架构 | 例如 `0.9.1` / `windows` / `x86_64` |
+| 应用版本、操作系统、CPU 架构 | 例如 `0.9.2` / `windows` / `x86_64` |
 | 事件名 | `daily_active`、`generation_started`、`generation_completed`、`generation_failed`、`pipeline_stage_completed`、`planner_evaluation`。`daily_active` 每天最多一次，应用升级后当天会再报一次 |
 | 质量档位与输入类型 | 枚举值，例如 `balanced` / `video`；图片输入报 `images`，图片与视频混合输入报 `mixed` |
 | 阶段耗时与总耗时 | 毫秒 |
@@ -270,8 +272,8 @@ OOOSplat 默认开启匿名使用统计，用于了解稳定性和各阶段耗�
 | 引擎 | 当前 `main` 固定版本/构建 | 用途 |
 | --- | --- | --- |
 | FFmpeg / FFprobe | Windows x64 8.1 系列 LGPL shared 月末锁定构建（n8.1.3-9-g29e619e767）；macOS arm64 8.1.2 LGPL shared；Ubuntu 系统包 | 视频分析与抽帧 |
-| COLMAP | `4.2.1-runtime.2`；Windows/Linux CUDA + Caspar/Ceres；macOS Ceres CPU | 特征、匹配和相机重建；直接读取 PNG 的 XMP 像素焦距，无需应用补丁 |
-| Brush | OOOBrush ooo-v1.2.0；Windows/Linux x64、macOS arm64 | 无界面 Gaussian Splatting 训练与 PLY 导出 |
+| COLMAP | `4.2.1-runtime.3`；Windows/Linux CUDA + Caspar/Ceres；macOS Ceres CPU | 特征、匹配和相机重建；直接读取 PNG 的 XMP 像素焦距，无需应用补丁 |
+| Brush | OOOBrush ooo-v1.3.0；Windows/Linux x64、macOS arm64 | 无界面 Gaussian Splatting 训练与 PLY 导出 |
 
 Windows、Ubuntu 和 macOS 的来源与校验策略分别记录在 [`engines/manifest.json`](engines/manifest.json)、[`engines/manifest.linux.json`](engines/manifest.linux.json) 和 [`engines/manifest.macos.json`](engines/manifest.macos.json)。大型引擎文件不会提交到 Git；开发者通过 `npm run setup:engines` 恢复本地运行时。Release 打包前会校验来源、哈希、架构、动态库闭包和 Brush CLI 参数。
 
@@ -287,7 +289,7 @@ Windows、Ubuntu 和 macOS 的来源与校验策略分别记录在 [`engines/man
 
 Windows 和 Ubuntu 使用 `npm run setup:engines` 下载并校验 COLMAP 和 Brush。Windows 还会恢复锁定的 FFmpeg/FFprobe，Ubuntu 使用系统 FFmpeg/FFprobe；macOS 按下方 Apple Silicon 开发流程准备运行时。
 
-- COLMAP 从 [**ooosplat-colmap**](https://github.com/ooolabdev/ooosplat-colmap) 下载。
+- COLMAP 从 [**ooosplat-colmap**](https://github.com/ooolabdev/ooosplat-colmap/releases/tag/colmap-4.2.1-runtime.3) 下载。
 - Brush 从 [**OOOBrush**](https://github.com/ooolabdev/OOOBrush) 下载。
 
 如需手动安装，请从两个仓库的 Releases 下载对应平台的包。COLMAP 解压后的内容放到：
@@ -386,7 +388,7 @@ npm run package:windows
 NSIS 安装包输出到：
 
 ```text
-dist-artifacts\OOOSplat-0.9.1-x64-windows.exe
+dist-artifacts\OOOSplat-0.9.2-x64-windows.exe
 ```
 
 首次构建前运行 `npm run setup:engines`，并准备 Python 3.11（仅构建时使用）。正式打包自动下载并校验锁定的 MoGe-2 与原生推理库，随后复用本地缓存；用户安装后无需 Python 或模型下载。完整模型单文件约 419 MB。

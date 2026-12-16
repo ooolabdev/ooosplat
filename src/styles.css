@@ -345,9 +345,8 @@ button.generation-gpu-trigger:hover:not(:disabled), .generation-gpu-trigger[aria
 .generation-gpu-value { min-width: 0; padding: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .generation-gpu-arrow { height: 32px; display: grid; place-items: center; color: var(--muted); }
 button.generation-gpu-trigger:hover:not(:disabled) .generation-gpu-arrow, .generation-gpu-trigger[aria-expanded="true"] .generation-gpu-arrow { color: var(--ink); }
-.generation-gpu-selector.readonly .generation-gpu-icon, .generation-gpu-selector.readonly .generation-gpu-label, .generation-gpu-selector.readonly .generation-gpu-trigger, .generation-gpu-selector.readonly .generation-gpu-arrow { color: var(--text-readonly); }
-.generation-gpu-selector.readonly .generation-gpu-trigger { cursor: default; }
-.generation-gpu-selector.readonly .generation-gpu-arrow { opacity: .55; }
+.generation-gpu-selector.readonly .generation-gpu-icon, .generation-gpu-selector.readonly .generation-gpu-label, .generation-gpu-selector.readonly .generation-gpu-value { color: var(--text-readonly); }
+.generation-gpu-selector.readonly .generation-gpu-value { grid-column: 2; font-size: 12px; white-space: normal; overflow-wrap: anywhere; }
 .generation-gpu-recommended { color: var(--muted); font-size: 11px; white-space: nowrap; }
 .generation-gpu-menu, .material-mask-menu { position: fixed; z-index: 70; overflow-y: auto; overscroll-behavior: contain; padding: 4px; color: var(--ink); background: var(--paper); border: 1px solid var(--line); border-radius: 7px; box-shadow: 0 8px 24px rgba(19, 26, 39, .16); scrollbar-width: thin; scrollbar-color: var(--scrollbar-thumb) transparent; }
 .generation-gpu-option { display: grid; grid-template-columns: minmax(0, 1fr) max-content 18px; align-items: center; gap: 8px; min-height: 34px; padding: 6px 8px; border-radius: 4px; font-size: 12px; line-height: 1.4; cursor: pointer; }
@@ -360,9 +359,33 @@ button.generation-gpu-trigger:hover:not(:disabled) .generation-gpu-arrow, .gener
 .generation-hardware-states .acceleration-status + .acceleration-status { border-left: 1px solid var(--line); }
 .hardware-check-again { justify-self: start; grid-column: 1 / -1; padding: 0; border: 0; background: transparent; color: var(--blue); font-size: 11px; cursor: pointer; }
 .hardware-check-again:disabled { opacity: .5; cursor: default; }
+.hardware-device-recovery { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; padding: 12px 14px; font-size: 12px; line-height: 1.5; }
+.hardware-device-recovery > span { flex-basis: 100%; display: flex; align-items: center; gap: 8px; color: var(--amber); }
+.hardware-device-recovery > span svg { flex: none; }
+.hardware-device-recovery button { overflow-wrap: anywhere; text-align: left; }
+.apple-device { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; align-items: center; gap: 3px 10px; padding: 14px; line-height: 1.45; overflow-wrap: anywhere; }
+.apple-device svg { color: var(--blue); }
+.apple-device strong { color: var(--ink); font-size: 14px; font-weight: 600; }
+.apple-device small { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.apple-hardware-stages { margin: 0; border-top: 1px solid var(--line); padding: 6px 14px; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.apple-hardware-stages > div { display: grid; grid-template-columns: minmax(0, 1fr) fit-content(45%); align-items: start; gap: 4px 10px; padding: 7px 0; }
+.apple-hardware-stages dt { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 10px; color: var(--ink); }
+.apple-hardware-stages dt svg { margin: 1px auto 0; color: var(--muted); }
+.apple-hardware-stages dt small { color: var(--muted); font-size: 11px; }
+.apple-hardware-stages dd { margin: 0; min-width: 0; }
+.apple-hardware-stages dd:first-of-type { display: flex; justify-content: flex-end; align-items: center; gap: 4px; color: var(--ink); font-weight: 600; text-align: right; }
+.apple-hardware-stages dd:first-of-type svg { flex: none; }
+.apple-hardware-stages dd.gpu { color: var(--blue); }
+.apple-hardware-stages dd.warning { color: var(--amber); }
+.apple-hardware-stages dd + dd { grid-column: 1 / -1; padding-left: 30px; font-size: 11px; color: var(--muted); }
+.settings-content .apple-device, .settings-content .hardware-device-recovery { padding: 19px 0; border-bottom: 1px solid var(--line); }
 @container generation-hardware (max-width: 365px) {
   .generation-hardware-states { grid-template-columns: minmax(0, 1fr); }
   .generation-hardware-states .acceleration-status + .acceleration-status { border-left: 0; border-top: 1px solid var(--line); }
+  .apple-device { grid-template-columns: 20px minmax(0, 1fr); }
+  .apple-device small { grid-column: 2; }
+  .apple-device, .apple-hardware-stages { padding-inline: 10px; }
+  .apple-hardware-stages > div { column-gap: 6px; }
 }
 .process-metrics small { color: var(--faint); font-size: 10px; text-transform: uppercase; letter-spacing: .06em; }
 .process-metrics b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 12px/1.25 "Cascadia Mono", "Microsoft YaHei UI", monospace; }
@@ -720,7 +743,6 @@ button.generation-gpu-trigger:hover:not(:disabled) .generation-gpu-arrow, .gener
 .record-name-editor input { flex: 1 1 100px; min-width: 0; max-width: 100%; height: 28px; padding: 0 6px; border: 1px solid var(--line-dark); border-radius: 4px; color: var(--ink); background: var(--input-surface); font: 14px var(--font-sans); }
 .record-name-editor input:focus { outline: 2px solid var(--focus-ring, #1e5cff); outline-offset: -1px; }
 .record-name-editor input[aria-invalid="true"] { border-color: var(--red); outline-color: var(--red); }
-.record-name-editor .record-name-restore { width: auto; max-width: 100%; padding: 0 4px; font-size: 11px; }
 .record-name-editor .record-name-save { color: var(--blue); }
 .record-name-editor [role="alert"] { flex-basis: 100%; color: var(--red); font-size: 12px; }
 .project-status { flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%; background: var(--faint); }

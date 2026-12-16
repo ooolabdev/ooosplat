@@ -7,9 +7,9 @@ autobins = false
 
 [features]
 default = []
-geometry-core = ["dep:image", "dep:tokio-util", "dep:tempfile", "dep:bytemuck", "dep:windows"]
+geometry-core = ["dep:image", "dep:tokio-util", "dep:tempfile", "dep:bytemuck", "dep:windows", "dep:objc2", "dep:objc2-foundation"]
 geometry-gpu = ["geometry-core", "dep:wgpu", "dep:bytemuck", "dep:pollster"]
-worker = ["dep:ort", "dep:image", "dep:windows", "dep:objc2", "dep:objc2-foundation", "dep:tempfile", "geometry-gpu"]
+worker = ["dep:ort", "geometry-gpu"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

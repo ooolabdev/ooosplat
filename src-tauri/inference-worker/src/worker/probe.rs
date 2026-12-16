@@ -43,8 +43,8 @@ fn tensor_info(name: &[u8]) -> Vec<u8> {
 
 fn graph() -> Vec<u8> {
     // MatMul(A, W) with a real runtime input and a 1 MiB initializer. The
-    // initializer also lets native inventory observe device allocation at
-    // session creation, before accepting any GPU work on this device.
+    // initializer is uploaded during setup. Measure only after setup so
+    // that allocating the weights alone cannot qualify an adapter.
     let mut weights = Vec::new();
     number(&mut weights, 1, EDGE);
     number(&mut weights, 1, EDGE);
@@ -81,7 +81,6 @@ pub(super) fn run(request: &Request, runtime: &Runtime) -> Result<serde_json::Va
     std::fs::write(&path, graph())?;
     let mut session = runtime.session(&path)?;
     let input = Tensor::from_array(([EDGE, EDGE], vec![0.25f32; EDGE * EDGE]))?;
-    #[cfg(windows)]
     let before =
         webgpu::physical::Snapshot::capture().ok_or(GpuCompatibility::AdapterUnconfirmed)?;
     {
@@ -110,7 +109,6 @@ pub(super) fn run(request: &Request, runtime: &Runtime) -> Result<serde_json::Va
             &mut session,
             &request.job_id,
             index,
-            #[cfg(windows)]
             before,
             #[cfg(windows)]
             request.webgpu_binding.as_ref(),

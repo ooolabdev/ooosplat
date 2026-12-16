@@ -3,6 +3,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { brushLock } from "./brush-runtime.mjs";
+import { colmapRelease, runtimeLock } from "./colmap-runtime.mjs";
 import { assertWindowsFfmpegRelease } from "./ffmpeg-release-policy.mjs";
 
 const workspace = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -146,20 +147,22 @@ const expectedEngines = new Map([
   ["Brush", { license: "Apache-2.0", file: "licenses/Brush-LICENSE.txt" }],
 ]);
 const manifest = JSON.parse(readText("engines/manifest.json"));
-const colmapRuntime = JSON.parse(readText("engines/colmap-runtime.json"));
-assert(colmapRuntime.repository === "ooolabdev/ooosplat-colmap", "COLMAP runtime repository is incorrect.");
-assert(colmapRuntime.releaseTag === "colmap-4.2.1-runtime.2", "COLMAP runtime release tag is incorrect.");
-assert(colmapRuntime.sourceCommit === "bd1fcf654d2dd8fefa1466999c190a246f83f4b9", "COLMAP source commit is incorrect.");
-for (const [platform, runtime] of Object.entries(colmapRuntime.platforms ?? {})) {
-  for (const [name, value] of Object.entries({ archive: runtime.archiveSha256, inventory: runtime.integritySha256, buildInfo: runtime.buildInfoSha256 })) {
-    assert(/^[a-f0-9]{64}$/i.test(value ?? ""), `${platform} COLMAP ${name} hash is not pinned.`);
-  }
-  assert(runtime.sourceUrl?.startsWith(`https://github.com/ooolabdev/ooosplat-colmap/releases/download/${colmapRuntime.releaseTag}/`), `${platform} COLMAP URL is not pinned to the fork Release.`);
-}
+assert(runtimeLock.sourceCommit === "bd1fcf654d2dd8fefa1466999c190a246f83f4b9", "COLMAP source commit is incorrect.");
 assert(manifest.schemaVersion >= 2, "Engine manifest schemaVersion must include license mappings.");
 assert(manifest.engines?.length === 3, "License verification expects exactly the three direct native engines.");
 
 const thirdParty = readText("licenses/THIRD_PARTY_NOTICES.txt");
+for (const platform of ["windows", "linux", "macos"]) {
+  const runtime = colmapRelease(platform);
+  assertContains(thirdParty, runtime.releaseTag, "THIRD_PARTY_NOTICES.txt");
+  if (runtime.runtimeRevision === 3) {
+    assertContains(thirdParty, runtime.scriptCommit, "THIRD_PARTY_NOTICES.txt");
+    assertContains(thirdParty, runtime.sourcePatch.id, "THIRD_PARTY_NOTICES.txt");
+  }
+  if (platform === "windows") {
+    assertContains(thirdParty, "OpenBLAS 0.3.33", "THIRD_PARTY_NOTICES.txt");
+  }
+}
 const inferenceLock = JSON.parse(readText("engines/inference-runtime.json"));
 assert(inferenceLock.model.originalWeights.license === "MIT", "The original MoGe-2 weight license must be recorded.");
 assert(inferenceLock.model.provenance.length === 3 && inferenceLock.model.provenance.every(file => /^[a-f0-9]{64}$/.test(file.sha256)), "MoGe-2 distribution provenance must be hash-locked.");
@@ -189,8 +192,11 @@ const windowsFfmpeg = manifest.engines.find((engine) => engine.name === "FFmpeg 
 const windowsBrush = brushLock("windows");
 assert(manifest.requiredFiles.find(file => file.path === "engines/brush/brush_app.exe")?.sha256 === windowsBrush.binarySha256,
   "Windows Brush required binary hash must match the pinned OOOBrush CLI.");
+assertContains(thirdParty, `Version: OOOBrush ${windowsBrush.releaseTag} (headless`, "THIRD_PARTY_NOTICES.txt");
 for (const platform of ["windows", "linux", "macos"]) {
   const brush = brushLock(platform);
+  assert(brush.releaseTag === windowsBrush.releaseTag && brush.commit === windowsBrush.commit
+    && brush.version === windowsBrush.version, "All platforms must use the same reviewed OOOBrush release.");
   assertContains(thirdParty, brush.sourceUrl, "THIRD_PARTY_NOTICES.txt");
   assertContains(thirdParty, brush.commit, "THIRD_PARTY_NOTICES.txt");
 }
@@ -201,12 +207,7 @@ assertContains(thirdParty, windowsFfmpeg.sourceUrl, "THIRD_PARTY_NOTICES.txt");
 
 const linuxManifest = JSON.parse(readText("engines/manifest.linux.json"));
 assert(linuxManifest.schemaVersion >= 2, "Linux engine manifest schemaVersion must include license mappings.");
-assert(linuxManifest.brush?.version === "1.2.0", "Linux Brush version is incorrect.");
-assert(
-  linuxManifest.brush?.sourceUrl ===
-    "https://github.com/ooolabdev/OOOBrush/releases/download/ooo-v1.2.0/OOOBrush-x86_64-unknown-linux-gnu.tar.gz",
-  "Linux Brush release archive is incorrect.",
-);
+// brushLock above verifies the exact release tag, commit and target archive URL.
 assert(linuxManifest.brush?.license === "Apache-2.0", "Linux Brush license identifier is incorrect.");
 assert(
   linuxManifest.brush?.licenseFiles?.length === 1 && linuxManifest.brush.licenseFiles[0] === "licenses/Brush-LICENSE.txt",

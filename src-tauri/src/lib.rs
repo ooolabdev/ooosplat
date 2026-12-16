@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 
 mod appearance;
+mod auxiliary_log;
 pub mod commands;
 pub mod diagnostics;
 pub mod engines;
@@ -97,6 +98,8 @@ pub fn run_app() {
             if webview.label() == "main"
                 && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
             {
+                // A reloaded webview cannot cancel the previous page's IPC.
+                pipeline::geometry_supervision::capability::cancel_preview();
                 if let Some(controller) = webview.try_state::<mcp::exports::ExportController>() {
                     controller.page_loading(webview.app_handle().clone());
                 }
@@ -104,6 +107,7 @@ pub fn run_app() {
         })
         .setup(|app| {
             use tauri::Manager;
+            auxiliary_log::initialize();
             appearance::initialize(app)?;
             let tasks = app.state::<commands::PipelineController>().inner().clone();
             tasks.attach(app.handle().clone());
@@ -150,6 +154,7 @@ pub fn run_app() {
             commands::start_gui_inputs,
             updates::check_app_update,
             commands::check_engines,
+            commands::check_geometry_model,
             commands::check_colmap_acceleration,
             commands::probe_and_plan,
             commands::analyze_input,
@@ -224,6 +229,23 @@ pub fn run_app() {
             diagnostics::prepare_error_report,
             diagnostics::send_error_report,
         ])
-        .run(context)
-        .expect("failed to run OOOSplat");
+        .build(context)
+        .expect("failed to build OOOSplat")
+        .run(|_, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                // Exit is final (a window close request can be vetoed). Give
+                // owned probe jobs time to reap, including the Unix TERM grace.
+                tauri::async_runtime::block_on(async {
+                    if tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        pipeline::geometry_supervision::capability::shutdown_checks(),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        tracing::warn!("Auxiliary check cleanup did not finish before exit");
+                    }
+                });
+            }
+        });
 }

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores/appStore";
 import { useGaussianTransformStore } from "../stores/gaussianTransformStore";
 import { LanguageProvider } from "../i18n";
-import type { ProjectSummary } from "../types/pipeline";
+import type { EngineStatus, GeometryModelHealth, ProjectSummary } from "../types/pipeline";
 import packageMetadata from '../../package.json';
 import { createGenerationDraft, loadTaskWorkspace, saveTaskWorkspace, TASK_WORKSPACE_STORAGE_KEY } from './taskWorkspace';
 import type { GenerationInputs, InputSource, InputsInspection, MaskRole, MaskSource, MaterialInput, MaterialMasks } from '../types/inputs';
@@ -53,7 +53,10 @@ const mocks = vi.hoisted(() => ({
   onInputDragDrop: vi.fn(),
   getGpuSettings: vi.fn(),
   setGpuSettings: vi.fn(),
+  checkGeometryModel: vi.fn(),
+  checkGeometryCapability: vi.fn(),
   checkGeometryCapabilities: vi.fn(),
+  cancelGeometryCapability: vi.fn(),
 }));
 
 vi.mock("../lib/updates", () => ({ checkAppUpdate: mocks.checkAppUpdate, copyUpdateText: vi.fn() }));
@@ -103,8 +106,10 @@ vi.mock("../lib/backend", () => ({
   startReshootPipeline: mocks.startReshootPipeline,
   getGpuSettings: mocks.getGpuSettings,
   setGpuSettings: mocks.setGpuSettings,
+  checkGeometryModel: mocks.checkGeometryModel,
+  checkGeometryCapability: mocks.checkGeometryCapability,
   checkGeometryCapabilities: mocks.checkGeometryCapabilities,
-  cancelGeometryCapability: vi.fn().mockResolvedValue(undefined),
+  cancelGeometryCapability: mocks.cancelGeometryCapability,
 }));
 
 vi.mock("../components/GaussianViewer", () => ({
@@ -132,6 +137,9 @@ const project: ProjectSummary = {
   registeredRatio: 0.9,
   points3d: 10_000,
   failureMessage: null,
+};
+const brush: EngineStatus = {
+  kind: "brush", path: "E:/engines/brush.exe", exists: true, canStart: true, version: null, cpuOnly: null, acceleration: null, detail: "",
 };
 
 const flush = async () => {
@@ -208,6 +216,10 @@ describe("App preview workspace", () => {
     await act(async () => container.querySelector<HTMLButtonElement>('.material-input-menu button:first-child')!.click());
     await flush();
   };
+  const addVideo = async (id: string) => {
+    mocks.inspectMaterialInputs.mockImplementation(inputs => Promise.resolve(maskInspection(inputs)));
+    await addMaskTestMaterials([maskItem(id, { kind: "video", path: "E:/" + id + ".mov" })]);
+  };
   const selectMaterial = async (id: string) => {
     await act(async () => container.querySelector<HTMLButtonElement>(`[data-material-id="${id}"] .material-row-main`)!.click());
     await flush();
@@ -261,6 +273,9 @@ describe("App preview workspace", () => {
       }] },
     });
     mocks.setGpuSettings.mockReset();
+    mocks.checkGeometryModel.mockReset().mockResolvedValue({ state: "ready", path: "E:/models/moge2.onnx", detail: "" });
+    mocks.checkGeometryCapability.mockReset().mockResolvedValue({ state: "gpu", reason: null });
+    mocks.cancelGeometryCapability.mockReset().mockResolvedValue(undefined);
     mocks.checkGeometryCapabilities.mockReset().mockResolvedValue({
       full: { state: "gpu", reason: null }, normalsOnly: { state: "gpu", reason: null },
     });
@@ -677,6 +692,36 @@ describe("App preview workspace", () => {
     expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[2]).toEqual({version:9,autoRetryEnabled:false,geometryAssistanceEnabled:false,frameSamplingRatio:null,frameSamplingFps:null});
   });
 
+  it('repairs an old draft GPU explicitly on Apple Silicon while keeping assistance off and the default unchanged', async () => {
+    const selection = { localDeviceId: "mac", deviceKind: "integratedGpu", selectionConfidence: "uniqueModel" };
+    mocks.getGpuSettings.mockResolvedValue({
+      settings: { defaultGpu: null, askOnMultipleGpus: true },
+      appleSilicon: { unifiedMemoryMb: 24576 },
+      inventory: { recommendedDeviceId: "mac", devices: [{
+        ...selection, name: "Apple M4 Pro", vendor: "Apple", adapterIndex: 0, totalMemoryMb: null, driver: null,
+        colmapCompatible: false, colmapGpuIndex: null, recommended: true, duplicateModel: false,
+      }] },
+    });
+    mocks.checkGeometryCapabilities.mockClear();
+    // The initial mount has already saved a concrete selection in this draft.
+    await act(async () => root.render(<LanguageProvider><App key="apple-silicon" /></LanguageProvider>));
+    await flush();
+    const hardware = () => container.querySelector(".generation-hardware")!;
+    expect(hardware().textContent).toContain("无法确认所选显卡");
+    expect(hardware().textContent).not.toContain("Metal");
+    expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
+    const choose = [...hardware().querySelectorAll("button")].find(item => item.textContent === "选择 Apple M4 Pro")!;
+    await act(async () => choose.click());
+    await flush();
+    expect(mocks.checkGeometryCapabilities).toHaveBeenCalledExactlyOnceWith(selection, false);
+    expect(hardware().textContent).toContain("GPU 可用");
+    const control = container.querySelector<HTMLButtonElement>(".geometry-assistance-switch")!;
+    expect(control.disabled).toBe(false);
+    expect(control.getAttribute("aria-checked")).toBe("false");
+    expect(control.getAttribute("aria-describedby")?.split(" ")).toContain(hardware().querySelector("dl > div:last-child")?.id);
+    expect(mocks.setGpuSettings).not.toHaveBeenCalled();
+  });
+
   it('keeps the Beta assistance switch independent of quality, retry and material analysis', async () => {
     const control = () => container.querySelector<HTMLButtonElement>('.geometry-assistance-switch')!;
     expect(control().getAttribute('aria-checked')).toBe('false');
@@ -717,6 +762,222 @@ describe("App preview workspace", () => {
     expect(container.querySelector('.detail-error')).toBeNull();
   });
 
+  it('starts all three reads in parallel but waits for the core Brush check before running inference', async () => {
+    const { checkEngines } = await import("../lib/backend");
+    let finish!: (engines: EngineStatus[]) => void;
+    vi.mocked(checkEngines).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    mocks.checkGeometryModel.mockClear();
+    mocks.getGpuSettings.mockClear();
+    mocks.checkGeometryCapabilities.mockClear();
+    await act(async () => root.render(<LanguageProvider><App key="slow-core" /></LanguageProvider>));
+    await flush();
+    expect(mocks.checkGeometryModel).toHaveBeenCalledExactlyOnceWith(false);
+    expect(mocks.getGpuSettings).toHaveBeenCalledExactlyOnceWith(false);
+    expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
+    await addVideo("slow-core");
+    expect(container.querySelector<HTMLButtonElement>(".primary-action")!.disabled).toBe(true);
+    await act(async () => finish([brush]));
+    expect(mocks.checkGeometryCapabilities).toHaveBeenCalledOnce();
+    expect(container.querySelector<HTMLButtonElement>(".primary-action")!.disabled).toBe(false);
+  });
+
+  it.each([false, true])('allows ordinary generation during optional resource checks (queue=%s)', async queued => {
+    const { checkEngines } = await import("../lib/backend");
+    vi.mocked(checkEngines).mockResolvedValueOnce([brush]);
+    let finish!: (model: GeometryModelHealth) => void;
+    mocks.checkGeometryModel.mockClear().mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    mocks.checkGeometryCapabilities.mockClear();
+    await act(async () => root.render(<LanguageProvider><App key="slow-resources" /></LanguageProvider>));
+    await flush();
+    await addVideo("ordinary");
+    const control = container.querySelector<HTMLButtonElement>(".geometry-assistance-switch")!;
+    expect(control.disabled).toBe(true);
+    expect(control.getAttribute("aria-checked")).toBe("false");
+    expect(container.querySelector(".generation-hardware")?.textContent).toContain("正在检查辅助资源");
+    const top = container.querySelector<HTMLButtonElement>(".engine-summary")!;
+    await act(async () => top.focus());
+    expect(top.getAttribute("data-engines-ready")).toBe("true");
+    expect(container.querySelector('[aria-label="MoGe-2"]')?.textContent).toContain("正在检查辅助资源");
+    if (queued) {
+      await act(async () => container.querySelector<HTMLButtonElement>(".queue-toggle")!.click());
+      expect(container.querySelector(".queue-toggle")?.getAttribute("aria-checked")).toBe("true");
+    }
+    mocks.startInputsPipeline.mockImplementationOnce(() => new Promise(() => undefined));
+    const start = container.querySelector<HTMLButtonElement>(".primary-action")!;
+    expect(start.disabled).toBe(false);
+    await act(async () => start.click());
+    expect(mocks.startInputsPipeline.mock.calls[0][4]).toMatchObject({ geometryAssistanceEnabled: false });
+    await act(async () => finish({ state: "ready", path: "E:/models/moge2.onnx", detail: "" }));
+    expect(container.querySelector('[aria-label="MoGe-2"]')?.textContent).toContain("模型状态正常");
+    expect(mocks.checkGeometryModel).toHaveBeenCalledExactlyOnceWith(false);
+    expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
+  });
+
+  const deferModelCheck = async () => {
+    const { checkEngines } = await import("../lib/backend");
+    vi.mocked(checkEngines).mockResolvedValueOnce([brush]);
+    let finish!: (model: GeometryModelHealth) => void;
+    mocks.checkGeometryModel.mockClear().mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    mocks.checkGeometryCapability.mockClear();
+    mocks.checkGeometryCapabilities.mockClear();
+    await act(async () => root.render(<LanguageProvider><App key="pending-model" /></LanguageProvider>));
+    await flush();
+    return () => act(async () => finish({ state: "ready", path: "E:/models/moge2.onnx", detail: "" }));
+  };
+
+  it('keeps the normals-only receipt after completion until a new RGB draft needs full geometry', async () => {
+    const finishModel = await deferModelCheck();
+    mocks.inspectMaterialInputs.mockImplementation(async inputs => maskInspection(inputs, { alphaIds: ["alpha"] }));
+    await addMaskTestMaterials([maskItem("alpha", { kind: "imageFolder", path: "E:/photos/alpha" })]);
+    expect(maskControl("background").value).toBe("source-alpha");
+    expect(mocks.checkGeometryCapability).not.toHaveBeenCalled();
+    await finishModel();
+    const gpu = { localDeviceId: "test-gpu", deviceKind: "discreteGpu", selectionConfidence: "uniqueModel" };
+    expect(mocks.checkGeometryCapability).toHaveBeenCalledExactlyOnceWith(gpu, true, false);
+    expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
+    await act(async () => container.querySelector<HTMLButtonElement>(".geometry-assistance-switch")!.click());
+    mocks.startInputsPipeline.mockResolvedValueOnce({
+      projectId: project.id, projectPath: project.projectPath, finalPly: project.finalPly, fileSize: 10, splatCount: 10,
+      inputImages: 40, registeredImages: 40, registeredRatio: 1, points3d: 10, durationMs: 1, completedAt: project.completedAt,
+      warning: null, logsDirectory: "E:/logs",
+    });
+    await act(async () => container.querySelector<HTMLButtonElement>(".primary-action")!.click());
+    await flush();
+    expect(mocks.startInputsPipeline.mock.calls[0][4]).toMatchObject({ geometryAssistanceEnabled: true });
+    expect(useAppStore.getState().phase).toBe("completed");
+    expect(container.querySelector("#completed-task-group-content .project-row.selected")).not.toBeNull();
+    expect(mocks.checkGeometryCapability).toHaveBeenCalledOnce();
+    expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
+
+    await act(async () => container.querySelector<HTMLButtonElement>(".new-task-group .group-add-action")!.click());
+    await addVideo("rgb");
+    expect(mocks.checkGeometryCapabilities).toHaveBeenCalledExactlyOnceWith(gpu, false);
+    expect(mocks.checkGeometryCapability).toHaveBeenCalledOnce();
+    expect(mocks.checkGeometryModel).toHaveBeenCalledExactlyOnceWith(false);
+    expect(container.querySelector(".generation-hardware")?.textContent).toContain("深度与法线辅助可用");
+  });
+
+  it('waits for a resumable project before starting a check with no interrupted work', async () => {
+    const finishModel = await deferModelCheck();
+    await act(async () => container.querySelector<HTMLElement>("#completed-task-group-content .project-row")!.click());
+    await finishModel();
+    expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
+    const failed = { ...project, id: "failed-project", status: "failed" as const, finalPly: null };
+    await act(async () => useAppStore.getState().setProjects([project, failed]));
+    let finishDetail!: () => void;
+    mocks.getProjectTaskDetail.mockImplementationOnce(() => new Promise(resolve => {
+      finishDetail = () => resolve({
+        project: failed, inputType: "video", sourcePath: "E:/rgb.mov", projectsRoot: "E:/Projects",
+        plannerEnabled: true, stage: "failed", progress: 10, video: null, imageSequence: null, logs: [],
+      });
+    }));
+    await act(async () => container.querySelector<HTMLElement>("#unfinished-task-group-content .project-row")!.click());
+    expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
+    await act(async () => finishDetail());
+    expect(mocks.checkGeometryCapabilities).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ localDeviceId: "test-gpu" }), false);
+    expect(mocks.checkGeometryCapability).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('resumes an interrupted normals check only on the same card after preview (same=%s)', async same => {
+    const gpu = { localDeviceId: "test-gpu", deviceKind: "discreteGpu", selectionConfidence: "uniqueModel" };
+    if (!same) {
+      const hardware = await mocks.getGpuSettings();
+      const other = { ...gpu, localDeviceId: "other-gpu" };
+      const device = { ...hardware.inventory.devices[0], ...other, adapterIndex: 1, recommended: false, name: "Other GPU" };
+      mocks.getGpuSettings.mockResolvedValue({
+        settings: { ...hardware.settings, defaultGpu: other },
+        inventory: { ...hardware.inventory, devices: [...hardware.inventory.devices, device] },
+      });
+    }
+    const finishModel = await deferModelCheck();
+    mocks.inspectMaterialInputs.mockImplementation(async inputs => maskInspection(inputs, { alphaIds: ["alpha"] }));
+    await addMaskTestMaterials([maskItem("alpha", { kind: "imageFolder", path: "E:/photos/alpha" })]);
+    let finishOld!: () => void;
+    mocks.checkGeometryCapability.mockImplementationOnce(() => new Promise(resolve => {
+      finishOld = () => resolve({ state: "gpu", reason: null });
+    }));
+    await finishModel();
+    expect(mocks.checkGeometryCapability).toHaveBeenCalledExactlyOnceWith(gpu, true, false);
+    await act(async () => container.querySelector<HTMLButtonElement>(".preview-link")!.click());
+    await flush();
+    expect(mocks.cancelGeometryCapability).toHaveBeenCalledBefore(mocks.prepareGaussianPreview);
+    await act(async () => finishOld());
+    await act(async () => container.querySelector<HTMLButtonElement>(".preview-workspace button")!.click());
+    await flush();
+    expect(mocks.checkGeometryCapability).toHaveBeenCalledTimes(same ? 2 : 1);
+    expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
+    await act(async () => container.querySelector<HTMLElement>(".draft-row")!.click());
+    expect(mocks.checkGeometryCapability.mock.calls).toEqual([[gpu, true, false], [gpu, true, false]]);
+    expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
+  });
+
+  it('shares resource refresh with the open top bar and keeps a saved reshoot choice until qualified', async () => {
+    const { checkEngines } = await import("../lib/backend");
+    vi.mocked(checkEngines).mockResolvedValueOnce([brush]);
+    await act(async () => container.querySelector<HTMLButtonElement>(".reshoot-link")!.click());
+    await flush();
+    await act(async () => container.querySelector<HTMLButtonElement>(".geometry-assistance-switch")!.click());
+    mocks.checkGeometryModel.mockClear().mockResolvedValueOnce({ state: "invalid", path: null, detail: "hash mismatch" });
+    mocks.checkGeometryCapabilities.mockClear();
+    await act(async () => root.render(<LanguageProvider><App key="reshoot-retry" /></LanguageProvider>));
+    await flush();
+    const reshootId = loadTaskWorkspace().drafts.find(item => item.kind === "reshoot")!.id;
+    await act(async () => container.querySelector<HTMLButtonElement>(`[data-draft-id="${reshootId}"]`)!.click());
+    await flush();
+    await addVideo("reshoot");
+    const control = container.querySelector<HTMLButtonElement>(".reshoot-task-page .geometry-assistance-switch")!;
+    const start = container.querySelector<HTMLButtonElement>(".reshoot-task-page .primary-action")!;
+    expect(control.getAttribute("aria-checked")).toBe("true");
+    expect(control.disabled).toBe(false);
+    expect(start.disabled).toBe(true);
+    expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
+    expect(container.querySelector(".generation-hardware")?.textContent).toContain("辅助模型资源校验失败");
+    await act(async () => container.querySelector<HTMLButtonElement>(".engine-summary")!.focus());
+    expect(container.querySelector('[aria-label="MoGe-2"]')?.textContent).toContain("hash mismatch");
+    let finish!: (model: GeometryModelHealth) => void;
+    mocks.checkGeometryModel.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await act(async () => container.querySelector<HTMLButtonElement>(".hardware-check-again")!.click());
+    expect(container.querySelector('[aria-label="MoGe-2"]')?.textContent).toContain("正在检查辅助资源");
+    expect(container.querySelector(".generation-hardware")?.textContent).toContain("正在检查辅助资源");
+    expect(mocks.checkGeometryModel.mock.calls).toEqual([[false], [true]]);
+    expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
+    expect(start.disabled).toBe(true);
+    await act(async () => finish({ state: "ready", path: "E:/models/moge2.onnx", detail: "" }));
+    expect(mocks.checkGeometryCapabilities).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ localDeviceId: "test-gpu" }), true);
+    expect(container.querySelector('[aria-label="MoGe-2"]')?.textContent).toContain("模型状态正常");
+    expect(start.disabled).toBe(false);
+    mocks.startInputsPipeline.mockImplementationOnce(() => new Promise(() => undefined));
+    await act(async () => start.click());
+    for (const answer of ["good", "same"]) {
+      await act(async () => container.querySelector<HTMLInputElement>(`.preflight-dialog input[value="${answer}"]`)!.click());
+      await act(async () => container.querySelector<HTMLButtonElement>(".preflight-dialog footer .primary-action")!.click());
+    }
+    expect(mocks.startInputsPipeline.mock.calls[0][4]).toMatchObject({ geometryAssistanceEnabled: true });
+    expect(mocks.startInputsPipeline.mock.calls[0][5]).toBe(project.id);
+  });
+
+  it('interrupts a pending check before entering preview and resumes after the renderer releases the device', async () => {
+    let finish!: (result: unknown) => void;
+    mocks.checkGeometryCapabilities.mockClear().mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await act(async () => root.render(<LanguageProvider><App key="preview-priority" /></LanguageProvider>));
+    await flush();
+    expect(container.querySelector(".generation-hardware")?.textContent).toContain("正在检测辅助能力");
+    await act(async () => container.querySelector<HTMLButtonElement>(".preview-link")!.click());
+    await flush();
+    expect(mocks.cancelGeometryCapability).toHaveBeenCalledBefore(mocks.prepareGaussianPreview);
+    expect(container.querySelector(".preview-workspace")).not.toBeNull();
+    const failure = { state: "unavailable", reason: "start" };
+    await act(async () => finish({ full: failure, normalsOnly: failure }));
+    expect(mocks.checkGeometryCapabilities).toHaveBeenCalledOnce();
+    await act(async () => container.querySelector<HTMLButtonElement>(".preview-workspace button")!.click());
+    await flush();
+    expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(2);
+    expect(container.querySelector(".generation-hardware-states")).toBeNull();
+    await act(async () => container.querySelector<HTMLElement>(".draft-row")!.click());
+    expect(container.querySelector(".generation-hardware")?.textContent).toContain("深度与法线辅助可用");
+    expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(2);
+  });
+
   it('retains requested assistance for queue admission while qualification is pending and pauses on failure', async () => {
     await act(async () => container.querySelector<HTMLButtonElement>('.geometry-assistance-switch')!.click());
     mocks.checkGeometryCapabilities.mockImplementationOnce(() => new Promise(() => undefined));
@@ -728,6 +989,9 @@ describe("App preview workspace", () => {
       imageSequence:null,plan:{estimatedFrames:480}});
     await act(async () => container.querySelector<HTMLButtonElement>('.material-input-menu button:first-child')!.click());
     await flush();
+    expect(container.querySelector<HTMLButtonElement>('.primary-action')!.disabled).toBe(true);
+    expect(container.querySelector('.geometry-assistance-switch')?.getAttribute('aria-checked')).toBe('true');
+    expect(container.querySelector<HTMLButtonElement>('.geometry-assistance-switch')!.disabled).toBe(false);
     await act(async () => container.querySelector<HTMLButtonElement>('.queue-toggle')!.click());
     await flush();
     expect(container.querySelector('.queue-toggle')?.getAttribute('aria-checked')).toBe('true');
@@ -735,11 +999,48 @@ describe("App preview workspace", () => {
     await act(async () => container.querySelector<HTMLButtonElement>('.primary-action')!.click());
     await flush();
     expect(mocks.startInputsPipeline.mock.calls.at(-1)?.[4]).toMatchObject({geometryAssistanceEnabled:true});
+    expect(mocks.startInputsPipeline.mock.calls.at(-1)?.[7]).toMatchObject({ localDeviceId: "test-gpu" });
+    expect(mocks.cancelGeometryCapability).toHaveBeenCalledBefore(mocks.startInputsPipeline);
     expect(container.querySelector('.queue-toggle')?.getAttribute('aria-checked')).toBe('false');
+    expect(container.querySelector('.geometry-assistance-switch')?.getAttribute('aria-checked')).toBe('true');
     expect(container.querySelector('.detail-error')?.textContent).toContain('深度与法线辅助暂不可用');
   });
 
-  it('keeps normal generation available while the requested assistance capability is unavailable', async () => {
+  it('submits the next draft on its own card with its saved assistance and pauses on failed admission', async () => {
+    const primary = { localDeviceId: "test-gpu", deviceKind: "discreteGpu", selectionConfidence: "uniqueModel" } as const;
+    const secondary = { ...primary, localDeviceId: "other-gpu" };
+    const first = { ...createGenerationDraft(1), gpuSelection: primary, inputPath: "E:/ordinary.mov" };
+    const next = { ...createGenerationDraft(2), gpuSelection: secondary, inputPath: "E:/assisted.mov", geometryAssistanceEnabled: true };
+    const third = { ...createGenerationDraft(3), gpuSelection: primary, inputPath: "E:/third.mov" };
+    const hardware = await mocks.getGpuSettings();
+    const otherGpu = { ...hardware.inventory.devices[0], ...secondary, adapterIndex: 1, recommended: false, name: "Other GPU" };
+    mocks.getGpuSettings.mockResolvedValue({ ...hardware, inventory: { ...hardware.inventory, devices: [...hardware.inventory.devices, otherGpu] } });
+    mocks.checkGeometryModel.mockResolvedValueOnce({ state: "invalid", path: null, detail: "mismatch" });
+    mocks.checkGeometryCapabilities.mockClear();
+    mocks.inspectMaterialInputs.mockImplementation(inputs => Promise.resolve(maskInspection(inputs)));
+    saveTaskWorkspace([first, next, third], { kind: "draft", id: first.id }, 4);
+    await act(async () => root.render(<LanguageProvider><App key="queue-admission-cards" /></LanguageProvider>));
+    await flush();
+    mocks.startInputsPipeline.mockResolvedValueOnce({
+      projectId: project.id, projectPath: project.projectPath, finalPly: project.finalPly, fileSize: 10, splatCount: 10,
+      inputImages: 48, registeredImages: 48, registeredRatio: 1, points3d: 10, durationMs: 1, completedAt: project.completedAt,
+      warning: null, logsDirectory: "E:/logs",
+    }).mockRejectedValueOnce({ code: "GEOMETRY_UNAVAILABLE" });
+    mocks.getProjectOverview.mockResolvedValue({ projectsRoot: "E:/Projects", projects: [{ ...project, workspaceTaskId: first.id }] });
+    await act(async () => container.querySelector<HTMLButtonElement>(".queue-toggle")!.click());
+    await flush();
+    expect(container.querySelector(".queue-toggle")?.getAttribute("aria-checked")).toBe("true");
+    await act(async () => container.querySelector<HTMLButtonElement>(".primary-action")!.click());
+    await flush();
+    expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
+    expect(mocks.startInputsPipeline.mock.calls.map(call => [call[3], call[4].geometryAssistanceEnabled, call[7]]))
+      .toEqual([[first.id, false, primary], [next.id, true, secondary]]);
+    expect(container.querySelector(".queue-toggle")?.getAttribute("aria-checked")).toBe("false");
+    expect(container.querySelector(".geometry-assistance-switch")?.getAttribute("aria-checked")).toBe("true");
+    expect(loadTaskWorkspace().drafts.find(item => item.id === next.id)).toMatchObject({ geometryAssistanceEnabled: true, gpuSelection: secondary });
+  });
+
+  it('requires explicitly turning off saved assistance before starting without a valid capability', async () => {
     await act(async () => container.querySelector<HTMLButtonElement>('.geometry-assistance-switch')!.click()); await flush();
     expect(container.querySelector('.geometry-assistance-switch')?.getAttribute('aria-checked')).toBe('true');
     mocks.checkGeometryCapabilities.mockResolvedValue({
@@ -748,8 +1049,8 @@ describe("App preview workspace", () => {
     await act(async()=>root.render(<LanguageProvider><App key="unavailable-capability" /></LanguageProvider>));
     await flush();
     const control=container.querySelector<HTMLButtonElement>('.geometry-assistance-switch')!;
-    expect(control.disabled).toBe(true);
-    expect(control.getAttribute('aria-checked')).toBe('false');
+    expect(control.disabled).toBe(false);
+    expect(control.getAttribute('aria-checked')).toBe('true');
     expect(container.querySelector('.generation-hardware')?.textContent).toContain('当前设备无法运行辅助计算');
     mocks.selectVideo.mockResolvedValueOnce('E:/clip.mp4');
     mocks.probeAndPlan.mockResolvedValueOnce({inputType:'video',video:{duration:60,width:1920,height:1080,fps:30,totalFrames:1800,hasAlpha:false},
@@ -759,6 +1060,12 @@ describe("App preview workspace", () => {
     await act(async()=>container.querySelector<HTMLButtonElement>('.material-input-menu button:first-child')!.click());
     await flush();
     const start=container.querySelector<HTMLButtonElement>('.primary-action')!;
+    expect(start.disabled).toBe(true);
+    await act(async()=>start.click());await flush();
+    expect(mocks.startInputsPipeline).not.toHaveBeenCalled();
+    await act(async()=>control.click());await flush();
+    expect(control.getAttribute('aria-checked')).toBe('false');
+    expect(control.disabled).toBe(true);
     expect(start.disabled).toBe(false);
     await act(async()=>start.click());await flush();
     expect(mocks.startInputsPipeline.mock.calls.at(-1)?.[4]).toMatchObject({geometryAssistanceEnabled:false});
@@ -3435,10 +3742,15 @@ describe("App preview workspace", () => {
       await act(async () => { input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })); });
       await key(input, "Enter", { isComposing: true });
       await key(input, "Enter", { keyCode: 229 });
-      await act(async () => input.blur());
       expect(editor()).toBe(input);
+      await act(async () => input.blur());
+      expect(editor()).toBeNull();
+      expect(document.activeElement).not.toBe(row().querySelector(".project-select"));
       expect(localStorage.getItem(storageKey(project.id))).toBeNull();
-      await key(input, "Escape");
+      await click(".record-rename");
+      expect(editor()?.value).toBe(project.name);
+      await typeName("放弃");
+      await key(editor()!, "Escape");
       expect(editor()).toBeNull();
       expect(title()).toBe(project.name);
       expect(heading()).toBe(originalHeading);
@@ -3446,6 +3758,68 @@ describe("App preview workspace", () => {
       expect(mocks.prepareGaussianPreview).not.toHaveBeenCalled();
       expect(mocks.resumePipeline).not.toHaveBeenCalled();
       expect(mocks.startPipeline).not.toHaveBeenCalled();
+    });
+
+    it("discards drafts on leaving the editor without rewriting the alias or stealing focus", async () => {
+      const other = { ...project, id: "other", name: "另一条记录", status: "failed" as const };
+      await act(async () => useAppStore.getState().setProjects([project, other]));
+      await click(completed);
+      await rename("已保存");
+      const id = storageKey(project.id);
+      const write = vi.spyOn(Storage.prototype, "setItem");
+      const remove = vi.spyOn(Storage.prototype, "removeItem");
+      try {
+        await click(completed + " .record-rename");
+        await typeName("未保存");
+        const save = row().querySelector<HTMLButtonElement>(".record-name-save")!;
+        const cancel = row().querySelector<HTMLButtonElement>('[aria-label="取消"]')!;
+        await act(async () => save.focus());
+        await act(async () => cancel.focus());
+        expect(editor()?.value).toBe("未保存");
+        const outside = container.querySelector<HTMLButtonElement>(".language-action")!;
+        await act(async () => outside.focus());
+        expect(document.activeElement).toBe(outside);
+        expect(editor()).toBeNull();
+        expect(title()).toBe("已保存");
+        expect(heading()).toBe("已保存");
+
+        await click(completed + " .record-rename");
+        expect(editor()?.value).toBe("已保存");
+        await typeName(project.name);
+        await click('.record-name-editor [aria-label="取消"]');
+        expect(title()).toBe("已保存");
+        await click(completed + " .record-rename");
+        await typeName("切换时放弃");
+        const next = container.querySelector<HTMLButtonElement>(".unfinished .project-select")!;
+        await act(async () => next.focus());
+        expect(editor()).toBeNull();
+        expect(document.activeElement).toBe(next);
+        await click(".unfinished .project-select");
+        expect(title()).toBe("已保存");
+        expect(localStorage.getItem(id)).toBe(JSON.stringify("已保存"));
+        expect(write).not.toHaveBeenCalledWith(id, expect.anything());
+        expect(remove).not.toHaveBeenCalledWith(id);
+      } finally {
+        write.mockRestore();
+        remove.mockRestore();
+      }
+    });
+
+    it("keeps the editor mounted until a mouse save even when the button does not take focus", async () => {
+      await click(".record-rename");
+      await typeName("点击保存");
+      const save = row().querySelector<HTMLButtonElement>(".record-name-save")!;
+      await act(async () => {
+        // Simulate WebKit's default blur on a button press without a related focus target.
+        const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+        if (save.querySelector("svg")!.dispatchEvent(down)) editor()!.blur();
+      });
+      expect(document.activeElement).toBe(editor());
+      expect(localStorage.getItem(storageKey(project.id))).toBeNull();
+      await act(async () => save.click());
+      expect(editor()).toBeNull();
+      expect(title()).toBe("点击保存");
+      expect(localStorage.getItem(storageKey(project.id))).toBe(JSON.stringify("点击保存"));
     });
 
     it("respects focus, modal and group boundaries for F2 on a focused or selected row", async () => {
@@ -3511,13 +3885,14 @@ describe("App preview workspace", () => {
       await click(".language-action");
       await click('[aria-label="Rename"]');
       expect(editor()?.getAttribute("aria-label")).toBe("Record name");
-      expect(container.querySelector(".record-name-restore")?.textContent).toBe("Restore original name");
-      await click(".record-name-restore");
-      expect(editor()?.value).toBe(original);
+      expect([...row().querySelectorAll(".record-name-editor button")].map(button => button.getAttribute("aria-label")))
+        .toEqual(["Save", "Cancel"]);
+      await typeName(original);
       await key(editor()!, "Escape");
       expect(title()).toBe("Imported");
       await click(".record-rename");
-      await click(".record-name-restore");
+      expect(editor()?.value).toBe("Imported");
+      await typeName(original);
       const remove = vi.spyOn(Storage.prototype, "removeItem").mockImplementationOnce(() => { throw new Error("disabled"); });
       try { await key(editor()!, "Enter"); } finally { remove.mockRestore(); }
       expect(row().querySelector('[role="alert"]')?.textContent).toBe("Couldn’t save. Try again.");
@@ -3581,7 +3956,7 @@ describe("App preview workspace", () => {
       await rename("补拍 #1", ".unfinished .project-row");
       expect(heading()).toBe("补拍 #1");
       await click(".record-rename");
-      await click(".record-name-restore");
+      await typeName(project.name);
       await click(".record-name-save");
       expect(heading()).toBe(project.name);
       await rename("补拍 #2", ".unfinished .project-row");

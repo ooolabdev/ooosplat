@@ -2,8 +2,9 @@
 //! devices in a CUDA process, especially with CUDA_VISIBLE_DEVICES set.
 use super::*;
 use ooo_splat_inference::PhysicalAdapter;
+use tokio::{sync::watch, time::Instant as Deadline};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct CudaDevice {
     pub ordinal: u32,
     pub pci: String,
@@ -63,50 +64,63 @@ impl Topology {
     }
 }
 
-#[cfg(windows)]
-pub(super) async fn detect() -> Option<Topology> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    // A stuck driver call cannot safely be interrupted in-process. Detached
-    // threads do not block runtime shutdown. Keep the guard until real return,
-    // including after the async deadline or cancellation of the caller.
-    async fn bounded<T: Send + 'static>(
-        busy: &'static AtomicBool,
-        probe: fn() -> Option<Vec<T>>,
-    ) -> Vec<T> {
-        struct Reset(&'static AtomicBool);
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
+// A driver call cannot safely be interrupted in-process. Keep an unconsumed
+// receiver for the lifetime of that call: cancelling a preview only removes
+// its own waiter, and a new card check inherits the original deadline.
+type Flight<T> = (Deadline, watch::Receiver<Vec<T>>);
+struct DriverProbe<T>(std::sync::Mutex<Option<Flight<T>>>);
+
+impl<T: Clone + Send + Sync + 'static> DriverProbe<T> {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    fn subscribe(&self, probe: fn() -> Option<Vec<T>>) -> Option<Flight<T>> {
+        let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flight) = active.as_ref().filter(|(_, rx)| rx.has_changed().is_ok()) {
+            return Some(flight.clone());
         }
-        if busy.swap(true, Ordering::AcqRel) {
-            return vec![];
-        }
-        let guard = Reset(busy);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        if std::thread::Builder::new()
+        let (tx, rx) = watch::channel(Vec::new());
+        let flight = (Deadline::now() + Duration::from_millis(1800), rx);
+        std::thread::Builder::new()
             .name("gpu-identity".into())
             .spawn(move || {
-                let result = probe();
-                drop(guard);
-                let _ = tx.send(result);
+                let _ = tx.send(probe().unwrap_or_default());
             })
-            .is_err()
-        {
-            return vec![];
-        }
-        tokio::time::timeout(Duration::from_millis(1800), rx)
-            .await
-            .ok()
-            .and_then(std::result::Result::ok)
-            .flatten()
-            .unwrap_or_default()
+            .ok()?;
+        *active = Some(flight.clone());
+        Some(flight)
     }
-    static DISPLAY: AtomicBool = AtomicBool::new(false);
-    static CUDA: AtomicBool = AtomicBool::new(false);
+
+    async fn bounded(&self, probe: fn() -> Option<Vec<T>>) -> Vec<T> {
+        let Some((deadline, mut rx)) = self.subscribe(probe) else {
+            return Vec::new();
+        };
+        match tokio::time::timeout_at(deadline, rx.changed()).await {
+            Ok(Ok(())) => rx.borrow().clone(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+pub(super) async fn auxiliary_inventory() -> Vec<PhysicalAdapter> {
+    static AUXILIARY: DriverProbe<PhysicalAdapter> = DriverProbe::new();
+    if NativePlatform::current().is_some() {
+        AUXILIARY
+            .bounded(ooo_splat_inference::native_adapter::inventory)
+            .await
+    } else {
+        Vec::new()
+    }
+}
+
+#[cfg(windows)]
+pub(super) async fn detect() -> Option<Topology> {
+    static DISPLAY: DriverProbe<PhysicalAdapter> = DriverProbe::new();
+    static CUDA: DriverProbe<CudaDevice> = DriverProbe::new();
     let (display, cuda) = tokio::join!(
-        bounded(&DISPLAY, ooo_splat_inference::windows_adapter::enumerate),
-        bounded(&CUDA, cuda_devices)
+        DISPLAY.bounded(ooo_splat_inference::windows_adapter::enumerate),
+        CUDA.bounded(cuda_devices)
     );
     Some(Topology { display, cuda })
 }
@@ -201,6 +215,35 @@ fn cuda_devices() -> Option<Vec<CudaDevice>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_cancelled_waiter_does_not_restart_or_shorten_an_inflight_driver_probe() {
+        use std::sync::{mpsc, Mutex};
+        static RELEASE: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
+        fn controlled() -> Option<Vec<u32>> {
+            let rx = RELEASE.lock().unwrap().take().unwrap();
+            rx.recv_timeout(Duration::from_secs(5)).ok()?;
+            Some(vec![17])
+        }
+        let probe = DriverProbe::<u32>::new();
+        let (release, wait) = mpsc::channel();
+        *RELEASE.lock().unwrap() = Some(wait);
+        let (first, cancelled) = probe.subscribe(controlled).unwrap();
+        drop(cancelled);
+        let (second, mut remaining) = probe.subscribe(|| Some(vec![33])).unwrap();
+        assert_eq!(first, second);
+        let (third, mut parallel) = probe.subscribe(|| Some(vec![44])).unwrap();
+        assert_eq!(first, third);
+        release.send(()).unwrap();
+        remaining.changed().await.unwrap();
+        parallel.changed().await.unwrap();
+        assert_eq!(&*remaining.borrow(), &[17]);
+        assert_eq!(&*parallel.borrow(), &[17]);
+        // Wait for the real sender to close before requesting a new generation.
+        assert!(remaining.changed().await.is_err());
+        assert_eq!(probe.bounded(|| Some(vec![55])).await, vec![55]);
+    }
+
     #[test]
     fn cuda_order_is_independent_of_management_and_ambiguous_claims_fail() {
         let gpu = PhysicalAdapter {

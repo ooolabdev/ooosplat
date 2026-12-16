@@ -328,7 +328,7 @@ struct FileStamp {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct FileChangeIdentity {
+pub(crate) struct FileChangeIdentity {
     device: u64,
     file: u64,
     change_time: (i64, i64),
@@ -536,7 +536,7 @@ fn reliable_stamps(stamps: &[FileStamp]) -> bool {
     !stamps.is_empty() && stamps.iter().all(|stamp| stamp.change_identity.is_some())
 }
 
-fn file_change_identity(
+pub(crate) fn file_change_identity(
     path: &Path,
     metadata: &std::fs::Metadata,
 ) -> Result<Option<FileChangeIdentity>> {

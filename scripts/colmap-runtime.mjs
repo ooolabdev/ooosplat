@@ -3,7 +3,11 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { validateCudaMetadata } from "./verify-cuda-toolkit.mjs";
+import { assertHashPin, checkCpuValidation, checkPlatformLock, checkReleaseIdentity, checkUnifiedColmapLock, checkUnixBuild } from "./colmap-release-policy.mjs";
+
+export { assertHashPin };
 
 export const workspace = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const buildLock = JSON.parse(fs.readFileSync(path.join(workspace, "engines/colmap-build.json"), "utf8"));
@@ -22,8 +26,43 @@ export function isLockedColmapHelp(help) {
   });
 }
 
-export function assertHashPin(hash, label) {
-  if (!/^[a-f0-9]{64}$/i.test(hash ?? "")) throw new Error(`${label} is not hash-locked`);
+// SHA-256 of JSON.stringify(parsedLock) for build 49536085548, attempt 2.
+const reviewedLockSha256 = "a8d20aef1bb6c71c4f1ee6953c1f38bf6bbf98c095889df5631185a33c7161c9";
+
+export function assertReviewedColmapLock(lock) {
+  const digest = sha256(JSON.stringify(lock));
+  if (digest !== reviewedLockSha256
+    || lock.colmapVersion !== buildLock.version || lock.sourceCommit !== buildLock.commit) {
+    throw new Error("COLMAP runtime lock differs from the reviewed release");
+  }
+  checkUnifiedColmapLock(lock);
+}
+
+export function colmapRelease(platform, manifest) {
+  assertReviewedColmapLock(runtimeLock);
+  checkPlatformLock(platform, runtimeLock);
+  const expected = runtimeLock.platforms[platform];
+  const filename = platform === "windows" ? "manifest.json" : `manifest.${platform}.json`;
+  manifest ??= JSON.parse(fs.readFileSync(path.join(workspace, "engines", filename), "utf8"));
+  const entries = platform === "linux" ? [manifest.colmap] : manifest.engines.filter(engine => engine.name === "COLMAP");
+  const [entry] = entries;
+  const install = platform === "windows" ? entry?.install : entry;
+  // The mixed macOS manifest identifies COLMAP by its asset URL and sourceSha256.
+  const archive = platform === "macos" ? entry?.sourceSha256 : entry?.archiveSha256;
+  if (entries.length !== 1 || entry?.name !== "COLMAP" || entry.version !== runtimeLock.colmapVersion || entry.commit !== runtimeLock.sourceCommit
+    || (platform === "macos" && (manifest.platform !== platform || manifest.architecture !== expected.architecture))
+    || entry.releaseTag !== expected.releaseTag || entry.runtimeRevision !== expected.runtimeRevision
+    || entry.buildScriptCommit !== expected.scriptCommit || entry.sourceUrl !== expected.sourceUrl
+    || install?.destination !== expected.destination || (platform !== "macos" && install.archiveName !== expected.archiveName)
+    || archive?.toLowerCase() !== expected.archiveSha256 || entry.integritySha256?.toLowerCase() !== expected.integritySha256
+    || entry.buildInfoSha256?.toLowerCase() !== expected.buildInfoSha256) {
+    throw new Error(`${platform} COLMAP manifest differs from the runtime lock`);
+  }
+  if (platform === "windows") {
+    const pins = manifest.requiredFiles.filter(file => file.path === "engines/colmap/SHA256SUMS");
+    if (pins.length !== 1 || pins[0].sha256?.toLowerCase() !== expected.integritySha256) throw new Error("Windows COLMAP requiredFiles integrity mismatch");
+  }
+  return expected;
 }
 
 export function filesUnder(root) {
@@ -66,16 +105,35 @@ export function verifyIntegrity(root, pin) {
   return covered;
 }
 
-function verifyReleaseMetadata(root, platform, covered, lock) {
+function verifyIndexBuild(root, platform, expected, info, components) {
+  const colmap = components.filter(component => component.name === "COLMAP");
+  const binary = platform === "windows" ? "bin/colmap.exe" : "bin/colmap";
+  if (colmap.length !== 1 || !isDeepStrictEqual(colmap[0].sourcePatch, info.sourcePatch) || !colmap[0].runtimeFiles?.includes(binary)) {
+    throw new Error(`${platform} COLMAP vocabulary index patch mismatch`);
+  }
+  const bytes = fs.readFileSync(path.join(root, binary));
+  if (!bytes.includes(`${info.sourcePatch.id}\0`)) throw new Error(`${platform} COLMAP executable lacks the vocabulary patch marker`);
+  if (platform !== "windows") {
+    checkUnixBuild(platform, expected, info.vocabBuild, sha256(bytes));
+    return;
+  }
+  const blas = components.find(component => component.name === "openblas");
+  if (blas?.version !== "0.3.33" || !blas.runtimeFiles?.includes("bin/openblas.dll") || !blas.licenseFiles?.length
+    || !isDeepStrictEqual(info.vocabOpenBLAS, info.cpuValidation.vocabOpenBLAS)
+    || fileHash(path.join(root, "bin", "openblas.dll")) !== expected.openBlasSha256) {
+    throw new Error("Windows COLMAP requires the verified single-threaded OpenBLAS with workspace locking");
+  }
+}
+
+// Offline metadata checks are separate from admitting an executable for setup.
+export function verifyReleaseMetadata(root, platform, covered, lock, pin) {
   const expected = lock.platforms[platform];
-  if (!expected) throw new Error(`Unsupported COLMAP runtime platform: ${platform}`);
+  if (pin.toLowerCase() !== expected.integritySha256) throw new Error("COLMAP integrity pin differs from the runtime lock");
   const infoPath = path.join(root, "BUILD-INFO.json");
   if (fileHash(infoPath).toLowerCase() !== expected.buildInfoSha256.toLowerCase()) throw new Error("BUILD-INFO.json does not match the reviewed release lock");
   const info = JSON.parse(fs.readFileSync(infoPath, "utf8"));
-  if (info.repository !== lock.repository || info.runtimeRevision !== lock.runtimeRevision
-    || info.sourceCommit !== lock.sourceCommit || info.scriptCommit !== lock.scriptCommit
-    || info.colmapVersion !== lock.colmapVersion) throw new Error("COLMAP release identity mismatch");
-  if (info.platform !== platform || info.architecture !== expected.architecture) throw new Error("Runtime platform/architecture mismatch");
+  checkReleaseIdentity(platform, lock, info);
+  if (info.colmapVersion !== lock.colmapVersion) throw new Error("COLMAP release identity mismatch");
   const features = info.features;
   if (!features || lock.disabledFeatures.some(feature => features[feature] !== false)
     || features.cpuSift !== true || features.ceresCpuBA !== true
@@ -98,20 +156,16 @@ function verifyReleaseMetadata(root, platform, covered, lock) {
 
   const inventory = JSON.parse(fs.readFileSync(path.join(root, "BUNDLED-COMPONENTS.json"), "utf8"));
   if (inventory.schemaVersion !== 1 || !Array.isArray(inventory.components) || inventory.components.length === 0) throw new Error("Missing component/license inventory");
-  // runtime.1 and runtime.2 have the same COLMAP --help and upstream commit.
+  // The runtime revisions have the same COLMAP --help and upstream commit.
   // Check the linked dependency and the actual archive's CPU acceptance.
   const patch = lock.openImageIOPatchSha256;
   assertHashPin(patch, "OpenImageIO focal fix");
   const oiio = inventory.components.find(component => component.name.toLowerCase() === "openimageio");
-  const validation = info.cpuValidation;
-  if (info.profileId !== "4.2.1-runtime.2" || info.compatibilityAdapter !== "colmap_4_2"
-    || info.openImageIOPatch?.patchSha256 !== patch || oiio?.openImageIOPatch?.patchSha256 !== patch
-    || validation?.passed !== true || !validation.checks?.includes("xmp-rational-focal-length")
-    || validation.xmpFocalLength?.passed !== true
-    || !["binary-exif-jpeg", "rational", "zero-denominator", "explicit-precedence"].every(name =>
-      validation.xmpFocalLength.cases?.some(test => test.name === name && test.passed === true))) {
+  if (info.openImageIOPatch?.patchSha256 !== patch || oiio?.openImageIOPatch?.patchSha256 !== patch) {
     throw new Error("COLMAP runtime lacks verified native XMP focal support");
   }
+  checkCpuValidation(platform, expected, info.cpuValidation);
+  if (expected.runtimeRevision === 3) verifyIndexBuild(root, platform, expected, info, inventory.components);
   const runtimeFiles = new Set();
   for (const component of inventory.components) {
     if (!component.name || !Array.isArray(component.licenseFiles) || !Array.isArray(component.runtimeFiles)) throw new Error("Malformed component/license inventory");
@@ -160,13 +214,15 @@ function verifyBuilderMetadata(root, platform) {
   if (!inventory.components?.length || !inventory.sourceLicenseFiles?.length) throw new Error("Missing component/license inventory");
 }
 
-export function verifyColmap(root, platform, pin, { run = true, requireRelease = false, releaseLock = runtimeLock } = {}) {
+export function verifyColmap(root, platform, pin, { run = true, requireRelease = false } = {}) {
   const covered = verifyIntegrity(root, pin);
   const info = JSON.parse(fs.readFileSync(path.join(root, "BUILD-INFO.json"), "utf8"));
-  const published = info.repository === releaseLock.repository && Object.hasOwn(info, "runtimeRevision");
-  if (requireRelease && !published) throw new Error("COLMAP runtime is not the locked fork Release");
-  if (published) verifyReleaseMetadata(root, platform, covered, releaseLock);
-  else verifyBuilderMetadata(root, platform);
+  const forkBuild = info.repository === runtimeLock.repository && Object.hasOwn(info, "runtimeRevision");
+  if (requireRelease && !forkBuild) throw new Error("COLMAP runtime is not the locked fork build");
+  if (forkBuild) {
+    assertReviewedColmapLock(runtimeLock);
+    verifyReleaseMetadata(root, platform, covered, runtimeLock, pin);
+  } else verifyBuilderMetadata(root, platform);
 
   const binary = path.join(root, "bin", platform === "windows" ? "colmap.exe" : "colmap");
   if (!covered.has(`bin/${path.basename(binary)}`)) throw new Error("COLMAP executable is not hash locked");
@@ -193,6 +249,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     verifyIntegrity(path.resolve(root), pin);
     console.log(`Verified hash-locked ${platform} runtime inventory.`);
   } else {
+    if (mode === "release") colmapRelease(platform);
     verifyColmap(path.resolve(root), platform, pin, { requireRelease: mode === "release" });
     console.log(`Verified hash-locked COLMAP ${runtimeLock.colmapVersion} ${runtimeLock.sourceCommit} (${platform}).`);
   }

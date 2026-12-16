@@ -339,6 +339,48 @@ mod tests {
         assert_eq!(report.input_images, 1071);
     }
 
+    #[tokio::test]
+    #[ignore = "requires the initial and refilled 002cut sparse directories"]
+    async fn historical_002cut_selects_initial_and_refilled_models_read_only() {
+        let config = serde_json::from_str(include_str!(
+            "../../../../config/pipeline-optimization.json"
+        ))
+        .unwrap();
+        crate::presets::with_pipeline_config(config, async {
+            let cancel = tokio_util::sync::CancellationToken::new();
+            for (stage, variable, input, expected) in [
+                ("initial", "OOOSPLAT_TEST_002CUT_INITIAL_SPARSE", 45, 24),
+                ("refilled", "OOOSPLAT_TEST_002CUT_REFILLED_SPARSE", 56, 56),
+            ] {
+                let root = PathBuf::from(std::env::var_os(variable).expect(variable));
+                assert!(root.is_absolute(), "{variable} must be absolute");
+                let assessed = super::super::initialization::assess_output(&root, &cancel)
+                    .unwrap()
+                    .unwrap();
+                let (selected, report) =
+                    select_reconstruction_model(&root, input).unwrap().unwrap();
+                assert!(assessed.model == selected);
+                assert_eq!(report.input_images, input);
+                assert_eq!(report.registered_images, expected);
+                assert_eq!(assessed.registered_images, report.registered_images);
+                assert_eq!(assessed.points_3d, report.points_3d);
+                assert!(report.points_3d > 0);
+                let relative = selected.strip_prefix(&root).unwrap().to_str().unwrap();
+                assert!(relative.bytes().all(|c| c.is_ascii_digit()));
+                let model = if relative.is_empty() {
+                    "root"
+                } else {
+                    relative
+                };
+                println!(
+                    "002cut {stage} model={model} input={input} registered={} points={}",
+                    report.registered_images, report.points_3d
+                );
+            }
+        })
+        .await;
+    }
+
     #[test]
     fn initialization_and_selection_skip_only_complete_unusable_models_in_either_order() {
         use super::super::initialization::{assess_output, assess_recovery_output};

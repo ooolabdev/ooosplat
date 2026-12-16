@@ -109,6 +109,9 @@ export async function selectProjectsRoot(current: string): Promise<string | null
 }
 
 export async function checkEngines(): Promise<EngineStatus[]> { return inTauri() ? invoke("check_engines") : []; }
+export async function checkGeometryModel(refresh = false): Promise<import("../types/pipeline").GeometryModelHealth> {
+  return inTauri() ? invoke("check_geometry_model", { refresh }) : { state: "notConfigured", path: null, detail: "" };
+}
 export async function detectImageGps(path: string, sourceIdentity: string): Promise<boolean> {
   return invoke('detect_image_gps', { path, sourceIdentity });
 }

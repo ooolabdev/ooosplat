@@ -39,7 +39,7 @@ function RecordNameEditor({ name, original, save, close }: {
   name: string;
   original: string;
   save: (alias: string | null) => boolean;
-  close: () => void;
+  close: (focusTitle: boolean) => void;
 }) {
   const { t } = useI18n();
   const input = useRef<HTMLInputElement>(null);
@@ -59,7 +59,7 @@ function RecordNameEditor({ name, original, save, close }: {
     const restore = value === original.trim() && value !== '';
     const issue = restore ? null : nameError(value);
     if (!issue && save(restore ? null : value)) {
-      close();
+      close(true);
       return;
     }
     setError(issue ?? 'project.nameSaveFailed');
@@ -67,23 +67,25 @@ function RecordNameEditor({ name, original, save, close }: {
   };
 
   return <div className="record-name-editor" onClick={event => event.stopPropagation()}
+    onMouseDown={event => {
+      // WebKit can blur the input without focusing the clicked button before its click fires.
+      if (event.button === 0 && event.target !== input.current) event.preventDefault();
+    }}
+    onBlur={event => {
+      if (!event.currentTarget.contains(event.relatedTarget)) close(false);
+    }}
     onKeyDown={event => {
       event.stopPropagation();
       if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
-      if (event.key === 'Escape') { event.preventDefault(); close(); }
+      if (event.key === 'Escape') { event.preventDefault(); close(true); }
       if (event.key === 'Enter' && event.target === input.current) { event.preventDefault(); confirm(); }
     }}>
     <input ref={input} type="text" defaultValue={name} aria-label={t('project.recordName')}
       aria-invalid={Boolean(error)} aria-describedby={error ? errorId : undefined}
       onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }}
       onInput={() => setError(null)} />
-    <button type="button" className="record-name-restore" onClick={() => {
-      if (input.current) input.current.value = original;
-      setError(null);
-      selectText();
-    }}>{t('project.restoreName')}</button>
     <button type="button" className="record-name-save" aria-label={t('project.saveName')} title={t('project.saveName')} onClick={confirm}><Check size={15} /></button>
-    <button type="button" aria-label={t('common.cancel')} title={t('common.cancel')} onClick={close}><X size={15} /></button>
+    <button type="button" aria-label={t('common.cancel')} title={t('common.cancel')} onClick={() => close(true)}><X size={15} /></button>
     {error && <span id={errorId} role="alert">{t(error)}</span>}
   </div>;
 }
@@ -132,8 +134,8 @@ export function ProjectRow({ project, task, alias, rename, selected, busy, previ
       <div className="project-title-line">
         <span className={`project-status ${active ? 'running' : status}`} />
         {editor?.editing && project
-          ? <RecordNameEditor key={project.id} name={title} original={project.name} save={editor.save} close={() => {
-            restoreFocus.current = true;
+          ? <RecordNameEditor key={project.id} name={title} original={project.name} save={editor.save} close={focusTitle => {
+            restoreFocus.current = focusTitle;
             editor.setEditing(false);
           }} />
           : <>

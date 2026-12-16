@@ -6,6 +6,7 @@ import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { brushLock, verifyBrushRuntime } from "./brush-runtime.mjs";
+import { validateBrushTrainingPly } from "./brush-training-ply.mjs";
 
 const workspace = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const argv = process.argv.slice(2);
@@ -37,34 +38,6 @@ fs.readSync(initialization, initialCountBuffer, 0, 8, 0);
 fs.closeSync(initialization);
 const initialPoints = Number(initialCountBuffer.readBigUInt64LE());
 if (initialPoints > 10_000_000) throw new Error("Initial points exceed hard budget");
-
-function validatePly(file) {
-  const fd = fs.openSync(file, "r");
-  try {
-    const header = Buffer.alloc(16384);
-    const size = fs.readSync(fd, header, 0, header.length, 0);
-    const end = header.subarray(0, size).indexOf("end_header\n") + "end_header\n".length;
-    if (end < "end_header\n".length) throw new Error("Missing PLY header");
-    const text = header.subarray(0, end).toString("ascii");
-    if (!text.includes("format binary_little_endian 1.0")) throw new Error("Unsupported PLY encoding");
-    const count = Number(text.match(/element vertex (\d+)/)?.[1]);
-    const properties = [...text.matchAll(/^property (\w+) (\w+)/gm)];
-    if (!count || properties.some(p => p[1] !== "float")) throw new Error("Invalid PLY vertex schema");
-    const stride = properties.length * 4;
-    const bytes = fs.fstatSync(fd).size;
-    if (bytes !== end + count * stride) throw new Error("Incomplete PLY payload");
-    const block = Buffer.alloc(1024 * 1024);
-    for (let offset = end; offset < bytes;) {
-      const length = fs.readSync(fd, block, 0, Math.min(block.length, bytes - offset), offset);
-      if (!length || length % 4) throw new Error("Invalid PLY block");
-      for (let i = 0; i < length; i += 4) {
-        if (!Number.isFinite(block.readFloatLE(i))) throw new Error("Non-finite Gaussian attribute");
-      }
-      offset += length;
-    }
-    return { count, bytes, shDegree: Math.sqrt(properties.filter(p => p[2].startsWith("f_rest_")).length / 3 + 1) - 1 };
-  } finally { fs.closeSync(fd); }
-}
 
 for (const quality of selection === "all" ? ["fast", "balanced", "high"] : [selection]) {
   const recipe = structuredClone(config[quality]);
@@ -138,8 +111,7 @@ for (const quality of selection === "all" ? ["fast", "balanced", "high"] : [sele
     result.exitCode = await new Promise((resolve, reject) => { child.on("error", reject); child.on("close", resolve); });
     result.durationMs = Date.now() - started;
     if (result.exitCode === 0) {
-      result.output = validatePly(path.join(output, "final.ply"));
-      if (result.output.shDegree !== 3 || result.output.count > cap) throw new Error("SH/cap mismatch");
+      result.output = validateBrushTrainingPly(path.join(output, "final.ply"), cap);
       result.reachedFiveMillion = result.output.count >= 5_000_000;
     }
     console.log(`${quality} finished: ${JSON.stringify({ exitCode: result.exitCode, output: result.output, durationMs: result.durationMs })}`);

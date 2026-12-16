@@ -15,10 +15,13 @@ pub(super) struct Adapter {
     pub(super) vendor_id: u32,
     pub(super) device_id: u32,
     pub(super) pci_bus_id: Option<String>,
+    luid: Option<u64>,
     kind: Option<BrushDeviceKind>,
     brush_index: Option<usize>,
     pub(super) cuda_index: Option<u32>,
     pub(super) dawn_index: Option<u32>,
+    // The worker can observe a different PCI identity than the host inventory.
+    dawn_pci_bus_id: Option<String>,
     preferred_dawn_index: Option<u32>,
     pub(super) probe_failure: Option<String>,
     #[serde(default)]
@@ -26,6 +29,12 @@ pub(super) struct Adapter {
 }
 
 impl Adapter {
+    pub(super) fn dawn_pci_bus_id(&self) -> Option<&str> {
+        self.dawn_pci_bus_id
+            .as_deref()
+            .or(self.pci_bus_id.as_deref())
+    }
+
     pub(super) fn device_kind(&self) -> &'static str {
         match self.kind {
             Some(BrushDeviceKind::DiscreteGpu) => "DiscreteGpu",
@@ -46,6 +55,7 @@ impl Adapter {
             kind: self.device_kind().into(),
             backend: "Vulkan".into(),
             pci_bus_id: self.pci_bus_id.clone(),
+            registry_id: None,
         }
     }
 
@@ -55,6 +65,7 @@ impl Adapter {
         let explicit = scenario.gpu_adapters.is_some();
         let physical = self.pci_bus_id.as_ref().map(|pci| PhysicalAdapter {
             pci_bus_id: pci.clone(),
+            luid: self.luid.unwrap_or_default(),
             vendor_id: self.vendor_id,
             device_id: self.device_id,
             preferred_index: self.preferred_dawn_index.unwrap_or(0),
@@ -117,6 +128,7 @@ pub(super) fn adapters(scenario: &Scenario, resumed: bool) -> Result<Vec<Adapter
         let brush: BTreeSet<_> = choices.iter().filter_map(|a| a.cubecl_device()).collect();
         let dawn: Vec<_> = selected.iter().filter_map(|a| a.dawn_index).collect();
         let dawn_set: BTreeSet<_> = dawn.iter().copied().collect();
+        let luids: Vec<_> = selected.iter().filter_map(|a| a.luid).collect();
         let cuda: Vec<_> = choices.iter().filter_map(|a| a.cuda_index).collect();
         if choices.is_empty()
             || selected.len() > 8
@@ -126,6 +138,13 @@ pub(super) fn adapters(scenario: &Scenario, resumed: bool) -> Result<Vec<Adapter
             || choices.iter().filter(|a| a.recommended).count() != 1
             || dawn_set.len() != dawn.len()
             || !dawn_set.iter().copied().eq(0..dawn.len() as u32)
+            || selected.iter().any(|a| {
+                a.dawn_pci_bus_id
+                    .as_deref()
+                    .is_some_and(|pci| pci.is_empty() || a.dawn_index.is_none())
+            })
+            || luids.contains(&0)
+            || luids.iter().collect::<BTreeSet<_>>().len() != luids.len()
             || cuda.iter().collect::<BTreeSet<_>>().len() != cuda.len()
         {
             return Err(invalid("inconsistent simulated GPU inventory"));
@@ -139,6 +158,7 @@ pub(super) fn adapters(scenario: &Scenario, resumed: bool) -> Result<Vec<Adapter
             vendor_id: if scenario.cpu_colmap { 0x8086 } else { 0x10de },
             device_id: 1,
             pci_bus_id: Some(format!("0000:{:02x}:00.0", index + 1)),
+            luid: None,
             kind: Some(BrushDeviceKind::DiscreteGpu),
             brush_index: Some(index),
             cuda_index: (!scenario.cpu_colmap).then_some(index as u32),
@@ -149,6 +169,7 @@ pub(super) fn adapters(scenario: &Scenario, resumed: bool) -> Result<Vec<Adapter
             } else {
                 None
             },
+            dawn_pci_bus_id: None,
             preferred_dawn_index: Some(0),
             probe_failure: None,
             recommended: index == 0,

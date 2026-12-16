@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat" alt="License: Apache-2.0"></a>
-  <a href="https://github.com/ooolabdev/ooosplat/tree/main"><img src="https://img.shields.io/badge/version-v0.9.1-blue?style=flat" alt="Version: v0.9.1"></a>
+  <a href="https://github.com/ooolabdev/ooosplat/tree/main"><img src="https://img.shields.io/badge/version-v0.9.2-blue?style=flat" alt="Version: v0.9.2"></a>
   <a href="#システム要件"><img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue?style=flat" alt="Platforms: Windows, Linux, macOS"></a>
 </p>
 
@@ -24,9 +24,9 @@ Windows と Apple Silicon 向けの macOS Alpha では、FFmpeg、FFprobe、COLM
 
 予定している作業については [OOOSplat のロードマップ](ROADMAP_EN.md)を参照してください。
 
-> **0.9.1** では、生成の安定性と使いやすさを改善し、背景と前景のマスクを個別に指定できるようにしました。GPU の選択、深度・法線による補助、再構成失敗時の案内、プレビューと書き出しも改善しています。
+> **0.9.2** では再構成とフレーム抽出を改善しました。対応する OOOBrush では、新規タスクの低 VRAM モードがデフォルトで有効になります。再開したタスクでは元の学習設定を使います。
 >
-> このページは `main` の 0.9.1 のソースコードについて説明しています。公開済みのインストーラーと対応プラットフォームは [Releases](https://github.com/ooolabdev/ooosplat/releases) を参照してください。
+> このページでは 0.9.2 開発版について説明します。公開済みのインストーラーと対応プラットフォームは [Releases](https://github.com/ooolabdev/ooosplat/releases) を参照してください。
 
 ## OOOSplat を選ぶ理由
 
@@ -59,8 +59,8 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 - **画像の GPS**：埋め込まれた位置のメタデータを検出し、検証済みの Windows x64 の経路でマッチングと再構成を補助します。信頼できる観測があれば、推定した北の向きとメートル単位の推定スケールが得られます。そうでなければ元のワークフローを使います。[範囲と検証](docs/IMAGE_GPS.md)
 - **外部モデルの取り込み**：Completed グループから、標準／圧縮 PLY、SOG、SPZ、SPLAT、KSPLAT を取り込み、プレビュー、編集、書き出しに使えます。新しく取り込むモデルには、付属の COLMAP のデータを関連付けません。外部のファイルは読み取り専用のままです。
 - **3 つの品質プリセット**：再構成の最適化とフレームの補完は標準で有効です。Fast/Balanced/Detailed はデフォルトで 6/8/12 FPS を残し、詳細設定では動画ごとに抽出後のフレームレートを調整できます。手動で変更した動画では Bridge の追加フレームは最大 20% までです。通常・パノラマ・混在素材は、有効ピクセル数と再構成のトラックに基づいて点数の上限を計算します。Detailed は元の学習解像度を保ちます。
-- **自動リトライ**：デフォルトで有効で、VRAM に応じた点数制限も適用します。GPU のメモリ不足時に点数を減らして再試行したり、条件を満たす再撮影で別の処理プランに切り替えたりできます。オフにすると、この点数制限と自動的な点数削減リトライは無効になります。完了タスクの詳細には実際のリトライが表示されます。
-- **深度・法線による補助（ベータ）**：デフォルトはオフで、必要に応じて有効にできます。同梱の MoGe-2 モデルと推論ランタイムで形状の再現と浮遊点の低減を補助します。追加のダウンロードは不要ですが、生成に時間がかかることがあります。起動時に利用可否を確認し、Windows では検証済み WebGPU を優先し、より低速な CPU 推論も利用できます。利用できない場合は有効にできません。補助処理で回復可能なエラーが発生した場合は通常の生成に戻り、結果で通知します。マスクが有効な素材やアルファ付き素材があるタスクでは、面の向きだけを補助し、浮遊点は除去しません。[利用条件](docs/GENERATION_POLICY.md)
+- **自動リトライ**：デフォルトで有効です。条件を満たす場合、GPU のメモリ不足時に点数を減らして 1 回再試行したり、再撮影の処理プランを切り替えたりできます。オフにしても対応版 Brush の低 VRAM モードは有効です。完了タスクの詳細には実際のリトライが表示されます。
+- **深度・法線による補助（ベータ）**：デフォルトはオフで、必要に応じて有効にできます。同梱の MoGe-2 モデルと推論ランタイムで形状の再現と浮遊点の低減を補助します。追加のダウンロードは不要ですが、生成に時間がかかることがあります。Windows と Ubuntu 24.04 x86_64 では、推論と幾何計算を個別に検証します。検証に通った処理には WebGPU を使い、それ以外は CPU が利用できれば CPU で実行します。macOS の補助処理は引き続き CPU を使います。補助処理で回復可能なエラーが発生した場合は通常の生成に戻り、結果で通知します。マスクが有効な素材やアルファ付き素材があるタスクでは、面の向きだけを補助し、浮遊点は除去しません。[利用条件](docs/GENERATION_POLICY.md)
 - **プレビューでの浮遊点除去**：除去判定データのあるプロジェクトでは、スライダーの値を上げるほど多くの点が非表示になります。強すぎると本来の細部まで消えることがあります。0 に戻すと自動除去だけがオフになり、手動で削除した点には影響しません。
 - **透明な素材**：透明な MOV と PNG は元の色とアルファを保持します。通常の透明画像では、SfM 用にアルファを乗算した RGB 画像とグレースケールのマスクを別に生成し、学習には元の RGBA 画像を使います。
 - **前景・背景マスク**：素材ごとの詳細で、ファイル、フォルダー、または素材のアルファチャンネルをそれぞれのマスクに指定できます。両方のマスクを併用することも可能です。背景マスクで覆った領域は透明として扱い、前景マスクで覆った領域は透明化を求めずに学習から除外します。外部のグレースケールマスクは黒が除外領域、白が保持領域です。素材自体のアルファチャンネルは初期設定で背景マスクに使われ、変更できます。
@@ -115,7 +115,7 @@ Videos or image sets
 
 > 現在の配布物は、M1 以降の Apple Silicon の Mac 向けの、署名も公証もされていない `.app`/`.dmg` の Alpha です。Intel の Mac と Universal Binary には対応していません。
 
-- ネイティブの arm64 の FFmpeg 8.1.2、本物のスタンドアロンの FFprobe、COLMAP 4.2.1 の Ceres CPU の CLI 専用版、OOOBrush ooo-v1.2.0 の CLI を同梱しています。
+- ネイティブの arm64 の FFmpeg 8.1.2、本物のスタンドアロンの FFprobe、COLMAP 4.2.1 の Ceres CPU の CLI 専用版、OOOBrush ooo-v1.3.0 の CLI を同梱しています。
 - ユーザーが Homebrew をインストールする必要はなく、OOOSplat が Homebrew やシステムの `PATH` にあるエンジンにフォールバックすることもありません。
 - この Alpha では、COLMAP は常に CPU を使います。Brush は利用できる Metal のグラフィックスバックエンドを独自に選び、UI がこの違いを説明します。
 - 初回起動時に、署名のない Alpha が Gatekeeper にブロックされることがあります。アプリの入手元と完全性を確認したうえで、[Apple の開き方の説明](https://support.apple.com/en-us/102445)に従い、システム設定 → プライバシーとセキュリティの「このまま開く」を使ってください。[macOS 15 以降では、Control キーを押しながらクリックして開く方法は使えなくなりました](https://developer.apple.com/news/?id=saqachfa)。
@@ -128,7 +128,7 @@ Videos or image sets
 - Brush が対応しているグラフィックスバックエンドとドライバー。Brush は公式に AMD、Intel、NVIDIA の GPU に対応しています。現在のエンドツーエンドの検証には NVIDIA を使いました。CPU のみのソフトウェアのグラフィックスバックエンドは未検証ですが、起動時のチェックで人為的にブロックしてはいません。
 - ソースからのビルドには、Node.js 22.12+、Rust stable、Tauri 2 の WebKitGTK の開発用依存関係が必要です。`.deb` のユーザーはこれらの開発ツールを必要としません。
 - Ubuntu のシステムの `ffmpeg`/`ffprobe`。自前でビルドしハッシュで固定した COLMAP 4.2.1 を同梱しており、apt や PATH から選ばれることはありません。
-- OOOBrush ooo-v1.2.0 の Linux x86_64 の CLI。`npm run setup:engines` でインストールと検証を行います。
+- OOOBrush ooo-v1.3.0 の Linux x86_64 の CLI。`npm run setup:engines` でインストールと検証を行います。
 
 Ubuntu の依存関係は次のコマンドでインストールします：
 
@@ -142,10 +142,10 @@ sudo apt install -y \
 
 グラフィックアダプターに合った動作する Vulkan のドライバーをインストールしてください。たとえば、NVIDIA のプロプライエタリなドライバーや、AMD/Intel 向けの Mesa です。同梱の COLMAP は、互換性のある NVIDIA のデバイスでは CUDA/Caspar を、それ以外では CPU/Ceres を使います。Brush はグラフィックスバックエンドを独自に選びます。CPU のみのソフトウェアの Vulkan は、まだエンドツーエンドで検証していません。
 
-main ブランチの GitHub Actions の実行から `OOOSplat-0.9.1-x64-linux` の Artifact をダウンロードしたら、次のコマンドでインストールします：
+main ブランチの GitHub Actions の実行から `OOOSplat-0.9.2-x64-linux` の Artifact をダウンロードしたら、次のコマンドでインストールします：
 
 ```bash
-sudo apt install ./OOOSplat-0.9.1-x64-linux.deb
+sudo apt install ./OOOSplat-0.9.2-x64-linux.deb
 ```
 
 `.deb` が Ubuntu のパッケージマネージャーでインストールするのは FFmpeg/FFprobe だけで、固定したバージョンの COLMAP と Brush のランタイムは同梱されています。
@@ -154,7 +154,7 @@ sudo apt install ./OOOSplat-0.9.1-x64-linux.deb
 
 サンプル素材：生成のワークフローをテストしたり試したりするには、[Quark Drive からダウンロード](https://pan.quark.cn/s/1dde892a1324)してください。
 
-1. 0.9.1 のインストーラー公開後：Windows では `OOOSplat-0.9.1-x64-windows.exe` を実行します。Apple Silicon の Mac では `OOOSplat-0.9.1-arm64-macos.dmg` を開き、OOOSplat を「アプリケーション」にドラッグします。Ubuntu 24.04 では `sudo apt install ./OOOSplat-0.9.1-x64-linux.deb` を実行します。
+1. 0.9.2 のインストーラー公開後：Windows では `OOOSplat-0.9.2-x64-windows.exe` を実行します。Apple Silicon の Mac では `OOOSplat-0.9.2-arm64-macos.dmg` を開き、OOOSplat を「アプリケーション」にドラッグします。Ubuntu 24.04 では `sudo apt install ./OOOSplat-0.9.2-x64-linux.deb` を実行します。
 2. OOOSplat を起動し、上部バーにある同梱エンジンの状態が正常であることを確認します。右上の `EN / 中文` を使うと、インターフェースの言語をすぐに切り替えられます。
 3. 「Task List → New Tasks」で下書きを選ぶか、Add を選び、Add files、Add folders、またはドラッグ＆ドロップで素材を追加します。素材ごとの判別が終わるのを待ち、種類がはっきりしない場合は、その素材の入力欄で通常かパノラマかの処理を選びます。 マスクを使う場合は、素材を選択して詳細欄で背景・前景マスクを指定します。
 4. プロジェクトのルートを選びます。OOOSplat は最後に使った場所を記憶します。
@@ -187,9 +187,11 @@ sudo apt install ./OOOSplat-0.9.1-x64-linux.deb
 
 短い動画では、元の素材に十分なフレームがあれば、選ぶフレームの最小値を 30 とします。そのため、初期と候補のサンプリングレートが表の目標を超えることがありますが、元の FPS やフレーム数を超えることはありません。
 
-Detailed の学習解像度は VRAM による段階分けを使いません。Automatic retry が有効な場合、すべての素材とプリセットで、選択した GPU の確認済み VRAM 1 GiB あたり最大 50 万点に制限します（容量が不明な場合は保守的に 100 万点）。初期化の点数がこの上限を超えるときは、品質プリセットを下げるか素材を減らしてから再生成してください。明示的な GPU のメモリ不足時には、Brush が失敗時に確認した点数の 80% で、解像度を下げずに最大 1 回再試行します。不明な点数を推測することはありません。Automatic retry をオフにすると、この VRAM に基づく点数制限と点数削減リトライは無効になります。互換性のためのフォールバックとフレーム補完は独立しています。点数制限によってメモリ不足が完全になくなるわけではありません。
+対応版 Brush では新規タスクで低 VRAM モードを自動的に使用します。点数の上限には上記の計算式と初期点数の大きい方を採用し、VRAM 容量による追加の制限は設けません。Detailed の解像度は変わりません。既存のタスクは保存済みの設定を維持します。旧版 Brush（`ooo-v1.2.0` を含む）は FP32 を使用し、自動リトライが有効な場合は従来どおり VRAM 1 GiB あたり 50 万点（容量不明時は 100 万点）に制限します。
 
-失敗、キャンセル、中断したタスクは、いずれも Continue generation で処理します。完了した作業を検証して再利用し、保存済みの方針、学習解像度とステップ数、再撮影の処理経路、消費済みの自動対処回数を維持します。実際に再学習する際は現在の計算ルールと選択した GPU で点数の上限を再計算し、すでに使った点数削減の制約とリトライ回数を維持します。有効な学習結果の候補があれば公開処理だけを再開し、未完了の学習ではオプティマイザーの状態を復元しません。元のファイル、公開済みのモデル、編集は保持されます。
+低 VRAM モードでもメモリ不足は起こり得ます。自動リトライが有効で、Brush が GPU のメモリ不足と失敗時の点数を明示した場合、解像度を変えずにその点数の 80% を上限として最大 1 回再試行します。初期点数を下回る場合や上限を下げられない場合は再試行しません。互換性のためのフォールバックとフレーム補完は独立しています。
+
+失敗、キャンセル、中断したタスクは、いずれも Continue generation で処理します。完了した作業を検証して再利用し、保存済みの方針、学習解像度とステップ数、再撮影の処理経路、消費済みの自動対処回数を維持します。実際に再学習する際は保存済みの点数上限と保存方式を検証し、すでに使った点数削減の制約とリトライ回数を維持します。有効な学習結果の候補があれば公開処理だけを再開し、未完了の学習ではオプティマイザーの状態を復元しません。元のファイル、公開済みのモデル、編集は保持されます。
 
 ## プロジェクトとファイルの場所
 
@@ -243,7 +245,7 @@ OOOSplat は、安定性と段階ごとの所要時間を把握するため、�
 | フィールド | 説明 |
 | --- | --- |
 | インストール ID | 初回起動時に生成されるランダムな UUID。ハードウェアのシリアル番号、MAC アドレス、デバイスのフィンガープリントは読み取りません |
-| アプリのバージョン、OS、CPU のアーキテクチャ | たとえば `0.9.1` / `windows` / `x86_64` |
+| アプリのバージョン、OS、CPU のアーキテクチャ | たとえば `0.9.2` / `windows` / `x86_64` |
 | イベント名 | `daily_active`、`generation_started`、`generation_completed`、`generation_failed`、`pipeline_stage_completed`、`planner_evaluation`。`daily_active` は 1 日に最大 1 回送られ、アプリのバージョンが変わった日にはもう 1 回送られます |
 | 品質プリセットと入力の種類 | `balanced` / `video` のような列挙値。画像入力では `images`、画像と動画の混合入力では `mixed` を報告します |
 | 段階ごとと全体の所要時間 | ミリ秒 |
@@ -268,8 +270,8 @@ OOOSplat は、安定性と段階ごとの所要時間を把握するため、�
 | エンジン | 現在の `main` が使用するバージョン／ビルド | 用途 |
 | --- | --- | --- |
 | FFmpeg / FFprobe | Windows x64 は固定した 8.1 系の LGPL の共有ライブラリ版の月末ビルド（n8.1.3-9-g29e619e767）、macOS arm64 は 8.1.2 の LGPL の共有ライブラリ版、Ubuntu はシステムのパッケージ | 動画の解析とフレームの抽出 |
-| COLMAP | `4.2.1-runtime.2`。Windows/Linux は CUDA + Caspar/Ceres、macOS は Ceres CPU | 特徴点の抽出、マッチング、カメラの再構成。PNG の XMP からピクセル単位の焦点距離を直接読み取るため、アプリ側の補正は不要 |
-| Brush | OOOBrush ooo-v1.2.0。Windows/Linux x64、macOS arm64 | ヘッドレスの Gaussian Splatting の学習と PLY の書き出し |
+| COLMAP | `4.2.1-runtime.3`。Windows/Linux は CUDA + Caspar/Ceres、macOS は Ceres CPU | 特徴点の抽出、マッチング、カメラの再構成。PNG の XMP からピクセル単位の焦点距離を直接読み取るため、アプリ側の補正は不要 |
+| Brush | OOOBrush ooo-v1.3.0。Windows/Linux x64、macOS arm64 | ヘッドレスの Gaussian Splatting の学習と PLY の書き出し |
 
 Windows、Ubuntu、macOS の入手元と完全性の方針は、[`engines/manifest.json`](engines/manifest.json)、[`engines/manifest.linux.json`](engines/manifest.linux.json)、[`engines/manifest.macos.json`](engines/manifest.macos.json) に記録されています。大きなエンジンのファイルは Git にコミットされておらず、開発者は `npm run setup:engines` で復元します。リリースのビルドでは、入手元、ハッシュ、アーキテクチャ、動的ライブラリの依存関係の閉包、Brush の CLI の互換性を検証します。
 
@@ -285,7 +287,7 @@ Windows、Ubuntu、macOS の入手元と完全性の方針は、[`engines/manife
 
 Windows と Ubuntu では、`npm run setup:engines` が COLMAP と Brush をダウンロードして検証します。Windows では固定したバージョンの FFmpeg/FFprobe も復元し、Ubuntu ではシステムの FFmpeg/FFprobe を使います。macOS では、下記の Apple Silicon の開発ワークフローでランタイムを準備します。
 
-- COLMAP は [**ooosplat-colmap**](https://github.com/ooolabdev/ooosplat-colmap) からダウンロードされます。
+- COLMAP は [**ooosplat-colmap**](https://github.com/ooolabdev/ooosplat-colmap/releases/tag/colmap-4.2.1-runtime.3) からダウンロードされます。
 - Brush は [**OOOBrush**](https://github.com/ooolabdev/OOOBrush) からダウンロードされます。
 
 手動でインストールする場合は、各リポジトリの Releases ページから自分のプラットフォーム用のパッケージをダウンロードします。展開した COLMAP の中身を次の場所にコピーします：
@@ -384,7 +386,7 @@ npm run package:windows
 NSIS のインストーラーは次の場所に書き出されます：
 
 ```text
-dist-artifacts\OOOSplat-0.9.1-x64-windows.exe
+dist-artifacts\OOOSplat-0.9.2-x64-windows.exe
 ```
 
 最初のビルドの前に `npm run setup:engines` を実行し、ビルド用の Python 3.11 を用意してください。正式なパッケージングでは固定バージョンの MoGe-2 とネイティブ推論ランタイムをダウンロードして検証し、以降はローカルキャッシュを再利用します。インストール後に Python やモデルの追加取得は不要です。モデル本体は約 419 MB です。

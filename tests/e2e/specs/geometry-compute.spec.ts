@@ -26,7 +26,7 @@ function verifyCompleted(app: NativeApp, s: Snapshot) {
 test.describe('independent GPU compute worker', () => {
   test.use({scenario: {...base, name:'geometry-compute-success'}});
   test('executes both phases sequentially on the selected device', async ({app}) => {
-    // Startup engine readiness includes both tests, even before any input is selected.
+    // This fixture waits for the independent auxiliary checks at startup.
     const startup = await app.snapshot();
     expect(startup.calls.filter(c=>c.engine==='inference'&&c.operation==='check-predict')).toHaveLength(1);
     expect(operation(startup, 'check-pair')).toHaveLength(1);
@@ -304,16 +304,24 @@ test.describe('geometry cancellation before training', () => {
 });
 
 test.describe('alpha restriction',()=>{
-  test.use({scenario:{...base,name:'geometry-compute-alpha',inputs:[{...photos,alpha:true,transparent:true}]}});
+  test.use({scenario:{...base,name:'geometry-compute-alpha',startupWhileChecking:true,
+    inputs:[{...photos,alpha:true,transparent:true}],
+    barriers:[{id:'alpha-resource-check',operation:'geometryModelHealth',boundary:'entered'}]}});
   test('does not start either free-space worker for normal-only assistance',async({app})=>{
-    const startup=await app.snapshot();
-    expect(startup.calls.filter(c=>c.engine==='inference'&&c.operation==='check-predict')).toHaveLength(1);
-    expect(operation(startup,'check-pair')).toHaveLength(1);
-    await generate(app); const s=await app.waitTerminal();
+    const checking=await app.waitHit('alpha-resource-check');
+    await app.chooseInputs([0],false);
+    const panel=app.page.locator('.generation-hardware');
+    await expect(panel).toContainText('正在检查辅助资源');
+    await expect(panel).toContainText('当前素材仅使用法线辅助');
+    await app.releaseHit(checking);
+    await app.setGeometryAssistance(true); await app.quality('fast'); await app.generate(false);
+    const s=await app.waitTerminal();
     expect(s.calls.filter(c=>c.engine==='inference'&&c.operation==='check-predict')).toHaveLength(1);
-    expect(operation(s,'check-pair')).toHaveLength(1);
+    expect(operation(s,'check-pair')).toHaveLength(0);
     expect(s.calls.filter(c=>c.engine==='geometry'&&!c.operation.startsWith('check-'))).toHaveLength(0);
     expect(s.calls.filter(c=>c.operation==='predict')).toHaveLength(1);
     expect(training(s)).toHaveLength(1);
+    expect(app.project(s).state.brushTraining.geometry.effective)
+      .toMatchObject({orientation:true,freeSpace:false,depthDistortion:false,postCull:false});
   });
 });

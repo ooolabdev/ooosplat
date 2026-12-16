@@ -179,6 +179,11 @@ pub(super) fn public_checkpoint(raw: &Value) -> Value {
                 | "webgpu_dxc_compile_failed"
                 | "webgpu_device_factory_unavailable"
                 | "webgpu_probe_fail_fast"
+                | "webgpu_preflight_timeout"
+                | "webgpu_probe_timeout"
+                | "webgpu_preflight_start"
+                | "webgpu_preflight_output"
+                | "webgpu_preflight_capacity"
                 | "moge_probe_failed"
                 | "moge_probe_resource_exhausted"
                 | "moge_inference_failed"
@@ -339,6 +344,36 @@ mod tests {
             estimated_plan(policy, Some(false), None),
             (None, Some(false))
         );
+    }
+
+    #[test]
+    fn public_checkpoint_reports_only_exact_probe_codes() {
+        for reason in [
+            "webgpu_preflight_timeout",
+            "webgpu_probe_timeout",
+            "webgpu_preflight_start",
+            "webgpu_preflight_output",
+            "webgpu_preflight_capacity",
+            "moge_probe_resource_exhausted",
+        ] {
+            assert_eq!(
+                public_checkpoint(&json!({"reason":reason}))["reason"],
+                reason
+            );
+            assert!(
+                public_checkpoint(&json!({"reason":format!("{reason}: PRIVATE")}))["reason"]
+                    .is_null()
+            );
+        }
+        for reason in [
+            "webgpu_preflight_timeout: PRIVATE",
+            "preflight_timeout",
+            "webgpu_preflight_unknown",
+            "webgpu_preflight_device",
+            "webgpu_preflight_unconfirmed",
+        ] {
+            assert!(public_checkpoint(&json!({"reason":reason}))["reason"].is_null());
+        }
     }
 
     #[test]

@@ -418,15 +418,21 @@ pub struct BrushExecutionOptions {
 impl Default for BrushExecutionOptions {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: 2,
             alpha: AlphaInterpretation::RuntimeDefault,
         }
     }
 }
 
 impl BrushExecutionOptions {
+    /// Only new work orders negotiate SH storage. The actual choice is
+    /// frozen alongside the measured Splat budget, not in the creation intent.
+    pub(crate) fn negotiates_storage(self) -> bool {
+        self.version == 2
+    }
+
     pub fn alpha_mode(self) -> crate::error::Result<Option<&'static str>> {
-        if self.version != 1 {
+        if !matches!(self.version, 1 | 2) {
             return Err(crate::error::SplatError::Process(
                 "Unsupported saved Brush execution options".into(),
             ));
@@ -440,6 +446,14 @@ impl BrushExecutionOptions {
 }
 
 impl BrushTrainingCheckpoint {
+    pub(crate) fn launch_storage(&self) -> crate::engines::brush::BrushStorage {
+        self.fine_splat_budget
+            .and_then(|b| b.current)
+            .and_then(|d| d.protection)
+            .and_then(|p| p.storage)
+            .unwrap_or(crate::engines::brush::BrushStorage::Fp32)
+    }
+
     pub fn alpha_mode(&self, legacy_reshoot: bool) -> crate::error::Result<Option<&'static str>> {
         match self.execution_options {
             Some(options) => options.alpha_mode(),
@@ -715,6 +729,7 @@ mod tests {
             new.alpha_mode(true).unwrap()
         );
         assert_eq!(new.alpha_mode(true).unwrap(), None);
+        assert!(new.execution_options.unwrap().negotiates_storage());
         assert_eq!(BrushExecutionOptions::default().alpha_mode().unwrap(), None);
         assert_eq!(
             BrushExecutionOptions {
@@ -735,7 +750,7 @@ mod tests {
             Some("transparent")
         );
         assert!(BrushExecutionOptions {
-            version: 2,
+            version: 3,
             ..Default::default()
         }
         .alpha_mode()

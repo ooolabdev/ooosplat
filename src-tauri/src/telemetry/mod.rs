@@ -29,20 +29,19 @@ pub use service::{TelemetryDeliveryStatus, TelemetryPreferences, TelemetryServic
 
 #[derive(Debug)]
 struct StageTiming {
-    active: Option<(PipelineStage, Instant, bool)>,
+    active: Option<(PipelineStage, Instant)>,
     last_stage: Option<TelemetryStage>,
 }
+
+#[cfg(test)]
+mod wire_tests;
 
 #[cfg(test)]
 mod failure_stage_tests {
     use super::*;
 
-    #[tokio::test]
-    async fn mixed_inputs_report_started_and_terminal_events_without_a_fabricated_frame_plan() {
+    pub(super) fn mixed_failure(service: TelemetryService) {
         use crate::pipeline::inputs::{GenerationInputs, InputSource};
-        let root = tempfile::tempdir().unwrap();
-        let (service, captured) = TelemetryService::recording(root.path().join("telemetry.json"));
-        service.enable_for_test().await;
         let inputs = |sources: Vec<InputSource>| GenerationInputs::Materials {
             items: sources
                 .into_iter()
@@ -78,7 +77,7 @@ mod failure_stage_tests {
         let mixed = inputs(vec![video(), images()]);
         assert_eq!(material_input_type(&mixed), Some(TelemetryInputType::Mixed));
         let failed = PipelineTelemetrySession::new_with_planner_evaluation(
-            service.clone(),
+            service,
             Quality::Balanced,
             material_input_type(&mixed),
             TelemetryRunKind::New,
@@ -87,13 +86,28 @@ mod failure_stage_tests {
         );
         failed.generation_started();
         failed.generation_started();
+        for progress in [0.0, 1.0] {
+            failed.observe(&PipelineEvent::mapped(
+                PipelineStage::ExtractingFeatures,
+                progress,
+                "fixture",
+            ));
+        }
         failed.observe(&PipelineEvent::mapped(
             PipelineStage::Matching,
             0.0,
             "fixture",
         ));
-        failed.generation_failed(&SplatError::Process("fixture".into()));
+        failed.generation_failed(&SplatError::Process("PRIVATE mixed engine output".into()));
         failed.generation_failed(&SplatError::Process("duplicate".into()));
+    }
+
+    #[tokio::test]
+    async fn mixed_inputs_report_started_and_terminal_events_without_a_fabricated_frame_plan() {
+        let root = tempfile::tempdir().unwrap();
+        let (service, captured) = TelemetryService::recording(root.path().join("telemetry.json"));
+        service.enable_for_test().await;
+        mixed_failure(service.clone());
         let completed = PipelineTelemetrySession::new_with_planner_evaluation(
             service,
             Quality::Balanced,
@@ -104,37 +118,15 @@ mod failure_stage_tests {
         );
         completed.generation_started();
         completed.generation_completed(100, 60, None);
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            loop {
-                let done = {
-                    let events = captured.lock().unwrap();
-                    events
-                        .iter()
-                        .any(|value| value["event"] == "generation_failed")
-                        && events
-                            .iter()
-                            .any(|value| value["event"] == "generation_completed")
-                        && events
-                            .iter()
-                            .any(|value| value["event"] == "pipeline_stage_completed")
-                        && events
-                            .iter()
-                            .filter(|value| value["event"] == "planner_evaluation")
-                            .count()
-                            == 2
-                        && events
-                            .iter()
-                            .any(|value| value["event"] == "generation_started")
-                };
-                if done {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        let events = captured.lock().unwrap();
+        drop(completed);
+        let events = wire_tests::drain(captured).await;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["event"] == "generation_completed")
+                .count(),
+            1
+        );
         assert_eq!(
             events
                 .iter()
@@ -156,6 +148,14 @@ mod failure_stage_tests {
         assert_eq!(outcomes.len(), 2);
         let failed = outcomes.iter().find(|p| p["outcome"] == "failed").unwrap();
         assert_eq!(failed["inputType"], "mixed");
+        assert_eq!(failed["failureStage"], "matching");
+        assert!(failed["stageDurations"]["matchingMs"].is_number());
+        let stages: Vec<_> = events
+            .iter()
+            .filter(|e| e["event"] == "pipeline_stage_completed")
+            .map(|e| e["properties"]["stage"].as_str().unwrap())
+            .collect();
+        assert_eq!(stages, ["extracting_features"]);
         let resumed = outcomes
             .iter()
             .find(|p| p["outcome"] == "completed")
@@ -326,33 +326,23 @@ impl PipelineTelemetrySession {
         if timing
             .active
             .as_ref()
-            .is_some_and(|(active, _, _)| *active != event.stage)
+            .is_some_and(|(active, _)| *active != event.stage)
         {
-            if let Some((completed, started, record_effectiveness)) = timing.active.take() {
-                if let Some(completed) = TelemetryStage::from_pipeline(completed) {
-                    self.emit_stage_completed(completed, started.elapsed(), record_effectiveness);
-                }
-            }
-        }
-        if timing.active.is_none() {
-            let record_effectiveness = !event
-                .stage_progress
-                .is_some_and(|progress| progress >= 99.999);
-            timing.active = Some((event.stage, now, record_effectiveness));
+            self.finish_stage(timing.active.take(), true);
         }
 
-        if !matches!(
-            event.substage.as_deref(),
-            Some("panoramaTrainingPreparation" | "panoramaTrainingValidation")
-        ) && event
+        // A standalone 100% checkpoint or a repeated endpoint has no
+        // measured work in this run. Only an earlier progress event starts it.
+        if !event
             .stage_progress
             .is_some_and(|progress| progress >= 99.999)
         {
-            if let Some((completed, started, record_effectiveness)) = timing.active.take() {
-                if completed == event.stage {
-                    self.emit_stage_completed(stage, started.elapsed(), record_effectiveness);
-                }
-            }
+            timing.active.get_or_insert((event.stage, now));
+        } else if !matches!(
+            event.substage.as_deref(),
+            Some("panoramaTrainingPreparation" | "panoramaTrainingValidation")
+        ) {
+            self.finish_stage(timing.active.take(), true);
         }
     }
 
@@ -365,7 +355,7 @@ impl PipelineTelemetrySession {
         if self.finished.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.flush_active_stage();
+        self.flush_active_stage(true);
         self.service.track(TelemetryEvent::GenerationCompleted {
             quality_preset: self.quality,
             total_duration_ms,
@@ -391,7 +381,7 @@ impl PipelineTelemetrySession {
             return;
         }
         let stage = self.current_stage();
-        self.flush_active_stage();
+        self.flush_active_stage(false);
         let error_code = safe_error_code(error, stage);
         self.service
             .track(TelemetryEvent::GenerationFailed { stage, error_code });
@@ -409,38 +399,30 @@ impl PipelineTelemetrySession {
             .last_stage
     }
 
-    fn emit_stage_completed(
-        &self,
-        stage: TelemetryStage,
-        duration: std::time::Duration,
-        record_effectiveness: bool,
-    ) {
-        if record_effectiveness {
-            if let Some(run) = &self.planner_run {
-                if let Some(pipeline_stage) = pipeline_stage_from_telemetry(stage) {
-                    run.tracker
-                        .record_stage_duration(pipeline_stage, duration.as_millis() as u64);
-                }
+    fn finish_stage(&self, active: Option<(PipelineStage, Instant)>, completed: bool) {
+        let Some((stage, started)) = active else {
+            return;
+        };
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if let Some(run) = &self.planner_run {
+            run.tracker.record_stage_duration(stage, duration_ms);
+        }
+        if completed {
+            if let Some(stage) = TelemetryStage::from_pipeline(stage) {
+                self.service
+                    .track(TelemetryEvent::PipelineStageCompleted { stage, duration_ms });
             }
         }
-        self.service.track(TelemetryEvent::PipelineStageCompleted {
-            stage,
-            duration_ms: duration.as_millis() as u64,
-        });
     }
 
-    fn flush_active_stage(&self) {
+    fn flush_active_stage(&self, completed: bool) {
         let active = self
             .timing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .active
             .take();
-        if let Some((stage, started, record_effectiveness)) = active {
-            if let Some(stage) = TelemetryStage::from_pipeline(stage) {
-                self.emit_stage_completed(stage, started.elapsed(), record_effectiveness);
-            }
-        }
+        self.finish_stage(active, completed);
     }
 
     fn emit_planner_evaluation(
@@ -503,20 +485,6 @@ pub(crate) fn material_input_type(
         Some(TelemetryInputType::Images)
     } else {
         Some(TelemetryInputType::Mixed)
-    }
-}
-
-fn pipeline_stage_from_telemetry(stage: TelemetryStage) -> Option<PipelineStage> {
-    match stage {
-        TelemetryStage::ProbingVideo => Some(PipelineStage::ProbingVideo),
-        TelemetryStage::ExtractingFrames => Some(PipelineStage::ExtractingFrames),
-        TelemetryStage::ExtractingFeatures => Some(PipelineStage::ExtractingFeatures),
-        TelemetryStage::Matching => Some(PipelineStage::Matching),
-        TelemetryStage::Reconstructing => Some(PipelineStage::Reconstructing),
-        TelemetryStage::ValidatingReconstruction => Some(PipelineStage::ValidatingReconstruction),
-        TelemetryStage::TrainingSplats => Some(PipelineStage::TrainingSplats),
-        TelemetryStage::Exporting => Some(PipelineStage::Exporting),
-        TelemetryStage::Unknown => None,
     }
 }
 
@@ -1296,5 +1264,80 @@ mod tests {
             tracker.snapshot().stage_durations.extracting_features_ms,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn stage_recording_excludes_cached_endpoints_and_keeps_failed_work_in_planner_only() {
+        use std::time::Duration;
+        for (kind, progress, failed, completions) in [
+            (TelemetryRunKind::New, &[0., 100.][..], false, 1),
+            (TelemetryRunKind::Resume, &[100., 100.][..], false, 0),
+            (
+                TelemetryRunKind::Resume,
+                &[100., 0., 90., 100., 100.][..],
+                false,
+                1,
+            ),
+            (
+                TelemetryRunKind::Resume,
+                &[0., 60., 0., 100., 100.][..],
+                false,
+                1,
+            ),
+            (TelemetryRunKind::Resume, &[0., 40.][..], true, 0),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (service, recorded) =
+                TelemetryService::recording(dir.path().join("telemetry.json"));
+            service.enable_for_test().await;
+            let session = PipelineTelemetrySession::new_with_planner_evaluation(
+                service,
+                Quality::Fast,
+                TelemetryInputType::Video,
+                kind,
+                true,
+                Default::default(),
+            );
+            session.generation_started();
+            session.observe(&stage_event(PipelineStage::ExtractingFeatures, 100.));
+            for &p in progress {
+                session.observe(&stage_event(PipelineStage::TrainingSplats, p));
+            }
+            if failed {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                session.generation_failed(&SplatError::Process("PRIVATE".into()));
+            }
+            session.generation_completed(90_000, 20, None);
+            session.generation_completed(90_000, 20, None);
+            drop(session);
+            let events = wire_tests::drain(recorded).await;
+            assert_eq!(events.len(), 3 + completions);
+            let stages: Vec<_> = events
+                .iter()
+                .filter(|e| e["event"] == "pipeline_stage_completed")
+                .collect();
+            assert_eq!(stages.len(), completions);
+            assert!(stages
+                .iter()
+                .all(|e| e["properties"]["stage"] == "training_splats"));
+            let planner = &events
+                .iter()
+                .find(|e| e["event"] == "planner_evaluation")
+                .unwrap()["properties"];
+            assert_eq!(planner["runKind"], serde_json::to_value(kind).unwrap());
+            assert!(planner["stageDurations"]["extractingFeaturesMs"].is_null());
+            let measured = &planner["stageDurations"]["trainingSplatsMs"];
+            if failed {
+                assert_eq!(planner["failureStage"], "training_splats");
+                assert!(measured.as_u64().is_some_and(|ms| ms > 0));
+                assert!(events.iter().any(|e| e["event"] == "generation_failed"
+                    && e["properties"]["stage"] == "training_splats"));
+                assert!(!events.iter().any(|e| e["event"] == "generation_completed"));
+            } else {
+                assert_eq!(measured.is_number(), completions == 1);
+                assert!(events.iter().any(|e| e["event"] == "generation_completed"
+                    && e["properties"]["durationMs"] == 90_000));
+            }
+        }
     }
 }

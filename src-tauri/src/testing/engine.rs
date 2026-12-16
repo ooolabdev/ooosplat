@@ -19,6 +19,55 @@ pub(super) fn argument<'a>(args: &'a [String], key: &str) -> Result<&'a str> {
         .map(String::as_str)
         .ok_or_else(|| invalid(format!("missing {key}")))
 }
+
+fn locked_bundled_brush_quant16_m8(
+    enabled: bool,
+    legacy: bool,
+    manifest: &Value,
+    actual_sha256: &str,
+) -> bool {
+    if !enabled
+        || legacy
+        || actual_sha256.len() != 64
+        || !actual_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return false;
+    }
+    let Some(entries) = manifest["engines"].as_array() else {
+        return false;
+    };
+    let mut brushes = entries.iter().filter(|entry| entry["name"] == "Brush");
+    let Some(brush) = brushes.next() else {
+        return false;
+    };
+    brushes.next().is_none()
+        && brush["target"] == "x86_64-pc-windows-msvc"
+        && brush["version"] == "1.3.0"
+        && brush["releaseTag"] == "ooo-v1.3.0"
+        && brush["runtimeBinarySha256"]
+            .as_str()
+            .is_some_and(|digest| digest.eq_ignore_ascii_case(actual_sha256))
+}
+
+fn brush_supports_quant16_m8(h: &Harness, executable: &Path) -> Result<bool> {
+    let scenario = &h.scenario;
+    if scenario.legacy_brush || !scenario.geometry_bundled {
+        return Ok(!scenario.legacy_brush);
+    }
+    if !scenario.bundled_brush_quant16_m8 {
+        return Ok(false);
+    }
+    // Authenticate the copied executable against the app lock, independently of resources.json.
+    let manifest = serde_json::from_str(include_str!("../../../engines/manifest.json"))?;
+    let actual_sha256 = ooo_splat_inference::sha256(executable).map_err(invalid)?;
+    Ok(locked_bundled_brush_quant16_m8(
+        scenario.bundled_brush_quant16_m8,
+        scenario.legacy_brush,
+        &manifest,
+        &actual_sha256,
+    ))
+}
+
 fn brush_dataset(args: &[String]) -> Result<&str> {
     let mut positional = None;
     let mut n = 0;
@@ -173,8 +222,9 @@ fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<
         ("colmap", "sequential_matcher") => "--database_path --FeatureMatching.gpu_index --FeatureMatching.use_gpu --SequentialMatching.loop_detection --SequentialMatching.loop_detection_num_images --SequentialMatching.loop_detection_period --SequentialMatching.overlap --SequentialMatching.vocab_tree_path",
         ("colmap", "vocab_tree_matcher") => "--database_path --FeatureMatching.gpu_index --FeatureMatching.use_gpu --VocabTreeMatching.vocab_tree_path --VocabTreeMatching.num_images",
         ("colmap", "vocab_tree_retriever") => "--database_image_list_path --database_path --num_checks --num_images --num_images_after_verification --num_neighbors --query_image_list_path --vocab_tree_path",
-        ("brush", "train") => "--export-every --export-name --export-path --growth-grad-threshold --growth-select-fraction --growth-start-iter --growth-stop-iter --max-resolution --max-splats --refine-every --sh-degree --total-train-iters --max-scene-batch-cache-size --alpha-mode --lr-mean --lr-mean-end --lr-coeffs-dc --lr-opac --lr-scale --lr-rotation --mean-noise-weight --geometry-supervision --geometry-orientation --geometry-free-space --geometry-depth-distortion --geometry-orientation-weight --geometry-free-space-weight --geometry-depth-distortion-weight --foreground-masks",
-        ("ffprobe", "probe" | "timestamps") => "-v -of -select_streams -show_entries -show_frames -show_format -show_streams",
+        ("brush", "train") => "--export-every --export-name --export-path --growth-grad-threshold --growth-select-fraction --growth-start-iter --growth-stop-iter --max-resolution --max-splats --refine-every --sh-degree --sh-storage --total-train-iters --max-scene-batch-cache-size --alpha-mode --lr-mean --lr-mean-end --lr-coeffs-dc --lr-opac --lr-scale --lr-rotation --mean-noise-weight --geometry-supervision --geometry-orientation --geometry-free-space --geometry-depth-distortion --geometry-orientation-weight --geometry-free-space-weight --geometry-depth-distortion-weight --foreground-masks",
+        ("ffprobe", "probe") => "-v -of -select_streams -show_entries -show_frames -show_format -show_streams",
+        ("ffprobe", "timestamps") => "-v -of -select_streams -show_entries -show_frames -show_format -show_streams -threads:v",
         ("ffmpeg", "extract" | "preview") => "-filter_script:v -filter_complex_script -fps_mode -hide_banner -i -nostats -nostdin -progress -q:v -start_number -stats_enc_pre -stats_enc_pre_fmt -y -ss -vf -frames:v -map -c:v -pix_fmt -copyts",
         _ => return Err(invalid("unmodelled argument grammar")),
     };
@@ -194,6 +244,7 @@ fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<
     ];
     let mut seen = BTreeSet::new();
     let mut positionals = 0;
+    let mut last_positional = None;
     let mut index = usize::from(engine == "colmap");
     // COLMAP's top-level -h has no command prefix.
     if engine == "colmap" && args.first().is_some_and(|a| a.starts_with('-')) {
@@ -203,6 +254,7 @@ fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<
         let flag = &args[index];
         if !flag.starts_with('-') {
             positionals += 1;
+            last_positional = Some(index);
             // FFmpeg options are scoped to each output (frames and masks).
             if engine == "ffmpeg" {
                 seen.clear();
@@ -210,7 +262,7 @@ fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<
             index += 1;
             continue;
         }
-        if !allowed.split_whitespace().any(|known| known == flag) || !seen.insert(flag) {
+        if !allowed.split_whitespace().any(|known| known == flag) || !seen.insert(flag.as_str()) {
             return Err(invalid(format!(
                 "unknown or duplicate {engine}:{operation} argument {flag}"
             )));
@@ -235,6 +287,40 @@ fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<
     };
     if positionals > maximum {
         return Err(invalid("unexpected positional engine argument"));
+    }
+    if engine == "ffprobe"
+        && operation == "timestamps"
+        && (!seen.contains("-show_frames")
+            || !last_positional.is_some_and(|index| index + 1 == args.len()))
+    {
+        return Err(invalid(
+            "ffprobe timestamps require -show_frames and a final input",
+        ));
+    }
+    if seen.contains("--sh-storage") && argument(args, "--sh-storage")? != "quant16-m8" {
+        return Err(invalid("unsupported Brush storage"));
+    }
+    if seen.contains("-threads:v") {
+        let value = argument(args, "-threads:v")?;
+        if !value.bytes().all(|byte| byte.is_ascii_digit())
+            || !value
+                .parse::<u8>()
+                .is_ok_and(|threads| (2..=8).contains(&threads))
+        {
+            return Err(invalid(
+                "ffprobe decoder threads must be a decimal integer from 2 to 8",
+            ));
+        }
+        let non_frame_entries = seen.contains("-show_entries")
+            && argument(args, "-show_entries")?.split(':').any(|entry| {
+                let section = entry.split_once('=').map_or(entry, |(name, _)| name);
+                !section.is_empty() && section != "frame" && !section.starts_with("frame_")
+            });
+        if seen.contains("-show_format") || seen.contains("-show_streams") || non_frame_entries {
+            return Err(invalid(
+                "ffprobe decoder threads are only modelled for frame timestamps",
+            ));
+        }
     }
     Ok(())
 }
@@ -310,7 +396,22 @@ pub async fn execute(
             }
         }
     }
+    let brush_quant16_m8 = engine == "brush" && brush_supports_quant16_m8(h, &spec.executable)?;
     if engine == "brush" && operation == "train" {
+        let quantized = args.iter().any(|a| a == "--sh-storage");
+        let tiles: Vec<_> = environment
+            .iter()
+            .filter(|(k, _)| k == "BRUSH_TILE_SORT_BUDGET_MIB")
+            .collect();
+        if quantized {
+            if !brush_quant16_m8 || tiles.len() != 1 || tiles[0].1 != "32" {
+                return Err(invalid(
+                    "Brush storage and tile budget do not match the runtime",
+                ));
+            }
+        } else if !tiles.is_empty() {
+            return Err(invalid("Unexpected tile budget for FP32 Brush"));
+        }
         let dataset = safe_path(&h.root, Path::new(brush_dataset(&args)?))?;
         let actual = crate::pipeline::material_masks::foreground_inventory(
             &dataset.join("foreground_masks"),
@@ -416,6 +517,7 @@ pub async fn execute(
                         k.to_str(),
                         Some(
                             "CUBECL_WGPU_DEFAULT_DEVICE"
+                                | "BRUSH_TILE_SORT_BUDGET_MIB"
                                 | "DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1"
                                 | "RUST_LOG"
                                 | "RUST_BACKTRACE"
@@ -463,12 +565,15 @@ pub async fn execute(
             gpu_proof: Vec::new(),
             started_at_ms: (engine == "inference"
                 && operation.starts_with("check-")
-                && h.scenario
-                    .faults
-                    .iter()
-                    .any(|fault| fault.cpu_preflight_ms.is_some()))
+                && fault.as_ref().is_some_and(|fault| {
+                    fault.gate.is_some()
+                        || fault.cpu_preflight_ms.is_some()
+                        || fault.gpu_probe_ms.is_some()
+                }))
             .then(clock_ms),
             finished_at_ms: None,
+            exit_code: None,
+            webgpu_incompatible: None,
         });
         save_evidence(&h.root.join("invocations.json"), &*calls)?;
         (sequence, fault)
@@ -538,10 +643,12 @@ pub async fn execute(
         None
     };
     let result=async {
-        if let Some(millis) = fault.as_ref().and_then(|fault| fault.cpu_preflight_ms) {
+        if fault.as_ref().is_some_and(|fault| fault.cpu_preflight_ms.is_some()) {
             let cpu = h.calls.lock().unwrap()[sequence - 1].capability_request.as_ref()
                 .is_some_and(|request| request["device"]["kind"] == "cpu");
             if !cpu { return Err(invalid("timed capability fixture requires actual CPU inference")); }
+        }
+        if let Some(millis) = fault.as_ref().and_then(|fault| fault.cpu_preflight_ms.or(fault.gpu_probe_ms)) {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(millis)) => {},
                 _ = cancel.cancelled() => return Err(SplatError::Cancelled),
@@ -564,6 +671,10 @@ pub async fn execute(
         let mut stdout=match outcome {
             _ if engine == "inference" && stage == "probe" => {
                 let result = artifacts::probe_adapter(h, &args, outcome)?;
+                code = result.0; stderr = result.2; result.1
+            },
+            "success" if engine == "inference" && stage == "predict" => {
+                let result = artifacts::geometry_maps(h, &args)?;
                 code = result.0; stderr = result.2; result.1
             },
             "native_failed" if engine == "inference" && stage == "predict" => {
@@ -625,7 +736,7 @@ pub async fn execute(
                 safe_path(&h.root,&path)?;artifacts::gaussian(&path,0)?;String::new()
             },
             "crash"=>{code = 0xC0000005_u32 as i32;stderr="engine process terminated abnormally\n".into();String::new()},
-            "success"=>success(h,&engine,stage,&args,fault.as_ref(),(&scope,gaussian_tag))?,
+            "success" => success(h, &engine, stage, &args, fault.as_ref(), (&scope, gaussian_tag), brush_quant16_m8)?,
             _=>return Err(invalid(format!("unknown fault outcome {outcome}"))),
         };
         lifecycle::at_scope(scope.clone(), &format!("{engine}:{operation}"), "written", json!({"sequence":sequence})).await?;
@@ -659,6 +770,17 @@ pub async fn execute(
         invocation.outcome = status.into();
         invocation.finished_at_ms = invocation.started_at_ms.map(|_| clock_ms());
         if let Ok(output) = &result {
+            if engine == "inference" {
+                invocation.exit_code = output.exit_code;
+                if output.exit_code == Some(ooo_splat_inference::GPU_INCOMPATIBLE_EXIT) {
+                    invocation.webgpu_incompatible = output
+                        .stderr
+                        .lines()
+                        .last()
+                        .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                        .filter(|event| event["event"] == "webgpuIncompatible");
+                }
+            }
             invocation.gpu_proof = observed_gpus(h, &engine, &args, brush_adapter, output)?;
         }
         save_evidence(&h.root.join("invocations.json"), &*calls)?;
@@ -701,6 +823,7 @@ fn success(
     args: &[String],
     fault: Option<&Fault>,
     initialization: (&lifecycle::Scope, u32),
+    brush_quant16_m8: bool,
 ) -> Result<String> {
     lifecycle::with_process_writer(initialization.0, || {
         let (scope, gaussian_tag) = initialization;
@@ -708,20 +831,30 @@ fn success(
             return Ok(help());
         }
         match (engine, op) {
-            ("brush", "help") if h.scenario.geometry => Ok("--geometry-supervision\n--geometry-orientation\n--geometry-free-space\n--geometry-depth-distortion\n--geometry-orientation-weight\n--geometry-free-space-weight\n--geometry-depth-distortion-weight\n--foreground-masks\n".into()),
-            ("brush", "help") => Ok("--foreground-masks\n".into()),
-            ("inference", "predict") => artifacts::geometry_maps(h,args),
-            ("geometry", "free_space" | "votes") => artifacts::geometry_compute(h,args),
+            ("brush", "help") => {
+                let mut help = String::from("--foreground-masks\n");
+                if h.scenario.geometry {
+                    help.push_str("--geometry-supervision\n--geometry-orientation\n--geometry-free-space\n--geometry-depth-distortion\n--geometry-orientation-weight\n--geometry-free-space-weight\n--geometry-depth-distortion-weight\n");
+                }
+                if brush_quant16_m8 {
+                    help.push_str("--compact-sh-gradients\n--sh-storage <SH_STORAGE>\n  [default: fp32] [possible values: fp32, quant16, quant16-m8]\n");
+                }
+                Ok(help)
+            }
+            ("geometry", "free_space" | "votes") => artifacts::geometry_compute(h, args),
             ("geometry", "pair") => {
                 if args.len() != 3 || !args[1..].iter().all(|p| is_capability_path(Path::new(p))) {
                     return Err(invalid("invalid isolated compute capability request pair"));
                 }
                 let mut messages = String::new();
                 for path in &args[1..] {
-                    messages.push_str(&artifacts::geometry_compute(h, &["--geometry-request".into(), path.clone()])?);
+                    messages.push_str(&artifacts::geometry_compute(
+                        h,
+                        &["--geometry-request".into(), path.clone()],
+                    )?);
                 }
                 Ok(messages)
-            },
+            }
             ("colmap", "image_undistorter") if h.scenario.geometry => artifacts::undistort(args),
             ("colmap", "feature_extractor") => artifacts::features(args),
             ("colmap", "vocab_tree_retriever") => {
@@ -763,7 +896,10 @@ fn success(
                 artifacts::gaussian_tagged(&output, points, gaussian_tag)?;
                 // Deliberately differs from the published PLY: publication
                 // must count the validated file, not borrow a progress-log count.
-                Ok(format!("Initial splats initialized in 1ms: 64\nRefine iter {}, 128 splats.\n",argument(args,"--total-train-iters")?))
+                Ok(format!(
+                    "Initial splats initialized in 1ms: 64\nRefine iter {}, 128 splats.\n",
+                    argument(args, "--total-train-iters")?
+                ))
             }
             ("ffprobe", "probe" | "timestamps") => {
                 let i = fixture(
@@ -895,7 +1031,7 @@ fn observed_gpus(
                 .find(|adapter| adapter.dawn_index == Some(index))
                 .ok_or_else(|| invalid("undeclared simulated Dawn ordinal"))?;
             proofs.push(json!({"event":"dawnAdapterObserved","index":index,"count":count,"adapter":adapter.name,
-                "adapterPciBusId":adapter.pci_bus_id}));
+                "adapterPciBusId":adapter.dawn_pci_bus_id()}));
         }
     }
     Ok(proofs)
@@ -1023,6 +1159,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bundled_brush_quant16_m8_requires_the_locked_13_runtime_and_capability() {
+        let current = "a".repeat(64);
+        let wrong_binary = "b".repeat(64);
+        let scenario: Scenario = serde_json::from_value(json!({
+            "name": "bundled-quant16",
+            "inputs": [],
+            "allowedOperations": ["brush:help"],
+            "geometryBundled": true,
+            "bundledBrushQuant16M8": true,
+        }))
+        .unwrap();
+        let lock = json!({"engines": [{
+            "name": "Brush",
+            "target": "x86_64-pc-windows-msvc",
+            "version": "1.3.0",
+            "releaseTag": "ooo-v1.3.0",
+            "runtimeBinarySha256": current.to_ascii_uppercase(),
+        }]});
+        let mut old_lock = lock.clone();
+        old_lock["engines"][0]["version"] = json!("1.2.0");
+        old_lock["engines"][0]["releaseTag"] = json!("ooo-v1.2.0");
+        assert!(locked_bundled_brush_quant16_m8(
+            scenario.bundled_brush_quant16_m8,
+            scenario.legacy_brush,
+            &lock,
+            &current,
+        ));
+        assert!(!locked_bundled_brush_quant16_m8(
+            true, false, &old_lock, &current
+        ));
+        assert!(!locked_bundled_brush_quant16_m8(
+            true,
+            false,
+            &lock,
+            &wrong_binary
+        ));
+        assert!(!locked_bundled_brush_quant16_m8(
+            false, false, &lock, &current
+        ));
+        assert!(!locked_bundled_brush_quant16_m8(
+            true, true, &lock, &current
+        ));
+    }
+
+    #[test]
     fn probe_timestamp_overrides_preserve_decoder_ordinals() {
         let input: InputFixture = serde_json::from_value(json!({
             "name": "clip.mp4", "kind": "video", "fps": 5, "duration": 1,
@@ -1065,6 +1246,81 @@ mod tests {
             assert!(validate_arguments("colmap", "mapper", &broken).is_err());
         }
     }
+
+    #[test]
+    fn ffprobe_frame_probe_threads_are_scoped_and_bounded() {
+        let validate = |args: &[&str]| {
+            let spec = ProcessSpec {
+                executable: "ffprobe.exe".into(),
+                args: args.iter().copied().map(OsString::from).collect(),
+                working_directory: None,
+                log_path: None,
+                observer: None,
+            };
+            let (engine, op) = operation(&spec).unwrap();
+            let args: Vec<_> = args.iter().copied().map(str::to_owned).collect();
+            validate_arguments(&engine, &op, &args)
+        };
+        assert!(validate(&["-show_frames", "source.mp4"]).is_ok());
+        assert!(validate(&["-show_streams", "source.mp4"]).is_ok());
+        for boundary in ["2", "8"] {
+            assert!(validate(&["-show_frames", "-threads:v", boundary, "source.mp4"]).is_ok());
+        }
+        assert!(validate(&[
+            "-show_frames",
+            "-show_entries",
+            "frame=best_effort_timestamp,best_effort_timestamp_time",
+            "-threads:v",
+            "4",
+            "source.mp4",
+        ])
+        .is_ok());
+        for invalid_threads in ["0", "1", "9", "+2", "2.0", "0x2"] {
+            assert!(
+                validate(&["-show_frames", "-threads:v", invalid_threads, "source.mp4"]).is_err()
+            );
+        }
+        for args in [
+            &["-show_frames", "-threads:v"][..],
+            &["-show_frames", "-threads:v", "source.mp4"],
+            &["-show_frames", "-threads:v", "4"],
+            &["-show_frames", "source.mp4", "-threads:v", "4"],
+            &[
+                "-show_frames",
+                "-threads:v",
+                "4",
+                "-threads:v",
+                "8",
+                "source.mp4",
+            ],
+            &["-show_streams", "-threads:v", "4", "source.mp4"],
+            &[
+                "-show_frames",
+                "-show_streams",
+                "-threads:v",
+                "4",
+                "source.mp4",
+            ],
+            &[
+                "-show_frames",
+                "-show_format",
+                "-threads:v",
+                "4",
+                "source.mp4",
+            ],
+            &[
+                "-show_frames",
+                "-show_entries",
+                "frame=best_effort_timestamp:stream=width",
+                "-threads:v",
+                "4",
+                "source.mp4",
+            ],
+        ] {
+            assert!(validate(args).is_err(), "accepted ffprobe {args:?}");
+        }
+    }
+
     #[test]
     fn source_identity_is_full_path_and_extraction_never_invents_missing_frames() {
         let dir = tempfile::tempdir().unwrap();

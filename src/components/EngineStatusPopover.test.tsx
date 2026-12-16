@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LanguageProvider } from "../i18n";
-import type { EngineKind, EngineStatus, GeometryModelHealth } from "../types/pipeline";
+import type { EngineKind, EngineStatus, GeometryModelHealth, GeometryModelStatus } from "../types/pipeline";
 import { EngineStatusPopover, enginePanelLayout } from "./EngineStatusPopover";
 
 const engine = (kind: EngineKind, canStart = true): EngineStatus => ({
@@ -23,9 +23,9 @@ const hover = async (element: HTMLElement = trigger()) => {
 const leave = async (element: HTMLElement = trigger()) => {
   await act(async () => element.dispatchEvent(new MouseEvent('mouseout', { bubbles: true })));
 };
-const render = async (engines = allEngines(), locale = 'zh-CN') => {
+const render = async (engines = allEngines(), locale = 'zh-CN', model?: GeometryModelStatus) => {
   localStorage.setItem('ooo-splat-language', locale);
-  await act(async () => root.render(<LanguageProvider key={locale}><EngineStatusPopover engines={engines} /><button id="outside">outside</button></LanguageProvider>));
+  await act(async () => root.render(<LanguageProvider key={locale}><EngineStatusPopover engines={engines} model={model} /><button id="outside">outside</button></LanguageProvider>));
 };
 
 beforeEach(() => {
@@ -40,9 +40,7 @@ afterEach(async () => {
 
 describe('engine status hover panel', () => {
   it('keeps static MoGe resource health but does not repeat the hardware capability card in the popover', async () => {
-    const engines = allEngines();
-    engines[3].geometryModel = { state: 'ready', path: 'E:/models/moge2.onnx', detail: '' };
-    await render(engines);
+    await render(allEngines(), 'zh-CN', { state: 'ready', path: 'E:/models/moge2.onnx', detail: '' });
     expect(trigger().textContent).toBe('引擎就绪');
     expect(trigger().getAttribute('data-engines-ready')).toBe('true');
     await hover(); await advance(150);
@@ -52,19 +50,33 @@ describe('engine status hover panel', () => {
     expect(model?.textContent).not.toContain('深度与法线辅助');
     expect(model?.querySelector('.acceleration-status')).toBeNull();
   });
+  it.each([['zh-CN', '正在检查辅助资源', '辅助检测未完成，请重新检测'], ['en', 'Checking', 'Unfinished']])(
+    'keeps keyboard focus while optional health is pending or interrupted (%s)', async (locale, checking, incomplete) => {
+      const engines = allEngines();
+      await render(engines, locale, { state: 'checking' });
+      await act(async () => trigger().focus());
+      const status = () => panel()?.querySelector('[aria-label="MoGe-2"] b');
+      expect(trigger().getAttribute('data-engines-ready')).toBe('true');
+      expect(status()?.textContent).toBe(checking);
+      await act(async () => panel()!.focus());
+      await render(engines, locale, { state: 'incomplete' });
+      expect(document.activeElement).toBe(panel());
+      expect(status()?.textContent).toBe(incomplete);
+      expect(panel()?.querySelector('[aria-label="MoGe-2"] dd')).toBeNull();
+      await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+      expect(document.activeElement).toBe(trigger());
+      expect(panel()).toBeNull();
+    });
   it.each([
     ['zh-CN', '引擎就绪', '模型状态正常', '1 个引擎异常', '模型状态异常', '模型状态未配置'],
     ['en', 'Engines ready', 'Model statusReady', '1 engine issues', 'Model statusUnavailable', 'Model statusNot configured'],
   ])('shows optional MoGe-2 resource health without changing core-engine readiness (%s)', async (locale, ready, modelReady, issues, invalid, unconfigured) => {
-    const withModel = (state: GeometryModelHealth['state']) => {
-      const engines = allEngines();
-      engines[3].geometryModel = {
-        state, path: state === 'notConfigured' ? null : '\\\\?\\E:\\models\\moge2.onnx',
-        detail: state === 'ready' ? '模型资源校验通过；实际推理将在任务中验证' : state === 'invalid' ? 'MoGe-2 模型资源校验失败：hash mismatch' : '未配置 MoGe-2 模型',
-      };
-      return engines;
-    };
-    await render(withModel('ready'), locale);
+    const engines = allEngines();
+    const withModel = (state: GeometryModelHealth['state']) => render(engines, locale, {
+      state, path: state === 'notConfigured' ? null : '\\\\?\\E:\\models\\moge2.onnx',
+      detail: state === 'ready' ? '模型资源校验通过；实际推理将在任务中验证' : state === 'invalid' ? 'MoGe-2 模型资源校验失败：hash mismatch' : '未配置 MoGe-2 模型',
+    });
+    await withModel('ready');
     expect(trigger().textContent).toBe(ready);
     expect(trigger().textContent).not.toContain('MoGe');
     await hover(); await advance(150);
@@ -72,16 +84,36 @@ describe('engine status hover panel', () => {
     expect(model()?.textContent).toContain(modelReady);
     expect(model()?.querySelector('dd')?.textContent).toBe('E:\\models\\moge2.onnx');
     expect(model()?.querySelector('b')?.classList.contains('engine-available')).toBe(true);
-    await render(withModel('invalid'), locale);
+    await withModel('invalid');
     expect(trigger().textContent).toBe(issues);
     expect(model()?.textContent).toContain(invalid);
     expect(model()?.querySelector('pre')?.textContent).toContain('hash mismatch');
     expect(model()?.querySelector('b')?.classList.contains('engine-issue')).toBe(true);
-    await render(withModel('notConfigured'), locale);
+    await withModel('notConfigured');
     expect(trigger().textContent).toBe(ready);
     expect(model()?.textContent).toContain(unconfigured);
     expect(model()?.querySelector('dd')).toBeNull();
     expect(model()?.querySelector('b')?.classList.contains('engine-issue')).toBe(false);
+  });
+  it.each([
+    ['zh-CN', '1 个引擎异常', '2 个引擎异常'],
+    ['en', '1 engine issues', '2 engine issues'],
+  ])('counts optional warnings separately from core readiness (%s)', async (locale, one, two) => {
+    for (const model of [{ state: 'incomplete' }, { state: 'invalid', path: null, detail: 'hash mismatch' }] as const) {
+      const engines = allEngines();
+      await render(engines, locale, model);
+      await act(async () => trigger().focus());
+      const expectWarning = (summary: string, ready: boolean) => {
+        expect(trigger().getAttribute('data-engines-ready')).toBe(String(ready));
+        expect(trigger().getAttribute('aria-label')).toBe(summary);
+        expect(trigger().querySelector('.visually-hidden')?.textContent).toBe(summary);
+        expect(trigger().querySelector('.lucide-triangle-alert.engine-warning')).not.toBeNull();
+        expect(panel()?.querySelector('.engine-status-label')?.textContent).toBe(summary);
+      };
+      expectWarning(one, true);
+      await render([...engines.slice(0, 3), engine('brush', false)], locale, model);
+      expectWarning(two, false);
+    }
   });
   it.each([
     ['zh-CN', '引擎就绪', '4 个引擎异常', '正在检查引擎'],

@@ -4,6 +4,8 @@ use crate::{project::PipelineStateFile, tasks::TaskRecord};
 use std::{collections::BTreeMap, sync::Condvar};
 use uuid::Uuid;
 
+pub(super) const GEOMETRY_MODEL_HEALTH: &str = "geometryModelHealth";
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Barrier {
@@ -219,6 +221,8 @@ pub(super) fn initialize(h: &Harness) -> Result<()> {
         if rule.id.is_empty()
             || !ids.insert(&rule.id)
             || rule.occurrence == 0
+            || (rule.operation == GEOMETRY_MODEL_HEALTH
+                && (rule.boundary != "entered" || rule.task.is_some() || rule.source.is_some()))
             || !matches!(
                 rule.boundary.as_str(),
                 "partial" | "written" | "checkpoint" | "entered"
@@ -467,7 +471,7 @@ fn boundary_in(
     boundary: &str,
     evidence: Value,
 ) -> Result<()> {
-    if scope.task_id.is_none() {
+    if scope.task_id.is_none() && (operation != GEOMETRY_MODEL_HEALTH || boundary != "entered") {
         return Ok(());
     }
     let rules = h
@@ -740,7 +744,7 @@ pub(super) fn snapshot(h: &Harness) -> Value {
     let state = h.lifecycle.state.lock().unwrap();
     json!({"hits":state.ledger.hits,"consumed":state.ledger.consumed,"counts":state.ledger.counts})
 }
-pub(super) fn release(h: &Harness, id: &str, task: Uuid, run: Uuid) -> Result<()> {
+fn release(h: &Harness, id: &str, task: Option<Uuid>, run: Option<Uuid>) -> Result<()> {
     let mut state = h.lifecycle.state.lock().unwrap();
     let hit = state
         .ledger
@@ -748,10 +752,7 @@ pub(super) fn release(h: &Harness, id: &str, task: Uuid, run: Uuid) -> Result<()
         .iter()
         .find(|v| v.id == id)
         .ok_or_else(|| invalid("unknown lifecycle hit"))?;
-    if hit.scope.task_id != Some(task)
-        || hit.scope.run_id != Some(run)
-        || hit.disposition != "pending"
-    {
+    if hit.scope.task_id != task || hit.scope.run_id != run || hit.disposition != "pending" {
         return Err(invalid("stale or foreign lifecycle release"));
     }
     if !state.released.insert(id.to_owned()) {
@@ -764,8 +765,8 @@ pub(super) fn release(h: &Harness, id: &str, task: Uuid, run: Uuid) -> Result<()
 #[tauri::command]
 pub fn e2e_release_hit(
     hit_id: String,
-    task_id: Uuid,
-    run_id: Uuid,
+    task_id: Option<Uuid>,
+    run_id: Option<Uuid>,
 ) -> std::result::Result<(), String> {
     release(host().map_err(|e| e.to_string())?, &hit_id, task_id, run_id).map_err(|e| e.to_string())
 }
@@ -848,10 +849,11 @@ mod tests {
             durable.hits[0].scope.source_id.as_deref(),
             Some("second-video")
         );
-        assert!(release(&h, &hit.id, Uuid::new_v4(), scope.run_id.unwrap()).is_err());
-        assert!(release(&h, &hit.id, scope.task_id.unwrap(), Uuid::new_v4()).is_err());
-        release(&h, &hit.id, scope.task_id.unwrap(), scope.run_id.unwrap()).unwrap();
-        assert!(release(&h, &hit.id, scope.task_id.unwrap(), scope.run_id.unwrap()).is_err());
+        assert!(release(&h, &hit.id, Some(Uuid::new_v4()), scope.run_id).is_err());
+        assert!(release(&h, &hit.id, scope.task_id, Some(Uuid::new_v4())).is_err());
+        assert!(release(&h, &hit.id, None, None).is_err());
+        release(&h, &hit.id, scope.task_id, scope.run_id).unwrap();
+        assert!(release(&h, &hit.id, scope.task_id, scope.run_id).is_err());
         worker.join().unwrap().unwrap();
         let restarted = harness(directory.path());
         initialize(&restarted).unwrap();

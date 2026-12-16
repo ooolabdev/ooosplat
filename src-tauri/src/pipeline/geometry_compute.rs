@@ -5,7 +5,7 @@ use super::geometry_supervision as supervision;
 use super::run_observation::{Backend, Fact, FallbackReason, Work, WorkTimer};
 use crate::{
     engines::{
-        gpu_selection::{self, ResolvedHardwarePlan},
+        gpu_selection::{self, GpuDeviceOption, NativePlatform, ResolvedHardwarePlan},
         EnginePaths,
     },
     error::{Result, SplatError},
@@ -31,8 +31,10 @@ pub(crate) struct Context {
     pub(super) selected: Option<gpu_selection::GpuDeviceOption>,
     pub(super) policy: Option<inference::geometry_schedule::Policy>,
     pub(super) resource_manifest: Option<PathBuf>,
-    pub(super) backend: Option<ComputeBackend>,
+    backend: Option<ComputeBackend>,
+    resource_sha256: Option<String>,
     selection: Option<gpu_selection::GpuSelection>,
+    metal_brush: Option<PathBuf>,
     adapter: Option<AdapterBinding>,
     memory_mb: Option<u64>,
 }
@@ -47,6 +49,7 @@ struct SavedBinding {
 impl SavedBinding {
     fn matches(&self, plan: &ResolvedHardwarePlan) -> bool {
         self.version == job::VERSION
+            && self.adapter.registry_id.is_none()
             && self.selection_id == plan.selection.local_device_id
             && self.brush_device == plan.brush_device
             && self.adapter.name == plan.device_name
@@ -68,23 +71,52 @@ impl Context {
         engines: &EnginePaths,
         hardware: Option<ResolvedHardwarePlan>,
         root: &Path,
+        checkpoint: &supervision::GeometryCheckpoint,
     ) -> Self {
-        let resource_manifest = supervision::local_manifest(&engines.brush);
-        let Some(plan) = hardware else {
-            return Self {
-                resource_manifest,
-                ..Self::default()
-            };
+        let mut context = Self {
+            resource_manifest: supervision::local_manifest(&engines.brush),
+            backend: checkpoint.compute_backend,
+            resource_sha256: checkpoint.resource_sha256.clone(),
+            ..Self::default()
         };
-        let selected = gpu_selection::selected_device(engines, &plan).await;
+        let Some(plan) = hardware else {
+            return context;
+        };
+        let mut selected = gpu_selection::selected_device(engines, &plan).await;
+        if selected.is_none()
+            && checkpoint.raw.is_some()
+            && context.backend == Some(ComputeBackend::Webgpu)
+            && NativePlatform::current().is_some()
+        {
+            // A cold publication can reach this point without engine admission.
+            // Only missing votes need a fresh inventory. Never restore an old
+            // Metal registry ID or guess an adapter from device-binding.json.
+            selected = gpu_selection::inventory(engines, false)
+                .await
+                .ok()
+                .and_then(|inventory| inventory.find(&plan.selection).cloned())
+                .filter(|device| {
+                    device.name == plan.device_name && device.vendor == plan.device_vendor
+                });
+        }
+        if NativePlatform::current() == Some(NativePlatform::Apple) {
+            selected = selected.filter(|device| device.matches_metal_plan(&plan));
+            if selected.is_some() {
+                context.metal_brush = Some(engines.brush.clone());
+            }
+        }
         let mut adapter = selected.as_ref().and_then(|d| d.geometry_adapter.clone());
-        // Publish-only continuation deliberately skips Brush/COLMAP probing.
+        // Windows publish-only continuation skips Brush/COLMAP probing.
         // Preserve the private binding from the original run instead of
         // requiring those engines again. The worker re-enumerates and verifies
         // the physical device before doing any compute. This optional local
         // evidence is not part of the training recipe or artifact identity.
-        if let Ok(path) =
-            supervision::owned(root, Path::new("work/geometry-compute/device-binding.json"))
+        if let Some(path) = cfg!(windows)
+            .then(|| {
+                supervision::owned(root, Path::new("work/geometry-compute/device-binding.json"))
+                    .ok()
+            })
+            .flatten()
         {
             if let Some(binding) = adapter.as_ref() {
                 let record = SavedBinding {
@@ -112,20 +144,48 @@ impl Context {
                 }
             }
         }
-        Self {
-            policy: None,
-            resource_manifest,
-            backend: None,
-            selected,
-            selection: Some(plan.selection.clone()),
-            adapter,
-            memory_mb: if plan.selection_confidence == gpu_selection::SelectionConfidence::Ordered {
-                None
-            } else {
-                plan.brush_total_memory_mb
-            },
+        context.selected = selected;
+        context.selection = Some(plan.selection);
+        context.adapter = adapter;
+        if plan.selection_confidence != gpu_selection::SelectionConfidence::Ordered {
+            context.memory_mb = plan.brush_total_memory_mb;
         }
+        context
     }
+
+    pub(super) async fn recheck_metal(
+        &self,
+        manifest: &Path,
+        sha: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        let changed = || geometry::invalid("Frozen Metal resource or device identity changed");
+        let brush = self.metal_brush.as_ref().ok_or_else(changed)?;
+        if self.resource_sha256.as_deref() != Some(sha)
+            || self
+                .resource_manifest
+                .as_deref()
+                .ok_or_else(changed)?
+                .canonicalize()?
+                != manifest.canonicalize()?
+        {
+            return Err(changed());
+        }
+        supervision::verify_pack(manifest, sha, cancel).await?;
+        let resources = supervision::read_resource_manifest(manifest).map_err(error)?;
+        if !supervision::native_gpu_locked(manifest, &resources, sha)
+            || supervision::hash(brush, cancel).await? != resources.brush_sha256
+        {
+            return Err(changed());
+        }
+        geometry::cancelled(cancel)
+    }
+}
+
+fn reliable_vote_views<'a>(calibrations: impl Iterator<Item = &'a Calibration>) -> u64 {
+    calibrations
+        .filter(|c| core::calibration_valid(**c) && c.confidence >= core::RELIABLE_CONFIDENCE)
+        .count() as u64
 }
 
 fn error(e: Box<dyn std::error::Error + Send + Sync>) -> SplatError {
@@ -156,6 +216,68 @@ fn budget(memory: Option<u64>) -> u64 {
         .map(|mb| mb.saturating_mul(1024 * 1024) / 8)
         .unwrap_or(128 * 1024 * 1024)
         .min(job::MAX_BUDGET)
+}
+
+fn native_budget(total: Option<u64>, available: Option<u64>) -> Option<u64> {
+    const UNKNOWN: u64 = 32 * 1024 * 1024;
+    // Keep explicit GPU buffers below 1/32 of physical memory and 1/8 of
+    // currently available RAM after reserving a GiB for the system.
+    let cap = total
+        .map_or(UNKNOWN, |bytes| bytes / 32)
+        .min(available.map_or(UNKNOWN, |bytes| bytes.saturating_sub(1 << 30) / 8))
+        .min(job::MAX_BUDGET);
+    (cap >= job::MIN_BUDGET).then_some(cap)
+}
+
+pub(super) fn native_buffer_limit(device: &GpuDeviceOption) -> Option<u64> {
+    let mut system = sysinfo::System::new();
+    system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
+    let ram = system.total_memory();
+    let total = match device.device_kind {
+        gpu_selection::BrushDeviceKind::IntegratedGpu => (ram > 0).then_some(ram),
+        gpu_selection::BrushDeviceKind::DiscreteGpu => device
+            .total_memory_mb
+            .filter(|mb| {
+                *mb > 0
+                    && device.selection_confidence
+                        == gpu_selection::SelectionConfidence::PciIdentity
+            })
+            .and_then(|mb| mb.checked_mul(1024 * 1024)),
+    };
+    native_budget(total, (ram > 0).then(|| system.available_memory()))
+}
+
+/// The same gate is applied to the bounded capability fixture and to both
+/// real operations. MoGe's independent provider does not participate here.
+fn native_compute_enabled(
+    platform: NativePlatform,
+    resources: &inference::Resources,
+    locked: bool,
+) -> bool {
+    locked
+        && supervision::native_pack(platform, resources)
+        && job::supports_views(resources.geometry_compute_protocol, true, true)
+}
+
+pub(super) fn native_compute_adapter<'a>(
+    selected: &'a GpuDeviceOption,
+    resources: &inference::Resources,
+    locked: bool,
+) -> Option<&'a AdapterBinding> {
+    let platform = NativePlatform::current()?;
+    if !native_compute_enabled(platform, resources, locked) {
+        return None;
+    }
+    let (_, adapter) = platform.target(selected)?;
+    Some(adapter)
+}
+
+fn use_gpu(backend: Option<ComputeBackend>, windows: bool) -> bool {
+    match backend {
+        Some(ComputeBackend::Cpu) => false,
+        Some(ComputeBackend::Webgpu) => true,
+        None => windows,
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -372,24 +494,36 @@ async fn try_gpu(
         cpu_path(&log, op, reason, activity.as_deref());
     };
     geometry::cancelled(&cancel)?;
-    if context.backend == Some(ComputeBackend::Cpu) {
+    if !use_gpu(context.backend, cfg!(windows)) {
         return Ok(Ok(None));
     }
+    let metal = NativePlatform::current() == Some(NativePlatform::Apple);
+    let unconfirmed = |reason: &str| {
+        if metal || (!cfg!(windows) && op == "free_space") {
+            // A changed binding must never authorize a replacement device.
+            // On Metal, only missing auxiliary evidence on the original
+            // Brush device is recoverable, after an independent recheck.
+            Err(geometry::invalid("Missing frozen native geometry binding"))
+        } else {
+            Ok(unavailable_adapter(context, reason))
+        }
+    };
     let Some(adapter) = context.adapter.clone() else {
         if context.backend != Some(ComputeBackend::Webgpu) {
             use_cpu("adapter_unconfirmed");
         }
-        return Ok(unavailable_adapter(context, "adapter_unconfirmed"));
+        return unconfirmed("adapter_unconfirmed");
     };
-    // Native Windows/Vulkan is the initial acceptance target. Other backends
-    // retain the reference until their native parity/performance is verified.
-    if !cfg!(windows) || adapter.backend != "Vulkan" {
+    if cfg!(windows) && adapter.backend != "Vulkan" {
         if context.backend != Some(ComputeBackend::Webgpu) {
             use_cpu("backend_not_validated");
         }
         return Ok(unavailable_adapter(context, "backend_not_validated"));
     }
     let Some(manifest) = context.resource_manifest.clone() else {
+        if !cfg!(windows) {
+            return unconfirmed("worker_unavailable");
+        }
         if context.backend == Some(ComputeBackend::Webgpu) {
             return Err(geometry::invalid(
                 "Frozen geometry compute resources are unavailable",
@@ -418,10 +552,13 @@ async fn try_gpu(
             Err(e) if unavailable_resource(&*e) => return Ok(None),
             Err(e) => return Err(error(e)),
         };
-        Ok(Some(worker))
+        Ok(Some((worker, resources)))
     })
     .await?;
-    let Some(worker) = resource else {
+    let Some((worker, resources)) = resource else {
+        if !cfg!(windows) {
+            return unconfirmed("worker_protocol_unavailable");
+        }
         if context.backend == Some(ComputeBackend::Webgpu) {
             return Err(geometry::invalid(
                 "Frozen geometry compute worker is unavailable",
@@ -430,15 +567,52 @@ async fn try_gpu(
         use_cpu("worker_protocol_unavailable");
         return Ok(Ok(None));
     };
-    let budget = budget(context.memory_mb);
+    let (budget, native_sha) =
+        if cfg!(windows) {
+            (budget(context.memory_mb), None)
+        } else {
+            let resource_sha256 = supervision::hash(&manifest, &cancel).await?;
+            if context.resource_sha256.as_deref() != Some(resource_sha256.as_str()) {
+                return unconfirmed("resource_identity_changed");
+            }
+            let locked = supervision::native_gpu_locked(&manifest, &resources, &resource_sha256);
+            if metal
+                && native_compute_enabled(NativePlatform::Apple, &resources, locked)
+                && context
+                    .selected
+                    .as_ref()
+                    .is_some_and(|d| NativePlatform::Apple.missing_registry(d))
+            {
+                context
+                    .recheck_metal(&manifest, &resource_sha256, &cancel)
+                    .await?;
+                return Ok(unavailable_adapter(context, "adapter_unconfirmed"));
+            }
+            let Some(selected) = context.selected.as_ref().filter(|device| {
+                native_compute_adapter(device, &resources, locked) == Some(&adapter)
+            }) else {
+                return unconfirmed("native_compute_unavailable");
+            };
+            (
+                native_buffer_limit(selected).unwrap_or(0),
+                Some(resource_sha256),
+            )
+        };
     if budget < job::MIN_BUDGET {
+        if let Some(sha) = native_sha.as_deref().filter(|_| metal) {
+            context.recheck_metal(&manifest, sha, &cancel).await?;
+            return Ok(unavailable_adapter(context, "insufficient_buffer_budget"));
+        }
         return Ok(Err(isolated("insufficient_buffer_budget")));
     }
     if !core::multiple_reliable_sources(cal.values()) {
         use_cpu("insufficient_reliable_views");
         return Ok(Ok(None));
     }
-    let resource_sha256 = supervision::hash(&manifest, &cancel).await?;
+    let resource_sha256 = match native_sha {
+        Some(sha) => sha,
+        None => supervision::hash(&manifest, &cancel).await?,
+    };
     let dataset_relative = relative(root, dataset)?;
     let views_copy = views.to_vec();
     let cal_copy = cal.clone();
@@ -475,32 +649,35 @@ async fn try_gpu(
         budget_bytes: budget,
         operation,
     };
-    let mut identity = inference::identity(&(
-        job::VERSION,
-        &request.resource_sha256,
-        &request.dataset_relative,
-        &request.views,
-        &request.device,
-        &request.operation,
-        budget,
-    ))
-    .map_err(error)?;
-    if let Some(policy) = policy {
-        identity = inference::identity(&(identity, policy)).map_err(error)?;
-    }
     let base = supervision::owned(root, Path::new("work/geometry-compute"))?;
     tokio::fs::create_dir_all(&base).await?;
-    let fallback_path = supervision::owned(
-        root,
-        &Path::new("work/geometry-compute").join(format!("fallback-{identity}.json")),
-    )?;
-    if let Ok(bytes) = tokio::fs::read(&fallback_path).await {
-        if serde_json::from_slice::<FallbackRecord>(&bytes)
-            .is_ok_and(|r| r.version == job::VERSION && r.identity == identity)
-            && context.backend.is_none()
-        {
-            use_cpu("saved_compute_fallback");
-            return Ok(Ok(None));
+    // Only legacy Windows work can have saved per-operation CPU fallbacks.
+    // A Metal registry ID belongs to a live request, never a cache key.
+    if context.backend.is_none() {
+        let mut identity = inference::identity(&(
+            job::VERSION,
+            &request.resource_sha256,
+            &request.dataset_relative,
+            &request.views,
+            &request.device,
+            &request.operation,
+            budget,
+        ))
+        .map_err(error)?;
+        if let Some(policy) = policy {
+            identity = inference::identity(&(identity, policy)).map_err(error)?;
+        }
+        let fallback_path = supervision::owned(
+            root,
+            &Path::new("work/geometry-compute").join(format!("fallback-{identity}.json")),
+        )?;
+        if let Ok(bytes) = tokio::fs::read(&fallback_path).await {
+            if serde_json::from_slice::<FallbackRecord>(&bytes)
+                .is_ok_and(|r| r.version == job::VERSION && r.identity == identity)
+            {
+                use_cpu("saved_compute_fallback");
+                return Ok(Ok(None));
+            }
         }
     }
     let total = match &request.operation {
@@ -530,26 +707,72 @@ async fn try_gpu(
                     if operational_evidence(line) {
                         let mut saved = evidence.lock().unwrap_or_else(|p| p.into_inner());
                         if saved.is_none() {
-                            *saved = Some(line.chars().take(2048).collect());
+                            *saved = Some(if crate::process::private_adapter_line(line) {
+                                "GPU worker failed".into()
+                            } else {
+                                line.chars().take(2048).collect()
+                            });
                         }
                     }
                 }
                 observe(event);
             })
         };
-        let output = process
-            .clone()
-            .with_output_capture_limit(64 * 1024)
-            .run(ProcessSpec {
+        let watch = metal.then(|| {
+            let votes = matches!(request.operation, Operation::Votes { .. });
+            let views = if votes {
+                reliable_vote_views(views.iter().filter_map(|v| cal.get(&v.key())))
+            } else {
+                total
+            };
+            supervision::preflight::MetalWork::Geometry {
+                job: request.job_id.clone(),
+                votes,
+                views,
+                total,
+            }
+        });
+        let output = supervision::preflight::run_worker(
+            process,
+            ProcessSpec {
                 executable: worker.clone(),
                 args: vec!["--geometry-request".into(), path.into_os_string()],
                 working_directory: Some(directory.clone()),
                 log_path: Some(logs.join("geometry-compute.log")),
                 observer: Some(observe),
-            })
-            .await?;
+            },
+            &[],
+            watch,
+        )
+        .await?;
         geometry::cancelled(&cancel)?;
+        let Some(output) = output else {
+            if operational
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some()
+            {
+                return Err(geometry::invalid(
+                    "Metal geometry reported a resource or I/O failure",
+                ));
+            }
+            verify_failure_inputs(context, &request, &cancel, true).await?;
+            return Ok(unavailable_adapter(
+                context,
+                "Metal geometry worker stalled",
+            ));
+        };
         if output.success {
+            if metal
+                && operational
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_some()
+            {
+                return Err(geometry::invalid(
+                    "Metal geometry reported a resource or I/O failure",
+                ));
+            }
             let copy = request.clone();
             let receipt = supervision::blocking(move || job::verify_receipt(&copy).map_err(error))
                 .await
@@ -615,23 +838,13 @@ async fn try_gpu(
         // An abnormal process might not have reached its own input checks.
         // Establish the same request and locked-resource identities again
         // before authorizing isolation of the optional computation.
-        supervision::verify_pack(
-            &request.resource_manifest,
-            &request.resource_sha256,
-            &cancel,
-        )
-        .await?;
-        let copy = request.clone();
-        supervision::blocking(move || {
-            copy.inputs().map_err(error)?;
-            Ok(())
-        })
-        .await?;
-        geometry::cancelled(&cancel)?;
-        if matches!(
-            reason,
-            Some(Fallback::AdapterUnavailable | Fallback::AdapterUnconfirmed)
-        ) || device_lost
+        verify_failure_inputs(context, &request, &cancel, metal).await?;
+        if metal
+            || matches!(
+                reason,
+                Some(Fallback::AdapterUnavailable | Fallback::AdapterUnconfirmed)
+            )
+            || device_lost
         {
             if let Some(selection) = &context.selection {
                 supervision::capability::invalidate(selection);
@@ -640,6 +853,29 @@ async fn try_gpu(
         supervision::log(&log, &detail);
         Ok(Err(isolated(detail)))
     }
+}
+
+async fn verify_failure_inputs(
+    context: &Context,
+    request: &job::Request,
+    cancel: &tokio_util::sync::CancellationToken,
+    metal: bool,
+) -> Result<()> {
+    if metal {
+        context
+            .recheck_metal(&request.resource_manifest, &request.resource_sha256, cancel)
+            .await?;
+    } else {
+        supervision::verify_pack(&request.resource_manifest, &request.resource_sha256, cancel)
+            .await?;
+    }
+    let copy = request.clone();
+    supervision::blocking(move || {
+        copy.inputs().map_err(error)?;
+        Ok(())
+    })
+    .await?;
+    geometry::cancelled(cancel)
 }
 
 async fn install_free_space(
@@ -900,6 +1136,114 @@ mod tests {
     }
 
     #[test]
+    fn native_geometry_and_provider_can_be_admitted_independently() {
+        let asset = serde_json::json!({"path":"asset","sha256":"0".repeat(64)});
+        for (platform, os, arch) in [
+            (NativePlatform::Linux, "linux", "x86_64"),
+            (NativePlatform::Apple, "macos", "aarch64"),
+        ] {
+            let mut resources: inference::Resources = serde_json::from_value(serde_json::json!({
+                "version":1, "platform":os, "architecture":arch, "bundled":true,
+                "worker":asset, "runtime":asset, "runtimeVersion":"1.24.4",
+                "brushSha256":"0".repeat(64), "models":{},
+                "geometryComputeProtocol":job::ERP_PARENT_CAPABILITY,
+                "webgpu":{"plugin":asset, "autoBind":false, "dawnBackend":platform.backend()}
+            }))
+            .unwrap();
+            for auto in [false, true] {
+                resources.webgpu.as_mut().unwrap().auto_bind = auto;
+                assert_eq!(supervision::native_provider(platform, &resources), auto);
+                assert!(native_compute_enabled(platform, &resources, true));
+                assert!(!native_compute_enabled(platform, &resources, false));
+            }
+            resources.geometry_compute_protocol = Some(job::STREAMING_CAPABILITY);
+            assert!(!native_compute_enabled(platform, &resources, true));
+            assert!(supervision::native_provider(platform, &resources));
+            resources.webgpu.as_mut().unwrap().dawn_backend = Some("D3D12".into());
+            assert!(!supervision::native_provider(platform, &resources));
+            resources.geometry_compute_protocol = Some(job::ERP_PARENT_CAPABILITY);
+            resources.webgpu = None;
+            assert!(native_compute_enabled(platform, &resources, true));
+            resources.architecture = "other".into();
+            assert!(!native_compute_enabled(platform, &resources, true));
+            resources.architecture = arch.into();
+            resources.bundled = false;
+            assert!(!native_compute_enabled(platform, &resources, true));
+        }
+    }
+
+    #[test]
+    fn missing_compute_backend_stays_cpu_on_native_hosts_and_preserves_old_identity() {
+        let mut legacy = supervision::rgb_checkpoint(None, false);
+        legacy.effective = geometry::GeometryConfig::default();
+        assert!(legacy.active() && legacy.effective.needs_calibration());
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("computeBackend"));
+        let frozen: supervision::GeometryCheckpoint = serde_json::from_slice(&bytes).unwrap();
+        assert!(!use_gpu(frozen.compute_backend, false));
+        assert!(use_gpu(frozen.compute_backend, true));
+        assert_eq!(serde_json::to_vec(&frozen).unwrap(), bytes);
+        for windows in [true, false] {
+            assert!(!use_gpu(Some(ComputeBackend::Cpu), windows));
+            assert!(use_gpu(Some(ComputeBackend::Webgpu), windows));
+        }
+    }
+
+    #[test]
+    fn metal_vote_progress_counts_only_valid_reliable_views() {
+        let view = Calibration {
+            erp_parent: None,
+            scale: 1.,
+            confidence: core::RELIABLE_CONFIDENCE,
+            points: 1,
+            coverage: 1.,
+            check_error: None,
+        };
+        let all = [
+            view,
+            Calibration {
+                confidence: 0.39,
+                ..view
+            },
+            Calibration { scale: 0., ..view },
+            Calibration {
+                confidence: 1.,
+                ..view
+            },
+            Calibration {
+                confidence: 0.5,
+                ..view
+            },
+        ];
+        assert_eq!(reliable_vote_views(all.iter()), 3);
+        assert_eq!(all.len(), 5);
+    }
+
+    #[test]
+    fn native_buffer_limits_reserve_ram_and_reject_subminimum_budgets() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(native_budget(None, None), Some(32 << 20));
+        assert_eq!(native_budget(Some(8 * GIB), Some(GIB)), None);
+        assert_eq!(
+            native_budget(None, Some(GIB + 8 * job::MIN_BUDGET - 1)),
+            None
+        );
+        assert_eq!(
+            native_budget(Some(8 * GIB), Some(GIB + 8 * job::MIN_BUDGET)),
+            Some(job::MIN_BUDGET)
+        );
+        assert_eq!(native_budget(Some(2 * GIB), Some(8 * GIB)), Some(64 << 20));
+        assert_eq!(
+            native_budget(Some(16 * GIB), Some(2 * GIB)),
+            Some(128 << 20)
+        );
+        assert_eq!(
+            native_budget(Some(u64::MAX), Some(u64::MAX)),
+            Some(job::MAX_BUDGET)
+        );
+    }
+
+    #[test]
     fn canonical_prepared_dataset_remains_inside_original_project_spelling() {
         let root = tempfile::tempdir().unwrap();
         let dataset = root.path().join("work/brush/geometry/dataset");
@@ -945,6 +1289,7 @@ mod tests {
                 kind: "DiscreteGpu".into(),
                 backend: "Vulkan".into(),
                 pci_bus_id: Some("0000:01:00.0".into()),
+                registry_id: None,
             },
         };
         assert!(record.matches(&plan));

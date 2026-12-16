@@ -254,7 +254,16 @@ impl ExportController {
             job.phase = Phase::Interrupted;
             job.confirmation_id = None;
             job.progress = None;
-            if let Ok((root, _)) = catalog::load_registered_project(job.project_id).await {
+            #[cfg(not(test))]
+            let project = catalog::load_registered_project(job.project_id).await;
+            // Test registries own their index, including when it is missing or corrupt.
+            #[cfg(test)]
+            let project = catalog::load_registered_project_from(
+                &self.path.with_file_name("project-index.json"),
+                job.project_id,
+            )
+            .await;
+            if let Ok((root, _)) = project {
                 let temporary =
                     root.join(format!(".ooosplat-model-{}.encoded.tmp", job.session_id));
                 let _ = tokio::fs::remove_file(temporary).await;
@@ -766,23 +775,76 @@ mod tests {
     async fn restart_interrupts_active_jobs_and_never_reuses_confirmation() {
         let dir = tempfile::tempdir().unwrap();
         let controller = ExportController::at(dir.path().join("exports.json"));
+        let index = dir.path().join("project-index.json");
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
         let mut pending = job();
-        pending.phase = Phase::AwaitingConfirmation;
-        pending.confirmation_id = Some(9);
+        let mut request = update(&pending, Phase::AwaitingConfirmation);
+        request.confirmation_id = Some(9);
+        request.adjustment = Some(Adjustment {
+            center: [5000., 0., 0.],
+            scale: 0.5,
+        });
+        assert!(pending.observe(request).unwrap());
+        pending.check_confirmation(9).unwrap();
         let id = pending.export_id;
+        let metadata = crate::project::ProjectMetadata {
+            app_id: crate::project::PROJECT_APP_ID.into(),
+            id: pending.project_id,
+            project_path: root.clone(),
+            ..Default::default()
+        };
+        atomic_write_json(&root.join("project.json"), &metadata)
+            .await
+            .unwrap();
         let mut completed = job();
+        completed.project_id = pending.project_id;
+        completed.client_request_id = "previous".into();
         completed.phase = Phase::Completed;
         completed.result = Some(json!({"path":"project/exports/mcp-model.spz","splat_count":2}));
         let done = completed.export_id;
+        let temporary =
+            |job: &Job| root.join(format!(".ooosplat-model-{}.encoded.tmp", job.session_id));
+        let owned = temporary(&pending);
+        let unrelated = temporary(&completed);
+        std::fs::write(&owned, b"partial").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
         let mut r = Registry::default();
         r.jobs.insert(id, pending);
         r.jobs.insert(done, completed);
+        // An unavailable index still interrupts the job, without guessing a cleanup path.
+        for corrupt in [false, true] {
+            if corrupt {
+                std::fs::write(&index, b"{").unwrap();
+            }
+            controller.persist(&r).await.unwrap();
+            let restored = ExportController::at(controller.path.clone());
+            assert_eq!(restored.status(id).await.unwrap()["phase"], "interrupted");
+            assert_eq!(std::fs::read(&owned).unwrap(), b"partial");
+        }
+        atomic_write_json(
+            &index,
+            &json!({"schemaVersion":1,"projects":[{"id":metadata.id,"path":root}]}),
+        )
+        .await
+        .unwrap();
         controller.persist(&r).await.unwrap();
         let restored = ExportController::at(controller.path.clone());
         let value = restored.status(id).await.unwrap();
         assert_eq!(value["phase"], "interrupted");
         assert!(value["confirmation"].is_null());
         assert!(value["progress"].is_null());
+        assert!(!owned.try_exists().unwrap());
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
+        let persisted: Vec<Job> =
+            serde_json::from_slice(&std::fs::read(&controller.path).unwrap()).unwrap();
+        let interrupted = persisted.iter().find(|job| job.export_id == id).unwrap();
+        assert_eq!(interrupted.phase, Phase::Interrupted);
+        assert!(interrupted.confirmation_id.is_none());
+        assert_eq!(
+            interrupted.check_confirmation(9).unwrap_err().code,
+            "STALE_CONFIRMATION"
+        );
         assert_eq!(
             restored.status(done).await.unwrap()["result"]["splat_count"],
             2

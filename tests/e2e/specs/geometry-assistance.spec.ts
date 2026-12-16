@@ -133,7 +133,7 @@ test.describe('unavailable assistance', () => {
     await app.chooseInputs();
     await expect(switchFor(app)).toHaveAttribute('aria-checked', 'false');
     await expect(switchFor(app)).toBeDisabled();
-    await expect(app.page.locator('.generation-hardware')).toContainText('模型资源校验失败');
+    await expect(app.page.locator('.generation-hardware')).toContainText('未配置');
     const rejected = await app.snapshot();
     expect(rejected.tasks).toHaveLength(0);
     expect(rejected.calls.filter(c => c.operation === 'mapper' || c.operation === 'train' || c.engine === 'inference')).toHaveLength(0);
@@ -150,7 +150,15 @@ test.describe('invalid assistance manifest', () => {
     await writeFile(path.join(app.root, 'engines/geometry/resources.json'), '{}');
     await app.generate();
     await expect(app.page.locator('.detail-error')).toContainText('深度与法线辅助暂不可用');
-    expect((await app.snapshot()).tasks).toHaveLength(0);
+    const hardware = app.page.locator('.generation-hardware');
+    await expect(switchFor(app)).toHaveAttribute('aria-checked', 'true');
+    await expect(hardware).toContainText('辅助检测未完成，请重新检测');
+    await hardware.getByRole('button', { name: '重新检测', exact: true }).click();
+    await expect(hardware).toContainText('辅助模型资源校验失败');
+    await expect(app.page.locator('.engine-summary')).toHaveAttribute('data-engines-ready', 'true');
+    const denied = await app.snapshot();
+    expect(denied.tasks).toHaveLength(0);
+    expect(denied.calls.filter(call => call.operation === 'predict' || call.operation === 'train')).toHaveLength(0);
     await app.setGeometryAssistance(false);
     await app.generate(); const completed = await app.waitTerminal();
     expect(completed.calls.filter(c => c.operation === 'predict')).toHaveLength(0);
@@ -189,7 +197,7 @@ test.describe('opaque ERP', () => {
 test.describe('inherited alpha across reshoots', () => {
   test.use({ scenario: { name: 'geometry-alpha-reshoot', geometry: true, inputs: [
     { ...alpha, transparent: false }, photos, { ...photos, name: 'third' },
-  ] } });
+  ], barriers: [{ id: 'reshoot-resource-refresh', operation: 'geometryModelHealth', boundary: 'entered', occurrence: 2 }] } });
   test('reuses frozen source channel metadata even when the original task disabled assistance', async ({ app }) => {
     await app.chooseInputs(); await app.setGeometryAssistance(false); await app.quality('fast');
     await app.generate(); let snapshot = await app.waitTerminal();
@@ -198,7 +206,23 @@ test.describe('inherited alpha across reshoots', () => {
     for (const [round, condition] of [[1, 'good'], [2, 'appearance']] as const) {
       await app.reshoot(parent);
       await expect(switchFor(app)).toHaveAttribute('aria-checked', 'false');
-      await app.chooseInputs([round]); await app.setGeometryAssistance(true); await app.generate(); await app.answerReshoot(condition, 'same');
+      await app.chooseInputs([round]); await app.setGeometryAssistance(true);
+      if (round === 1) {
+        const start = app.page.getByRole('button', { name: '开始生成', exact: true });
+        await expect(start).toBeEnabled();
+        await app.page.locator('.generation-hardware').getByRole('button', { name: '重新检测', exact: true }).click();
+        const hit = await app.waitHit('reshoot-resource-refresh');
+        expect(hit.evidence).toEqual({ refresh: true });
+        await expect(switchFor(app)).toHaveAttribute('aria-checked', 'true');
+        await expect(start).toBeDisabled();
+        const waiting = await app.snapshot();
+        expect(waiting.tasks.map(t => [t.task_id, t.run_id, t.status])).toEqual(snapshot.tasks.map(t => [t.task_id, t.run_id, t.status]));
+        expect(trains(waiting)).toEqual(trains(snapshot));
+        await app.releaseHit(hit);
+        await expect(start).toBeEnabled();
+        await expect(switchFor(app)).toHaveAttribute('aria-checked', 'true');
+      }
+      await app.generate(); await app.answerReshoot(condition, 'same');
       snapshot = await app.waitCompleted(round + 1);
       const derived = await assertMode(app, snapshot, 'normals');
       const context = JSON.parse(await readFile(path.join(derived.path, 'work/reshoot-snapshot-v3/source/context.json'), 'utf8'));

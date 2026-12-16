@@ -5,16 +5,16 @@
 ## 统一点数预算（v9） / Unified point budget (v9)
 
 - 普通、全景及混合素材共用实际训练像素与真实平均轨迹长度公式。快速／均衡／精细普通系数为 0.2／0.3／0.4，全景为 0.6／0.8／1.0；六面只计中心 90° 区域，轨迹按原始真实 ERP 父图去重。混合素材使用加权分项，不把整个场景按全景系数计算。
-- 自动重试开启时，所有档位及输入均受实际选中 Brush 显卡的每 GiB 50 万点硬上限限制；未知容量使用保守100万点。初始化超过硬上限时停止。关闭时不应用该显存上限或自动 OOM 重试，仍保留真实初始化点数和已消耗 OOM 重试预算。具体公式见[全素材有效像素预算](FINE_SPLAT_BUDGET.md)。
-- 新建任务使用 v9；无论旧任务保存的策略版本为何，下一次真正启动训练时都更新点数预算。保留其他已保存参数、初始化来源、有效重建及补救次数。已有可信候选和已提交发布仍优先恢复，不重新训练。
+- 兼容的 Brush 默认用低显存模式，首训上限取公式请求与实际初始化点数的较大值，不再按显存容量截断。旧引擎走 FP32 兼容路径，仅在自动重试开启时按每 GiB 50 万点限制（容量未知为 100 万点），初始化超过该硬上限时停止。具体公式见[全素材有效像素预算](FINE_SPLAT_BUDGET.md)。
+- 新建任务使用 v9，首次确定预算时记录存储模式。继续生成保留已确定的配方、历史点数限制、初始化来源、有效重建及已消耗的补救次数。已有可信候选和已提交发布仍优先恢复，不重新训练。
 
-New admissions use v9. Every actual training launch recalculates the projection-aware pixel budget. Only when the saved automatic retry setting is enabled does it apply the selected Brush GPU's 500,000-splats-per-GiB limit (1,000,000 when capacity is unknown). Ordinary coefficients are 0.2/0.3/0.4 and ERP coefficients 0.6/0.8/1.0. Other saved parameters, valid SfM, initialization, and consumed OOM reductions remain binding. Trusted candidates and committed publication keep their zero-training recovery. See the [full budget specification](FINE_SPLAT_BUDGET.md).
+New jobs use v9. Compatible Brush engines default to low-memory training without a VRAM-based point ceiling. Legacy FP32 engines retain the automatic-retry ceiling of 500,000 splats per GiB (1,000,000 when unknown). Ordinary coefficients remain 0.2/0.3/0.4 and ERP coefficients 0.6/0.8/1.0. Saved storage mode, limits, initialization and spent retries remain binding. Trusted candidates and committed publication recover without training again. See the [full budget specification](FINE_SPLAT_BUDGET.md).
 
 ## 训练分辨率传递修复（v8） / Training-resolution correction (v8)
 
 - 新建普通任务和补拍的默认训练长边上限为 1600／1920／原始训练尺寸；低分辨率不放大。全景六面保持 512／768／ERP 宽度的四分之一（均不超过素材允许尺寸）。混合素材按实际采用的普通视图与六面计算一个可同时满足两类限制的 Brush 上限。自定义配置无法兼容时明确失败，不覆盖上限。
 - 只以最终已注册的训练图片和相机为依据。MoGe 需要去畸变时，先确定实际转换后的训练数据集，再保存完整训练配方。普通素材在该分辨率下重新计算有效像素预算，自由空间网格、几何监督和 Brush 共用实际加载分辨率。SfM、步数、增密、学习率、系数及补救规则不变。
-- v8 起的新任务使用这套分辨率解析规则；v1–7 历史任务仍保留保存的实际分辨率与既有解析规则。继续生成不自动修正旧任务的分辨率或刷新补救次数，点数预算按上述 v9 统一规则更新。
+- v8 起的新任务使用这套分辨率解析规则；v1–7 历史任务仍保留保存的实际分辨率与既有解析规则。继续生成不自动修正旧任务的分辨率或刷新补救次数，已确定的点数预算按保存记录校验。
 
 Work orders from v8 use the actual registered training views to resolve one Brush load limit. Ordinary Fast/Balanced cap the long edge at 1600/1920 by default; Detailed stays at native training resolution. ERP faces retain the existing 512/768/floor(width/4) limits without upscaling. A mixed dataset must satisfy both projections. Geometry preparation and effective-pixel budgeting use the selected training dataset and its saved limit. Existing v1–7 tasks retain their saved resolution behavior; point limits update according to the v9 rule above.
 
@@ -22,22 +22,31 @@ Work orders from v8 use the actual registered training views to resolve one Brus
 
 自 0.9.1 起，新建和补拍任务默认关闭，独立于质量档位及自动重试。需要辅助时可手动开启。关闭时使用普通训练数据，不启动 MoGe-2 推理，不计算自由空间或训练后剔除；验证支持几何参数的新版 Brush 明确接收 `--geometry-supervision off`，旧运行库不接收新参数。辅助能力仍在启动时检测。明确开启的任务必须通过模型资源和运行库准入；资源不可用时保持普通生成可用。已保存选择及历史任务的实际配方不因新默认值而改变。
 
-正式安装包内置完整 MoGe-2 ViT-B Normal ONNX、原生 ONNX Runtime 和独立推理进程，无需额外下载。Windows 使用系统 D3D12 的 WebGPU（不含预览 Agility SDK），在实际任务中确认选定设备及真实 GPU 运算；明确不兼容时使用 CPU。Linux／macOS 暂用 CPU，等待原生 GPU 验收。模型不变；已经保存的任务不自动升级配方或清除几何缓存。相同资源包迁移安装目录时可保持内容身份；尚需推理且找不到原来资源身份时安全停止。
+正式安装包内置完整 MoGe-2 ViT-B Normal ONNX、原生 ONNX Runtime 和独立推理进程，无需额外下载。Windows 使用系统 D3D12 的 WebGPU（不含预览 Agility SDK），Ubuntu 24.04 x86_64 使用 Vulkan，macOS 15 及以上的 Apple Silicon 使用 Metal。后两者在正式包中核对所选物理设备、MatMul 试算和首张未缓存图像的模型执行证据。仅枚举到 GPU 不代表推理可用。已经保存的 CPU 任务不会自动切换到 GPU，也不会因检测到新能力而清除缓存。
 
 - 不含 Alpha 的素材沿用现有几何辅助配方。
 - 任一输入来源存在 Alpha 通道（包括全不透明的 Alpha、透明视频和冻结的补拍旧来源）时，整个任务仅开启法线辅助，关闭自由空间、深度畸变及训练后剔除；推理生成法线所需的内部深度数据仍可保留。不把派生全景六面或去畸变图片的 RGBA 格式当成原素材透明通道。
 - 本机草稿保存 `geometryAssistanceEnabled`，任务和项目保存该选择及实际几何配方；继续、自动降点和补拍回退不重新解释选择。旧快照缺少字段时保留原行为。
 - 仅有可信几何剔除结果的预览可调剔除强度；显示值为最大原始阈值减原始阈值，0 不自动剔除，越大删除越多。手动删除、保存、撤销和导出继续使用原始阈值和现有位图。
-- 几何辅助的多视角自由空间图与训练后空域投票，由独立推理进程的 WGPU 计算模式执行；深度尺度校准和最终 PLY 筛选仍在 CPU 完成。计算进程不加载 ONNX Runtime；自由空间进程先退出再启动 Brush，投票进程在 Brush 退出后才启动。当前仅启用已进行原生验证的 Windows/Vulkan 路径，其他平台和无法确认适配器的情况使用 CPU 参考算法。
-- GPU 只接受整个数值区间能确定的分类，像素边界、角度、深度及退化椭圆等不确定结果交由原 f64 算法精确复核。网格、相机与单次观测的判断阈值不变。显存分配失败时最多缩小批次三次，仍不可用则整阶段回退到**同一视角策略**的 CPU 算法；不消耗自动重试次数。崩溃、设备丢失、I/O 错误和取消不触发兼容回退。
+- 多视角自由空间图和训练后空域投票在独立的 WGPU 进程中执行，不加载 ONNX Runtime。自由空间进程退出后才启动 Brush，Brush 退出后才启动投票进程。Windows 和 Ubuntu 24.04 x86_64 使用 Vulkan，Apple Silicon 使用 Metal。两项运算均通过检测才启用 GPU 几何计算。深度尺度校准和最终 PLY 筛选仍在 CPU 完成。
+- 新任务分别检测模型推理与几何计算。GPU 不可用或检测停滞时，只对受影响的部分验证 CPU 路线；因此可以一项用 GPU、另一项用 CPU。若任一必需项连 CPU 也无法通过，保留用户的辅助选择并暂停启动。取消不触发回退，历史任务也不会因重检而更换已保存的设备或配方。相同资源包可以迁移安装目录；尚需推理且无法核实原资源或受支持的正式升级时安全停止。
+- Apple Silicon 上，单次预检连续 60 秒没有有效进度会停止该项检测。正式执行 Metal 推理或几何计算时，这一时限为 5 分钟。仅当前任务已完成的图像或有效的几何阶段进度可以续期；不限制整个项目的总耗时。停止后先回收工作进程并复核输入，再决定能否继续。
+- GPU 只接受整个数值区间能确定的分类，像素边界、角度、深度及退化椭圆等不确定结果交由原 f64 算法精确复核。网格、相机与单次观测的判断阈值不变。
+- 任务已确定执行路线后，不将不同后端的部分结果拼接起来。若训练前辅助出现可恢复故障，核实原数据与训练条件后，隔离辅助数据并按普通方式继续；若训练后投票出现可恢复故障，保留原训练结果。两者都会提示用户，不消耗训练显存重试次数。I/O 和资源完整性错误不能按 GPU 兼容问题处理。
 - 新任务在可靠视角不超过 64 个时仍检查全部；超过 64 个时，每张图、每组最多 4,096 个邻近 Gaussian 各选至多 64 个主视角。训练前的自由空间图是近似结果，不保证等价于逐相机穷举。首次发布和原有预览档位（至少 2 票）仍要求独立视角支持、排除遗漏视角的表面证据；每次投票最多复核 `min(64 × 原始点数, 256,000,000)` 对，查不完的点保留。
 - 仅当用户把预览强度拉到最右端时，已有记录中至少 1 票判为空域、且没有已知表面证据的点就会被剔除，不再复核遗漏视角，可能剔除真实细节。向左调可以恢复，0 档关闭自动剔除；导出采用已保存的档位和手动删除，不改写原始模型。缺少上述视角策略字段的历史任务仍使用全部可靠视角，已有投票文件无需迁移。
 
 Starting with 0.9.1, new generation and reshoot drafts default to assistance off, independently of quality and Automatic retry. Users can explicitly enable it when available. Turning it off skips MoGe-2 inference, geometry-derived training data, free-space processing and post-culling. A verified compatible Brush receives an explicit off flag; older binaries retain their original CLI. Startup capability checks still run; explicitly enabled new tasks require verified resources and capability checks. Any source Alpha channel, including fully opaque RGBA and frozen prior reshoot sources, restricts the whole task to normal assistance when enabled. Derived RGBA views do not count as source Alpha. Continued work and restored drafts with an explicit choice retain that choice and their effective recipe. Historical task snapshots without the choice retain their previous behavior. Preview strength increases the number of automatically removed splats; zero restores all automatically culled splats without restoring manual deletions. The underlying threshold, saved edits and export format are unchanged.
 
-Formal installers include the unchanged MoGe-2 ViT-B Normal model and native inference runtime. Windows verifies WebGPU on the selected device using system D3D12 without the preview Agility SDK; known compatibility failures use CPU. Linux/macOS retain CPU inference pending native GPU acceptance. Relocating an identical installation preserves the resource identity. A different resource pack is not silently substituted for incomplete saved inference.
+Formal installers include the unchanged MoGe-2 ViT-B Normal model and native inference runtime. Windows uses WebGPU with system D3D12 (without the preview Agility SDK). Ubuntu 24.04 x86_64 uses Vulkan, and Apple Silicon running macOS 15 or later uses Metal. On the latter two platforms the app verifies the selected physical device during a MatMul probe and actual inference on the first uncached image. Device enumeration alone is insufficient. Saved CPU tasks stay on CPU and retain their verified caches. Relocating an identical installation preserves the resource identity. Incomplete inference requires the original resources or a verified, supported release upgrade.
 
-Free-space maps and post-training votes run in an independent WGPU worker, before and after Brush respectively. Depth calibration and final PLY filtering stay on the CPU. Compute does not load ONNX Runtime. Windows/Vulkan is enabled on verified adapters; otherwise the CPU follows the **same camera policy**. Ambiguous GPU classifications are checked with the original f64 reference. Verified allocation failures allow at most three smaller-batch attempts before falling back; cancellation, device loss, crashes and I/O errors do not trigger fallback.
+Free-space maps and post-training votes run in an independent WGPU worker, before and after Brush respectively. Depth calibration and final PLY filtering stay on the CPU. Compute does not load ONNX Runtime. GPU geometry requires both operations to pass on the selected adapter, using Vulkan on Windows and Ubuntu 24.04 x86_64 or Metal on Apple Silicon. Ambiguous classifications are checked with the original f64 reference.
+
+New tasks check inference and geometry separately. When a GPU check fails or stalls, only that part needs to qualify on the CPU. The other part can still use the GPU. If a required part has no usable backend, the app keeps the user's choice and blocks startup. Cancellation never starts a fallback. Rechecking hardware does not change a saved task's device or recipe.
+
+On Apple Silicon, a preflight operation stops after 60 seconds without progress. During Metal inference or geometry work, the inactivity limit is five minutes. Only a completed image or valid geometry progress for the current job resets that timer. There is no time limit for the whole project. The app stops the worker and rechecks the inputs before deciding whether it can continue.
+
+Once a task has selected its backends, it never combines partial results from different backends. On a recoverable assistance failure before training, the app rechecks the original data and training conditions, isolates assistance data and continues with ordinary generation. A recoverable voting failure after training keeps the original model. Both paths report a warning and preserve the training memory retry allowance. I/O errors and integrity failures are not GPU compatibility issues.
 
 New tasks still use every reliable view up to 64. Above that, each source image or spatial group of up to 4,096 Gaussians uses at most 64 primary cameras. Large-scene training maps are approximate, not exhaustive. Initial publication and the previous preview levels (two votes or more) still require independent views and rule out surface evidence in omitted views. The guard checks at most `min(64 × original splat count, 256,000,000)` pairs; unresolved splats are kept at those levels.
 
@@ -48,7 +57,7 @@ Only the rightmost preview setting removes a splat on a single recorded empty-sp
 - 基线为 `0.7.1`（`663de39a76b9672f33449922ccaaa823002ea1ea`）。普通单来源恢复原生 `exhaustive_matcher`／`sequential_matcher`；顺序匹配沿用窗口10、原生指数邻距及每10张查询的闭环规则。多来源批内采用相同候选规则，跨来源仍使用已有有界检索，不把不同视频当作连续序列；不承诺显式图片对与原生命令的RANSAC执行顺序逐字节相同。
 - 普通三档 SfM 长边／特征上限为 `1200/4096`、`1600/8192`、`3200/16384`；ERP 的特征长边恢复为不超过 `2048/3072/4096`，Bridge 共用同一规则，不放大小图。训练分辨率、增密和Splat预算不变。
 - 保留独立的 Alpha 预乘 RGB 与8位灰度 Alpha Mask，原始RGBA供训练。它有意不同于0.7.1直接使用RGBA及二值Mask，因此不承诺特征或最终模型逐字节相同。已完成且验证有效的旧资产不强制重算；新旧任务仍保留自己的相机分组、配方、增量约束、GPS先验及已消耗补救次数。
-- 未改变像素坐标的普通 PNG 派生图保留 `eXIf` 与标准 XMP `iTXt`；旋转规范化后不套用原坐标标定。按文件 span 使用 64 KiB 缓冲校验 CRC，在 RGB 编码时注入元数据，不解压 XMP、不复制 ICC 或任意文本、不重读 IDAT。原图和灰度 Mask 不变。焦距由 COLMAP `4.2.1-runtime.2` 原生读取，OOOSplat 不再对 PNG 分数焦距生成覆盖参数。显式标定和已有相机复用规则不变。
+- 未改变像素坐标的普通 PNG 派生图保留 `eXIf` 与标准 XMP `iTXt`；旋转规范化后不套用原坐标标定。按文件 span 使用 64 KiB 缓冲校验 CRC，在 RGB 编码时注入元数据，不解压 XMP、不复制 ICC 或任意文本、不重读 IDAT。原图和灰度 Mask 不变。自 COLMAP `4.2.1-runtime.2` 起，PNG 的 XMP 像素焦距由引擎原生读取，OOOSplat 不再对 PNG 分数焦距生成覆盖参数。显式标定和已有相机复用规则不变。
 - 普通冷启动 Mapper 只有同时出现低于80%注册率和异常内参时，才进行应用侧有界初始化恢复。最多三个首图候选由已验证匹配图确定：先验／总对应数优先，然后贪心覆盖不同闭邻域，以稳定ID处理并列；不硬编码素材、相机、焦距或图片编号。每次只固定首图和随机种子，不固定第二张，不限制全程BA线程，不放宽内参或几何安全阈值。
 - 只接纳内参有效且注册更多的模型，原始和替代结果均保留；仍无有效改进则停止，不把异常小模型送入Brush。这是对已确认失败模式的应用侧兼容处理，并非重编修复COLMAP底层并发实现，也不保证所有低注册任务都会提高注册率。
 - 已有输入模型、固定相机／位姿、显式起点、ERP和GPS位置先验执行不改成冷启动；普通全量补拍的`fix_existing_frames=0`不误判为固定约束。取消、进程崩溃、OOM、启动和I/O错误保持原分类，不伪装成几何失败。Caspar一旦回退Ceres，后续起点继续保持Ceres。
@@ -61,7 +70,7 @@ The shared SfM implementation restores the 0.7.1 native single-input matchers an
 
 ## 默认配置
 
-原自动优化的重建、闭环和自动补帧成为默认行为；“自动重试”控制显存保护及改变预期方案的受控重试，默认开启。关闭不会关闭补帧或后端兼容回退。
+原自动优化的重建、闭环和自动补帧成为默认行为；“自动重试”控制显存不足时的降点重试和补拍方案回退，默认开启。关闭不影响低显存模式、补帧或后端兼容回退。
 
 | 档位 | 默认保留帧率 | 普通素材训练 | 全景 ERP／六面 |
 |---|---:|---|---|
@@ -75,7 +84,7 @@ The shared SfM implementation restores the 0.7.1 native single-input matchers an
 
 候选范围与允许新增量分开记录，不代表全部抽取。策略版本5起，用户手动修改某段视频的设置后，该段沿用20%规则，按首次实际帧数冻结，不跨段挪用；未修改的默认配置仍走正常Bridge路径。界面显示的保留比例仅描述首次计划，不包含可能发生的Bridge补帧。整个多素材任务至多一轮联合Bridge，恢复不增加预算；统一补拍仅为新增视频来源执行同一Bridge，不修改旧画面或转移预算。视频保存真实PTS索引并复用，不按平均FPS伪造时间。GUI、CLI和MCP的新任务默认使用版本9，抽帧规则与版本6相同；显式旧全局FPS继续按兼容目标帧率解释。旧任务中断续跑保持保存的抽帧策略。1.2倍仅表示帧数预算，不保证耗时或成功率。[旧单素材验证](MANUAL_BRIDGE_V3.md)及新输入说明。
 
-精细档训练步数和增密日程不按显存分档：普通30000步，阈值0.0015、选择比例0.15、截止24000；全景45000步，阈值0.001、比例0.30、截止38000；Refine均为200步。v9 点数预算涵盖全部档位、实际注册普通及 ERP 素材，Alpha 大于零才计入。显存硬上限不会提高至超过设备预算的初始化数量。公式和兼容细节见[有效像素预算](FINE_SPLAT_BUDGET.md)。
+精细档训练步数和增密日程不按显存分档：普通30000步，阈值0.0015、选择比例0.15、截止24000；全景45000步，阈值0.001、比例0.30、截止38000；Refine均为200步。v9 点数预算涵盖全部档位、实际注册普通及 ERP 素材，Alpha 大于零才计入。公式和兼容细节见[有效像素预算](FINE_SPLAT_BUDGET.md)。
 
 原分辨率仅针对训练，不取消 SfM 特征尺寸限制。保留512 MiB单图解码等安全保护；无法处理时失败，不暗中缩小。
 
@@ -105,7 +114,7 @@ New tasks freeze BA policy v5: both global growth ratios are 1.30 across Mapper 
 - 仅使用失败进程自身的 `Training failed:` 记录；不使用训练进度行或计划增密数 `target_splats`。未报告、计数冲突、无法降低、或新上限低于初始化点数时不消耗重试机会。分辨率、训练步数、学习率及增密参数不变，从原初始化重新训练，不恢复旧优化器。
 - 补拍的全量重建／重新训练回退也受此开关约束，保留明确原因和各类一次的原限制。OOM不触发算法回退；取消、崩溃、DeviceLost、资源限制和文件错误不冒充 OOM。
 - 完成详情仅在实际执行了受控重试时显示“已自动重试”；只有勾选或发生 Caspar→Ceres 兼容回退不显示。
-- 草稿保存独立重试开关和比例；任务保存策略、抽帧、真实参数和重试消耗。失败、取消和中断统一为“继续生成”：新增 `continue` 运行记录，保留其他保存策略及实际路线、OOM降低后的上限和各项已消耗次数；实际训练前更新点数预算，不恢复初始方案。旧 `resume`／`retry` 历史不改写。
+- 草稿保存独立重试开关和比例；任务保存策略、抽帧、真实参数和重试消耗。失败、取消和中断统一为“继续生成”：新增 `continue` 运行记录，保留其他保存策略及实际路线、OOM降低后的上限和各项已消耗次数；实际训练前复核点数预算和存储模式，不恢复初始方案。旧 `resume`／`retry` 历史不改写。
 - 继续生成先恢复发布事务，再校验成果；有效候选只需校验发布。未完成训练从本次初始化重新启动，不恢复优化器。剩余补救次数为零仍可主动继续未完成步骤，但失败后不再自动降点或换方案。缺失／损坏只失效相关成果及下游，权限、磁盘和数据库占用保持真实错误；已发布模型和编辑成果不归档或覆盖。
 - 工作单继续保存在现有 `state.json`，不新增 Ticket 文件。首次、补拍、导入重建和继续生成共用公共处理流程，根据有效成果决定下一步；补拍只增加源快照、增量约束和新增素材成功条件。
 - 点击继续生成关闭本机自动队列，只执行当前任务。卡片和详情采用相同准入规则；纯发布恢复不要求全套引擎或原素材存在，真正需要外部素材时仍执行权限及身份检查。
@@ -120,11 +129,11 @@ Policy v3 changes only manual sampling: for `N` initially selected frames from `
 
 New admission uses v9 with the same frame rules as v6; continuing failed, cancelled or interrupted work preserves its saved frame selection. A manually changed rate freezes at most 20% extra frames for that clip, with one joint Bridge attempt and no cross-clip transfer. The retention percentage shown before generation describes the initial plan only. Unmodified defaults retain the normal Bridge path. The 1.2× ceiling controls frame counts, not time or success. Legacy global FPS/ratio fields keep their prior semantics. See the unified input boundaries and validation; the previous [v3 native record](MANUAL_BRIDGE_V3.md) remains historical.
 
-Detailed uses source-resolution training, including native ERP and width/4 cubemap faces at 92°. SfM feature limits and the 512 MiB image decode guard remain. v9 uses the [effective-pixel budget](FINE_SPLAT_BUDGET.md) for all projections and quality levels. Only registered, positive-alpha pixels at the actual Brush load dimensions contribute. The hard cap is based on the selected adapter; an initialization above it stops training without dropping points. The formula changes the ceiling, not previously saved non-point parameters or promised final quality.
+Detailed uses source-resolution training, including native ERP and width/4 cubemap faces at 92°. SfM feature limits and the 512 MiB image decode guard remain. v9 uses the [effective-pixel budget](FINE_SPLAT_BUDGET.md) for all projections and quality levels. Only registered, positive-alpha pixels at the actual Brush load dimensions contribute. Only legacy FP32 paths apply a hardware limit. When present, it must accommodate the actual initialization without dropping points. The formula changes the ceiling, not previously saved non-point parameters or promised final quality.
 
 Only verified GPU OOM may retry once at 80% of the confirmed splat count in that invocation’s terminal stderr report (never a progress line or the attempted growth target). Missing counts, ineffective reductions, or ceilings below initialization fail without guessing. Other training settings remain unchanged. Reshoot algorithm fallbacks also require this switch; compatibility fallbacks and backfill remain standard. Continuing preserves consumed allowances instead of renewing them. Completed details mark actual controlled retries, not permission alone.
 
-Failed, cancelled and interrupted tasks use one Continue generation flow and a new `continue` run record, preserving the saved policy, actual route, non-point training parameters, OOM-lowered cap and consumed remedy allowances. Actual training recalculates the point budget. Historical `resume`/`retry` records are unchanged. Valid candidates recover publication without training again, and incomplete training restarts from its recorded initialization rather than restoring optimizer state. Restarting the app does not automatically continue a task.
+Failed, cancelled and interrupted tasks use one Continue generation flow and a new `continue` run record, preserving the saved policy, actual route, non-point training parameters, OOM-lowered cap and consumed remedy allowances. Training validates the saved budget and storage mode before launch. Historical `resume`/`retry` records are unchanged. Valid candidates recover publication without training again, and incomplete training restarts from its recorded initialization rather than restoring optimizer state. Restarting the app does not automatically continue a task.
 
 The work order remains in the existing `state.json`, not a new Ticket file. First generation, reshoots, imported reconstruction and continuation share the same artifact-driven processing flow. Invalid caches are archived behind a durable reuse barrier; operational I/O errors are not treated as cache corruption. Source files, published models and edits remain protected. All preset tiers enable two-view triangulation only for actual transparent training images, including video frames. MCP `resume_task` accepts failed/cancelled/interrupted tasks; `start_task.retry_failed_run_id` remains a compatibility alias with the same preservation rules.
 

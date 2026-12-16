@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { workspace, assertHashPin, fileHash, runtimeLock, verifyColmap } from "./colmap-runtime.mjs";
+import { workspace, colmapRelease, fileHash, verifyColmap } from "./colmap-runtime.mjs";
 
 export function archiveEntriesSafe(listing) {
   const entries = listing.split(/\r?\n/).filter(Boolean);
@@ -92,14 +92,12 @@ export function commitColmapRuntime(staged, destination, verify, rename = rename
 }
 
 export function installColmapRuntime(platform, { localArchive = process.env.OOOSPLAT_COLMAP_ENGINE_ARCHIVE } = {}) {
-  const expected = runtimeLock.platforms[platform];
-  if (!expected) throw new Error("Expected windows, linux or macos");
-  for (const [label, hash] of [["COLMAP archive", expected.archiveSha256], ["COLMAP SHA256SUMS", expected.integritySha256], ["COLMAP BUILD-INFO", expected.buildInfoSha256]]) assertHashPin(hash, label);
+  const expected = colmapRelease(platform);
   const destination = safeDestination(expected.destination);
   try {
     verifyColmap(destination, platform, expected.integritySha256, { requireRelease: true });
     if (platform === "macos") normalizeMacosRuntimePermissions(destination);
-    console.log(`Ready: locked COLMAP ${runtimeLock.releaseTag} runtime`);
+    console.log(`Ready: locked COLMAP ${expected.releaseTag} runtime`);
     return destination;
   } catch { /* Install the reviewed archive; never use PATH or a stale runtime. */ }
 
@@ -137,7 +135,7 @@ export function installColmapRuntime(platform, { localArchive = process.env.OOOS
     fs.mkdirSync(path.dirname(destination), { recursive: true });
     commitColmapRuntime(staged, destination, installedRoot => verifyColmap(installedRoot, platform, expected.integritySha256, { requireRelease: true }));
     committed = true;
-    console.log(`Installed verified ${runtimeLock.releaseTag} into ${expected.destination}`);
+    console.log(`Installed verified ${expected.releaseTag} into ${expected.destination}`);
     return destination;
   } finally {
     // A failed rollback must not let cleanup delete the only previous runtime.

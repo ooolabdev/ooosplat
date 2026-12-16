@@ -27,7 +27,8 @@ export interface GeometryModelHealth {
   path: string | null;
   detail: string;
 }
-export interface EngineStatus { kind: EngineKind; path: string; exists: boolean; canStart: boolean; version: string | null; cpuOnly: boolean | null; acceleration: ColmapAccelerationStatus | null; colmapCliFamily?: "legacy39" | "modern4"; geometryModel?: GeometryModelHealth; detail: string; }
+export type GeometryModelStatus = GeometryModelHealth | { state: "checking" | "incomplete"; path?: never; detail?: never };
+export interface EngineStatus { kind: EngineKind; path: string; exists: boolean; canStart: boolean; version: string | null; cpuOnly: boolean | null; acceleration: ColmapAccelerationStatus | null; colmapCliFamily?: "legacy39" | "modern4"; detail: string; }
 export interface VideoInfo {
   duration: number;
   width: number;
@@ -256,7 +257,13 @@ export interface GpuDeviceOption {
 }
 export interface GpuInventory { devices: GpuDeviceOption[]; recommendedDeviceId: string | null; }
 export interface HardwareSettings { defaultGpu: GpuSelection | null; askOnMultipleGpus: boolean; }
-export interface HardwareSettingsView { settings: HardwareSettings; inventory: GpuInventory; accelerations?: Record<string, ColmapAccelerationStatus>; }
+export interface HardwareSettingsView {
+  settings: HardwareSettings;
+  inventory: GpuInventory;
+  accelerations?: Record<string, ColmapAccelerationStatus>;
+  /** Host-reported physical memory in MiB, independent of GPU memory. */
+  appleSilicon?: { unifiedMemoryMb: number | null } | null;
+}
 export type GeometryCapabilityReason = "resources" | "device" | "unconfirmed" | "capacity" | "start" | "output" | "timeout";
 export interface GeometryCapabilityStatus {
   state: "gpu" | "cpu" | "mixed" | "unavailable" | "timeout";
@@ -272,7 +279,9 @@ export interface GeometryCapabilityViews {
 export interface DeviceGeometryCapability {
   selection: GpuSelection;
   deviceName: string;
-  views: GeometryCapabilityViews | null;
+  /** Inference alone cannot qualify full geometry. */
+  views: Partial<GeometryCapabilityViews> | null;
+  modelState?: GeometryModelStatus["state"];
   checking: boolean;
 }
 export interface AppSettings { schemaVersion: number; projectsRoot: string; plannerEnabled: boolean; hardware: HardwareSettings; }

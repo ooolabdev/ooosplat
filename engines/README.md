@@ -54,7 +54,7 @@ but OOOSplat does not enable sequential loop detection in this change. NVIDIA
 runtime files are kept unmodified.
 
 Formal application builds consume the three platform assets from
-[ooolabdev/ooosplat-colmap colmap-4.2.1-runtime.2](https://github.com/ooolabdev/ooosplat-colmap/releases/tag/colmap-4.2.1-runtime.2).
+[ooolabdev/ooosplat-colmap colmap-4.2.1-runtime.3](https://github.com/ooolabdev/ooosplat-colmap/releases/tag/colmap-4.2.1-runtime.3).
 `colmap-runtime.json` locks the direct asset URL, archive, installed inventory,
 build metadata, source commit and build-script commit for every platform.
 
@@ -107,11 +107,11 @@ In Windows PowerShell, use `npm.cmd` when forwarding extra arguments, for exampl
 `npm.cmd run build:local -- --no-bundle`.
 Normal `npm run tauri -- build` and release CI retain strict verification.
 
-## OOOBrush ooo-v1.2.0
+## OOOBrush ooo-v1.3.0
 
 All three platforms download the precompiled headless `brush-cli` from
-[OOOBrush ooo-v1.2.0](https://github.com/ooolabdev/OOOBrush/releases/tag/ooo-v1.2.0),
-commit `9a811038d3727917220a8d26f251f13364fc7ba8`. The release's viewer
+[OOOBrush ooo-v1.3.0](https://github.com/ooolabdev/OOOBrush/releases/tag/ooo-v1.3.0),
+commit `3a4cc1ab76bafac7d6043275c04b5d08de6199ad`. The release's viewer
 `brush` is not installed or bundled. For path compatibility the CLI is renamed:
 
 | Platform | Installed CLI | Release metadata |
@@ -122,7 +122,7 @@ commit `9a811038d3727917220a8d26f251f13364fc7ba8`. The release's viewer
 
 `npm run setup:brush` prepares Brush independently of COLMAP/FFmpeg;
 `npm run verify:brush` checks the raw installed CLI. The release tag is
-`ooo-v1.2.0` even though `--version` still prints `brush-cli 1.0.0`.
+`ooo-v1.3.0` even though `--version` still prints `brush-cli 1.0.0`.
 The macOS package preserves the upstream signed Brush bytes and verifies both
 the signature and the runtime digest in the final bundle inventory.
 Installation verifies the locked archive SHA-256, every internal checksum,
@@ -187,7 +187,7 @@ release inputs when available. No registration or uninstall command is needed.
 ## Formal runtime and manual rebuilds
 
 Normal Windows, Ubuntu and macOS application Actions download the reviewed
-`colmap-4.2.1-runtime.2` asset for their platform and verify it before packing.
+`colmap-4.2.1-runtime.3` asset for their platform and verify it before packing.
 Runtime revision 2 fixes PNG/XMP rational focal lengths in OpenImageIO. The
 COLMAP source commit and help version alone cannot distinguish it from revision
 1. The release lock also identifies the patch, BUILD-INFO and payload inventory.
