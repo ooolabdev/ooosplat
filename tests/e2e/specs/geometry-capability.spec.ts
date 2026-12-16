@@ -1,4 +1,4 @@
-import { test, expect, expectStartupCapabilityChecks, type Call, type NativeApp } from '../fixtures/native';
+import { test, expect, expectCapabilitySequence, expectStartupCapabilityChecks, type Call, type NativeApp } from '../fixtures/native';
 import { flags } from '../expected/recipes';
 import type { GenerationInputs, InputsInspection, MaterialInput } from '../../../src/types/inputs';
 import type { GenerationPolicy } from '../../../src/types/pipeline';
@@ -76,8 +76,7 @@ test.describe('device capability cache',()=>{
     await expect(status(app).locator('.acceleration-status').first()).toContainText('E2E GPU 1');
     const before = await app.snapshot();
     expect(before.calls.filter(c=>c.operation==='check-predict').map(c=>c.capabilityRequest.device.kind)).toEqual(['webgpu','cpu']);
-    expect(before.calls.filter(c=>c.operation==='check-pair')).toHaveLength(2);
-    expect(before.calls.filter(c=>c.engine==='brush'&&c.operation==='help')).toHaveLength(1);
+    expectCapabilitySequence(before, ['success', 'success']);
     await app.page.locator('.new-task-group .group-add-action').click();
     await expect(selector(app)).toHaveAttribute('data-device-id','e2e-gpu-0');
     await expect(toggle(app)).toHaveAttribute('aria-checked','false');
@@ -86,8 +85,7 @@ test.describe('device capability cache',()=>{
     await expect(selector(app)).toHaveAttribute('data-device-id','e2e-gpu-1');
     await expect(toggle(app)).toHaveAttribute('aria-checked','true');
     await expect(status(app)).toContainText('推理将使用 CPU');
-    expect((await app.snapshot()).calls.filter(c=>c.operation.startsWith('check-')))
-      .toEqual(before.calls.filter(c=>c.operation.startsWith('check-')));
+    expect((await app.snapshot()).calls).toEqual(before.calls);
     await app.quality('fast'); await app.generate();
     const done=await app.waitTerminal();
     const train=done.calls.find(c=>c.operation==='train')!;

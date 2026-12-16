@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { lstat, readFile, readdir, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import ts from 'typescript';
-import { test, expect, type Call, type GpuFixture, type NativeApp, type Scenario, type Snapshot } from '../fixtures/native';
+import { test, expect, brushRecheck, expectBrushHelp, expectCapabilitySequence, type Call, type GpuFixture, type NativeApp, type Scenario, type Snapshot } from '../fixtures/native';
 import { flags } from '../expected/recipes';
 import { omitRequestField } from '../fixtures/checkpoint';
 import { connectNativeMcp } from '../fixtures/mcp';
@@ -167,7 +167,7 @@ test.describe('bundled single physical GPU', () => {
     const compute = before.calls.filter(call => call.operation === 'check-pair');
     expect(compute).toHaveLength(1);
     expect(compute[0].gpuProof?.map(item => item.adapterPciBusId)).toEqual(['0000:09:00.0', '0000:09:00.0']);
-    expect(before.calls.filter(call => call.engine === 'brush' && call.operation === 'help')).toHaveLength(1);
+    expectCapabilitySequence(before, ['success']);
 
     await app.setGeometryAssistance(true); await app.quality('fast'); await app.generate(false);
     const done = await app.waitTerminal();
@@ -184,7 +184,14 @@ test.describe('bundled single physical GPU', () => {
     expect(flags(train[0].args)['--geometry-supervision']).toBe('on');
     expect(app.project(done).state.brushTraining.geometry).toMatchObject({ device: { kind: 'webgpu', index: 0 }, computeBackend: 'webgpu' });
     expect(done.calls.filter(call => call.operation === 'check-pair')).toEqual(compute);
-    expect(done.calls.filter(call => call.engine === 'brush' && call.operation === 'help')).toHaveLength(1);
+    expect(done.brushChangeIdentityAvailable).toBe(before.brushChangeIdentityAvailable);
+    expect(done.calls.slice(0, before.calls.length)).toEqual(before.calls);
+    const execution = done.calls.slice(before.calls.length).filter(c => c.engine === 'brush' || c.engine === 'inference');
+    expect(execution.map(c => `${c.engine}:${c.operation}`)).toEqual([...brushRecheck(before), 'inference:predict', 'brush:train']);
+    for (const call of execution) {
+      expect(call.scope).toMatchObject({ taskId: app.taskId, runId: app.task(done).run_id });
+      if (call.operation === 'help') expectBrushHelp(call);
+    }
   });
 });
 
@@ -486,25 +493,23 @@ test.describe('preflight switch and explicit refresh', () => {
     await expect(assist(app)).toBeDisabled();
     const rejected = await app.snapshot();
     expect(rejected.pending).not.toContain('initial-check');
-    expect(rejected.calls.filter(c => c.operation === 'check-predict').map(c => c.outcome)).toEqual(['cancelled', 'failed']);
+    expectCapabilitySequence(rejected, ['cancelled', 'failed']);
     await hardware(app).getByRole('button', { name: '重新检测', exact: true }).click();
     await expect(assist(app)).toBeEnabled();
     await expect(app.gpuSelector()).toHaveAttribute('data-device-id', 'qa-intel');
     const refreshed = await app.snapshot();
-    expect(refreshed.calls.filter(c => c.operation === 'check-predict').map(c => c.outcome)).toEqual(['cancelled', 'failed', 'success']);
+    expectCapabilitySequence(refreshed, ['cancelled', 'failed', 'success']);
     const refreshedPairs = refreshed.calls.filter(c => c.operation === 'check-pair');
     expect(refreshedPairs.map(c => c.gpuProof?.map(item => item.adapterPciBusId))).toEqual([['0000:00:02.0', '0000:00:02.0']]);
     await app.selectGpu('qa-rtx-b');
     await expect(assist(app)).toBeEnabled();
     const replayed = await app.snapshot();
-    expect(replayed.calls.filter(c => c.operation === 'check-predict').map(c => c.outcome)).toEqual(['cancelled', 'failed', 'success', 'success']);
+    expectCapabilitySequence(replayed, ['cancelled', 'failed', 'success', 'success']);
     expect(replayed.calls.filter(c => c.operation === 'check-pair').map(c => c.gpuProof?.map(item => item.adapterPciBusId)))
       .toEqual([['0000:00:02.0', '0000:00:02.0'], ['0000:09:00.0', '0000:09:00.0']]);
-    expect(replayed.calls.filter(c => c.engine === 'brush' && c.operation === 'help')).toHaveLength(1);
     await app.selectGpu('qa-intel');
     await expect(assist(app)).toBeEnabled();
-    expect((await app.snapshot()).calls.filter(c => c.operation.startsWith('check-')))
-      .toEqual(replayed.calls.filter(c => c.operation.startsWith('check-')));
+    expect((await app.snapshot()).calls).toEqual(replayed.calls);
     await app.setGeometryAssistance(true); await app.quality('fast'); await app.generate(false);
     const done = await app.waitTerminal();
     const train = forTask(done, app.taskId, 'train');

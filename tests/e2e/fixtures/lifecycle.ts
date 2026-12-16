@@ -1,5 +1,5 @@
 import { expect, type NativeApp, type Snapshot, type TaskRef, type Hit, type Scenario } from './native';
-import { assertNewCacheArchive, assertPreparedBaseRebind } from '../expected/lifecycle';
+import { assertNewCacheArchive, assertPreparedBaseRebind, registeredPixels, verifyReconstruction } from '../expected/lifecycle';
 import { access, lstat, readFile, readdir, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
@@ -149,12 +149,29 @@ async function verifyRestoredPreparedBase(
   expect(saved.matching.upstreamIdentity).toBe(saved.features.artifactIdentity);
 }
 
+export async function ordinaryReconstructionCheckpoint(app: NativeApp, snapshot: Snapshot, ref: TaskRef) {
+  const project = app.project(snapshot, ref.taskId);
+  const state = project.state;
+  expect(state.reshoot ?? null).toBeNull();
+  expect(state).toMatchObject({ reconstructionComplete: true, featuresComplete: true, matchingComplete: true,
+    generationPolicy: { geometryAssistanceEnabled: false }, inputs: { prepared: true, importedReconstruction: false } });
+  const entries = state.artifactManifests.entries;
+  expect(entries.trainingDataset).toBeUndefined();
+  expect(entries.reconstruction.semanticIdentity).toBeNull();
+  const text = await readFile(path.join(project.path, 'state.json'), 'utf8');
+  const model = await verifyReconstruction(project.path, text, ref.runId, 90, null);
+  expect(entries.reconstruction.artifactIdentity).toBe(model.artifactIdentity);
+  const frames = await registeredPixels(project.path, state.inputs.sources.flatMap((s: { names: string[] }) => s.names));
+  return { model, frames };
+}
+
 export async function assertPreserved(
   app: NativeApp,
   before: Snapshot,
   after: Snapshot,
   id: string,
   archivesBefore?: readonly string[],
+  unsealed?: Awaited<ReturnType<typeof ordinaryReconstructionCheckpoint>>,
 ) {
   const original = app.project(before, id), current = app.project(after, id);
   expect(current.path).toBe(original.path);
@@ -201,6 +218,30 @@ export async function assertPreserved(
       expect(newTask.run_id).not.toBe(oldTask.run_id);
       expect(newTask.runs.at(-1).kind).toBe('continue');
       await verifyRestoredPreparedBase(original, current, archivesBefore);
+    } else if (name === 'reconstruction' && unsealed) {
+      const { model, frames } = unsealed;
+      expect(model.attemptId).toBe(oldTask.run_id);
+      expect(newTask.run_id).not.toBe(oldTask.run_id);
+      expect(newTask.runs.at(-1).kind).toBe('continue');
+      expect(calls(before, 'mapper')).toBe(1);
+      expect(calls(before, 'train')).toBe(0);
+      expect(calls(after, 'train')).toBe(1);
+      const { matching, reconstruction, trainingDataset, brushCandidate } = current.state.artifactManifests.entries;
+      expect(matching.artifactIdentity).toBe(original.state.artifactManifests.entries.matching.artifactIdentity);
+      const { names, pixels } = frames;
+      expect(await registeredPixels(current.path, names)).toEqual(frames);
+      const semanticIdentity = 'registered-pixels-v1:' + pixels;
+      const text = await readFile(path.join(current.path, 'state.json'), 'utf8');
+      const sealed = await verifyReconstruction(current.path, text, oldTask.run_id, 90, semanticIdentity);
+      expect(sealed).toEqual({ ...model, semanticIdentity, artifactIdentity: currentIdentity });
+      expect(reconstruction).toEqual({ ...previous, semanticIdentity, artifactIdentity: currentIdentity });
+      expect(currentIdentity).not.toBe(previous.artifactIdentity);
+      expect(trainingDataset).toMatchObject({ upstreamIdentity: currentIdentity, expectedCount: 90, attemptId: newTask.run_id });
+      expect(brushCandidate.upstreamIdentity).toBe(trainingDataset.artifactIdentity);
+      const dataset = JSON.parse(current.state.brushTraining.datasetIdentity);
+      expect(dataset[0]).toBe('content-bound-dataset-v1');
+      expect(dataset[3]).toBe(pixels);
+      expect(dataset[4]).toEqual(names);
     } else {
       expect(currentIdentity).toBe(previous.artifactIdentity);
     }

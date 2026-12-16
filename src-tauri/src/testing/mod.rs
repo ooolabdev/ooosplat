@@ -660,6 +660,17 @@ pub fn health(paths: &crate::engines::EnginePaths) -> Result<Vec<crate::engines:
     .collect()
 }
 
+// Measure the isolated executable itself, independently of the observed
+// help calls. Report I/O errors as unknown, distinct from a volume without USN.
+fn brush_change_identity_available(root: &Path) -> Option<bool> {
+    let brush = crate::engines::EnginePaths::from_root(root.join("engines")).brush;
+    let path = safe_path(root, &brush).ok()?;
+    let metadata = path.metadata().ok().filter(|m| m.is_file())?;
+    crate::pipeline::artifacts::file_change_identity(&path, &metadata)
+        .ok()
+        .map(|identity| identity.is_some())
+}
+
 #[tauri::command]
 pub async fn e2e_snapshot(
     tasks: tauri::State<'_, crate::tasks::TaskService>,
@@ -691,7 +702,9 @@ pub async fn e2e_snapshot(
         }
     }
     Ok(
-        json!({"scenario":h.scenario.name,"root":h.root,"inputs":h.scenario.inputs.iter().map(|i|h.root.join("fixtures").join(&i.name)).collect::<Vec<_>>(),"calls":*h.calls.lock().unwrap(),"pending":*h.pending.lock().unwrap(),"tasks":tasks,"projects":projects,"lifecycle":lifecycle::snapshot(h)}),
+        json!({"scenario":h.scenario.name,"root":h.root,"inputs":h.scenario.inputs.iter().map(|i|h.root.join("fixtures").join(&i.name)).collect::<Vec<_>>(),
+            "brushChangeIdentityAvailable":brush_change_identity_available(&h.root),
+            "calls":*h.calls.lock().unwrap(),"pending":*h.pending.lock().unwrap(),"tasks":tasks,"projects":projects,"lifecycle":lifecycle::snapshot(h)}),
     )
 }
 #[tauri::command]

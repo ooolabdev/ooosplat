@@ -62,10 +62,40 @@ export interface Call {
 }
 export interface Snapshot {
   inputs: string[]; calls: Call[]; pending: string[];
+  brushChangeIdentityAvailable: boolean | null;
   tasks: { task_id: string; run_id: string; status: string; error: unknown; project_id: string; automatically_retried: boolean; [key: string]: any }[];
   projects: { taskId: string; path: string; state: Record<string, any>; metadata: Record<string, any> }[];
   lifecycle: { hits: Hit[]; consumed: string[]; counts: Record<string, number> };
 }
+// A second lookup may reuse a successful --help only with reliable change
+// evidence. An I/O error or missing observation cannot select either branch.
+export function brushRecheck(snapshot: Snapshot) {
+  expect(typeof snapshot.brushChangeIdentityAvailable).toBe('boolean');
+  return snapshot.brushChangeIdentityAvailable ? [] : ['brush:help'];
+}
+
+export function expectBrushHelp(call: Call) {
+  expect(call).toMatchObject({ engine: 'brush', operation: 'help', outcome: 'success',
+    args: ['--help'], environment: [], workingDirectory: null, logPath: null,
+    datasetInitFiles: [], datasetInitSha256: [], inputLists: {}, pipelineOperation: null });
+  expect(call.inputLists).toEqual({});
+}
+
+export function expectCapabilitySequence(snapshot: Snapshot, outcomes: ('success' | 'cancelled' | 'failed')[]) {
+  const recheck = brushRecheck(snapshot);
+  const expected = outcomes.flatMap((outcome, i) => [
+    ...(i === 0 ? ['brush:help'] : recheck), 'inference:check-predict',
+    ...(outcome === 'success' ? ['geometry:check-pair'] : []),
+  ]);
+  expect(snapshot.calls.map(c => `${c.engine}:${c.operation}`)).toEqual(expected);
+  expect(snapshot.calls.filter(c => c.operation === 'check-predict').map(c => c.outcome)).toEqual(outcomes);
+  for (const call of snapshot.calls) {
+    expect(call.scope).toMatchObject({ taskId: null, runId: null });
+    if (call.engine === 'brush') expectBrushHelp(call);
+    if (call.engine === 'geometry') expect(call.outcome).toBe('success');
+  }
+}
+
 /** A new process qualifies the device even when it restores a historical task.
  * Permit only the exact synthetic startup operations, never a task restart. */
 export function expectStartupCapabilityChecks(before: Snapshot, restarted: Snapshot, expected: string[]) {

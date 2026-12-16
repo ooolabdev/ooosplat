@@ -131,7 +131,7 @@ test.describe('manual one-vote preview', () => {
         await invoke('release_gaussian_preview', { projectId });
         return { initial, strongest, restored, off, capabilityDuringPreview };
       }, {projectId:id, selection:project.state.resolvedHardware.selection});
-      expect(trial.capabilityDuringPreview).toEqual({state:'unavailable',reason:'start'});
+      expect(trial.capabilityDuringPreview).toEqual({state:'unavailable',reason:'start',inference:null,compute:null});
       expect(trial.strongest).toEqual(Array.from(expected));
       expect(trial.restored).toEqual(trial.initial);
       expect(trial.off).toEqual(Array(expected.length).fill(0));

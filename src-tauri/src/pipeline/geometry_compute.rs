@@ -914,7 +914,7 @@ pub(super) async fn free_space(
     activity: Option<Arc<ApplicationActivity>>,
 ) -> Attempt<Option<String>> {
     let cancel = process.child_token();
-    let gpu = match try_gpu(
+    let gpu = match Box::pin(try_gpu(
         context,
         root,
         dataset,
@@ -924,7 +924,7 @@ pub(super) async fn free_space(
         logs,
         process,
         activity.clone(),
-    )
+    ))
     .await?
     {
         Ok(value) => value,
@@ -1026,7 +1026,7 @@ pub(super) async fn votes(
         Ok((views, cal))
     })
     .await?;
-    let gpu = match try_gpu(
+    let gpu = match Box::pin(try_gpu(
         context,
         root,
         dataset,
@@ -1041,7 +1041,7 @@ pub(super) async fn votes(
         logs,
         process,
         Some(activity.clone()),
-    )
+    ))
     .await?
     {
         Ok(value) => value,

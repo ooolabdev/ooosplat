@@ -1,5 +1,5 @@
 import { test, expect, type BarrierRule } from '../fixtures/native';
-import { mixedInputs, generate, derive, completed, interrupt, assertPreserved, assertFrozenMasks, cacheArchives, json, type StopMode } from '../fixtures/lifecycle';
+import { mixedInputs, generate, derive, completed, interrupt, assertPreserved, assertFrozenMasks, cacheArchives, ordinaryReconstructionCheckpoint, json, type StopMode } from '../fixtures/lifecycle';
 import { flags, ordinary } from '../expected/recipes';
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -49,6 +49,8 @@ for (const kind of ['ordinary', 'reshoot'] as const) for (const point of [...cas
         (point.boundary === 'written' && point.mode === 'crash')
       );
       const archivesBefore = canRestorePreparedBase ? await cacheArchives(app.project(before, ref.taskId).path) : undefined;
+      const unsealed = kind === 'ordinary' && point.operation === 'reconstruction' && point.boundary === 'checkpoint'
+        ? await ordinaryReconstructionCheckpoint(app, before, ref) : undefined;
       await interrupt(app,hit,point.mode);
       const after=await completed(app,ref.taskId);
       if(parent)await assertFrozenMasks(app,after,ref.taskId,parent.taskId,0);
@@ -76,7 +78,7 @@ for (const kind of ['ordinary', 'reshoot'] as const) for (const point of [...cas
       const rerun=point.boundary==='partial'?({features:'feature_extractor',matchingIntra:'matches_importer',matchingCross:'matches_importer',model:'mapper'} as Record<string,string>)[point.operation]:point.boundary==='written'?({features:'feature_extractor',matching:'matches_importer',reconstruction:'mapper','colmap:mapper':'mapper'} as Record<string,string>)[point.operation]:undefined;
       if(rerun)expect(after.calls.filter(c=>c.scope?.taskId===ref.taskId&&c.operation===rerun).length).toBeGreaterThan(before.calls.filter(c=>c.scope?.taskId===ref.taskId&&c.operation===rerun).length);
       if (newTask.run_id!==oldTask.run_id) { expect(newTask.runs).toHaveLength(oldTask.runs.length+1);expect(newTask.runs.at(-1).kind).toBe('continue'); }
-      if (before.projects.some(p=>p.taskId===ref.taskId)) await assertPreserved(app,before,after,ref.taskId,archivesBefore);
+      if (before.projects.some(p=>p.taskId===ref.taskId)) await assertPreserved(app,before,after,ref.taskId,archivesBefore,unsealed);
       expect(app.project(after,ref.taskId).state.generationPolicy).toEqual(oldTask.request_parameters.generationPolicy);
       expect(newTask.generation_policy).toEqual(oldTask.request_parameters.generationPolicy);
     });

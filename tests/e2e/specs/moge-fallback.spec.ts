@@ -1,5 +1,6 @@
 import { test, expect, expectStartupCapabilityChecks, type NativeApp, type Scenario, type Snapshot } from '../fixtures/native';
 import { flags } from '../expected/recipes';
+import { verifyReconstruction } from '../expected/lifecycle';
 import { chmod, lstat, readFile, readdir, realpath, writeFile, rename, mkdir } from 'node:fs/promises';
 import { createReadStream, existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -459,6 +460,10 @@ test.describe('0.9.1 admitted route before the geometry checkpoint', () => {
     expect(checkpoint.generationPolicy).toMatchObject({ version: 9, geometryAssistanceEnabled: true });
     expect(reconstruction.artifactIdentity).toBe(hit.evidence.artifactIdentity);
     expect(reconstruction.expectedCount).toBe(30);
+    const authority = await verifyReconstruction(root, original, ref.runId, 30, null);
+    expect(app.task(before, ref.taskId)).toMatchObject({ run_id: ref.runId, status: 'cancelled',
+      runs: [{ kind: 'generation', run_id: ref.runId }] });
+    expect(operations(before, 'mapper')).toMatchObject([{ engine: 'colmap', outcome: 'success', scope: ref }]);
     expect(trainingDataset).toBeUndefined();
     expect(training.geometry).toBeUndefined();
     expect(training.resolved).toBeUndefined();
@@ -483,18 +488,29 @@ test.describe('0.9.1 admitted route before the geometry checkpoint', () => {
         description: 'The locked 1.2.0 bundle verifies historical FP32 continuation. The quantized new-task comparison applies to the locked 1.3.0 bundle.' });
     }
     await app.start();
+    const resumedPid = app.process?.pid;
     const resumed = await app.continueTask(ref.taskId);
+    expect(resumed.taskId).toBe(ref.taskId);
     expect(resumed.runId).not.toBe(ref.runId);
     const done = await app.waitTerminal(untrusted ? 'failed' : 'completed', ref.taskId);
-    const state = await json(file);
+    expect(app.task(done, ref.taskId)).toMatchObject({ run_id: resumed.runId, runs: [
+      { kind: 'generation', run_id: ref.runId },
+      { kind: 'continue', run_id: resumed.runId, continued_from_status: 'cancelled' },
+    ] });
+    const continued = await readFile(file, 'utf8');
+    const state = JSON.parse(continued);
     const latest = state.brushTraining;
-    expect(state.artifactManifests.entries.reconstruction).toEqual(reconstruction);
+    // A fresh validation owns the receipt, but never changes the model or its lineage.
+    expect(await verifyReconstruction(root, continued, resumed.runId, 30, null))
+      .toEqual({ ...authority, attemptId: resumed.runId });
+    expect(state.artifactManifests.entries.reconstruction).toEqual({ ...reconstruction, attemptId: resumed.runId });
+    expect(state.artifactManifests.entries.trainingDataset.upstreamIdentity).toBe(reconstruction.artifactIdentity);
     expect(state.generationPolicy).toEqual(checkpoint.generationPolicy);
     expect(state.resolvedHardware).toEqual(checkpoint.resolvedHardware);
     expect(latest.executionOptions).toEqual(legacy.executionOptions);
     expect(latest).toMatchObject({ oomRetryUsed: false, oomRetryStarted: false });
     expect(latest.oomRetrySourceCount).toBeUndefined();
-    for (const op of ['feature_extractor', 'mapper']) expect(operations(done, op)).toEqual(operations(before, op));
+    for (const op of ['feature_extractor', 'mapper', 'pose_prior_mapper']) expect(operations(done, op)).toEqual(operations(before, op));
     expect(await readdir(path.join(root, 'work'))).not.toContain('geometry-archive');
     expect(sha256(await readFile(manifest))).toBe(currentHash);
 
@@ -534,17 +550,20 @@ test.describe('0.9.1 admitted route before the geometry checkpoint', () => {
     expect((await json(path.join(root, 'work/publish-transaction.json'))).phase).toBe('reconciled');
 
     if (compareQuantized) await test.step('a fresh task in the same 1.3.0 process uses quant16-m8 and 32 MiB tiles', async () => {
-      const pid = app.process?.pid;
-      expect(pid).toBeDefined();
+      expect(resumedPid).toBeDefined();
+      expect(app.process?.pid).toBe(resumedPid);
       await app.page.locator('.new-task-group .group-add-action').click();
       await start(app);
       const fresh = await app.reference(ref.taskId);
+      expect(fresh.taskId).not.toBe(ref.taskId);
+      expect(fresh.runId).not.toBe(resumed.runId);
       const completed = await app.waitTerminal('completed', fresh.taskId);
-      expect(app.process?.pid).toBe(pid);
+      expect(app.process?.pid).toBe(resumedPid);
+      expect(operations(completed, 'mapper').filter(c => c.scope?.taskId === ref.taskId)).toEqual(operations(before, 'mapper'));
       const calls = operations(completed, 'train').filter(call => call.scope?.taskId === fresh.taskId);
       expect(calls).toHaveLength(1);
       const [train] = calls;
-      expect(train.scope?.runId).toBe(fresh.runId);
+      expect(train).toMatchObject({ outcome: 'success', scope: fresh });
       expect(flags(train.args)).toMatchObject({ '--sh-storage': 'quant16-m8', '--geometry-supervision': 'on' });
       expect(Object.fromEntries(train.environment)).toMatchObject({ CUBECL_WGPU_DEFAULT_DEVICE: 'DiscreteGpu(0)',
         BRUSH_TILE_SORT_BUDGET_MIB: '32' });

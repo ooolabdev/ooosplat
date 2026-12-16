@@ -66,6 +66,16 @@ impl MetalWork {
     }
 }
 
+// Box the process before either await or the watchdog takes ownership. Both
+// branches contribute to the size of run_worker, even on non-Metal hosts.
+fn worker_process<'a>(
+    process: &'a ProcessManager,
+    spec: ProcessSpec,
+    environment: &'a [(std::ffi::OsString, std::ffi::OsString)],
+) -> impl std::future::Future<Output = Result<crate::process::ProcessOutput>> + 'a {
+    Box::pin(process.run_with_environment(spec, environment))
+}
+
 /// None means the owned worker stalled and was reaped. Its output is never
 /// eligible for publication, even if it raced the stop and returned success.
 pub(in crate::pipeline) async fn run_worker(
@@ -76,10 +86,7 @@ pub(in crate::pipeline) async fn run_worker(
 ) -> Result<Option<crate::process::ProcessOutput>> {
     let process = process.clone().with_output_capture_limit(64 * 1024);
     let Some(work) = metal else {
-        return process
-            .run_with_environment(spec, environment)
-            .await
-            .map(Some);
+        return worker_process(&process, spec, environment).await.map(Some);
     };
     let child = process.watched_worker();
     let progress = Progress::runtime(match &work {
@@ -96,11 +103,7 @@ pub(in crate::pipeline) async fn run_worker(
         }
     }));
     progress
-        .run_owned(
-            &process,
-            &child,
-            child.run_with_environment(spec, environment),
-        )
+        .run_owned(&process, &child, worker_process(&child, spec, environment))
         .await
 }
 
@@ -402,6 +405,23 @@ mod tests {
             stream: ProcessStream::Stdout,
             line,
         }
+    }
+
+    #[test]
+    fn worker_watchdog_does_not_embed_the_process_future() {
+        use std::mem::size_of_val;
+        let process = ProcessManager::new();
+        let spec = || ProcessSpec {
+            executable: PathBuf::new(),
+            args: vec![],
+            working_directory: None,
+            log_path: None,
+            observer: None,
+        };
+        // Construct the real futures without polling or launching a worker.
+        let raw = size_of_val(&process.run_with_environment(spec(), &[]));
+        let wrapped = size_of_val(&run_worker(&process, spec(), &[], None));
+        assert!(wrapped < raw, "worker {wrapped} bytes, process {raw} bytes");
     }
 
     #[tokio::test]

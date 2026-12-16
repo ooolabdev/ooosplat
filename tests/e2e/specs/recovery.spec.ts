@@ -1,4 +1,4 @@
-import { test, expect, type Snapshot } from '../fixtures/native';
+import { test, expect, brushRecheck, expectBrushHelp, type Snapshot } from '../fixtures/native';
 import { replaceField } from '../fixtures/checkpoint';
 import { completed, generate, json, sha } from '../fixtures/lifecycle';
 import { brushOptions, flags } from '../expected/recipes';
@@ -142,16 +142,17 @@ function resumedEngineCalls(snapshot: Snapshot, taskId: string, runId: string) {
   return snapshot.calls.filter(call => call.scope?.taskId === taskId && call.scope.runId === runId && call.engine !== 'publication');
 }
 
-// The simulated core health response has no cached CLI metadata after restart.
-// The only permitted invocation before training is Brush's input-free help.
-function resumedBrush(snapshot: Snapshot, taskId: string, runId: string) {
+// A new process has no CLI cache. Resolving storage and validating quant16-m8
+// are separate lookups, while a frozen recipe needs only the latter.
+function resumedBrush(snapshot: Snapshot, taskId: string, runId: string, recipe: 'resolve' | 'frozen') {
   const calls = resumedEngineCalls(snapshot, taskId, runId);
-  expect(calls.map(c => [c.engine, c.operation, c.outcome])).toEqual([
-    ['brush', 'help', 'success'], ['brush', 'train', 'success'],
+  expect(calls.map(c => `${c.engine}:${c.operation}`)).toEqual([
+    'brush:help', ...(recipe === 'resolve' ? brushRecheck(snapshot) : []), 'brush:train',
   ]);
-  expect(calls[0].args).toEqual(['--help']);
-  expect(calls[0].workingDirectory).toBeNull();
-  return calls[1];
+  for (const help of calls.slice(0, -1)) expectBrushHelp(help);
+  const train = calls.at(-1)!;
+  expect(train.outcome).toBe('success');
+  return train;
 }
 
 async function expectMissingVideoAndDatabase(original: string, database: string) {
@@ -219,7 +220,7 @@ test.describe('retained authoritative reconstruction before training preparation
     const resumed = await app.continueTask(ref.taskId);
     expect(resumed.runId).not.toBe(ref.runId);
     const done = await completed(app, ref.taskId);
-    const training = resumedBrush(done, ref.taskId, resumed.runId);
+    const training = resumedBrush(done, ref.taskId, resumed.runId, 'resolve');
     expect(flags(training.args)).toMatchObject(brushOptions('fast'));
     const datasetArgs = training.args.filter(arg => path.isAbsolute(arg) && path.basename(arg) === 'dataset');
     expect(datasetArgs).toHaveLength(1);
@@ -313,7 +314,7 @@ for (const damaged of [false, true]) {
         expect(resumedEngineCalls(failed, ref.taskId, resumed.runId)).toEqual([]);
       } else {
         const done = await completed(app, ref.taskId);
-        const training = resumedBrush(done, ref.taskId, resumed.runId);
+        const training = resumedBrush(done, ref.taskId, resumed.runId, 'frozen');
         expect(flags(training.args)).toEqual(flags(first.args));
         expect(training.datasetInitSha256).toEqual(first.datasetInitSha256);
         expect(training.environment).toEqual(first.environment);

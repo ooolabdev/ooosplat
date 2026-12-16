@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { lstat, readFile, readdir } from 'node:fs/promises';
+import path from 'node:path';
 
 /** Independent observations only. No production planner/parser imports. */
 export interface SourceContract { id: string; samplingFps: number; initialFrames: number; rescueMaxFrames: number }
@@ -16,6 +19,52 @@ export function assertFrameMapping(actual:{sourceIndex:number;pts:number}[],expe
 }
 export function assertTrustedCandidate(candidate:{complete:boolean;valid:boolean;identity:string},expectedIdentity:string) {
   if(!candidate.complete||!candidate.valid||candidate.identity!==expectedIdentity)throw new Error('Untrusted partial candidate');
+}
+
+// Reconstruct the Rust tuple from the actual authority files. A JS number
+// rounds modifiedNanos, so compare its original integer token to bigint stat.
+export async function verifyReconstruction(root: string, stateText: string, attemptId: string,
+  expectedCount: number, semanticIdentity: string | null) {
+  const { matching, reconstruction } = JSON.parse(stateText, (key, value, context?: { source: string }) =>
+    key === 'modifiedNanos' && typeof value === 'number' ? context?.source : value).artifactManifests.entries;
+  const upstreamIdentity = matching.artifactIdentity;
+  assert.match(upstreamIdentity, /^[a-f0-9]{64}$/);
+  const files = [];
+  for (const name of ['cameras.bin', 'images.bin', 'points3D.bin']) {
+    const relativePath = 'work/colmap/authoritative/' + name;
+    const file = path.join(root, relativePath);
+    const stat = await lstat(file, { bigint: true });
+    assert.ok(stat.isFile() && stat.size > 0n, relativePath);
+    const bytes = await readFile(file);
+    assert.equal(BigInt(bytes.length), stat.size);
+    if (name === 'images.bin') assert.equal(bytes.readBigUInt64LE(), BigInt(expectedCount));
+    files.push({ relativePath, fileType: 'regularFile', fileSize: bytes.length,
+      modifiedNanos: stat.mtimeNs.toString(), sha256: createHash('sha256').update(bytes).digest('hex') });
+  }
+  const tuple = JSON.stringify([upstreamIdentity, expectedCount, semanticIdentity, files])
+    .replace(/"modifiedNanos":"(\d+)"/g, '"modifiedNanos":$1');
+  const artifactIdentity = createHash('sha256').update(tuple).digest('hex');
+  const expected = { attemptId, upstreamIdentity, expectedCount, semanticIdentity, artifactIdentity, files };
+  assert.deepEqual(reconstruction, expected, 'Reconstruction receipt and authoritative model');
+  return expected;
+}
+
+// The ordinary mixed fixture registers every prepared frame. Its dataset
+// must consume the exact same sorted name / content digest as the seal.
+export async function registeredPixels(root: string, prepared: string[]) {
+  const frames = path.join(root, 'work/frames');
+  const names = (await readdir(frames)).sort();
+  assert.equal(names.length, 90);
+  assert.deepEqual(names, [...prepared].sort());
+  const digest = createHash('sha256');
+  for (const name of names) {
+    const file = path.join(frames, name);
+    assert.ok((await lstat(file)).isFile());
+    const length = Buffer.alloc(8);
+    length.writeBigUInt64LE(BigInt(Buffer.byteLength(name)));
+    digest.update(length).update(name).update(createHash('sha256').update(await readFile(file)).digest('hex'));
+  }
+  return { names, pixels: digest.digest('hex') };
 }
 
 export const reshootBaseFiles = [
