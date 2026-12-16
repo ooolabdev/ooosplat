@@ -1,0 +1,49 @@
+name: Prepare Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without v (blank: read package.json at the selected commit)"
+        type: string
+        required: false
+      commit:
+        description: "Built main commit SHA (blank: latest main build, must match on all platforms)"
+        type: string
+        required: false
+      prerelease:
+        description: "Mark a NEW draft as a pre-release (existing drafts keep their settings)"
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: prepare-release-draft
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'ooolabdev/ooosplat' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Check out trusted release tools only
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/release
+
+      - name: Verify draft safeguards offline
+        run: python3 -B -m unittest discover -s .github/release
+
+      - name: Verify installers and fill the unpublished draft
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_COMMIT: ${{ inputs.commit }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: python3 -B .github/release/prepare.py
