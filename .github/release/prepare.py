@@ -111,20 +111,41 @@ def build_artifact(platform, run, version):
 
 
 def find_draft(version, sha):
+    labels = (version, "v" + version)
+    installers = {installer_name(version, p) for p in PLATFORMS}
+
+    def related(release):
+        tag = release["tag_name"] or ""
+        if tag in labels:
+            return True
+        # A draft can lose its prospective tag when only target_commitish
+        # is patched. Count even partial matches to avoid creating a duplicate.
+        return tag.startswith("untagged-") and (
+            release["name"] in labels or release["target_commitish"] == sha
+            or any(asset["name"] in installers for asset in release["assets"])
+        )
+
     matches = []
     page = 1
     while True:
         releases = api(f"releases?per_page=100&page={page}")
-        matches.extend(r for r in releases if r["tag_name"] in (version, "v" + version))
+        matches.extend(r for r in releases if related(r))
         if len(releases) < 100:
             break
         page += 1
     require(len(matches) <= 1, "Multiple releases match this version")
     draft = matches[0] if matches else None
     if draft:
-        require(draft["draft"] and draft["tag_name"] == version,
-                "Version is already public or uses a different tag convention")
-        require(draft["target_commitish"] in ("main", sha), "Draft targets a different commit")
+        require(draft["draft"], "Version is already public")
+        if draft["tag_name"] == version:
+            require(draft["target_commitish"] in ("main", sha), "Draft targets a different commit")
+        else:
+            # Only recover a uniquely identifiable, already pinned draft.
+            # check_assets verifies every byte count and digest before PATCH.
+            require(re.fullmatch(r"untagged-[0-9a-f]+", draft["tag_name"])
+                    and draft["name"] in labels and draft["target_commitish"] == sha
+                    and draft["assets"] and all(a["name"] in installers for a in draft["assets"]),
+                    "Cannot safely identify the draft; check its tag, title, commit and installers")
 
     refs = api(f"git/matching-refs/tags/{version}")
     for ref in refs:
@@ -159,8 +180,9 @@ def fill_draft(version, sha, files, prerelease, *, original=None):
     if draft:
         check_assets(draft, files)  # Detect collisions before changing anything.
         settings = (draft["name"], draft["body"], draft["prerelease"])
-        if draft["target_commitish"] != sha:
-            api(f"releases/{draft['id']}", method="PATCH", fields={"target_commitish": sha})
+        if draft["target_commitish"] != sha or draft["tag_name"] != version:
+            api(f"releases/{draft['id']}", method="PATCH",
+                fields={"tag_name": version, "target_commitish": sha})
     else:
         draft = api("releases", method="POST", fields={
             "tag_name": version, "name": "v" + version, "target_commitish": sha,
@@ -170,10 +192,11 @@ def fill_draft(version, sha, files, prerelease, *, original=None):
 
     def reread():
         current = api(f"releases/{draft['id']}")
-        require(current["draft"] and current["tag_name"] == version
-                and current["target_commitish"] == sha
-                and (current["name"], current["body"], current["prerelease"]) == settings,
-                "Release is no longer the intended draft, or its settings changed")
+        require(current["id"] == draft["id"] and current["draft"], "Expected the same unpublished draft")
+        require(current["tag_name"] == version, "GitHub did not retain the draft's version tag")
+        require(current["target_commitish"] == sha, "Draft is not pinned to the selected build")
+        require((current["name"], current["body"], current["prerelease"]) == settings,
+                "Draft title, notes or pre-release flag changed")
         return current, check_assets(current, files)
 
     current, existing = reread()

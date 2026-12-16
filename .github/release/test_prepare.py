@@ -16,6 +16,8 @@ from test_bundles import APP, MACOS, UBUNTU, VERSION, WINDOWS, archive, sha
 
 COMMIT = "a" * 40
 OTHER = "b" * 40
+UNTAGGED = "untagged-0123456789abcdefabcd"
+PIN = {"target_commitish": COMMIT, "tag_name": VERSION}
 PAYLOADS = {WINDOWS: b"exe", MACOS: b"dmg", UBUNTU: b"deb"}
 
 
@@ -39,6 +41,7 @@ class DraftTests(unittest.TestCase):
         self.runs, self.artifacts, self.zips = {}, {}, {}
         self.downloads, self.writes, self.refs = [], [], []
         self.upload_fault = {}
+        self.readback_fault = {}
         self.draft = {"id": 42, "draft": True, "tag_name": VERSION, "target_commitish": "main",
                       "name": "Handwritten title", "body": "Preserve these notes", "prerelease": False,
                       "html_url": "https://example.invalid/draft", "assets": []}
@@ -89,12 +92,16 @@ class DraftTests(unittest.TestCase):
             if path == "releases?per_page=100&page=1":
                 return copy.deepcopy(self.releases)
             if path == "releases/42":
-                return copy.deepcopy(self.draft)
+                return {**copy.deepcopy(self.draft), **self.readback_fault}
             self.fail(f"Unexpected GET {path}")
 
         self.writes.append((method, path, fields))
         if method == "PATCH" and path == "releases/42":
-            self.assertEqual(fields, {"target_commitish": COMMIT})
+            # GitHub can discard a draft's prospective tag on a target-only PATCH.
+            if "tag_name" not in fields:
+                self.draft["tag_name"] = UNTAGGED
+            else:
+                self.assertEqual(fields, PIN)
             self.draft.update(fields)
         elif method == "POST" and path == "releases":
             self.assertFalse(self.releases)
@@ -117,13 +124,68 @@ class DraftTests(unittest.TestCase):
         before = copy.deepcopy(self.draft)
         os.environ["INPUT_COMMIT"] = COMMIT[:8]
         prepare.prepare()
-        self.assertEqual(self.writes, [("PATCH", "releases/42", {"target_commitish": COMMIT}),
+        self.assertEqual(self.writes, [("PATCH", "releases/42", PIN),
                                        ("POST", f"releases/42/assets?name={MACOS}", None)])
         self.assertEqual(self.draft, {**before, "target_commitish": COMMIT,
                                       "assets": before["assets"] + [asset(MACOS)]})
         self.writes.clear()
         prepare.prepare()
         self.assertEqual(self.writes, [])
+
+    def lost_tag(self, title="v" + VERSION):
+        self.draft.update(tag_name=UNTAGGED, target_commitish=COMMIT, name=title,
+                          prerelease=True, assets=[asset(UBUNTU)])
+
+    def test_restore_only_lost_tag_on_pinned_draft_keep_linux_and_repeat_without_writes(self):
+        os.environ["INPUT_PRERELEASE"] = "false"
+        for title in ("v" + VERSION, VERSION):
+            with self.subTest(title=title):
+                self.lost_tag(title)
+                before = copy.deepcopy(self.draft)
+                prepare.prepare()
+                self.assertEqual(self.writes, [
+                    ("PATCH", "releases/42", PIN),
+                    ("POST", f"releases/42/assets?name={WINDOWS}", None),
+                    ("POST", f"releases/42/assets?name={MACOS}", None),
+                ])
+                self.assertEqual(self.draft, {**before, "tag_name": VERSION,
+                                              "assets": before["assets"] + [asset(WINDOWS), asset(MACOS)]})
+                self.writes.clear()
+                prepare.prepare()
+                self.assertEqual(self.writes, [])
+
+    def test_ambiguous_lost_tag_or_named_release_conflict_never_writes(self):
+        self.lost_tag()
+        for tag in ("untagged-" + "f" * 20, VERSION, "v" + VERSION):
+            with self.subTest(tag=tag):
+                self.releases = [self.draft, {**self.draft, "id": 43, "tag_name": tag}]
+                with self.assertRaises(ValueError):
+                    prepare.prepare()
+                self.assertEqual(self.writes, [])
+
+    def test_lost_tag_requires_title_commit_draft_and_verified_installer_evidence(self):
+        self.lost_tag()
+        for bad in ({"target_commitish": OTHER}, {"target_commitish": "main"},
+                    {"name": None}, {"name": "v0.9.1"}, {"draft": False}, {"assets": []},
+                    {"assets": [{**asset(UBUNTU), "name": APP}]},
+                    {"assets": [{**asset(UBUNTU), "state": "starter"}]},
+                    {"assets": [{**asset(UBUNTU), "digest": "sha256:" + "0" * 64}]},
+                    {"assets": [asset(UBUNTU), {**asset(MACOS), "size": 42}]}):
+            with self.subTest(bad=bad), patch.dict(self.draft, bad):
+                with self.assertRaises(ValueError):
+                    prepare.prepare()
+                self.assertEqual(self.writes, [])
+
+    def test_patch_readback_must_retain_same_draft_and_tag_before_upload(self):
+        for fault in ({"tag_name": UNTAGGED}, {"id": 43}, {"draft": False}):
+            with self.subTest(fault=fault):
+                self.lost_tag()
+                self.readback_fault = fault
+                self.writes.clear()
+                with self.assertRaises(ValueError):
+                    prepare.prepare()
+                self.assertEqual(self.writes, [("PATCH", "releases/42", PIN)])
+                self.assertFalse(self.summary.exists())
 
     def test_create_only_draft_and_upload_exact_three_installers(self):
         self.releases.clear()
