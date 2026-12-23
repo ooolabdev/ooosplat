@@ -2261,6 +2261,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "insta360-stitch"
+version = "0.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2625daf0e9a93906471cdc49e6c9434673533ac83537bb9bb4267575d9959b79"
+
+[[package]]
 name = "ipnet"
 version = "2.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3135,6 +3141,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hmac",
  "image",
+ "insta360-stitch",
  "kamadak-exif",
  "libc",
  "ooo-splat-inference",
@@ -3170,6 +3177,7 @@ dependencies = [
 name = "ooo-splat-inference"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "bytemuck",
  "image",
  "objc2",

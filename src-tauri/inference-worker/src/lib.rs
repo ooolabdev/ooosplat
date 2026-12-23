@@ -1,5 +1,5 @@
-//! Lightweight, model-independent protocol. Linking this library in OOOSplat
-//! does not load ONNX Runtime or any accelerator library.
+//! Model-independent protocol. Only the worker loads ONNX Runtime. The host
+//! can opt into the same native adapter checks for GPU panorama rendering.
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "geometry-core")]
@@ -50,10 +50,13 @@ pub mod geometry_gpu;
 pub mod geometry_job;
 #[cfg(feature = "geometry-core")]
 pub mod geometry_schedule;
+#[cfg(feature = "gpu-adapter")]
+pub mod gpu_adapter;
 #[cfg(all(
-    feature = "geometry-gpu",
+    feature = "gpu-adapter",
     any(
         test,
+        feature = "insv-gpu",
         all(target_os = "linux", target_arch = "x86_64"),
         all(target_os = "macos", target_arch = "aarch64")
     )

@@ -199,13 +199,32 @@ pub(super) async fn read(
     timing: FrameTiming,
     threads: Option<u8>,
 ) -> Result<(Vec<FrameTime>, bool)> {
+    read_track(ffprobe, input, manager, timing, threads, 0).await
+}
+
+pub(super) async fn read_track(
+    ffprobe: &Path,
+    input: &Path,
+    manager: &ProcessManager,
+    timing: FrameTiming,
+    threads: Option<u8>,
+    index: usize,
+) -> Result<(Vec<FrameTime>, bool)> {
     read_with(
         ffprobe,
         input,
         manager,
         timing,
         threads,
-        |child, spec| async move { child.run(spec).await },
+        |child, mut spec| async move {
+            let selector = spec
+                .args
+                .iter_mut()
+                .find(|arg| *arg == "v:0")
+                .expect("frame probe always selects a video stream");
+            *selector = format!("v:{index}").into();
+            child.run(spec).await
+        },
     )
     .await
 }

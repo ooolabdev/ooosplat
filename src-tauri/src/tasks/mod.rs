@@ -1470,17 +1470,7 @@ impl TaskService {
             )
             .await?;
         }
-        if inputs.is_none()
-            && !input.is_dir()
-            && !matches!(
-                input
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .map(str::to_ascii_lowercase)
-                    .as_deref(),
-                Some("mp4" | "mov")
-            )
-        {
+        if inputs.is_none() && !input.is_dir() && !crate::video::is_video_file(&input) {
             return Err(ServiceError::new(
                 "INVALID_INPUT",
                 "仅支持 MP4/MOV 或图片目录",

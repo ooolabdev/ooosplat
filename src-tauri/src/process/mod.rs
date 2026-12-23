@@ -361,6 +361,7 @@ pub struct ProcessManager {
     interruptible_drain: bool,
     output_capture_limit: Option<usize>,
     complete_stdout_limit: Option<usize>,
+    frame_output: Option<(usize, tokio::sync::mpsc::Sender<Vec<u8>>)>,
     lifecycle: Option<ProcessObserver>,
     facts: Option<Arc<dyn Fn(crate::pipeline::run_observation::Fact) + Send + Sync>>,
     cancellation: CancellationToken,
@@ -389,6 +390,7 @@ impl ProcessManager {
             interruptible_drain: false,
             output_capture_limit: None,
             complete_stdout_limit: None,
+            frame_output: None,
             cancellation: CancellationToken::new(),
             lifecycle: None,
             facts: None,
@@ -474,6 +476,19 @@ impl ProcessManager {
 
     pub async fn run(&self, spec: ProcessSpec) -> Result<ProcessOutput> {
         self.run_with_environment(spec, &[]).await
+    }
+
+    /// Raw pixels must not reach the text logger, tail buffer, or observers.
+    /// A bounded sink lets the stitcher apply backpressure to both decoders.
+    pub(crate) async fn run_frames(
+        &self,
+        spec: ProcessSpec,
+        bytes: usize,
+        sink: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Result<ProcessOutput> {
+        let mut worker = self.watched_worker();
+        worker.frame_output = Some((bytes, sink));
+        Box::pin(worker.run(spec)).await
     }
 
     /// Runs a child with overrides that apply only to that process. The parent
@@ -611,8 +626,11 @@ impl ProcessManager {
         let stdout_log = log_file.clone();
         let stdout_tail_limit = self.output_capture_limit;
         let complete_stdout_limit = self.complete_stdout_limit;
+        let frame_output = self.frame_output.clone();
         let stdout_task = tokio::spawn(async move {
-            if let Some(limit) = complete_stdout_limit {
+            if let Some((size, sink)) = frame_output {
+                pump_frames(stdout_reader, size, sink).await
+            } else if let Some(limit) = complete_stdout_limit {
                 pump_complete_stdout(stdout_reader, stdout_log, limit).await
             } else {
                 let bytes = pump_stream(
@@ -856,6 +874,27 @@ async fn finish_readers<A, B>(
 struct CapturedStdout {
     bytes: Vec<u8>,
     total_bytes: u64,
+}
+
+async fn pump_frames<R: AsyncRead + Unpin>(
+    mut pipe: R,
+    size: usize,
+    sink: tokio::sync::mpsc::Sender<Vec<u8>>,
+) -> std::io::Result<CapturedStdout> {
+    loop {
+        let mut pixels = vec![0; size];
+        if pipe.read(&mut pixels[..1]).await? == 0 {
+            break;
+        }
+        pipe.read_exact(&mut pixels[1..]).await?;
+        sink.send(pixels).await.map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "frame consumer closed")
+        })?;
+    }
+    Ok(CapturedStdout {
+        bytes: Vec::new(),
+        total_bytes: 0,
+    })
 }
 
 /// Fixed-size reads also bound memory for metadata emitted as one enormous

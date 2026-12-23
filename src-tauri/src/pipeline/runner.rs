@@ -30,6 +30,8 @@ mod continuation_reliability_tests;
 mod feature_progress;
 #[path = "gps_runner.rs"]
 mod gps_runner;
+#[path = "insv_scale.rs"]
+pub(super) mod insv_scale;
 use feature_progress::{FeatureGroupProgress, FeatureProgressScope};
 #[cfg(test)]
 #[path = "feature_progress_tests.rs"]
@@ -909,6 +911,54 @@ impl PipelineRunner {
             .clone()
     }
 
+    /// Stitching can borrow the admitted device, never choose one. A standalone
+    /// extraction or a cold recovery without a matching inventory stays on CPU.
+    async fn insv_gpu_target(&self, path: &Path) -> Option<Box<crate::video::insv::GpuTarget>> {
+        use crate::engines::gpu_selection::{self, NativePlatform, SelectionConfidence};
+        use crate::video::insv::{is_insv, GpuTarget};
+
+        if !is_insv(path) || self.process_manager.child_token().is_cancelled() {
+            return None;
+        }
+        #[cfg(feature = "e2e")]
+        if crate::testing::enabled() {
+            return None;
+        }
+        let plan = self.resolved_hardware()?;
+        let selected = gpu_selection::selected_device(&self.engines, &plan).await?;
+        if selected.vendor != plan.device_vendor
+            || selected.selection_confidence == SelectionConfidence::Ordered
+        {
+            return None;
+        }
+        let (physical, binding) = if let Some(platform) = NativePlatform::current() {
+            platform.target(&selected)?
+        } else if cfg!(windows) {
+            let physical = selected.physical.as_ref()?;
+            let binding = selected.geometry_adapter.as_ref()?;
+            if selected.selection_confidence != SelectionConfidence::PciIdentity
+                || physical.luid == 0
+                || physical.pci_bus_id.is_empty()
+                || !matches!(binding.backend.as_str(), "Vulkan" | "Dx12")
+                || binding.name != selected.name
+                || !gpu_selection::same_model(&physical.name, &binding.name)
+                || binding.vendor_id != physical.vendor_id
+                || binding.device_id != physical.device_id
+                || binding.kind != format!("{:?}", selected.device_kind)
+            {
+                return None;
+            }
+            (physical, binding)
+        } else {
+            return None;
+        };
+        Some(Box::new(GpuTarget {
+            binding: binding.clone(),
+            physical: physical.clone(),
+            budget_bytes: super::geometry_compute::native_buffer_limit(&selected)?,
+        }))
+    }
+
     pub(crate) fn save_hardware_plan(&self, state: &mut PipelineStateFile) -> Result<()> {
         if let Some(saved) = &state.resolved_hardware {
             if state.gpu_selection.as_ref() != Some(&saved.selection)
@@ -965,6 +1015,11 @@ impl PipelineRunner {
     fn authorize_external_path(&self, path: &Path) -> Result<()> {
         if let Some(access) = self.invocation_input_access() {
             access.authorize(path)?;
+            if crate::video::insv::is_insv(path) && path.is_file() {
+                for member in crate::video::insv_source::members(path)? {
+                    access.authorize(&member)?;
+                }
+            }
         }
         Ok(())
     }
@@ -1831,6 +1886,7 @@ impl PipelineRunner {
             panorama,
             frame_removal_fps,
             None,
+            None,
         ))
         .await
     }
@@ -1850,6 +1906,7 @@ impl PipelineRunner {
         panorama: bool,
         frame_removal_fps: Option<f64>,
         mask_timing: Option<FrameTiming>,
+        project: Option<&ProjectPaths>,
     ) -> Result<PreparedFrames> {
         self.authorize_external_path(input)?;
         self.events
@@ -1999,7 +2056,29 @@ impl PipelineRunner {
             Some(plan.estimated_frames),
             ObserverMode::Ffmpeg,
         );
-        let extraction = if mask_timing.is_some() {
+        let extraction = if crate::video::insv::is_insv(input) {
+            let cache = if let Some(paths) = project {
+                let dir = paths.work.join("insv-v1");
+                owned_path(&paths.project, &dir)?;
+                Some(dir)
+            } else {
+                None
+            };
+            Box::pin(crate::engines::ffmpeg::insv::extract(
+                &self.engines.ffmpeg,
+                input,
+                output,
+                mask_timing.is_none().then_some((colmap_output, masks)),
+                &plan.selected_frames,
+                target_dimensions.ok_or(crate::video::insv::InsvError::Invalid)?,
+                logs.map(|path| path.join("ffmpeg.log")),
+                &self.process_manager,
+                Some(observer),
+                Some((&video, cache)),
+                self.insv_gpu_target(input).await,
+            ))
+            .await?
+        } else if mask_timing.is_some() {
             crate::engines::ffmpeg::extract_lossless_selected_frames(
                 &self.engines.ffmpeg,
                 input,
@@ -2012,6 +2091,7 @@ impl PipelineRunner {
                 Some(observer),
                 timing,
                 true,
+                None,
             )
             .await?
         } else if planner_enabled || panorama {
@@ -2345,6 +2425,25 @@ impl PipelineRunner {
         if let Some(inputs) = &self.inputs {
             return Box::pin(self.generate_inputs(project_manager, inputs.clone(), quality, None))
                 .await;
+        }
+        // The legacy scalar importer renames a single source to input.ext.
+        // INSV must keep both original names and use the collection pipeline.
+        if crate::video::insv::is_insv(input) {
+            self.authorize_external_path(input)?;
+            if let Some(expected) = &self.input_boundary {
+                if std::fs::canonicalize(input)? != *expected {
+                    return Err(SplatError::InvalidPath(input.to_owned()));
+                }
+            }
+            let mut items =
+                crate::pipeline::input_discovery::classify_media_paths(vec![input.to_owned()])?;
+            let item = items
+                .first_mut()
+                .ok_or(crate::video::insv::InsvError::Invalid)?;
+            item.projection = self.video_projection;
+            item.identity = Some(item.source.identity()?);
+            let inputs = crate::pipeline::inputs::GenerationInputs::Materials { items };
+            return Box::pin(self.generate_inputs(project_manager, inputs, quality, None)).await;
         }
         // The old scalar entry point is still callable. A singleton can be
         // inspected, but it must never create a new single-photo project.
@@ -3156,8 +3255,8 @@ impl PipelineRunner {
                 ));
             }
             model
-        } else if state.inputs.is_some() {
-            paths.colmap.join("authoritative")
+        } else if let Some(inputs) = &state.inputs {
+            insv_scale::recorded_model(&paths.project, inputs)?
         } else {
             let full = state
                 .reshoot
@@ -9053,8 +9152,8 @@ async fn recovered_candidate_output(
         .is_some_and(|gps| gps.status == "complete")
     {
         paths.colmap.join("gps-v1/model")
-    } else if state.inputs.is_some() {
-        paths.colmap.join("authoritative")
+    } else if let Some(inputs) = &state.inputs {
+        insv_scale::recorded_model(&paths.project, inputs)?
     } else if state
         .reshoot
         .as_ref()

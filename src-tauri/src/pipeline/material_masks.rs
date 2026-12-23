@@ -504,6 +504,9 @@ fn members(source: &InputSource) -> Result<Vec<PathBuf>> {
 }
 
 pub(crate) fn classify_paths(paths: Vec<PathBuf>) -> Result<Vec<super::inputs::MaterialInput>> {
+    if paths.iter().any(|path| crate::video::insv::is_insv(path)) {
+        return Err(pairing());
+    }
     // Unlike ordinary photo groups, a mask directory can match nested
     // registered relative image names. Reuse the same safe recursive
     // enumeration as pairing and authorization, not a top-level-only test.

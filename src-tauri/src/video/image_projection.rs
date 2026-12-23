@@ -304,6 +304,7 @@ pub fn analyze_files(
     Ok(ImageFolderAnalysis {
         info,
         detection: ProjectionDetection {
+            insv_model: None,
             source_identity: identity,
             unsupported,
             confirmed_erp: confirmed,

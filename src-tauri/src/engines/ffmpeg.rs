@@ -1,3 +1,5 @@
+pub(crate) mod insv;
+
 use std::{
     collections::BTreeSet,
     ffi::OsString,
@@ -175,6 +177,7 @@ pub async fn extract_selected_frames(
         observer,
         FrameTiming::ByIndex,
         false,
+        None,
     )
     .await
 }
@@ -210,6 +213,7 @@ pub(crate) async fn extract_initial_selected_frames(
         observer,
         timing,
         true,
+        None,
     )
     .await
 }
@@ -230,6 +234,7 @@ pub(crate) async fn extract_lossless_selected_frames(
     observer: Option<ProcessObserver>,
     timing: FrameTiming,
     allow_small_shortfall: bool,
+    insv_gpu: Option<Box<crate::video::insv::GpuTarget>>,
 ) -> Result<FrameExtractionResult> {
     let selected = validated_selected_frames(selected)?;
     if !input.is_file() || dimensions.0 == 0 || dimensions.1 == 0 {
@@ -249,6 +254,13 @@ pub(crate) async fn extract_lossless_selected_frames(
     let parent = output
         .parent()
         .ok_or_else(|| SplatError::InvalidPath(output.to_owned()))?;
+    if crate::video::insv::is_insv(input) {
+        return Box::pin(insv::extract(
+            executable, input, output, None, &selected, dimensions, log_path, manager, observer,
+            None, insv_gpu,
+        ))
+        .await;
+    }
     let id = uuid::Uuid::new_v4();
     let script = parent.join(format!("frame-selection-{id}.ffscript"));
     let stats = parent.join(format!("frame-selection-{id}-frames.stats"));
@@ -393,6 +405,7 @@ pub(crate) async fn extract_selected_frames_with_completeness(
     observer: Option<ProcessObserver>,
     timing: FrameTiming,
     allow_small_shortfall: bool,
+    insv_gpu: Option<Box<crate::video::insv::GpuTarget>>,
 ) -> Result<FrameExtractionResult> {
     if !input.is_file() {
         return Err(SplatError::InvalidPath(input.to_path_buf()));
@@ -401,6 +414,25 @@ pub(crate) async fn extract_selected_frames_with_completeness(
     ensure_clean_output(output_directory, colmap_directory, mask_directory).await?;
     tokio::fs::create_dir_all(output_directory).await?;
     tokio::fs::create_dir_all(colmap_directory).await?;
+    if crate::video::insv::is_insv(input) {
+        if has_alpha {
+            return Err(crate::video::insv::InsvError::Invalid.into());
+        }
+        return Box::pin(insv::extract(
+            executable,
+            input,
+            output_directory,
+            Some((colmap_directory, mask_directory)),
+            &selected_frames,
+            target_dimensions.ok_or(crate::video::insv::InsvError::Invalid)?,
+            log_path,
+            process_manager,
+            observer,
+            None,
+            insv_gpu,
+        ))
+        .await;
+    }
     if has_alpha {
         tokio::fs::create_dir_all(mask_directory).await?;
     }
@@ -649,6 +681,7 @@ pub(crate) async fn extract_additional_frames(
         observer,
         timing,
         false,
+        None,
     )
     .await;
     if let Err(error) = extraction {

@@ -299,7 +299,8 @@ impl ArtifactRecorder {
         {
             return Err(changed());
         }
-        let authority = paths.colmap.join("authoritative");
+        let authority =
+            crate::pipeline::runner::insv_scale::recorded_model(&paths.project, inputs)?;
         let registered = read_model(&authority)?;
         let names = inputs
             .sources

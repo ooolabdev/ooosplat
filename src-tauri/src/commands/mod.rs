@@ -185,7 +185,7 @@ async fn classify_dropped_input_path(path: &Path) -> Result<DroppedInputInfo> {
         .unwrap_or_default()
         .to_ascii_lowercase();
     match extension.as_str() {
-        "mp4" | "mov" => Ok(DroppedInputInfo {
+        "mp4" | "mov" | "insv" => Ok(DroppedInputInfo {
             input_type: ProjectInputType::Video,
         }),
         "jpg" | "jpeg" | "png" => Err(SplatError::Process(
@@ -483,7 +483,7 @@ pub async fn classify_material_paths(
         .await
         .map_err(|error| SplatError::Process(error.to_string()))?;
     }
-    crate::pipeline::input_admission::ensure_new_paths_supported(&paths)?;
+    let paths = crate::pipeline::input_discovery::admit_media(paths)?;
     crate::pipeline::input_discovery::classify_media_paths(paths)
 }
 

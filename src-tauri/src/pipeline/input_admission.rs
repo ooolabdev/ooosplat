@@ -162,9 +162,7 @@ pub fn ensure_new_paths_supported(paths: &[PathBuf]) -> Result<()> {
             }
         } else if !metadata.is_file()
             || !(crate::video::image_sequence::is_image_file(path)
-                || path.extension().is_some_and(|extension| {
-                    extension.eq_ignore_ascii_case("mp4") || extension.eq_ignore_ascii_case("mov")
-                })
+                || crate::video::is_video_file(path)
                 || (COLMAP_IMPORT_ENABLED && is_colmap_input_file(path)))
         {
             return Err(unsupported_input());
@@ -186,8 +184,10 @@ pub fn ensure_new_inputs_supported(inputs: &GenerationInputs) -> Result<()> {
             ) {
                 return Err(unsupported_input());
             }
+            let previews = GenerationInputs::insv_previews(items);
             let paths = items
                 .iter()
+                .filter(|item| !matches!(&item.source, InputSource::Video {path} if previews.contains(path)))
                 .flat_map(|item| match &item.source {
                     InputSource::Images { paths } => paths.clone(),
                     source => vec![source.path().to_path_buf()],

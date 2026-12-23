@@ -321,7 +321,16 @@ pub(crate) async fn project_is_durably_completed(root: &Path, metadata: &Project
     snapshot.marked_complete && snapshot.info.is_some()
 }
 
+// The ignored, single-process native generation test also runs blocking
+// workers. Keep their catalog reads in the same empty private catalog.
+#[cfg(all(test, windows))]
+pub(crate) static INSV_TEST_APP_DATA: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 pub(crate) fn app_data_root() -> Result<PathBuf> {
+    #[cfg(all(test, windows))]
+    if let Some(root) = INSV_TEST_APP_DATA.get() {
+        return Ok(root.clone());
+    }
     #[cfg(all(feature = "e2e", not(test)))]
     return crate::testing::data_root();
     #[cfg(any(not(feature = "e2e"), test))]

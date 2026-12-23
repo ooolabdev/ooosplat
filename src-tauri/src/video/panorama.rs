@@ -32,6 +32,8 @@ pub enum VideoProjection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectionDetection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insv_model: Option<String>,
     #[serde(default)]
     pub source_identity: String,
     #[serde(default)]
@@ -52,6 +54,20 @@ pub fn detect_metadata(
     video: &VideoInfo,
     mp4: bool,
 ) -> ProjectionDetection {
+    // This top-level value is constructed only by the verified dual-track
+    // probe. Never infer INSV support from a container tag or a 2:1 ratio.
+    if let Some(model) = value.get("insvModel").and_then(|name| name.as_str()) {
+        return ProjectionDetection {
+            insv_model: Some(model.to_owned()),
+            source_identity: String::new(),
+            unsupported: false,
+            confirmed_erp: true,
+            supported_erp: true,
+            requires_choice: false,
+            reason: String::new(),
+            preview_jpeg: Vec::new(),
+        };
+    }
     let stream = &value["streams"][0];
     let side = stream["side_data_list"]
         .as_array()
@@ -98,6 +114,7 @@ pub fn detect_metadata(
     let supported_erp = mp4 && ratio && video.width >= 64 && !unsupported;
     let confirmed_erp = supported_erp && projection == "equirectangular";
     ProjectionDetection {
+        insv_model: None,
         source_identity: String::new(), unsupported,
         confirmed_erp, supported_erp,
         requires_choice: !confirmed_erp && ratio && mp4,
@@ -113,6 +130,9 @@ pub fn detect_metadata(
 pub fn source_identity(input: &Path) -> Result<String> {
     if input.is_dir() {
         return super::image_projection::source_identity(input);
+    }
+    if super::insv::is_insv(input) {
+        return crate::pipeline::inputs::InputSource::Video { path: input.into() }.identity();
     }
     let path = fs::canonicalize(input)?;
     let metadata = fs::metadata(&path)?;
@@ -137,6 +157,16 @@ pub async fn detect(
     preview: bool,
 ) -> Result<ProjectionDetection> {
     let identity = source_identity(input)?;
+    if super::insv::is_insv(input) {
+        let (verified, metadata) =
+            crate::engines::ffprobe::probe_video_metadata(ffprobe, input, None, manager).await?;
+        if verified != *video || source_identity(input)? != identity {
+            return Err(process_error("素材文件已发生变化，请重新分析后再生成"));
+        }
+        let mut detection = detect_metadata(&metadata, video, false);
+        detection.source_identity = identity;
+        return Ok(detection);
+    }
     let result = manager
         .clone()
         .with_output_capture_limit(64 * 1024)
@@ -211,6 +241,8 @@ pub async fn detect(
 
 pub fn resolve(choice: VideoProjection, detection: &ProjectionDetection) -> Result<bool> {
     match choice {
+        VideoProjection::Perspective if detection.insv_model.is_some() =>
+            Err(SplatError::InvalidVideo(super::insv_source::UNSUPPORTED.into())),
         VideoProjection::Perspective => Ok(false),
         VideoProjection::Equirectangular if detection.supported_erp => Ok(true),
         VideoProjection::Equirectangular => Err(process_error("仅支持已拼接、单目、完整 360×180、2:1 ERP MP4；不支持双鱼眼、双目、VR180 或旋转/裁切的球面投影")),
@@ -329,6 +361,36 @@ pub(crate) async fn read_actual_frame_times(
     timing: FrameTiming,
 ) -> Result<Vec<FrameTime>> {
     let threads = frame_probe::threads(video);
+    if super::insv::is_insv(input) {
+        let clip = super::insv_source::recording(input)?;
+        let mut first: Option<Vec<FrameTime>> = None;
+        for track in &clip.tracks {
+            let (times, _) = Box::pin(frame_probe::read_track(
+                ffprobe,
+                &clip.sources[track.source_index],
+                manager,
+                FrameTiming::Synchronized,
+                threads,
+                track.video_index,
+            ))
+            .await?;
+            if times.len() as u64 != video.total_frames
+                || times
+                    .iter()
+                    .any(|t| t.pts.is_none() || !t.timestamp_seconds.is_some_and(f64::is_finite))
+                || times.windows(2).any(|w| w[0].pts >= w[1].pts)
+                || first.as_ref().is_some_and(|left| {
+                    left.iter()
+                        .zip(&times)
+                        .any(|(a, b)| a.pts != b.pts || a.timestamp_seconds != b.timestamp_seconds)
+                })
+            {
+                return Err(super::insv::InsvError::Mismatch.into());
+            }
+            first.get_or_insert(times);
+        }
+        return first.ok_or_else(|| super::insv::InsvError::Invalid.into());
+    }
     let (times, fallback) = frame_probe::read(ffprobe, input, manager, timing, threads).await?;
     tracing::debug!(
         ?threads,

@@ -978,6 +978,7 @@ pub(super) fn invalidate_database_for_rebuild(state: &mut PipelineStateFile) {
         gps.database_recovery_visual_only |= gps.status == "fallback";
     }
     if let Some(checkpoint) = state.inputs.as_mut() {
+        checkpoint.insv_scale = None;
         checkpoint.reference_image = None;
         checkpoint.unused.clear();
         checkpoint.source_adoption.clear();
@@ -1704,6 +1705,8 @@ fn normalize_collection_inner(
             RECONSTRUCTION.into(),
             previous.entries[RECONSTRUCTION].clone(),
         );
+    } else {
+        checkpoint.insv_scale = None;
     }
 
     let dataset_expected = checkpoint.reference_image.is_some() || state.brush_complete;
@@ -3648,6 +3651,7 @@ fn invalidate_prepared(
         checkpoint.recovery_sources = checkpoint.sources.clone();
     }
     checkpoint.sources.clear();
+    checkpoint.insv_scale = None;
     checkpoint.unused.clear();
     checkpoint.source_adoption.clear();
     checkpoint.reference_image = None;

@@ -1647,6 +1647,10 @@ const exactPipelineEnglish: Record<string, string> = {
   "视频帧数量与抽帧计划不一致": "The video frame count does not match the frame sampling plan",
   "视频帧时间戳不可用、非单调或超出 100 万帧限制": "Video frame timestamps are unavailable, non-monotonic, or exceed the one-million-frame limit",
   "正在提取全景画面": "Extracting panorama frames",
+  "请将同一段视频的两份 INSV 原片放在同一文件夹。": "Keep both INSV files from the same recording in one folder.",
+  "无法拼接这段视频，请用 Insta360 Studio 导出全景 MP4 后再导入。": "This video could not be stitched. Export a panoramic MP4 from Insta360 Studio and import it instead.",
+  "已根据双镜头标定信息恢复现实世界尺度。": "Estimated real-world scale from dual-lens calibration.",
+  "未获得可靠的尺度信息，已保留相对尺度。": "No reliable real-world scale was found. Continuing with relative scale.",
   "正在检查可复用的全景训练缓存": "Checking reusable panorama training caches",
   "正在校验训练图片和相机数据": "Validating training images and cameras",
   "正在准备训练图片": "Preparing training images",
@@ -1762,7 +1766,16 @@ const activityLabels: Record<string, string> = {
     "正在校验并发布 final.ply": "Validating and publishing final.ply",
 };
 
+export function localizedInsvError(locale: Locale, message: string): string | undefined {
+  const detail = message.replace(/^视频无效：/, '');
+  if (detail !== '请将同一段视频的两份 INSV 原片放在同一文件夹。'
+      && detail !== '无法拼接这段视频，请用 Insta360 Studio 导出全景 MP4 后再导入。') return undefined;
+  return locale === 'zh-CN' ? detail : exactPipelineEnglish[detail];
+}
+
 export function localizePipelineMessage(locale: Locale, message: string): string {
+  const insv = localizedInsvError(locale, message);
+  if (insv) return insv;
   const pathBudgetLine = projectPathBudgetErrorLine(message);
   if (pathBudgetLine) return translate(locale, 'project.pathTooLong') + message.slice(pathBudgetLine.length);
   if (locale === "zh-CN") return message;

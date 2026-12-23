@@ -19,6 +19,7 @@ fn fixture(count: u64) -> Inspection {
             }),
             projection_detection: crate::video::panorama::ProjectionDetection {
                 source_identity: "fixture".into(),
+                insv_model: None,
                 unsupported: false,
                 confirmed_erp: false,
                 requires_choice: false,

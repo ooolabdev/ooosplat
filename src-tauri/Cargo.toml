@@ -15,7 +15,8 @@ default-members = ["."]
 resolver = "2"
 
 [features]
-default = ["sfm-ba-130-default", "sfm-retrieval-cache", "sfm-match-delta"]
+default = ["sfm-ba-130-default", "sfm-retrieval-cache", "sfm-match-delta", "insv-gpu"]
+insv-gpu = ["ooo-splat-inference/insv-gpu"]
 local-colmap = []
 e2e = []
 # New tasks use v5. v2/v3 pilots and the scoped v4 switch remain available for offline replays.
@@ -65,6 +66,7 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
 dirs = "6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+insta360-stitch = { version = "=0.0.4", default-features = false }
 kamadak-exif = "=0.6.1"
 quick-xml = "=0.41.0"
 flate2 = "=1.1.9"

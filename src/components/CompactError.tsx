@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
-import { localizePipelineMessage, useI18n } from "../i18n";
+import { localizedInsvError, localizePipelineMessage, useI18n } from "../i18n";
 import { errorSummaryKey, shortErrorMessage } from "../lib/errorSummary";
 import type { FailureContext } from "../lib/pipelineError";
 
@@ -12,7 +12,9 @@ export function CompactError({ message, context }: { message: string; context?: 
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [position, setPosition] = useState<CSSProperties | null>(null);
   const summaryKey = errorSummaryKey(message, context);
-  const summary = summaryKey ? t(summaryKey) : shortErrorMessage(localizePipelineMessage(locale, message), locale === "en" ? 80 : 36);
+  const insvMessage = localizedInsvError(locale, message);
+  const summary = insvMessage ??
+    (summaryKey ? t(summaryKey) : shortErrorMessage(localizePipelineMessage(locale, message), locale === "en" ? 80 : 36));
 
   const cancelClose = () => {
     if (closeTimer.current !== null) clearTimeout(closeTimer.current);
@@ -63,6 +65,6 @@ export function CompactError({ message, context }: { message: string; context?: 
     <span ref={anchor} className="compact-error" tabIndex={0} aria-describedby={open ? id : undefined} aria-label={`${summary} · ${t("error.detailsHint")}`} onMouseEnter={show} onMouseLeave={scheduleClose} onFocus={show} onBlur={scheduleClose}>
       {summary}
     </span>
-    {position && createPortal(<div ref={tooltip} id={id} role="tooltip" tabIndex={0} className="error-detail-tooltip" style={position} onMouseEnter={cancelClose} onMouseLeave={scheduleClose} onFocus={cancelClose} onBlur={scheduleClose}>{message}</div>, document.body)}
+    {position && createPortal(<div ref={tooltip} id={id} role="tooltip" tabIndex={0} className="error-detail-tooltip" style={position} onMouseEnter={cancelClose} onMouseLeave={scheduleClose} onFocus={cancelClose} onBlur={scheduleClose}>{insvMessage ?? message}</div>, document.body)}
   </>;
 }

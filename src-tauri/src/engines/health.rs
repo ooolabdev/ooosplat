@@ -1708,6 +1708,10 @@ fn bounded_diagnostic(value: &str) -> String {
 }
 
 fn acceleration_diagnostic_path() -> Option<PathBuf> {
+    #[cfg(all(test, windows))]
+    if let Some(root) = crate::project::catalog::INSV_TEST_APP_DATA.get() {
+        return Some(root.join("engine-health.log"));
+    }
     #[cfg(windows)]
     let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(target_os = "macos")]

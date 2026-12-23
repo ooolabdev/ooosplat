@@ -3,9 +3,22 @@ pub mod frame_plan;
 pub mod gps;
 pub mod image_projection;
 pub mod image_sequence;
+pub mod insv;
+#[cfg(test)]
+mod insv_integration_tests;
+pub(crate) mod insv_source;
 pub mod panorama;
 mod png_camera_metadata;
 pub mod probe;
+
+/// Generation sources only. Auxiliary mask videos must already be projected.
+pub(crate) fn is_video_file(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("mp4")
+            || ext.eq_ignore_ascii_case("mov")
+            || ext.eq_ignore_ascii_case("insv")
+    })
+}
 
 pub use frame_plan::{
     minimum_selected_frames, FramePlan, FrameSelectionStrategy, PlannedFrame,

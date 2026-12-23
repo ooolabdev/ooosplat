@@ -807,14 +807,10 @@ fn validate_video_path(path: &Path) -> Result<()> {
     if !path.is_file() {
         return Err(SplatError::InvalidPath(path.to_path_buf()));
     }
-    match path
-        .extension()
-        .and_then(|v| v.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("mp4" | "mov") => Ok(()),
-        _ => Err(SplatError::InvalidVideo("仅支持 MP4 或 MOV 文件".into())),
+    if crate::video::is_video_file(path) {
+        Ok(())
+    } else {
+        Err(SplatError::InvalidVideo("仅支持 MP4 或 MOV 文件".into()))
     }
 }
 

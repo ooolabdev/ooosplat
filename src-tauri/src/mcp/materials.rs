@@ -119,7 +119,7 @@ pub(super) fn authorize(tools: &McpTools, inputs: &GenerationInputs) -> Result<(
     // declared paths are authorized, before Video's extension validation can
     // turn a database selection into an unrelated INVALID_PATH rejection.
     crate::pipeline::input_admission::ensure_new_inputs_supported(inputs)?;
-    for path in inputs.authorized_paths()? {
+    for path in inputs.paired_authorized_paths()? {
         authorize_input(&path, &tools.settings.input_roots)?;
     }
     Ok(())
@@ -154,8 +154,17 @@ async fn preflight(tools: &McpTools, mut r: Request) -> Result<Preflight> {
     match &r.inputs {
         GenerationInputs::Materials { items } => {
             for item in items {
-                materials
-                    .push(inspect_new_material(&tools.engines, item, r.quality, policy).await?);
+                let analysis =
+                    inspect_new_material(&tools.engines, item, r.quality, policy).await?;
+                if analysis.projection_detection.insv_model.is_some()
+                    && item.projection == VideoProjection::Perspective
+                {
+                    return Err(ServiceError::new(
+                        "INVALID_PROJECTION",
+                        "The selected projection is incompatible with this input or source project.",
+                    ));
+                }
+                materials.push(analysis);
             }
         }
         GenerationInputs::Colmap { input } => {
@@ -676,6 +685,14 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
                     item.projection
                 },
             );
+            if a.projection_detection.insv_model.is_some()
+                && item.projection == VideoProjection::Perspective
+            {
+                return Err(ServiceError::new(
+                    "INVALID_PROJECTION",
+                    "The selected projection is incompatible with this input or source project.",
+                ));
+            }
             item.confirmed_small_images = p.source.is_some()
                 || request.answers.small_images == Some(true)
                 || answer.and_then(|a| a.small_images) == Some(true)
@@ -1080,6 +1097,7 @@ mod tests {
             dimensions: vec![],
             projection_detection: crate::video::panorama::ProjectionDetection {
                 source_identity: "material".into(),
+                insv_model: None,
                 unsupported: false,
                 confirmed_erp: false,
                 requires_choice: true,

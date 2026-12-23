@@ -64,7 +64,7 @@ impl InvocationAccess {
                 }
             }
         }
-        for path in inputs.authorized_paths()? {
+        for path in inputs.paired_authorized_paths()? {
             self.authorize(&path)?;
         }
         Ok(())

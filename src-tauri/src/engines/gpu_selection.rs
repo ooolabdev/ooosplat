@@ -80,7 +80,7 @@ pub struct GpuDeviceOption {
     pub recommended: bool,
     pub selection_confidence: SelectionConfidence,
     pub duplicate_model: bool,
-    // Native identity is used only between the task and isolated compute worker.
+    // Session-only identity for matching the worker or INSV stitcher to Brush.
     #[serde(skip)]
     pub(crate) geometry_adapter: Option<ooo_splat_inference::geometry_job::AdapterBinding>,
     #[serde(skip)]

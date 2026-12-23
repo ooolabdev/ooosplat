@@ -451,6 +451,7 @@ impl PipelineRunner {
                                 )),
                                 timing,
                                 false,
+                                self.insv_gpu_target(input.source.path()).await,
                             )
                             .await?;
                         (extracted.frame_count, extracted.has_alpha, None)

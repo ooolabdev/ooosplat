@@ -15,9 +15,10 @@ import { taskIsActive } from "../types/tasks";
 
 const inTauri = () => "__TAURI_INTERNALS__" in window;
 
-export async function selectMaterialPaths(directory:boolean):Promise<string[]> {
+export async function selectMaterialPaths(directory:boolean, mask = false):Promise<string[]> {
   if(!inTauri())return [];
-  const paths=await open({multiple:true,directory,...(!directory?{filters:[{name:translate(getCurrentLocale(),'input.label'),extensions:['mp4','mov','jpg','jpeg','png']}]}:{})});
+  const extensions = ['mp4', 'mov', ...(mask ? [] : ['insv']), 'jpg', 'jpeg', 'png'];
+  const paths=await open({multiple:true,directory,...(!directory?{filters:[{name:translate(getCurrentLocale(),'input.label'),extensions}]}:{})});
   return Array.isArray(paths)?paths:typeof paths==='string'?[paths]:[];
 }
 export async function selectColmapDatabase():Promise<string|null> {
@@ -43,7 +44,7 @@ export async function startInputsPipeline(inputs:import('../types/inputs').Gener
 export async function selectVideo(): Promise<string | null> {
   if (!inTauri()) return null;
   const locale = getCurrentLocale();
-  const selected = await open({ title: translate(locale, "dialog.selectVideoTitle"), multiple: false, directory: false, filters: [{ name: translate(locale, "input.video"), extensions: ["mp4", "mov"] }] });
+  const selected = await open({ title: translate(locale, "dialog.selectVideoTitle"), multiple: false, directory: false, filters: [{ name: translate(locale, "input.video"), extensions: ["mp4", "mov", "insv"] }] });
   return typeof selected === "string" ? selected : null;
 }
 

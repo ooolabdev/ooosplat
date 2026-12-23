@@ -1644,7 +1644,14 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       if(current.inputs?.mode==='colmap'||current.colmapDiscovery){updateDraft(draftId,{error:t('inputs.exclusive')});return;}
       const existing=inputsForDraft(current);
       const previous=existing?.mode==='materials'?existing.items:[];
-      if(selection.kind==='materials')setCollection(draftId,{mode:'materials',items:[...previous,...selection.items]});
+      if (selection.kind === 'materials') {
+        // Both lens files are normalized to the same primary path by the host.
+        // Dropping the other file later must not reset the first item's options.
+        const known = new Set(previous.flatMap(({ source }) =>
+          source.kind === 'video' && /\.insv$/i.test(source.path) ? [source.path] : []));
+        const added = selection.items.filter(({ source }) => source.kind !== 'video' || !known.has(source.path));
+        if (added.length) setCollection(draftId, { mode: 'materials', items: [...previous, ...added] });
+      }
       else if(previous.length)updateDraft(draftId,{error:t('inputs.exclusive')});
       else if(selection.kind==='colmap')setCollection(draftId,{mode:'colmap',input:selection.input});
       else {
@@ -1724,7 +1731,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       });
     };
     try {
-      const paths = await selectMaterialPaths(directory);
+      const paths = await selectMaterialPaths(directory, true);
       if (!currentTarget() || !paths.length) return;
       const classified = await classifyMaterialPaths(paths,true);
       const current = currentTarget();

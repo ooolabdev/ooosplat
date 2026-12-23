@@ -1,9 +1,14 @@
 //! Join wgpu's actual adapter to an independent OS inventory. No API's
 //! ordinal identifies a device in another API.
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 use crate::PhysicalAdapter;
 use wgpu as w;
 
-fn hardware(info: &w::AdapterInfo) -> bool {
+pub(crate) fn hardware(info: &w::AdapterInfo) -> bool {
     matches!(
         info.device_type,
         w::DeviceType::DiscreteGpu | w::DeviceType::IntegratedGpu

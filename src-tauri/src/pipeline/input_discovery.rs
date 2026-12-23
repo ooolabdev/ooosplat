@@ -35,10 +35,7 @@ pub enum GenerationPathSelection {
 }
 
 fn is_video(path: &Path) -> bool {
-    path.is_file()
-        && path.extension().is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("mp4") || extension.eq_ignore_ascii_case("mov")
-        })
+    path.is_file() && crate::video::is_video_file(path)
 }
 
 fn is_colmap_core_file(path: &Path) -> bool {
@@ -203,12 +200,22 @@ fn find_database(paths: &[PathBuf], models: &BTreeSet<PathBuf>) -> Option<PathBu
 pub fn classify_media_paths(paths: Vec<PathBuf>) -> Result<Vec<MaterialInput>> {
     let mut items = vec![];
     let mut images = vec![];
+    let mut recordings = BTreeSet::new();
     for path in paths {
         let source = if path.is_dir() {
             Some(InputSource::ImageFolder { path })
         } else if crate::video::image_sequence::is_image_file(&path) {
             images.push(path);
             None
+        } else if is_video(&path) && crate::video::insv::is_insv(&path) {
+            let members = crate::video::insv_source::members(&path)?;
+            let primary = std::fs::canonicalize(&members[0])?;
+            if !recordings.insert(primary) {
+                continue;
+            }
+            Some(InputSource::Video {
+                path: members[0].clone(),
+            })
         } else if is_video(&path) {
             Some(InputSource::Video { path })
         } else {
@@ -247,6 +254,13 @@ pub fn classify_media_paths(paths: Vec<PathBuf>) -> Result<Vec<MaterialInput>> {
     Ok(items)
 }
 
+pub(crate) fn admit_media(mut paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    let previews = crate::video::insv_source::selected_proxies(paths.iter().map(PathBuf::as_path));
+    paths.retain(|path| !previews.contains(path));
+    super::input_admission::ensure_new_paths_supported(&paths)?;
+    Ok(paths)
+}
+
 pub fn classify(paths: Vec<PathBuf>) -> Result<GenerationPathSelection> {
     if paths.is_empty() {
         return Ok(GenerationPathSelection::Materials { items: vec![] });
@@ -255,7 +269,7 @@ pub fn classify(paths: Vec<PathBuf>) -> Result<GenerationPathSelection> {
         .into_iter()
         .map(std::fs::canonicalize)
         .collect::<std::io::Result<Vec<_>>>()?;
-    super::input_admission::ensure_new_paths_supported(&paths)?;
+    let paths = admit_media(paths)?;
     let models = model_candidates(&paths);
     let has_colmap_file = paths.iter().any(|path| {
         is_colmap_core_file(path)

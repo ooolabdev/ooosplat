@@ -59,7 +59,7 @@ export function MediaSourceStatus({ inputType, checking, error, detection, proje
       {displayTypeIcon && <TypeIcon className="media-source-type-icon" size={17} strokeWidth={1.7} aria-hidden="true" />}
       <div className="media-source-copy source-status-hint-copy">
         <div className="media-source-type-line">
-          <strong title={!showHint ? t(hint) : undefined}>{t(title)}</strong>
+          <strong title={!showHint ? t(hint) : undefined}>{detection?.insvModel ? detection.insvModel + ' · ' : ''}{t(title)}</strong>
           {(showGps || alphaDetected === true) && <div className="source-attribute-tags">
             {showGps && <span className="gps-source-hint source-attribute-tag" role="status" title={gpsDescription} aria-label={gpsDescription} tabIndex={0}>
               <MapPin className="media-source-gps-icon" size={13} strokeWidth={1.7} aria-hidden="true" /><span>{t('source.gpsTag')}</span>

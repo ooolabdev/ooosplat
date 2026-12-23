@@ -88,7 +88,7 @@ export interface InputAnalysis {
 export interface PipelineOperation { id: number; attempt: number; sourceId?:string|null; }
 export type VideoProjection = "auto" | "perspective" | "equirectangular";
 export type ImageMatchingStrategy = "sequential" | "exhaustive";
-export interface ProjectionDetection { sourceIdentity?: string; unsupported?: boolean; confirmedErp: boolean; requiresChoice: boolean; supportedErp: boolean; reason: string; previewJpeg: number[]; }
+export interface ProjectionDetection { insvModel?: string; sourceIdentity?: string; unsupported?: boolean; confirmedErp: boolean; requiresChoice: boolean; supportedErp: boolean; reason: string; previewJpeg: number[]; }
 
 export type ReshootCondition = "good" | "appearance" | "geometry" | "unsure";
 export type ReshootCameraRelation = "same" | "different" | "unsure";

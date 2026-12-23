@@ -37,6 +37,16 @@ pub(crate) fn supported_photo_preparation(version: u32) -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct InsvScale {
+    /// The unmodified reconstruction plus the identities and frame names
+    /// used to estimate scale. No persisted path is ever executed or opened.
+    pub key: String,
+    /// None means the decision to retain relative units was itself frozen.
+    pub output: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InputCheckpoint {
     pub version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -79,6 +89,11 @@ pub struct InputCheckpoint {
     /// Local summary only: no coordinates or geographic origin leave the backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gps_assistance: Option<GpsAssistance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) insv_scale: Option<InsvScale>,
+    /// Generated stereo measurements keyed by the exact recording identity.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) insv_stereo: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub reference_image: Option<String>,
     #[serde(default)]
@@ -112,6 +127,8 @@ impl InputCheckpoint {
             unused: vec![],
             source_adoption: vec![],
             gps_assistance: None,
+            insv_scale: None,
+            insv_stereo: Default::default(),
             reference_image: None,
             init_sh_degree: None,
             temporary_png_focal_records: None,
@@ -379,6 +396,9 @@ impl InputSource {
             }
         }
         match self {
+            Self::Video { path } if crate::video::insv::is_insv(path) => {
+                crate::video::insv_source::members(path)
+            }
             Self::Video { path } => Ok(vec![path.clone()]),
             Self::ImageFolder { path } => {
                 let root = std::fs::canonicalize(path)?;
@@ -405,6 +425,10 @@ impl InputSource {
     }
     pub fn identity(&self) -> Result<String> {
         let mut hash = Sha256::new();
+        if matches!(self, Self::Video { path } if crate::video::insv::is_insv(path)) {
+            // New projection/calibration conventions invalidate any derived pixels.
+            hash.update(b"insv-erp-v1\0");
+        }
         hash.update(match self {
             Self::Video { .. } => "video",
             Self::ImageFolder { .. } => "folder",
@@ -415,6 +439,9 @@ impl InputSource {
             let metadata = std::fs::metadata(&canonical)?;
             if !metadata.is_file() {
                 return Err(SplatError::InvalidPath(path));
+            }
+            if matches!(self, Self::Video { .. }) && crate::video::insv::is_insv(&canonical) {
+                hash.update(crate::video::insv::calibration_identity(&canonical)?);
             }
             let bytes = canonical.as_os_str().as_encoded_bytes();
             hash.update((bytes.len() as u64).to_le_bytes());
@@ -605,8 +632,97 @@ pub enum GenerationInputs {
     Colmap { input: ColmapInput },
 }
 impl GenerationInputs {
+    // An auxiliary preview is not a second camera. Only omit an unconfigured
+    // preview next to its declared original, never a saved input or mask.
+    pub(crate) fn insv_previews(items: &[MaterialInput]) -> HashSet<PathBuf> {
+        crate::video::insv_source::selected_proxies(items.iter().filter_map(|item| {
+            let InputSource::Video { path } = &item.source else {
+                return None;
+            };
+            let original = crate::video::insv::is_insv(path)
+                && path.file_stem().is_some_and(|s| {
+                    s.as_encoded_bytes()
+                        .get(..4)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"VID_"))
+                });
+            (original
+                || (item.masks.is_none()
+                    && item.identity.is_none()
+                    && item.camera_relation.is_none()
+                    && item.frame_removal_fps.is_none()
+                    && !item.confirmed_image_order
+                    && !item.confirmed_small_images
+                    && item.projection == VideoProjection::Auto
+                    && item.image_matching_strategy == ImageMatchingStrategy::default()))
+            .then_some(path.as_path())
+        }))
+    }
+
+    /// Structured CLI/MCP requests can list both lens files. Only two
+    /// distinct members with equivalent settings denote a single material.
+    /// Do this *after* checking all declared paths against the caller's roots.
+    pub(crate) fn paired_authorized_paths(&self) -> Result<Vec<PathBuf>> {
+        if matches!(self, Self::Materials {items} if items.len() > 1 && items.iter().any(|item|
+            matches!(&item.source, InputSource::Video { path } if crate::video::insv::is_insv(path))
+        )) {
+            let mut recordings = self.clone();
+            recordings.merge_insv_pairs()?;
+            recordings.authorized_paths()
+        } else {
+            self.authorized_paths()
+        }
+    }
+
+    fn merge_insv_pairs(&mut self) -> Result<()> {
+        let Self::Materials { items } = self else {
+            return Ok(());
+        };
+        if !items.iter().any(|item| matches!(&item.source, InputSource::Video {path} if crate::video::insv::is_insv(path))) {
+            return Ok(());
+        }
+        let mut ids = HashSet::new();
+        let mut pairs = std::collections::HashMap::<PathBuf, (usize, PathBuf, bool)>::new();
+        let previews = Self::insv_previews(items);
+        let mut keep = Vec::with_capacity(items.len());
+        for mut item in std::mem::take(items) {
+            if item.id.is_empty()
+                || item.id.len() > 128
+                || item.id == "__source"
+                || !ids.insert(item.id.clone())
+            {
+                return Err(SplatError::Process(DUPLICATE.into()));
+            }
+            if let InputSource::Video { path } = &mut item.source {
+                if previews.contains(path) {
+                    continue;
+                }
+                if crate::video::insv::is_insv(path) {
+                    let selected = std::fs::canonicalize(&*path)?;
+                    let files = crate::video::insv_source::members(&selected)?;
+                    if files.len() == 2 {
+                        *path = files[0].clone();
+                        if let Some((index, previous, complete)) = pairs.get_mut(path) {
+                            let first: &MaterialInput = &keep[*index];
+                            item.id.clone_from(&first.id);
+                            if *complete || *previous == selected || *first != item {
+                                return Err(SplatError::Process(DUPLICATE.into()));
+                            }
+                            *complete = true;
+                            continue;
+                        }
+                        pairs.insert(path.clone(), (keep.len(), selected, false));
+                    }
+                }
+            }
+            keep.push(item);
+        }
+        *items = keep;
+        Ok(())
+    }
+
     pub fn canonicalized(&self) -> Result<Self> {
         let mut value = self.clone();
+        value.merge_insv_pairs()?;
         match &mut value {
             Self::Materials { items } => {
                 for item in items {
@@ -683,9 +799,7 @@ impl GenerationInputs {
                         return Err(SplatError::Process(DUPLICATE.into()));
                     }
                     if let InputSource::Video { path } = &item.source {
-                        if !path.extension().is_some_and(|e| {
-                            e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("mov")
-                        }) {
+                        if !crate::video::is_video_file(path) {
                             return Err(SplatError::InvalidPath(path.clone()));
                         }
                     }
@@ -1085,6 +1199,9 @@ fn validate_camera_policy_version(version: Option<u32>) -> Result<()> {
 pub fn projection(item: &MaterialInput, analysis: &MaterialAnalysis) -> Result<VideoProjection> {
     use VideoProjection::*;
     let d = &analysis.projection_detection;
+    if d.insv_model.is_some() && item.projection == Perspective {
+        return Err(crate::video::insv::InsvError::Unsupported.into());
+    }
     if d.confirmed_erp && item.projection == Perspective {
         return Err(SplatError::Process("INPUT_CHANGED".into()));
     }

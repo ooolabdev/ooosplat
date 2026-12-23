@@ -53,13 +53,19 @@ function itemName(item: MaterialInput, count: number | null, t: ReturnType<typeo
 }
 
 export function materialMetadataSummary(
-  analysis: Pick<MaterialAnalysis, 'video' | 'imageSequence' | 'dimensions'> | undefined,
+  analysis: (Pick<MaterialAnalysis, 'video' | 'imageSequence' | 'dimensions'> & Partial<Pick<MaterialAnalysis, 'projectionDetection'>>) | undefined,
   imageCount: (count: number) => string,
   fallbackImageCount?: number,
 ) {
   const positive = (value: number) => Number.isFinite(value) && value > 0;
   if (analysis?.video) {
     const { width, height, fps } = analysis.video;
+    if (analysis.projectionDetection?.insvModel) {
+      const seconds = Math.round(analysis.video.duration);
+      const duration = [Math.floor(seconds / 60), seconds % 60].map(n => String(n).padStart(2, '0')).join(':');
+      const resolution = width === 7680 ? '8K' : width === 5760 ? '5.7K' : width === 3840 ? '4K' : `${width} × ${height}`;
+      return [resolution, `${Number(fps.toFixed(2))} FPS`, duration].join(' · ');
+    }
     return [positive(width) && positive(height) ? `${width} × ${height}` : null,
       positive(fps) ? `${Number(fps.toFixed(3))} FPS` : null].filter(Boolean).join(' · ') || null;
   }

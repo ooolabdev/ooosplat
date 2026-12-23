@@ -289,6 +289,9 @@ async fn execute(cli: Cli) -> Result<()> {
                         item.projection = video_projection;
                     }
                     let a = inspect_new_material(&engines, item, quality, policy).await?;
+                    if a.projection_detection.insv_model.is_some() {
+                        ooo_splat::pipeline::inputs::projection(item, &a)?;
+                    }
                     item.identity = Some(a.identity.clone());
                     if !a.projection_detection.requires_choice
                         && item.projection == ooo_splat::video::panorama::VideoProjection::Auto

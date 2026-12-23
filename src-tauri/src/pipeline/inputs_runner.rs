@@ -1909,7 +1909,7 @@ impl PipelineRunner {
                                             (prepared, Some(receipt))
                                         } else {
                                             (
-                                                self.prepare_frames(
+                                                Box::pin(self.prepare_frames_mode(
                                                     item.source.path(),
                                                     metadata.quality,
                                                     &batch.join("frames"),
@@ -1921,7 +1921,9 @@ impl PipelineRunner {
                                                     Some(target),
                                                     erp,
                                                     item.frame_removal_fps,
-                                                )
+                                                    None,
+                                                    Some(paths),
+                                                ))
                                                 .await?,
                                                 None,
                                             )
@@ -2219,6 +2221,18 @@ impl PipelineRunner {
                                 if item.source.identity()? != a.identity {
                                     return Err(SplatError::Process("INPUT_CHANGED".into()));
                                 }
+                                if matches!(&item.source, InputSource::Video { path } if crate::video::insv::is_insv(path))
+                                {
+                                    checkpoint.insv_stereo.remove(&source.identity);
+                                    if let Some(hash) = super::insv_scale::stereo_receipt(
+                                        &paths.project,
+                                        &batch.join("insv-stereo.json"),
+                                    ) {
+                                        checkpoint
+                                            .insv_stereo
+                                            .insert(source.identity.clone(), hash);
+                                    }
+                                }
                                 checkpoint.sources.retain(|saved| saved.id != source.id);
                                 checkpoint.sources.push(source);
                                 state.inputs = Some(checkpoint.clone());
@@ -2481,6 +2495,50 @@ impl PipelineRunner {
                             &authority,
                         )
                         .await?;
+                    let mut effective_model = effective_model;
+                    if effective_model == authority
+                        && state.reshoot.is_none()
+                        && matches!(&checkpoint.request, GenerationInputs::Materials {items}
+                            if items.iter().any(|item| matches!(&item.source, InputSource::Video {path}
+                                if crate::video::insv::is_insv(path))))
+                    {
+                        let scaled = Box::pin(super::insv_scale::effective_model(
+                            paths,
+                            &mut checkpoint,
+                            &effective_model,
+                            self.process_manager.child_token(),
+                        ))
+                        .await;
+                        let applied = match scaled {
+                            Ok(Some(model)) => {
+                                effective_model = model;
+                                true
+                            }
+                            Err(SplatError::Cancelled) => return Err(SplatError::Cancelled),
+                            Err(error) if checkpoint.insv_scale.is_some() => return Err(error),
+                            Err(error) => {
+                                tracing::warn!(%error, "Could not estimate INSV scale");
+                                false
+                            }
+                            Ok(None) => false,
+                        };
+                        self.events.send(
+                            PipelineStage::ValidatingReconstruction,
+                            Some(PipelineEngine::System),
+                            EventKind::Log,
+                            EventLevel::Info,
+                            None,
+                            true,
+                            if applied {
+                                "已根据双镜头标定信息恢复现实世界尺度。"
+                            } else {
+                                "未获得可靠的尺度信息，已保留相对尺度。"
+                            },
+                            None,
+                            None,
+                            None,
+                        );
+                    }
                     let model = read_model(&effective_model)?;
                     let registered = model
                         .images
@@ -4240,6 +4298,7 @@ impl PipelineRunner {
                 state.validated_output = None;
                 state.gps = None;
                 state.stage = PipelineStage::Matching;
+                checkpoint.insv_scale = None;
                 state.inputs = Some(checkpoint.clone());
                 self.record_collection_artifacts(paths, state).await?;
                 manager.write_state(&paths.state, state).await?;
@@ -4594,6 +4653,7 @@ fn prepare_collection_reconstruction_retry(
     state.validated_output = None;
     state.gps = None;
     state.stage = PipelineStage::Reconstructing;
+    checkpoint.insv_scale = None;
     checkpoint.reference_image = None;
     checkpoint.source_adoption.clear();
     checkpoint.unused.clear();

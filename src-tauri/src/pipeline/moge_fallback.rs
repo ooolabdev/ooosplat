@@ -1282,13 +1282,15 @@ impl PipelineRunner {
                 }
             }
         }
-        let mut authority = paths.colmap.join("authoritative");
-        if let Some(gps) = state.gps.as_ref().filter(|g| g.status == "complete") {
-            authority = paths.colmap.join("gps-v1/model");
+        let authority = if let Some(gps) = state.gps.as_ref().filter(|g| g.status == "complete") {
+            let authority = paths.colmap.join("gps-v1/model");
             if Some(super::gps_runner::model_identity(&authority)?) != gps.output_identity {
                 return Err(invalid("Saved GPS reconstruction identity changed"));
             }
-        }
+            authority
+        } else {
+            super::insv_scale::recorded_model(&paths.project, inputs)?
+        };
         let names: Vec<_> = inputs
             .sources
             .iter()

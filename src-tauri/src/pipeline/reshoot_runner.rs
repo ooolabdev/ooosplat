@@ -381,8 +381,8 @@ async fn internal_source_assets(root: PathBuf, metadata: ProjectMetadata) -> Res
         }
         ReconstructionValidator::validate(&images, &model)?;
         model
-    } else if state.inputs.is_some() {
-        root.join("work/colmap/authoritative")
+    } else if let Some(inputs) = &state.inputs {
+        super::insv_scale::recorded_model(&root, inputs)?
     } else if full {
         best_sparse_model(&images, &root.join("work/colmap/sparse-full"))
             .await?

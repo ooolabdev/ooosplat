@@ -208,7 +208,7 @@ describe("App preview workspace", () => {
     mocks.selectMaterialPaths.mockResolvedValueOnce(source.kind === 'images' ? source.paths : [source.path]);
     mocks.classifyMaterialPaths.mockResolvedValueOnce([maskItem('mask-only', source)]);
     await chooseMask(role, directory ? 'add-folder' : 'add-files');
-    expect(mocks.selectMaterialPaths).toHaveBeenLastCalledWith(directory);
+    expect(mocks.selectMaterialPaths).toHaveBeenLastCalledWith(directory, true);
   };
   const addMaskTestMaterials = async (items: MaterialInput[]) => {
     mocks.selectMaterialPaths.mockResolvedValueOnce(items.flatMap(item => item.source.kind === 'images' ? item.source.paths : [item.source.path]));
@@ -3093,6 +3093,48 @@ describe("App preview workspace", () => {
     expect(mocks.startInputsPipeline).not.toHaveBeenCalled();
     await act(async()=>container.querySelector<HTMLButtonElement>('.material-remove')!.click());await flush();
     expect(container.querySelector('.material-empty')).not.toBeNull();
+  });
+
+  it('keeps the first INSV item and its settings when a later selection normalizes to the same path', async () => {
+    const source = { kind: 'video', path: 'E:/capture/VID_20250101_123456_00_001.insv' } as const;
+    mocks.inspectMaterialInputs.mockImplementation(async inputs => {
+      const result = maskInspection(inputs);
+      const analysis = result.materials[0];
+      analysis.video = { ...analysis.video!, width: 7680, height: 3840, totalFrames: 1435,
+        fps: 30000 / 1001, duration: 47.881, codec: 'hevc' };
+      analysis.projectionDetection = { ...analysis.projectionDetection, insvModel: 'Insta360 X6',
+        confirmedErp: true, supportedErp: true };
+      return result;
+    });
+    await addMaskTestMaterials([{ ...maskItem('original', source), frameRemovalFps: 3 }]);
+    const original = savedDraft().inputs;
+    expect(original).toMatchObject({ mode: 'materials', items: [{ id: 'original', source,
+      projection: 'equirectangular', frameRemovalFps: 3 }] });
+    await addMaskTestMaterials([maskItem('later', source)]);
+    expect(mocks.selectMaterialPaths.mock.calls).toEqual([[false], [false]]);
+    expect(mocks.classifyGenerationPaths).toHaveBeenCalledTimes(2);
+    expect(savedDraft().inputs).toEqual(original);
+    expect(container.querySelectorAll('.material-item')).toHaveLength(1);
+    const status = container.querySelector('.material-inspector .media-source-status')!;
+    expect(status.querySelector('.media-source-type-line strong')?.textContent).toBe('Insta360 X6 · 全景视频');
+    expect(status.querySelector('.media-source-metadata')?.textContent).toBe('8K · 29.97 FPS · 00:48');
+    expect(status.querySelector('.video-type-select')).toBeNull();
+  });
+
+  it.each([
+    ['请将同一段视频的两份 INSV 原片放在同一文件夹。',
+      'Keep both INSV files from the same recording in one folder.'],
+    ['无法拼接这段视频，请用 Insta360 Studio 导出全景 MP4 后再导入。',
+      'This video could not be stitched. Export a panoramic MP4 from Insta360 Studio and import it instead.'],
+  ])('shows the full localized INSV error with the invalid-video prefix in the input (%s)', async (zh, en) => {
+    mocks.inspectMaterialInputs.mockResolvedValue({ materials: [], colmap: null, errors: { clip: '视频无效：' + zh } });
+    await addMaskTestMaterials([maskItem('clip', { kind: 'video', path: 'E:/clip.insv' })]);
+    const error = () => container.querySelector('.material-inspector .source-analysis-error .compact-error')?.textContent;
+    expect(error()).toBe(zh);
+    await act(async () => container.querySelector<HTMLButtonElement>('.language-action')!.click());
+    expect(error()).toBe(en);
+    expect(container.querySelector<HTMLButtonElement>('.primary-action')!.disabled).toBe(true);
+    expect(mocks.startInputsPipeline).not.toHaveBeenCalled();
   });
 
   it('edits and submits independent frozen mask roles without remembering replaced or cleared sources', async () => {

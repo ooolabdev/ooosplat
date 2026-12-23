@@ -551,6 +551,7 @@ impl PipelineRunner {
             )),
             plan.timing,
             false,
+            self.insv_gpu_target(source).await,
         )
         .await?;
         if extracted.frame_count != plan.names.len() as u64

@@ -204,6 +204,16 @@ impl Inspection {
         Ok((projection, strategy, options))
     }
 }
+fn authorize_insv(tools: &McpTools, path: &Path) -> Result<()> {
+    if crate::video::insv::is_insv(path) && path.is_file() {
+        authorize_input(path, &tools.settings.input_roots)?;
+        for member in crate::video::insv_source::members(path)? {
+            authorize_input(&member, &tools.settings.input_roots)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn inspect(tools: &McpTools, request: InspectRequest) -> Result<Inspection> {
     let path = authorize_input(Path::new(&request.input_path), &tools.settings.input_roots)?;
     crate::pipeline::input_admission::ensure_new_paths_supported(std::slice::from_ref(&path))?;
@@ -218,6 +228,7 @@ pub(super) async fn inspect(tools: &McpTools, request: InspectRequest) -> Result
             }
         }
     }
+    authorize_insv(tools, &path)?;
     let identity = source_identity(&path)?;
     let policy = request.generation_policy.unwrap_or_default().validate()?;
     let policy = policy.for_new_task();
@@ -533,6 +544,7 @@ pub(super) async fn create(tools: &McpTools, args: Value) -> Result<Value> {
         }
     }
     let (projection, strategy, options) = inspection.validate_answers(&answers)?;
+    authorize_insv(tools, &inspection.path)?;
     if source_identity(&inspection.path)? != inspection.identity {
         return Err(ServiceError::new(
             "INPUT_CHANGED",

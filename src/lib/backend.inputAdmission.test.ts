@@ -15,8 +15,17 @@ beforeEach(() => {
 
 describe("new material chooser admission", () => {
   it("only advertises supported video and image formats, not COLMAP files", async () => {
-    mocks.open.mockResolvedValue(["E:/clip.mov", "E:/photo.png"]);
-    await expect(selectMaterialPaths(false)).resolves.toEqual(["E:/clip.mov", "E:/photo.png"]);
+    mocks.open.mockResolvedValue(["E:/clip.mov", "E:/clip.insv", "E:/photo.png"]);
+    await expect(selectMaterialPaths(false)).resolves.toEqual(["E:/clip.mov", "E:/clip.insv", "E:/photo.png"]);
+    expect(mocks.open).toHaveBeenCalledOnce();
+    expect(mocks.open.mock.calls[0][0]).toMatchObject({ multiple: true, directory: false,
+      filters: [{ extensions: ["mp4", "mov", "insv", "jpg", "jpeg", "png"] }] });
+    expect(mocks.invoke).not.toHaveBeenCalled();
+  });
+
+  it("only offers already projected videos and images for masks", async () => {
+    mocks.open.mockResolvedValue(["E:/mask.mov"]);
+    await expect(selectMaterialPaths(false, true)).resolves.toEqual(["E:/mask.mov"]);
     expect(mocks.open).toHaveBeenCalledOnce();
     expect(mocks.open.mock.calls[0][0]).toMatchObject({ multiple: true, directory: false,
       filters: [{ extensions: ["mp4", "mov", "jpg", "jpeg", "png"] }] });

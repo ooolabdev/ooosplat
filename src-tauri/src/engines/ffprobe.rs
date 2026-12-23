@@ -71,6 +71,88 @@ pub async fn probe_video_metadata(
     if !input.is_file() {
         return Err(SplatError::InvalidPath(input.to_path_buf()));
     }
+    if crate::video::insv::is_insv(input) {
+        let clip = crate::video::insv_source::recording(input)?;
+        let mut streams = Vec::with_capacity(2);
+        let invalid = || SplatError::InvalidVideo(crate::video::insv_source::UNSUPPORTED.into());
+        let material_error = |err| match err {
+            SplatError::InvalidVideo(_) => invalid(),
+            other => other,
+        };
+        for source in &clip.sources {
+            let (_, metadata) = Box::pin(probe_container(
+                executable,
+                source,
+                log_path.clone(),
+                process_manager,
+                "v",
+            ))
+            .await
+            .map_err(material_error)?;
+            let tracks = metadata["streams"].as_array().ok_or_else(invalid)?;
+            if tracks.len() * clip.sources.len() != 2 {
+                return Err(invalid());
+            }
+            for stream in tracks {
+                let json = serde_json::json!({"streams":[stream], "format":metadata["format"]});
+                streams.push((
+                    parse_ffprobe_json(&json.to_string()).map_err(material_error)?,
+                    stream.clone(),
+                ));
+            }
+        }
+        let [(left, a), (right, b)] = streams.as_slice() else {
+            return Err(invalid());
+        };
+        // An auxiliary/depth stream must never stand in for a missing lens.
+        if left.width != left.height
+            || !(128..=6144).contains(&left.width)
+            || left.rotation != 0
+            || right.rotation != 0
+            || left.has_alpha
+            || right.has_alpha
+            || !matches!(left.codec.as_str(), "h264" | "hevc")
+            || !matches!(
+                left.pixel_format.as_str(),
+                "yuv420p" | "yuvj420p" | "yuv420p10le"
+            )
+            || left.total_frames == 0
+            || left.total_frames > 1_000_000
+            || left.total_frames != right.total_frames
+            || left.fps != right.fps
+            || a["time_base"].as_str().is_none()
+            || [
+                "codec_name",
+                "width",
+                "height",
+                "pix_fmt",
+                "color_range",
+                "color_space",
+                "color_transfer",
+                "color_primaries",
+                "time_base",
+                "start_pts",
+                "nb_frames",
+            ]
+            .iter()
+            .any(|&key| a[key] != b[key])
+        {
+            return Err(invalid());
+        }
+        let mut video = left.clone();
+        video.width *= 2;
+        return Ok((video, serde_json::json!({"insvModel": clip.camera_model})));
+    }
+    probe_container(executable, input, log_path, process_manager, "v:0").await
+}
+
+async fn probe_container(
+    executable: &Path,
+    input: &Path,
+    log_path: Option<std::path::PathBuf>,
+    process_manager: &ProcessManager,
+    selector: &str,
+) -> Result<(VideoInfo, serde_json::Value)> {
     let output = process_manager
         .clone()
         .with_output_capture_limit(64 * 1024)
@@ -81,7 +163,7 @@ pub async fn probe_video_metadata(
                 OsString::from("-v"),
                 OsString::from("error"),
                 OsString::from("-select_streams"),
-                OsString::from("v:0"),
+                OsString::from(selector),
                 OsString::from("-show_streams"),
                 OsString::from("-show_format"),
                 OsString::from("-of"),

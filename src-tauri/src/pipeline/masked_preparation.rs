@@ -247,6 +247,7 @@ impl PipelineRunner {
                     None,
                     FrameTiming::Synchronized,
                     false,
+                    None,
                 )
                 .await?;
                 if extracted.frame_count != selected.len() as u64 {
@@ -391,6 +392,7 @@ impl PipelineRunner {
                 erp,
                 item.frame_removal_fps,
                 Some(video_timing(item, erp)),
+                Some(paths),
             ))
             .await?;
             // The actual source selection and its PTS, not the original
@@ -405,6 +407,13 @@ impl PipelineRunner {
                 output.join("frame-extraction-map.json"),
             )
             .await?;
+            if crate::video::insv::is_insv(item.source.path()) {
+                let _ = tokio::fs::copy(
+                    source.join("insv-stereo.json"),
+                    output.join("insv-stereo.json"),
+                )
+                .await;
+            }
             let receipt = Box::pin(self.compose_video_selection(
                 item,
                 prepared.video.as_ref().ok_or_else(timeline)?,
@@ -469,6 +478,7 @@ impl PipelineRunner {
                 None,
                 timing,
                 false,
+                self.insv_gpu_target(item.source.path()).await,
             )
             .await?;
             if extracted.frame_count != selected.len() as u64 {
