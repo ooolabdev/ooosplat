@@ -114,6 +114,76 @@ fn assert_tool_schema(tools: &[Tool], name: &str, value: &Value, error: bool) {
         .unwrap_or_else(|error| panic!("{error}"));
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn app_status_requires_a_gpu_but_does_not_pick_one_or_probe_when_busy() {
+    use crate::engines::gpu_selection::inventory_for_status;
+    use std::future::ready;
+
+    let idle = || ready(Ok((None::<u8>, true)));
+    let busy = || ready(Ok((Some(7), false)));
+    assert_eq!(
+        status_with_gpu(busy, async { panic!("busy or missing engine") })
+            .await
+            .unwrap(),
+        (Some(7), false)
+    );
+    let failure = crate::error::SplatError::Process("probe failed".into());
+    assert_eq!(
+        status_with_gpu(idle, ready(Err(failure))).await.unwrap(),
+        (None, false)
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    let engines = EnginePaths {
+        root: root.path().into(),
+        brush: root.path().join("brush"),
+        colmap: root.path().join("colmap"),
+        ffmpeg: root.path().join("ffmpeg"),
+        ffprobe: root.path().join("ffprobe"),
+    };
+    let mut inventory = inventory_for_status(&engines).await.unwrap();
+    assert_eq!(
+        status_with_gpu(idle, ready(Ok(inventory.clone())))
+            .await
+            .unwrap(),
+        (None, true)
+    );
+    for started in [Some(9), None] {
+        // A task or an import started during the probe.
+        let probing = std::cell::Cell::new(false);
+        let snapshot = || async {
+            Ok(if probing.get() {
+                (started, false)
+            } else {
+                (None, true)
+            })
+        };
+        let result = status_with_gpu(snapshot, async {
+            probing.set(true);
+            Ok(inventory.clone())
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, (started, false));
+    }
+    let mut second = inventory.devices[0].clone();
+    second.local_device_id = "second".into();
+    inventory.devices.push(second);
+    assert_eq!(
+        status_with_gpu(idle, ready(Ok(inventory.clone())))
+            .await
+            .unwrap(),
+        (None, true)
+    );
+    assert!(inventory.first_selection(&Default::default()).is_none());
+    inventory.devices.clear();
+    assert_eq!(
+        status_with_gpu(idle, ready(Ok(inventory))).await.unwrap(),
+        (None, false)
+    );
+}
+
 #[test]
 fn app_status_cpu_only_accepts_nullable_mac_and_cuda_fixtures() {
     use crate::engines::{EngineKind, EngineStatus};

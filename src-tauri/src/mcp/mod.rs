@@ -736,6 +736,27 @@ pub(crate) async fn generation_admission(
     Ok(Some(guard))
 }
 
+#[cfg(windows)]
+async fn status_with_gpu<T, F>(
+    snapshot: impl Fn() -> F,
+    inventory: impl std::future::Future<
+        Output = crate::error::Result<crate::engines::gpu_selection::GpuInventory>,
+    >,
+) -> Result<(Option<T>, bool)>
+where
+    F: std::future::Future<Output = Result<(Option<T>, bool)>>,
+{
+    if let (active, false) = snapshot().await? {
+        return Ok((active, false));
+    }
+    // Multiple choices are ready for admission; selection still requires
+    // confirmation. Probe outside the admission lock, then report the task
+    // and busy state from the same fresh snapshot.
+    let available = inventory.await.is_ok_and(|list| !list.devices.is_empty());
+    let (active, ready) = snapshot().await?;
+    Ok((active, ready && available))
+}
+
 impl McpTools {
     pub(crate) async fn dispatch(&self, name: &str, args: Value) -> Result<Value> {
         let mut result = self.dispatch_inner(name, args).await;
@@ -767,10 +788,20 @@ impl McpTools {
                     .app
                     .as_ref()
                     .map(|app| app.state::<crate::imports::ImportController>().inner());
-                let admission = generation_admission(imports).await;
-                let active = self.tasks.running().await?;
-                let can_start = admission.is_ok() && active.is_none() && engines_ready;
-                drop(admission);
+                let snapshot = || async {
+                    let admission = generation_admission(imports).await;
+                    let active = self.tasks.running().await?;
+                    let can_start = admission.is_ok() && active.is_none() && engines_ready;
+                    Ok::<_, ServiceError>((active, can_start))
+                };
+                #[cfg(not(windows))]
+                let (active, can_start) = snapshot().await?;
+                #[cfg(windows)]
+                let (active, can_start) = status_with_gpu(
+                    snapshot,
+                    crate::engines::gpu_selection::inventory_for_status(&self.engines),
+                )
+                .await?;
                 Ok(
                     json!({"app_version":env!("CARGO_PKG_VERSION"),"engines":engines.into_iter().map(public_engine_status).collect::<Vec<_>>(),"authorized_input_roots":self.settings.input_roots,"capabilities":generation_capabilities(),"generation_policy_version":crate::pipeline::generation_policy::VERSION,
                     "geometry_assistance":geometry,

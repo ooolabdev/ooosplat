@@ -27,13 +27,25 @@ impl Topology {
     pub fn find(&self, adapter: &AdapterRecord) -> Option<&PhysicalAdapter> {
         let gpu = unique(self.display.iter().filter(|p| match &adapter.pci_bus_id {
             Some(bus) => same_pci(&p.pci_bus_id, bus),
-            None => p.vendor_id == adapter.vendor_id && p.device_id == adapter.device_id,
+            // Keep unresolved twins in the count. A missing device ID is
+            // not evidence that a second renderer of this model is different.
+            None => {
+                (p.vendor_id == adapter.vendor_id && p.device_id == adapter.device_id)
+                    || ((p.vendor_id == 0 || p.device_id == 0)
+                        && same_model(&p.name, &adapter.name))
+            }
         }))?;
-        (!gpu.pci_bus_id.is_empty()
+        (ooo_splat_inference::native_adapter::pci_address(&gpu.pci_bus_id).is_some()
             && gpu.vendor_id == adapter.vendor_id
             && gpu.device_id == adapter.device_id
             && gpu.luid != 0
             && self.display.iter().filter(|d| d.luid == gpu.luid).count() == 1
+            && self
+                .display
+                .iter()
+                .filter(|d| same_pci(&d.pci_bus_id, &gpu.pci_bus_id))
+                .count()
+                == 1
             && same_model(&gpu.name, &adapter.name))
         .then_some(gpu)
     }
@@ -119,7 +131,7 @@ pub(super) async fn detect() -> Option<Topology> {
     static DISPLAY: DriverProbe<PhysicalAdapter> = DriverProbe::new();
     static CUDA: DriverProbe<CudaDevice> = DriverProbe::new();
     let (display, cuda) = tokio::join!(
-        DISPLAY.bounded(ooo_splat_inference::windows_adapter::enumerate),
+        DISPLAY.bounded(ooo_splat_inference::windows_adapter::enumerate_for_selection),
         CUDA.bounded(cuda_devices)
     );
     Some(Topology { display, cuda })

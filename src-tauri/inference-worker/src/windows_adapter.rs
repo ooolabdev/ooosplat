@@ -104,6 +104,29 @@ pub fn inventory() -> Option<Vec<PhysicalAdapter>> {
 /// Preserve unresolved hardware for ambiguity checks. An empty address is
 /// never a selectable device or a source of positive binding evidence.
 pub fn enumerate() -> Option<Vec<PhysicalAdapter>> {
+    enumerate_renderers(false)
+}
+
+/// Host selection must see even an unresolved twin. Keep the worker's
+/// counter queries restricted to known vendors and nonzero LUIDs.
+pub fn enumerate_for_selection() -> Option<Vec<PhysicalAdapter>> {
+    enumerate_renderers(true)
+}
+
+fn renderer_pci(
+    pci: Option<String>,
+    vendor: u32,
+    luid: u64,
+    for_selection: bool,
+) -> Option<String> {
+    let pci = pci?; // A proven non-renderer is excluded in both views.
+    if vendor == 0 || luid == 0 {
+        return for_selection.then(String::new);
+    }
+    Some(pci)
+}
+
+fn enumerate_renderers(for_selection: bool) -> Option<Vec<PhysicalAdapter>> {
     let mut devices = Vec::new();
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
@@ -131,17 +154,17 @@ pub fn enumerate() -> Option<Vec<PhysicalAdapter>> {
                 String::from_utf16_lossy(&d.Description).trim_end_matches('\0')
             );
             if d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32 != 0
-                || matches!(d.VendorId, 0 | 0x1414 | 0x15ad | 0x80ee | 0x1af4)
+                || matches!(d.VendorId, 0x1414 | 0x15ad | 0x80ee | 0x1af4)
+                || (d.VendorId == 0 && !for_selection)
             {
                 continue;
             }
-            let Some(pci_bus_id) = address(d.AdapterLuid) else {
+            let luid = (d.AdapterLuid.HighPart as u64) << 32 | u64::from(d.AdapterLuid.LowPart);
+            let Some(pci_bus_id) =
+                renderer_pci(address(d.AdapterLuid), d.VendorId, luid, for_selection)
+            else {
                 continue;
             };
-            let luid = (d.AdapterLuid.HighPart as u64) << 32 | u64::from(d.AdapterLuid.LowPart);
-            if luid == 0 {
-                continue;
-            }
             let name = String::from_utf16_lossy(
                 &d.Description[..d
                     .Description
@@ -172,6 +195,23 @@ fn local_wddm_inventory() {
             "index={} pci={} name={}",
             gpu.preferred_index, gpu.pci_bus_id, gpu.name
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn unresolved_identity_only_blocks_ambiguous_host_selection_and_never_reaches_counters() {
+    let pci = Some("0000:00:02.0".to_owned());
+    for (vendor, luid) in [(0x8086, 0), (0, 17)] {
+        assert_eq!(
+            renderer_pci(pci.clone(), vendor, luid, true).as_deref(),
+            Some("")
+        );
+        assert_eq!(renderer_pci(pci.clone(), vendor, luid, false), None);
+        assert_eq!(renderer_pci(None, vendor, luid, true), None);
+    }
+    for for_selection in [true, false] {
+        assert_eq!(renderer_pci(pci.clone(), 0x8086, 17, for_selection), pci);
     }
 }
 

@@ -262,6 +262,9 @@ struct AdapterRecord {
     pci_bus_id: Option<String>,
     driver: Option<String>,
     backend: Option<String>,
+    // Only an explicitly empty PCI field is evidence for folding duplicate
+    // rows. Compare the full diagnostic, including driver-specific fields.
+    empty_pci_record: Option<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -279,16 +282,99 @@ fn inventory_key(paths: &EnginePaths) -> InventoryKey {
     }
 }
 
-static INVENTORY_CACHE: OnceLock<Mutex<Option<(Instant, InventoryKey, GpuInventory)>>> =
-    OnceLock::new();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InventoryQuery {
+    Cached,
+    Refresh,
+    #[cfg(windows)]
+    Status,
+}
+
+#[derive(Default)]
+struct InventoryCache {
+    ready: Option<(Instant, InventoryKey, GpuInventory)>,
+    // A transient failure throttles status polling only. An explicit
+    // refresh or a real task must always get a fresh attempt.
+    #[cfg(windows)]
+    failed: Option<(Instant, InventoryKey)>,
+}
+
+#[cfg(windows)]
+const STATUS_RETRY: Duration = Duration::from_secs(60);
+
+impl InventoryCache {
+    fn begin(&mut self, key: &InventoryKey, query: InventoryQuery) -> Result<Option<GpuInventory>> {
+        if query != InventoryQuery::Refresh {
+            if let Some((recorded, saved_key, value)) = &self.ready {
+                if saved_key == key && recorded.elapsed() <= INVENTORY_TTL {
+                    return Ok(Some(value.clone()));
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            if query == InventoryQuery::Status
+                && self
+                    .failed
+                    .as_ref()
+                    .is_some_and(|(time, saved)| saved == key && time.elapsed() < STATUS_RETRY)
+            {
+                return Err(SplatError::Process("GPU_SELECTION_UNAVAILABLE".into()));
+            }
+            // Invalidate before awaiting the probe, including cancellation.
+            self.ready = None;
+            self.failed = None;
+        }
+        Ok(None)
+    }
+
+    fn finish(
+        &mut self,
+        paths: &EnginePaths,
+        key: InventoryKey,
+        detected: Result<GpuInventory>,
+    ) -> Result<GpuInventory> {
+        let value = detected.and_then(|value| {
+            if value.devices.is_empty() {
+                Err(SplatError::Process("GPU_SELECTION_UNAVAILABLE".into()))
+            } else {
+                Ok(value)
+            }
+        });
+        #[cfg(windows)]
+        if value.is_err() {
+            self.failed = Some((Instant::now(), key));
+            return value;
+        }
+        let value = value?;
+        if key == inventory_key(paths) {
+            self.ready = Some((Instant::now(), key, value.clone()));
+        } else if cfg!(windows) {
+            return Err(SplatError::Process("GPU_SELECTION_UNAVAILABLE".into()));
+        }
+        Ok(value)
+    }
+}
+
+static INVENTORY_CACHE: OnceLock<Mutex<InventoryCache>> = OnceLock::new();
 
 pub async fn inventory(paths: &EnginePaths, refresh: bool) -> Result<GpuInventory> {
-    inventory_with_verified_acceleration(paths, refresh, None).await
+    let query = if refresh {
+        InventoryQuery::Refresh
+    } else {
+        InventoryQuery::Cached
+    };
+    inventory_with_verified_acceleration(paths, query, None).await
+}
+
+#[cfg(windows)]
+pub(crate) async fn inventory_for_status(paths: &EnginePaths) -> Result<GpuInventory> {
+    inventory_with_verified_acceleration(paths, InventoryQuery::Status, None).await
 }
 
 async fn inventory_with_verified_acceleration(
     paths: &EnginePaths,
-    refresh: bool,
+    query: InventoryQuery,
     verified: Option<&ColmapAccelerationStatus>,
 ) -> Result<GpuInventory> {
     #[cfg(feature = "e2e")]
@@ -302,15 +388,11 @@ async fn inventory_with_verified_acceleration(
     if !paths.brush.is_file() {
         return Ok(test_inventory());
     }
-    let cache = INVENTORY_CACHE.get_or_init(|| Mutex::new(None));
+    let cache = INVENTORY_CACHE.get_or_init(Default::default);
     let mut guard = cache.lock().await;
     let key = inventory_key(paths);
-    if !refresh {
-        if let Some((recorded, saved_key, value)) = guard.as_ref() {
-            if saved_key == &key && recorded.elapsed() <= INVENTORY_TTL {
-                return Ok(value.clone());
-            }
-        }
+    if let Some(value) = guard.begin(&key, query)? {
+        return Ok(value);
     }
     let (adapters, (nvidia, nvidia_identities), topology, auxiliary, automatic) = tokio::join!(
         probe_brush_adapters(&paths.brush),
@@ -329,13 +411,17 @@ async fn inventory_with_verified_acceleration(
         async {
             match verified {
                 Some(status) => status.clone(),
-                None if refresh => check_colmap_acceleration(paths).await,
+                None if query == InventoryQuery::Refresh => check_colmap_acceleration(paths).await,
                 None => check_colmap_acceleration_cached(paths).await,
             }
         }
     );
+    let adapters = match adapters {
+        Ok(adapters) => adapters,
+        Err(error) => return guard.finish(paths, key, Err(error)),
+    };
     let mut value = join_inventory(
-        adapters?,
+        adapters,
         nvidia,
         nvidia_identities,
         &automatic,
@@ -344,7 +430,7 @@ async fn inventory_with_verified_acceleration(
     if let Some(platform) = NativePlatform::current() {
         platform.bind_inventory(&mut value, &auxiliary);
         if platform == NativePlatform::Apple {
-            if let Some((_, _, previous)) = guard.as_ref() {
+            if let Some((_, _, previous)) = guard.ready.as_ref() {
                 for old in &previous.devices {
                     let current = value.find(&old.selection());
                     if current.and_then(|d| d.physical.as_ref()) != old.physical.as_ref() {
@@ -357,13 +443,7 @@ async fn inventory_with_verified_acceleration(
             }
         }
     }
-    if value.devices.is_empty() {
-        return Err(SplatError::Process("GPU_SELECTION_UNAVAILABLE".into()));
-    }
-    if key == inventory_key(paths) {
-        *guard = Some((Instant::now(), key, value.clone()));
-    }
-    Ok(value)
+    guard.finish(paths, key, Ok(value))
 }
 
 #[cfg(test)]
@@ -400,7 +480,9 @@ pub(crate) async fn resolve(
 ) -> Result<(ResolvedHardwarePlan, ColmapAccelerationStatus)> {
     // Task admission already performed a fresh COLMAP capability and device
     // check. Do not run all six help commands again to resolve this selection.
-    let inventory = inventory_with_verified_acceleration(paths, true, Some(&automatic)).await?;
+    let inventory =
+        inventory_with_verified_acceleration(paths, InventoryQuery::Refresh, Some(&automatic))
+            .await?;
     let first;
     let selection = if let Some(selection) = selection {
         selection
@@ -551,20 +633,31 @@ fn parse_adapter_records(text: &str) -> Vec<AdapterRecord> {
     let mut records = Vec::new();
     // The deliberate invalid-device probe prints the complete adapter list in
     // one diagnostic. Restrict parsing to that list so a logger repeating the
-    // same diagnostic cannot manufacture duplicate devices. Devices inside
-    // the list are intentionally not deduplicated: two identical boards are
-    // distinct selectable adapters even when a platform omits PCI identity.
+    // same diagnostic cannot manufacture duplicate devices. Allocate CubeCL
+    // ordinals inside that list before any physical identity checks.
     let Some((_, adapter_list)) = text.split_once("adapters [") else {
         return records;
     };
     let mut rest = adapter_list;
     while let Some(start) = rest.find("AdapterInfo {") {
+        if cfg!(windows) {
+            let prefix = rest[..start].trim();
+            if prefix.starts_with(']') {
+                break;
+            }
+            if !matches!(prefix, "" | ",") {
+                return Vec::new();
+            }
+        }
         rest = &rest[start + "AdapterInfo {".len()..];
         let Some(end) = rest.find('}') else { break };
         let body = &rest[..end];
         rest = &rest[end + 1..];
-        let Some(name) = quoted(body, "name: \"") else {
-            continue;
+        let name = match quoted(body, "name: \"") {
+            Some(name) => name,
+            // An unidentifiable adapter still occupies its CubeCL ordinal.
+            None if cfg!(windows) => "",
+            None => continue,
         };
         let Some(device_type) = scalar(body, "device_type: ") else {
             continue;
@@ -580,7 +673,8 @@ fn parse_adapter_records(text: &str) -> Vec<AdapterRecord> {
         let device_id = scalar(body, "device: ")
             .and_then(|value| value.parse().ok())
             .unwrap_or_default();
-        let pci_bus_id = quoted(body, "device_pci_bus_id: \"")
+        let pci = quoted(body, "device_pci_bus_id: \"");
+        let pci_bus_id = pci
             .filter(|value| !value.is_empty() && *value != "0000:00:00.0")
             .map(str::to_owned);
         let driver = quoted(body, "driver: \"").map(str::to_owned);
@@ -602,7 +696,11 @@ fn parse_adapter_records(text: &str) -> Vec<AdapterRecord> {
             pci_bus_id,
             driver,
             backend,
+            empty_pci_record: (pci == Some("")).then(|| body.trim().to_owned()),
         });
+    }
+    if cfg!(windows) && !rest.trim_start().starts_with(']') {
+        return Vec::new();
     }
     records
 }
@@ -627,6 +725,32 @@ fn build_inventory(
     join_inventory(adapters, nvidia, nvidia_identities, automatic, None)
 }
 
+fn redundant_windows_row(
+    adapter: &AdapterRecord,
+    adapters: &[AdapterRecord],
+    topology: &native::Topology,
+) -> bool {
+    let Some(record) = &adapter.empty_pci_record else {
+        return false;
+    };
+    if adapter.backend.as_deref() != Some("Vulkan")
+        || adapter.vendor_id == 0
+        || adapter.device_id == 0
+    {
+        return false;
+    }
+    let mut group = adapters.iter().filter(|other| {
+        other.vendor_id == adapter.vendor_id && other.device_id == adapter.device_id
+    });
+    let Some(first) = group.next() else {
+        return false;
+    };
+    first.index < adapter.index
+        && first.empty_pci_record.as_ref() == Some(record)
+        && group.all(|other| other.empty_pci_record.as_ref() == Some(record))
+        && topology.find(adapter).is_some()
+}
+
 fn join_inventory(
     adapters: Vec<AdapterRecord>,
     nvidia: Vec<GpuDeviceInfo>,
@@ -634,6 +758,12 @@ fn join_inventory(
     automatic: &ColmapAccelerationStatus,
     topology: Option<&native::Topology>,
 ) -> GpuInventory {
+    // Only remove proven aliases. Unmatched/ambiguous rows must continue
+    // to count against missing-PCI receipts and auxiliary bindings.
+    let adapters: Vec<_> = adapters
+        .iter()
+        .filter(|a| !topology.is_some_and(|t| redundant_windows_row(a, &adapters, t)))
+        .collect();
     let mut model_counts = HashMap::<String, usize>::new();
     for adapter in &adapters {
         *model_counts
@@ -643,7 +773,7 @@ fn join_inventory(
     let mut nvidia_ordinals = HashMap::<String, usize>::new();
     let mut devices = Vec::with_capacity(adapters.len());
     let mut preferred = None;
-    let adapters = adapters.iter().filter(|adapter| {
+    let adapters = adapters.iter().copied().filter(|adapter| {
         topology.is_none()
             || (adapter.backend.as_deref() == Some("Vulkan")
                 && adapter.vendor_id != 0
@@ -673,6 +803,10 @@ fn join_inventory(
         };
         let normalized = normalize_name(&adapter.name);
         let duplicate_model = model_counts.get(&normalized).copied().unwrap_or(0) > 1;
+        if topology.is_some() && duplicate_model && adapter.pci_bus_id.is_none() {
+            // This row could not pass the missing-PCI launch check.
+            continue;
+        }
         let pci_identity = adapter
             .pci_bus_id
             .as_deref()
@@ -890,7 +1024,7 @@ pub(crate) async fn selected_device(
             });
     }
     let cached = INVENTORY_CACHE.get()?.lock().await;
-    let (_, key, inventory) = cached.as_ref()?;
+    let (_, key, inventory) = cached.ready.as_ref()?;
     if *key != inventory_key(paths) {
         return None;
     }
@@ -1042,6 +1176,7 @@ mod tests {
             pci_bus_id: Some(bus.into()),
             driver: None,
             backend: Some("Vulkan".into()),
+            empty_pci_record: None,
         };
         let automatic = ColmapAccelerationStatus {
             backend: ColmapBackend::Cpu,
@@ -1103,6 +1238,7 @@ mod tests {
             pci_bus_id: Some("0000:01:00.0".into()),
             driver: None,
             backend: Some("Vulkan".into()),
+            empty_pci_record: None,
         };
         assert_eq!(
             local_device_id(&adapter(0), None),
@@ -1121,6 +1257,7 @@ mod tests {
             pci_bus_id: (slot > 0).then(|| format!("0000:{slot:02x}:00.0")),
             driver: None,
             backend: Some("Vulkan".into()),
+            empty_pci_record: None,
         }
     }
 
@@ -1160,6 +1297,276 @@ mod tests {
             },
             detected_nvidia_device_count: 2,
         }
+    }
+
+    // The two Brush records are from #108. The report did not include a
+    // Windows topology, so the DXGI/KMT identity here is synthetic.
+    const UHD: &str = r#"AdapterInfo { name: "Intel(R) UHD Graphics 770", vendor: 32902, device: 42880, device_type: IntegratedGpu, device_pci_bus_id: "", driver: "Intel Corporation", driver_info: "101.5590", backend: Vulkan, subgroup_min_size: 8, subgroup_max_size: 32, ... }"#;
+
+    fn uhd_board() -> ooo_splat_inference::PhysicalAdapter {
+        ooo_splat_inference::PhysicalAdapter {
+            name: "Intel(R) UHD Graphics 770".into(),
+            vendor_id: 0x8086,
+            device_id: 0xa780,
+            pci_bus_id: "0000:00:02.0".into(),
+            luid: 17,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn repeated_empty_pci_vulkan_rows_bind_one_proven_board_and_verify_brush() {
+        let rows = parse_adapter_records(&format!(
+            "No Discrete GPU device found, adapters [{UHD}, {UHD}]"
+        ));
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].index, rows[1].index), (0, 1));
+        let gpu = uhd_board();
+        let topology = native::Topology {
+            display: vec![gpu.clone()],
+            cuda: vec![],
+        };
+        let inventory = join_inventory(rows, vec![], vec![], &automatic(), Some(&topology));
+        assert_eq!(inventory.devices.len(), 1);
+        let selected = &inventory.devices[0];
+        assert_eq!(selected.physical.as_ref(), Some(&gpu));
+        assert_eq!(
+            selected.selection_confidence,
+            SelectionConfidence::PciIdentity
+        );
+        assert!(!selected.duplicate_model);
+        assert_eq!(selected.geometry_adapter.as_ref().unwrap().pci_bus_id, None);
+        let (plan, status) = selected_hardware(selected, &automatic());
+        assert_eq!(plan.brush_device, "IntegratedGpu(0)");
+        assert_eq!(status.backend, ColmapBackend::Cpu);
+        let line = format!("Created wgpu compute server on device {UHD}");
+        assert!(brush_matches(&line, &gpu, &plan.brush_device, true));
+        assert!(!brush_matches(&line, &gpu, &plan.brush_device, false));
+        for wrong in [
+            line.replace("\"\"", "\"0000:00:03.0\""),
+            line.replace("42880", "42881"),
+            line.replace("IntegratedGpu", "DiscreteGpu"),
+            line.replace("Vulkan", "Dx12"),
+        ] {
+            assert!(!brush_matches(&wrong, &gpu, &plan.brush_device, true));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn repeated_diagnostic_is_one_list_and_folding_preserves_original_kind_ordinals() {
+        let skipped = UHD
+            .replace("Intel(R) UHD Graphics 770", "Unsupported")
+            .replace("42880", "1")
+            .replace("Vulkan", "Dx12");
+        let later = UHD
+            .replace("Graphics 770", "Graphics 780")
+            .replace("42880", "42881");
+        let discrete = r#"AdapterInfo { name: "GPU 4318", vendor: 4318, device: 11, device_type: DiscreteGpu, device_pci_bus_id: "0000:01:00.0", backend: Vulkan }"#;
+        let log = format!("adapters [{skipped}, {UHD}, {discrete}, {UHD}, {later}]");
+        let records = parse_adapter_records(&format!("{log}\n{log}"));
+        assert_eq!(records.len(), 5);
+        assert!(parse_adapter_records(&format!("adapters [{UHD}, ")).is_empty());
+        let mut other = uhd_board();
+        other.device_id += 1;
+        other.name = "Intel(R) UHD Graphics 780".into();
+        other.pci_bus_id = "0000:00:03.0".into();
+        other.luid += 1;
+        let mut topology = native::Topology {
+            display: vec![other, board(0x10de, 1), uhd_board()],
+            cuda: vec![],
+        };
+        let joined = join_inventory(
+            records.clone(),
+            vec![],
+            vec![],
+            &automatic(),
+            Some(&topology),
+        );
+        assert_eq!(
+            joined
+                .devices
+                .iter()
+                .map(GpuDeviceOption::cubecl_device)
+                .collect::<Vec<_>>(),
+            ["IntegratedGpu(1)", "DiscreteGpu(0)", "IntegratedGpu(3)"]
+        );
+        let intel = &joined.devices[0];
+        assert!(!joined.single_physical(intel));
+        assert!(joined.devices[1].recommended);
+        assert!(joined.first_selection(&Default::default()).is_none());
+        let reordered = join_inventory(
+            parse_adapter_records(&format!("adapters [{UHD}]")),
+            vec![],
+            vec![],
+            &automatic(),
+            Some(&topology),
+        );
+        assert_eq!(
+            reordered.find(&intel.selection()).unwrap().cubecl_device(),
+            "IntegratedGpu(0)"
+        );
+        topology.display.pop();
+        let removed = join_inventory(records, vec![], vec![], &automatic(), Some(&topology));
+        assert!(removed.find(&intel.selection()).is_none());
+        assert_eq!(removed.devices.len(), 2);
+    }
+
+    #[test]
+    fn empty_pci_aliases_require_complete_unique_topology_and_identical_vulkan_evidence() {
+        let join = |second: &str, display| {
+            let adapters = parse_adapter_records(&format!("adapters [{UHD}, {second}]"));
+            assert_eq!(adapters.len(), 2);
+            join_inventory(
+                adapters,
+                vec![],
+                vec![],
+                &automatic(),
+                Some(&native::Topology {
+                    display,
+                    cuda: vec![],
+                }),
+            )
+        };
+        let one = uhd_board();
+        for different in [
+            UHD.replace("Vulkan", "Dx12"),
+            UHD.replace("IntegratedGpu", "DiscreteGpu"),
+            UHD.replace("770", "780"),
+            UHD.replace("101.5590", "101.5591"),
+            UHD.replace("42880", "42881"),
+            UHD.replace("device_pci_bus_id: \"\", ", ""),
+        ] {
+            assert!(
+                join(&different, vec![one.clone()]).devices.is_empty(),
+                "{different}"
+            );
+        }
+        assert!(join(UHD, vec![]).devices.is_empty());
+        for (bus, luid) in [
+            ("", 17),
+            ("0000:00:00.0", 17),
+            ("0000:00:20.0", 17),
+            ("0000:00:02.0", 0),
+        ] {
+            let mut invalid = one.clone();
+            invalid.pci_bus_id = bus.into();
+            invalid.luid = luid;
+            assert!(join(UHD, vec![invalid]).devices.is_empty());
+        }
+        let mut twin = one.clone();
+        twin.luid += 1;
+        twin.pci_bus_id = "0000:00:03.0".into();
+        let mut no_pci = twin.clone();
+        no_pci.pci_bus_id.clear();
+        let mut unknown = no_pci.clone();
+        unknown.vendor_id = 0;
+        let mut conflict = board(0x10de, 1);
+        conflict.luid = one.luid;
+        let mut same_bus = board(0x10de, 1);
+        same_bus.pci_bus_id.clone_from(&one.pci_bus_id);
+        for unresolved in [twin, no_pci, unknown, conflict, same_bus] {
+            assert!(join(UHD, vec![one.clone(), unresolved]).devices.is_empty());
+        }
+    }
+
+    #[test]
+    fn explicit_pci_twins_win_over_empty_rows_and_require_matching_receipts() {
+        let first = uhd_board();
+        let mut second = first.clone();
+        second.pci_bus_id = "0000:00:03.0".into();
+        second.luid += 1;
+        let row = |gpu: &ooo_splat_inference::PhysicalAdapter| {
+            UHD.replace("\"\"", &format!("\"{}\"", gpu.pci_bus_id))
+        };
+        let text = format!("adapters [{UHD}, {}, {UHD}, {}]", row(&first), row(&second));
+        let topology = native::Topology {
+            display: vec![second.clone(), first.clone()],
+            cuda: vec![],
+        };
+        let inventory = join_inventory(
+            parse_adapter_records(&text),
+            vec![],
+            vec![],
+            &automatic(),
+            Some(&topology),
+        );
+        assert_eq!(inventory.devices.len(), 2);
+        let [a, b] = inventory.devices.as_slice() else {
+            unreachable!()
+        };
+        assert_eq!((a.adapter_index, b.adapter_index), (1, 3));
+        assert_ne!(a.local_device_id, b.local_device_id);
+        assert!(a.duplicate_model && b.duplicate_model);
+        assert_eq!(
+            a.geometry_adapter.as_ref().unwrap().pci_bus_id,
+            Some(first.pci_bus_id.clone())
+        );
+        let line = |info: &str| format!("Created wgpu compute server on device {info}");
+        assert!(brush_matches(
+            &line(&row(&first)),
+            &first,
+            &a.cubecl_device(),
+            false
+        ));
+        assert!(!brush_matches(
+            &line(&row(&second)),
+            &first,
+            &a.cubecl_device(),
+            false
+        ));
+        assert!(!brush_matches(
+            &line(UHD),
+            &first,
+            &a.cubecl_device(),
+            false
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_inventory_refresh_invalidates_success_and_only_throttles_status() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = EnginePaths {
+            root: root.path().into(),
+            brush: root.path().join("brush"),
+            colmap: root.path().join("colmap/bin/colmap"),
+            ffmpeg: root.path().join("ffmpeg"),
+            ffprobe: root.path().join("ffprobe"),
+        };
+        let key = || inventory_key(&paths);
+        let mut cache = InventoryCache::default();
+        use InventoryQuery::*;
+        for failure in [
+            Err(SplatError::Process("probe".into())),
+            Ok(GpuInventory {
+                devices: vec![],
+                ..test_inventory()
+            }),
+        ] {
+            assert!(cache.begin(&key(), Refresh).unwrap().is_none());
+            cache.finish(&paths, key(), Ok(test_inventory())).unwrap();
+            assert!(cache.begin(&key(), Status).unwrap().is_some());
+            assert!(cache.begin(&key(), Refresh).unwrap().is_none());
+            assert!(cache.ready.is_none());
+            assert!(cache.finish(&paths, key(), failure).is_err());
+            assert!(cache.begin(&key(), Status).is_err());
+            assert!(cache.begin(&key(), Cached).unwrap().is_none());
+        }
+        assert!(cache
+            .finish(&paths, key(), Err(SplatError::Cancelled))
+            .is_err());
+        cache.failed.as_mut().unwrap().0 -= STATUS_RETRY;
+        assert!(cache.begin(&key(), Status).unwrap().is_none());
+        cache.finish(&paths, key(), Ok(test_inventory())).unwrap();
+        assert!(cache.begin(&key(), Status).unwrap().is_some());
+        let previous = key();
+        std::fs::File::create_new(&paths.brush).unwrap();
+        assert!(cache.begin(&key(), Status).unwrap().is_none());
+        assert!(cache
+            .finish(&paths, previous, Ok(test_inventory()))
+            .is_err());
+        assert!(cache.ready.is_none());
     }
 
     #[test]
@@ -1538,6 +1945,7 @@ mod tests {
                 pci_bus_id: Some(bus.into()),
                 driver: None,
                 backend: Some("Vulkan".into()),
+                empty_pci_record: None,
             })
             .collect();
         let device = |index| GpuDeviceInfo {
