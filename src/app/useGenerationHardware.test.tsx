@@ -8,7 +8,7 @@ import { deviceSelection, GeometryCapabilityState } from "../components/Generati
 import { savedNormalsOnly } from "../components/TaskConfiguration";
 import { LanguageProvider } from "../i18n";
 import { createGenerationDraft, type TaskDraft } from "./taskWorkspace";
-import { useGenerationHardware } from "./useGenerationHardware";
+import { normalsOnly, useGenerationHardware } from "./useGenerationHardware";
 import { savedTaskInputs, useTaskProjectDetail } from "./useTaskProjectDetail";
 
 const mocks = vi.hoisted(() => ({
@@ -157,10 +157,12 @@ it("invalidates stale receipts on failed model verification and recovers only by
   expect(harness.current.readyFor(first, first.gpuSelection)).toBe(true);
 });
 
-it("qualifies masked inputs with inference alone, then fills in full geometry after masks are cleared", async () => {
+it("checks full geometry for ignored foreground and only inference for a transparent background", async () => {
   const gpu = deviceSelection(devices[0]);
   const source = { id: "media", source: { kind: "video", path: "a.mov" }, projection: "perspective", imageMatchingStrategy: "sequential" } as const;
   const masked: TaskDraft = { ...createGenerationDraft(1), gpuSelection: gpu, inputs: { mode: "materials",
+    items: [{ ...source, masks: { background: { kind: "sourceAlpha" }, foreground: null } }] } };
+  const foreground: TaskDraft = { ...masked, inputs: { mode: "materials",
     items: [{ ...source, masks: { foreground: { kind: "sourceAlpha" }, background: null } }] } };
   const cleared: TaskDraft = { ...masked, inputs: { mode: "materials", items: [{ ...source, masks: { foreground: null, background: null } }] } };
   const harness = hardwareHarness();
@@ -174,17 +176,30 @@ it("qualifies masked inputs with inference alone, then fills in full geometry af
   expect(harness.current.selectedCapability?.views).toEqual({ normalsOnly: ready.normalsOnly });
   expect(harness.current.readyFor(masked, gpu)).toBe(true);
   expect(harness.current.readyFor(cleared, gpu)).toBe(false);
+  expect(harness.current.readyFor(foreground, gpu)).toBe(false);
   const full = deferred<GeometryCapabilityViews>();
   mocks.checkGeometryCapabilities.mockReturnValueOnce(full.promise);
-  await harness.show(cleared);
+  await harness.show(foreground);
   expect(mocks.checkGeometryCapabilities).toHaveBeenCalledExactlyOnceWith(gpu, false);
   expect(harness.current.capability).toBeNull();
   expect(harness.current.selectedCapability?.checking).toBe(true);
   await act(async () => full.resolve(ready));
+  expect(harness.current.readyFor(foreground, gpu)).toBe(true);
+  await harness.show(cleared);
   expect(harness.current.readyFor(cleared, gpu)).toBe(true);
+  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledOnce();
   await harness.show(masked);
   expect(mocks.checkGeometryCapability).toHaveBeenCalledOnce();
   expect(harness.current.capability).toEqual(ready.normalsOnly);
+});
+
+it("applies the same foreground and background distinction to imported COLMAP views", () => {
+  const draft = createGenerationDraft(1);
+  const alpha = { kind: "sourceAlpha" } as const;
+  for (const background of [null, alpha]) {
+    const input = { model: "sparse", images: "images", masks: { foreground: alpha, background } };
+    expect(normalsOnly({ ...draft, inputs: { mode: "colmap", input } })).toBe(!!background);
+  }
 });
 
 it("interrupts a full check on switching to alpha and never caches a cancelled normals check", async () => {

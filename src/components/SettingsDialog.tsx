@@ -1,4 +1,5 @@
-import { Cpu, Monitor, RefreshCw, Settings2, ShieldCheck, X } from "lucide-react";
+import { Cable, Cpu, Monitor, Package, RefreshCw, Search, ShieldCheck, X } from "lucide-react";
+import { ComponentsPanel, findComponent, type ComponentHealth, type ComponentKind } from "./ComponentsPanel";
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useI18n } from "../i18n";
 import type { TelemetryPreferences } from "../types/telemetry";
@@ -10,10 +11,12 @@ import { getGpuSettings, setGpuSettings } from "../lib/backend";
 import type { HardwareSettingsView } from "../types/pipeline";
 import { THEME_MODES, type AppearanceControl } from "../app/appearance";
 
-type SettingsSection = "interface" | "hardware" | "updates" | "privacy" | "mcp";
-const sections: SettingsSection[] = ["interface", "hardware", "updates", "privacy", "mcp"];
+const sections = ["interface", "hardware", "components", "updates", "privacy", "mcp"] as const;
+type SettingsSection = typeof sections[number];
+const icons = { interface: Monitor, hardware: Cpu, components: Package, updates: RefreshCw, privacy: ShieldCheck, mcp: Cable };
 
-export function SettingsDialog({ appearance, preferences, telemetryBusy, showRuntimePanel, onTelemetryChange, onRuntimePanelChange, onClose, updatePanel, onHardwareSaved }: {
+export function SettingsDialog({ initialSection = "interface", engines, model, appearance, preferences, telemetryBusy, showRuntimePanel, onTelemetryChange, onRuntimePanelChange, onClose, updatePanel, onHardwareSaved }: ComponentHealth & {
+  initialSection?: SettingsSection;
   appearance: AppearanceControl;
   updatePanel?: ReactNode;
   preferences: TelemetryPreferences | null;
@@ -25,21 +28,45 @@ export function SettingsDialog({ appearance, preferences, telemetryBusy, showRun
   onHardwareSaved?: (hardware: HardwareSettingsView) => void;
 }) {
   const { t } = useI18n();
-  const [section, setSection] = useState<SettingsSection>("interface");
+  const [section, setSection] = useState<SettingsSection>(initialSection);
+  const [query, setQuery] = useState("");
+  const search = useRef<HTMLInputElement>(null);
+  const [component, setComponent] = useState<ComponentKind>("sam");
+  const labels = { interface: t("settings.interface"), hardware: t("settings.hardware"), components: t("parts.title"),
+    updates: t("update.settingsTitle"), privacy: t("settings.privacy"), mcp: "MCP" };
   const [hardware, setHardware] = useState<HardwareSettingsView | null>(null);
   const [hardwareBusy, setHardwareBusy] = useState(false);
   const [hardwareError, setHardwareError] = useState<string | null>(null);
   const applePanel = usesAppleSiliconPanel(hardware);
   const tabs = useRef<Array<HTMLButtonElement | null>>([]);
+  const needle = query.trim().toLowerCase();
+  const hit = needle ? findComponent(needle, t) : undefined;
+  const matches = sections.filter(item => labels[item].toLowerCase().includes(needle)
+    || (item === "components" && hit)
+    || (item === "interface" && [t("settings.appearance"), t("settings.runtimePanel")].some(v => v.toLowerCase().includes(needle)))
+    || (item === "hardware" && t("settings.defaultGpu").toLowerCase().includes(needle)));
 
   useEffect(() => {
-    tabs.current[0]?.focus();
+    tabs.current[sections.indexOf(initialSection)]?.focus();
+  }, [initialSection]);
+
+  useEffect(() => {
     const closeOnEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
+      if (event.key === "/" && !event.ctrlKey && !event.metaKey && !event.altKey &&
+          !(event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement)) {
+        event.preventDefault();
+        search.current?.focus();
+      }
+      if (event.key === "Escape" && query) {
+        setQuery("");
+        return;
+      }
       if (event.key === "Escape") onClose();
     };
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [onClose]);
+  }, [query, onClose]);
 
   useEffect(() => {
     if (section !== "hardware" || hardware || hardwareBusy || hardwareError !== null) return;
@@ -58,41 +85,59 @@ export function SettingsDialog({ appearance, preferences, telemetryBusy, showRun
     finally { setHardwareBusy(false); }
   };
 
+  const select = (item: SettingsSection) => {
+    if (item === "components" && hit) setComponent(hit);
+    setQuery("");
+    setSection(item);
+    tabs.current[sections.indexOf(item)]?.focus();
+  };
   const selectFromKeyboard = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     let next = index;
-    if (event.key === "ArrowDown") next = (index + 1) % sections.length;
-    else if (event.key === "ArrowUp") next = (index - 1 + sections.length) % sections.length;
+    if (event.key === "ArrowDown" || event.key === "ArrowRight") next = (index + 1) % matches.length;
+    else if (event.key === "ArrowUp" || event.key === "ArrowLeft") next = (index - 1 + matches.length) % matches.length;
     else if (event.key === "Home") next = 0;
-    else if (event.key === "End") next = sections.length - 1;
+    else if (event.key === "End") next = matches.length - 1;
     else return;
     event.preventDefault();
-    setSection(sections[next]);
-    tabs.current[next]?.focus();
+    select(matches[next]);
   };
 
   return <div className="privacy-backdrop" role="presentation">
-    <section className="settings-dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title">
-      <header className="settings-heading">
-        <span className="settings-symbol"><Settings2 size={19} /></span>
-        <div><small>{t("settings.title")} / {section === "mcp" ? "MCP" : t(section === "interface" ? "settings.interface" : section === "hardware" ? "settings.hardware" : section === "updates" ? "update.settingsTitle" : "settings.privacy")}</small><h2 id="settings-title">{t("settings.title")}</h2></div>
-        <button type="button" aria-label={t("settings.closeAria")} onClick={onClose}><X size={18} /></button>
-      </header>
+    <section className="settings-dialog" role="dialog" aria-modal="true" aria-label={t("settings.title")}>
       <div className="settings-layout">
-        <nav className="settings-sidebar" aria-label={t("settings.categories")} role="tablist" aria-orientation="vertical">
-          {sections.map((item, index) => <button
+        <aside className="settings-rail">
+          <label className="settings-search">
+            <Search size={15} aria-hidden="true" />
+            <input ref={search} type="search" placeholder={t("settings.search")} aria-label={t("settings.search")}
+              value={query} onChange={e => setQuery(e.currentTarget.value)} onKeyDown={e => {
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === "Enter" && matches.length) { e.preventDefault(); select(matches[0]); }
+                if (e.key === "Escape" && query) { e.preventDefault(); setQuery(""); }
+              }} />
+            {!query && <kbd aria-hidden="true">/</kbd>}
+          </label>
+          {!matches.length && <p role="status">{t("settings.notFound")}</p>}
+          <nav className="settings-sidebar" aria-label={t("settings.categories")} role="tablist" aria-orientation="vertical">
+          {matches.map((item, index) => { const Icon = icons[item]; return <button
             key={item}
-            ref={(node) => { tabs.current[index] = node; }}
+            ref={(node) => { tabs.current[sections.indexOf(item)] = node; }}
             type="button"
             role="tab"
             id={`settings-tab-${item}`}
             aria-selected={section === item}
             aria-controls={`settings-panel-${item}`}
-            tabIndex={section === item ? 0 : -1}
-            onClick={() => setSection(item)}
+            tabIndex={(matches.includes(section) ? section === item : index === 0) ? 0 : -1}
+            onClick={() => select(item)}
             onKeyDown={(event) => selectFromKeyboard(event, index)}
-          >{item === "interface" ? <Monitor size={15} /> : item === "hardware" ? <Cpu size={15} /> : item === "updates" ? <RefreshCw size={15} /> : <ShieldCheck size={15} />}<span>{item === "mcp" ? "MCP" : t(item === "interface" ? "settings.interface" : item === "hardware" ? "settings.hardware" : item === "updates" ? "update.settingsTitle" : "settings.privacy")}</span></button>)}
-        </nav>
-        <div className="settings-content">
+          ><Icon size={15} /><span>{labels[item]}</span></button>; })}
+          </nav>
+        </aside>
+        <header className="settings-heading">
+          <h2><span>{t("top.settings")}</span><span aria-hidden="true">/</span>{labels[section]}</h2>
+          <button type="button" aria-label={t("settings.closeAria")} onClick={onClose}><X size={16} /></button>
+        </header>
+        <div key={section} className={section === "components" ? "settings-content settings-components" : "settings-content"}>
+          {section === "components" && <ComponentsPanel engines={engines} model={model} selected={component} onSelect={setComponent} />}
           {section === "interface" && <section id="settings-panel-interface" role="tabpanel" aria-labelledby="settings-tab-interface">
             <div className="settings-section-heading"><h3>{t("settings.interface")}</h3><p>{t("settings.interfaceHint")}</p></div>
             <div className="settings-row settings-appearance-row">

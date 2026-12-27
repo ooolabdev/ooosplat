@@ -1,4 +1,5 @@
 pub mod access;
+pub mod ai_mask;
 pub mod artifacts;
 pub mod ba_policy;
 pub mod brush_execution;
@@ -17,6 +18,7 @@ pub mod input_discovery;
 pub mod inputs;
 pub(crate) mod legacy_focal_cache;
 pub(crate) mod mapper_connection;
+pub(crate) mod mask_preview;
 pub mod material_masks;
 pub mod progress;
 pub mod publication;

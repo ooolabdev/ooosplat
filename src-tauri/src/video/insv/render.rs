@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(feature = "insv-gpu")]
 pub(super) mod gpu;
+mod preview;
 
 fn grid_step(size: usize) -> usize {
     (size / 480).clamp(2, 8)
@@ -167,6 +168,10 @@ impl<'a> Frame<'a> {
         let (s, c) = (PI * ((x as f64 + 0.5) / self.size as f64 - 1.0)).sin_cos();
         let (down, h) = (PI * ((y as f64 + 0.5) / self.size as f64 - 0.5)).sin_cos();
         let d = apply(&self.rotation.centre, &[s * h, down, c * h]);
+        self.project_node(d, seam)
+    }
+
+    fn project_node(&self, d: Vec3, seam: &Seam) -> Node {
         let (distance, shift) = seam.adjustment(d);
         let mut uv = std::array::from_fn(|l| self.project(l, d));
         if shift != 0.0 && uv.iter().all(Option::is_some) {

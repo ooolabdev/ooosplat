@@ -3179,6 +3179,8 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "bytemuck",
+ "icu_normalizer",
+ "icu_properties",
  "image",
  "objc2",
  "objc2-foundation",

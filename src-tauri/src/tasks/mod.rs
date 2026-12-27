@@ -1268,9 +1268,10 @@ impl TaskService {
                     if let Ok(state) =
                         serde_json::from_slice::<Box<crate::project::PipelineStateFile>>(&bytes)
                     {
-                        return Ok(crate::pipeline::runner::recorded_collection_alpha_channel(
-                            &state,
-                        ) == Some(true));
+                        return Ok(
+                            crate::pipeline::runner::reshoot_geometry_restriction(&state)
+                                == Some(true),
+                        );
                     }
                 }
             }
@@ -1415,6 +1416,19 @@ impl TaskService {
             inputs.check_identities()?;
         }
         let camera_policy = Some(crate::pipeline::inputs::CAMERA_GROUPING_POLICY_VERSION);
+        if let Some(crate::pipeline::inputs::GenerationInputs::Materials { items }) = &inputs {
+            let mut masks = items.iter().filter_map(|item| item.masks.as_deref());
+            if masks.clone().any(|m| m.uses_ai()) {
+                crate::mask_models::verify_installed(masks.any(|m| m.needs_detector()))
+                    .await
+                    .map_err(|_| {
+                        ServiceError::new(
+                            "MASK_MODELS_UNAVAILABLE",
+                            crate::pipeline::ai_mask::MISSING,
+                        )
+                    })?;
+            }
+        }
         let policy = parameters
             .as_ref()
             .and_then(|value| value.get("generationPolicy"))

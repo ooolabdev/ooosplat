@@ -97,7 +97,10 @@ async fn copy_frozen_reshoot_mask(
 /// width budget; applying the ordinary-photo limit a second time would discard
 /// spherical detail before matching. Native-resolution High ERP inputs keep the
 /// historical 4096-pixel feature cap, independently of training resolution.
-fn collection_feature_limits(quality: Quality, panorama_width: Option<u32>) -> (u32, u32) {
+pub(super) fn collection_feature_limits(
+    quality: Quality,
+    panorama_width: Option<u32>,
+) -> (u32, u32) {
     let preset = quality.preset();
     let max_size = panorama_width.map_or(preset.planned_sfm_max_image_size, |width| {
         width.min(match quality {
@@ -416,6 +419,19 @@ fn legacy_source_alpha_channel(state: &PipelineStateFile) -> Option<bool> {
     }
 }
 
+/// A frozen receipt separates a foreground occluder from a transparent
+/// target. Keep the original alpha fact in reshoot snapshots: old projects
+/// used the presence of *either* kind of mask for this decision.
+fn geometry_restriction(source: &SourceCheckpoint, mask_aware: bool) -> Option<bool> {
+    if mask_aware {
+        if let Some(receipt) = &source.mask_preparation {
+            let background = receipt.removes_background();
+            return (background || source.id != "__source").then_some(background);
+        }
+    }
+    source_alpha_channel(source)
+}
+
 /// Display/inspection evidence only. Do not read source images or infer a
 /// negative from an absent historical Alpha field. Generation still performs
 /// the authoritative frozen-batch check before choosing its geometry recipe.
@@ -432,7 +448,7 @@ pub(crate) fn recorded_collection_alpha_channel(state: &PipelineStateFile) -> Op
         if inputs
             .sources
             .iter()
-            .any(|source| source_alpha_channel(source) == Some(true))
+            .any(|source| geometry_restriction(source, inputs.mask_aware_geometry) == Some(true))
         {
             return Some(true);
         }
@@ -440,7 +456,7 @@ pub(crate) fn recorded_collection_alpha_channel(state: &PipelineStateFile) -> Op
             && !inputs.sources.is_empty()
             && inputs.sources.iter().all(|source| {
                 source.id != "__source"
-                    && source_alpha_channel(source) == Some(false)
+                    && geometry_restriction(source, inputs.mask_aware_geometry) == Some(false)
                     && (source.mask_preparation.is_some()
                         || source.ordinary_image_preparation_version
                             == Some(crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION))
@@ -452,6 +468,30 @@ pub(crate) fn recorded_collection_alpha_channel(state: &PipelineStateFile) -> Op
     legacy_source_alpha_channel(state)
         .filter(|alpha| *alpha)
         .or(saved)
+}
+
+/// A reshoot is a new task, not a resume. A complete set of typed receipts
+/// can disambiguate a previous "alpha" decision that included foreground.
+pub(crate) fn reshoot_geometry_restriction(state: &PipelineStateFile) -> Option<bool> {
+    if let Some(inputs) = &state.inputs {
+        if inputs.prepared
+            && !inputs.sources.is_empty()
+            && inputs.sources.iter().all(|source| {
+                source.mask_preparation.as_ref().is_some_and(|m| {
+                    !source.names.is_empty()
+                        && source.names.iter().all(|name| m.views.contains_key(name))
+                })
+            })
+        {
+            return Some(inputs.sources.iter().any(|source| {
+                source
+                    .mask_preparation
+                    .as_ref()
+                    .is_some_and(|m| m.removes_background())
+            }));
+        }
+    }
+    recorded_collection_alpha_channel(state)
 }
 
 /// Only trusted frozen ancestry can establish the old per-view Masked mode.
@@ -537,10 +577,18 @@ pub(super) fn collection_has_alpha_channel(
     })?;
     for source in &inputs.sources {
         crate::reconstruction::geometry::cancelled(cancel)?;
-        if source_alpha_channel(source) == Some(true) {
+        if geometry_restriction(source, inputs.mask_aware_geometry) == Some(true) {
             return Ok(true);
         }
         for batch in frozen_source_batches(&paths.project, state, source)? {
+            if inputs.mask_aware_geometry {
+                if let Some(receipt) = &batch.mask_preparation {
+                    if receipt.removes_background() {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+            }
             if batch_alpha_channel(&batch, &paths.frames, &paths.masks, cancel)? {
                 return Ok(true);
             }
@@ -789,7 +837,7 @@ impl PipelineRunner {
                         == Some("masked"),
                 });
             }
-            let foreground = source.root.join("work/foreground_masks");
+            let foreground = source.foreground_root();
             let mut expected_foreground = std::collections::BTreeMap::new();
             for batch in &source_batches {
                 if let Some(receipt) = &batch.mask_preparation {
@@ -1160,6 +1208,14 @@ impl PipelineRunner {
         state.camera_grouping_policy_version = self.camera_grouping_policy_version();
         state.ordinary_image_preparation_version = self.ordinary_image_preparation_version();
         if let Some(checkpoint) = state.inputs.as_mut() {
+            checkpoint.mask_aware_geometry = true;
+            if source_id.is_none() {
+                // Brush 1.3 sorts by camera Z, not ray distance. Near the
+                // 90-degree rim a farther splat can occlude a nearer one
+                // even with correct fisheye projection. Keep both optical
+                // centres and use forward-facing views on both routes.
+                checkpoint.insv_rig = insv_rig::plan(&checkpoint.request, true)?;
+            }
             checkpoint.camera_grouping_policy_version = state.camera_grouping_policy_version;
             checkpoint.ordinary_image_preparation_version =
                 state.ordinary_image_preparation_version;
@@ -1699,6 +1755,23 @@ impl PipelineRunner {
                                 crate::pipeline::feature_input::WhiteTemplates::new();
                             for (index, item) in items.iter().enumerate() {
                                 self.events.source(Some(&item.id));
+                                // Check the AI recipe before accepting saved pixels, not just when rebuilding.
+                                if let Some(binding) = checkpoint
+                                    .mask_bindings
+                                    .get(&item.id)
+                                    .filter(|_| item.masks.as_deref().is_some_and(|m| m.uses_ai()))
+                                {
+                                    let actual = super::masked_preparation::freeze_binding(
+                                        item,
+                                        self.process_manager.child_token(),
+                                    )
+                                    .await?;
+                                    if binding != &actual {
+                                        return Err(SplatError::Process(
+                                            crate::pipeline::material_masks::IDENTITY_ERROR.into(),
+                                        ));
+                                    }
+                                }
                                 if let Some(saved) = checkpoint.sources.iter().find(|s| {
                                     s.id == item.id
                                         && item.identity.as_deref() == Some(&s.identity)
@@ -1892,6 +1965,16 @@ impl PipelineRunner {
                                         );
                                         (r.working_width, r.working_height)
                                     };
+                                    if checkpoint.insv_rig.is_some() {
+                                        self.rig_spool.begin(
+                                            paths,
+                                            item.source.path(),
+                                            target.1,
+                                            a.plan.as_ref().map_or(usize::MAX, |p| {
+                                                p.estimated_frames as usize
+                                            }),
+                                        )?;
+                                    }
                                     let (prepared, mut mask_receipt) =
                                         if let Some(binding) = mask_binding.as_deref() {
                                             let (prepared, receipt) =
@@ -1904,6 +1987,7 @@ impl PipelineRunner {
                                                     target,
                                                     erp,
                                                     binding,
+                                                    checkpoint.insv_rig.is_some(),
                                                 ))
                                                 .await?;
                                             (prepared, Some(receipt))
@@ -2106,11 +2190,20 @@ impl PipelineRunner {
                                     {
                                         let item = item.clone();
                                         let work = paths.work.clone();
+                                        let brush = self.engines.brush.clone();
+                                        let batch = Box::pin(crate::pipeline::ai_mask::Batch::new(
+                                            paths,
+                                            &item,
+                                            &self.engines,
+                                            self.resolved_hardware(),
+                                            None,
+                                        ))
+                                        .await?;
                                         let (names, receipt) =
                                             crate::presets::spawn_pipeline_blocking(move || {
                                                 super::masked_preparation::prepare_stills(
-                                                    &item, &prefix, &work, erp, quality, &binding,
-                                                    &cancel, &progress,
+                                                    &brush, batch, &item, &prefix, &work, erp,
+                                                    quality, &binding, &cancel, &progress,
                                                 )
                                             })
                                             .await
@@ -2323,12 +2416,16 @@ impl PipelineRunner {
                     manager.write_state(&paths.state, &state).await?;
                 }
                 GenerationAction::ExtractFeatures => {
-                    if checkpoint.sources.iter().any(|source| {
-                        source
-                            .mask_preparation
-                            .as_ref()
-                            .is_some_and(|receipt| !receipt.foreground().is_empty())
-                    }) {
+                    // A lens' blind sector is always ignored, even when the
+                    // user has not supplied a foreground mask.
+                    if checkpoint.insv_rig.is_some()
+                        || checkpoint.sources.iter().any(|source| {
+                            source
+                                .mask_preparation
+                                .as_ref()
+                                .is_some_and(|receipt| !receipt.foreground().is_empty())
+                        })
+                    {
                         brush::require_foreground_cli(&self.engines.brush, &self.process_manager)
                             .await?;
                     }
@@ -2371,7 +2468,7 @@ impl PipelineRunner {
                         loop {
                             let base = paths.colmap.join("base-model");
                             let incremental = execution_plan_is_incremental(&checkpoint);
-                            let (transparent, mut output) = self
+                            let mapped = self
                                 .colmap_call(
                                     ColmapStep::MapperInitialization,
                                     self.collection_mapper(
@@ -2382,14 +2479,47 @@ impl PipelineRunner {
                                         acceleration,
                                     ),
                                 )
-                                .await?;
+                                .await;
+                            let (transparent, mut output) = match mapped {
+                                Ok(output) => output,
+                                Err(error)
+                                    if checkpoint.insv_rig.is_some()
+                                        && colmap::is_recoverable_mapper_geometry_failure(
+                                            &error,
+                                        ) =>
+                                {
+                                    Box::pin(self.fallback_recording(
+                                        manager,
+                                        paths,
+                                        &mut state,
+                                        &mut checkpoint,
+                                    ))
+                                    .await?;
+                                    continue 'work_order;
+                                }
+                                Err(error) => return Err(error),
+                            };
                             state.actual_transparency = Some(transparent);
+                            let selection = colmap::select_with_summary(
+                                &sparse_attempt(paths, &state),
+                                names.len() as u64
+                                    * if checkpoint.insv_rig.is_some() { 2 } else { 1 },
+                            );
+                            if checkpoint.insv_rig.is_some()
+                                && matches!(&selection,Ok(s) if s.model.is_none())
+                            {
+                                Box::pin(self.fallback_recording(
+                                    manager,
+                                    paths,
+                                    &mut state,
+                                    &mut checkpoint,
+                                ))
+                                .await?;
+                                continue 'work_order;
+                            }
                             let (selected, _) = self.require_colmap_model(
                                 &mut output,
-                                colmap::select_with_summary(
-                                    &sparse_attempt(paths, &state),
-                                    names.len() as u64,
-                                ),
+                                selection,
                                 NO_COLLECTION_MODEL,
                             )?;
                             let mismatch =
@@ -2432,8 +2562,24 @@ impl PipelineRunner {
                             // The first model is a bridge seed. Cross-source expansion
                             // and reshoot fallback are evaluated only after the single
                             // bounded Bridge round.
-                            read_model(&selected)
-                                .and_then(|model| model.write(&authority))
+                            let selected_model = read_model(&selected);
+                            if let (Some(_), Ok(model)) = (&checkpoint.insv_rig, &selected_model) {
+                                if insv_rig::incomplete_pairs(model, &checkpoint)? {
+                                    Box::pin(self.fallback_recording(
+                                        manager,
+                                        paths,
+                                        &mut state,
+                                        &mut checkpoint,
+                                    ))
+                                    .await?;
+                                    continue 'work_order;
+                                }
+                            }
+                            selected_model
+                                .and_then(|model| {
+                                    insv_rig::validate_model(&model, &checkpoint)?;
+                                    model.write(&authority)
+                                })
                                 .inspect_err(|error| {
                                     self.reject_colmap(
                                         ColmapStep::ModelAdoption,
@@ -2474,7 +2620,7 @@ impl PipelineRunner {
                             .flat_map(|s| s.names.clone())
                             .collect();
                     }
-                    if !checkpoint.imported_reconstruction {
+                    if !checkpoint.imported_reconstruction && checkpoint.insv_rig.is_none() {
                         Box::pin(self.collection_reconcile_after_bridge(
                             manager,
                             paths,
@@ -2540,11 +2686,9 @@ impl PipelineRunner {
                         );
                     }
                     let model = read_model(&effective_model)?;
-                    let registered = model
-                        .images
-                        .iter()
-                        .map(|i| i.pose.name.as_str())
-                        .collect::<HashSet<_>>();
+                    insv_rig::validate_model(&model, &checkpoint)?;
+                    let logical = insv_rig::logical_names(&model, checkpoint.insv_rig.is_some())?;
+                    let registered = logical.iter().map(String::as_str).collect::<HashSet<_>>();
                     for source in &mut checkpoint.sources {
                         source.adopted = source
                             .names
@@ -2615,9 +2759,10 @@ impl PipelineRunner {
                             None,
                         );
                     }
-                    let report = ReconstructionValidator::validate_with_input_images(
-                        names.len() as u64,
+                    let report = insv_rig::report(
                         &effective_model,
+                        names.len() as u64,
+                        checkpoint.insv_rig.is_some(),
                     )?;
                     // Initial reconstruction and Bridge observations were frozen
                     // before Bridge/GPS changed the model. Never overwrite them
@@ -2631,11 +2776,7 @@ impl PipelineRunner {
                         .seal_registered_views(
                             paths,
                             &mut state,
-                            model
-                                .images
-                                .iter()
-                                .map(|image| image.pose.name.clone())
-                                .collect(),
+                            logical,
                             self.process_manager.child_token(),
                         )
                         .await?;
@@ -3375,9 +3516,10 @@ impl PipelineRunner {
                                 } else {
                                     authority.clone()
                                 };
-                            let report = ReconstructionValidator::validate_with_input_images(
-                                names.len() as u64,
+                            let report = insv_rig::report(
                                 &model,
+                                names.len() as u64,
+                                checkpoint.insv_rig.is_some(),
                             )?;
                             let ply = inspect_gaussian_ply(&candidate)?;
                             ProjectOutput {
@@ -3424,7 +3566,7 @@ impl PipelineRunner {
         visual: &Path,
     ) -> Result<PathBuf> {
         use crate::reconstruction::gps;
-        if c.imported_reconstruction {
+        if c.imported_reconstruction || c.insv_rig.is_some() {
             return Ok(visual.into());
         }
         // Recovering the same run's disposable SQLite cache does not grant a
@@ -3555,6 +3697,45 @@ impl PipelineRunner {
         manager.write_state(&paths.state, state).await?;
         Ok(result)
     }
+    /// The compatibility route is a one-way change before any reconstruction
+    /// or training recipe is adopted. Normal database recovery supplies its
+    /// durable barrier; never reuse the two-camera database for a panorama.
+    async fn fallback_recording(
+        &self,
+        manager: &ProjectManager,
+        paths: &ProjectPaths,
+        state: &mut PipelineStateFile,
+        c: &mut InputCheckpoint,
+    ) -> Result<()> {
+        if self.process_manager.child_token().is_cancelled() {
+            return Err(SplatError::Cancelled);
+        }
+        if c.insv_rig.is_none()
+            || state.reconstruction_complete
+            || state.reshoot.is_some()
+            || state.brush_training.dataset_identity.is_some()
+            || c.bridge_used
+        {
+            return Err(SplatError::Process(NO_COLLECTION_MODEL.into()));
+        }
+        c.insv_rig = None;
+        for source in &mut c.sources {
+            source.camera_ids.clear();
+            source.camera_assignment = None;
+        }
+        state.inputs = Some(c.clone());
+        self.begin_database_rebuild(manager, paths, state, "recording_rig_no_model")
+            .await?;
+        *c = state
+            .inputs
+            .clone()
+            .ok_or_else(|| SplatError::Process("INPUT_CHANGED".into()))?;
+        self.mark_automatic_retry();
+        colmap::append_explanation(&paths.logs.join("colmap.log"),
+            "[OOOSplat] INSV rig did not produce a usable model; retrying once with the panorama inputs.\n").await;
+        Ok(())
+    }
+
     async fn collection_features(
         &self,
         manager: &ProjectManager,
@@ -3583,6 +3764,23 @@ impl PipelineRunner {
         if execution_plan_is_reshoot(c) {
             tokio::fs::copy(paths.colmap.join("base-database.db"), &db).await?;
             super::reshoot_runner::sync_refined_cameras(&db, &paths.colmap.join("base-model"))?;
+        }
+        if c.insv_rig.is_some() {
+            let (_, output) = self
+                .colmap_call(
+                    ColmapStep::FeatureExtraction,
+                    Box::pin(self.extract_rig_features(paths, c, state.preset, accel)),
+                )
+                .await?;
+            state.inputs = Some(c.clone());
+            state.features_complete = true;
+            self.record_checked_artifacts(
+                paths,
+                state,
+                Some((ColmapStep::FeatureDatabase, output)),
+            )
+            .await?;
+            return manager.write_state(&paths.state, state).await;
         }
         let quality = state.preset;
         let reshoot_plan = execution_plan_is_reshoot(c);
@@ -3936,7 +4134,7 @@ impl PipelineRunner {
             ));
             match strategy {
                 crate::project::ImageMatchingStrategy::Sequential => {
-                    colmap::match_sequential(
+                    colmap::match_sequence(
                         &self.engines.colmap,
                         &db,
                         paths.logs.join("colmap.log"),
@@ -3944,6 +4142,7 @@ impl PipelineRunner {
                         observer,
                         accel.gpu_index(),
                         quality.loop_detection_enabled(true),
+                        c.insv_rig.is_some(),
                     )
                     .await
                 }
@@ -4444,6 +4643,32 @@ impl PipelineRunner {
         // This describes the entire reconstruction, including a frozen ERP
         // source, not whichever newly prepared source last set UI context.
         let mapper_observer_mode = ObserverMode::mapper_for_projection(erp);
+        if let Some(rig) = &c.insv_rig {
+            let dir = insv_rig::root(paths, rig)?;
+            Box::pin(colmap::map_recording_rig(
+                &self.engines.colmap,
+                &paths.colmap.join("database.db"),
+                &dir.join("images"),
+                &output,
+                colmap::MapperBaPolicy {
+                    policy_version: state.ba_policy_version,
+                    automatic_optimization: true,
+                    gpu_index: accel.gpu_index(),
+                    panorama: true,
+                    ..Default::default()
+                },
+                paths.logs.join("colmap.log"),
+                &self.process_manager,
+                Some(self.process_observer(
+                    PipelineStage::Reconstructing,
+                    PipelineEngine::Colmap,
+                    Some(names.len() as u64),
+                    mapper_observer_mode,
+                )),
+            ))
+            .await?;
+            return Ok(false);
+        }
         if !erp && !execution_plan_is_reshoot(c) {
             let scope = if state.reshoot.is_some() || c.sources.iter().any(|s| s.id == "__source") {
                 colmap::MapperScope::Other

@@ -11,6 +11,7 @@ use crate::{
 };
 use image::{codecs::jpeg::JpegEncoder, RgbImage};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 fn failed(stage: &str, index: usize) {
     tracing::warn!(stage, index, "INSV frame extraction failed");
@@ -110,6 +111,11 @@ fn encode(pixels: &RgbImage, path: &Path, png: bool) -> Result<()> {
 
 type Samples = std::collections::BTreeMap<u64, Vec<[[f64; 3]; 2]>>;
 
+/// Called in calibration order, before stereo, the render cache or blending.
+/// Stage only: the paired frame statistics and source are checked at EOF.
+pub(crate) type PairSink =
+    Box<dyn Fn(u64, [&RgbImage; 2], &CancellationToken) -> Result<()> + Send + Sync>;
+
 #[derive(Default)]
 struct RenderStats {
     gpu: usize,
@@ -121,6 +127,7 @@ struct RenderStats {
 
 struct StitchJob {
     output: PathBuf,
+    pairs: Option<PairSink>,
     cache: Option<cache::Cache>,
     gpu: Option<Box<GpuTarget>>,
     side: u32,
@@ -156,6 +163,11 @@ impl StitchJob {
             let index = planned.source_frame_index as usize;
             let a = frame(&mut left, self.side).inspect_err(|_| failed("left pipe", index))?;
             let b = frame(&mut right, self.side).inspect_err(|_| failed("right pipe", index))?;
+            if let Some(write) = &self.pairs {
+                rig_check(cancel)?;
+                write(planned.source_frame_index, [&a, &b], cancel)?;
+                rig_check(cancel)?;
+            }
             if clip.centers_m.is_some() && i % stride == 0 {
                 match stitcher.stereo(index, [&a, &b], cancel) {
                     Ok(points) if !points.is_empty() => {
@@ -234,6 +246,265 @@ fn timestamps_match(selected: &[PlannedFrame], frames: &[EncodedFrameMapping]) -
         })
 }
 
+/// The editor needs one native pair (shared by display, mapping and later
+/// inference), or a tiny page of pairs. Never run stereo or produce a movie.
+pub(crate) async fn preview_pairs(
+    executable: &Path,
+    clip: &Clip,
+    selected: &[PlannedFrame],
+    side: u32,
+    manager: &ProcessManager,
+) -> Result<Vec<[RgbImage; 2]>> {
+    if !(1..=7).contains(&selected.len())
+        || !(16..=6144).contains(&side)
+        || (selected.len() > 1 && side > 128)
+        || selected
+            .windows(2)
+            .any(|p| p[0].source_frame_index >= p[1].source_frame_index)
+    {
+        return Err(InsvError::Invalid.into());
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("ooo-mask-lenses-")
+        .tempdir()?;
+    let script = dir.path().join("select.ffscript");
+    let selection = preview_selection(selected)?;
+    let filter = format!(
+        "{selection},scale={side}:{side}:flags=lanczos+accurate_rnd:out_range=full,format=rgb24"
+    );
+    tokio::fs::write(&script, filter).await?;
+    let decoder = Decoder {
+        executable,
+        clip,
+        script: &script,
+        side,
+        count: selected.len(),
+        manager,
+    };
+    let read = |index: usize| {
+        let decoder = &decoder;
+        let stats = dir.path().join(format!("{index}.stats"));
+        async move {
+            let (tx, mut rx) = mpsc::channel(1);
+            let collect = async move {
+                let mut frames = Vec::with_capacity(selected.len());
+                while let Some(data) = rx.recv().await {
+                    if frames.len() == selected.len() {
+                        return Err(InsvError::Mismatch);
+                    }
+                    frames.push(RgbImage::from_raw(side, side, data).ok_or(InsvError::Mismatch)?);
+                }
+                Ok(frames)
+            };
+            let (records, images) = tokio::join!(
+                Box::pin(decoder.run(clip.tracks[index], &stats, tx)),
+                collect,
+            );
+            let records = records?;
+            let images = images?;
+            if images.len() != selected.len() || !timestamps_match(selected, &records) {
+                return Err(InsvError::Mismatch.into());
+            }
+            Ok::<_, SplatError>((records, images))
+        }
+    };
+    let (left, right) = tokio::join!(Box::pin(read(0)), Box::pin(read(1)));
+    if manager.child_token().is_cancelled() {
+        return Err(SplatError::Cancelled);
+    }
+    let (first, left) = left?;
+    let (second, right) = right?;
+    if first != second {
+        return Err(InsvError::Mismatch.into());
+    }
+    Ok(left.into_iter().zip(right).map(|(a, b)| [a, b]).collect())
+}
+
+fn rig_check(cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Err(SplatError::Cancelled);
+    }
+    Ok(())
+}
+
+fn rig_selection(selected: &[PlannedFrame], video: &VideoInfo, side: u32) -> Result<String> {
+    // Unlike a filename-based extraction, a streaming writer cannot reorder
+    // its output after the fact. Refuse duplicate or out-of-order requests.
+    if !(16..=6144).contains(&video.height)
+        || video.width != 2 * video.height
+        || !(16..=video.height).contains(&side)
+        || !(1..=1_000_000).contains(&video.total_frames)
+        || selected.is_empty()
+        || selected.iter().any(|f| {
+            f.source_frame_index >= video.total_frames
+                || f.timestamp_seconds.is_some_and(|t| !t.is_finite())
+        })
+        || selected
+            .windows(2)
+            .any(|p| p[0].source_frame_index >= p[1].source_frame_index)
+    {
+        return Err(InsvError::Mismatch.into());
+    }
+    preview_selection(selected)
+}
+
+fn rig_records(
+    selected: &[PlannedFrame],
+    left: &[EncodedFrameMapping],
+    right: &[EncodedFrameMapping],
+) -> bool {
+    left == right
+        && timestamps_match(selected, left)
+        && left.windows(2).all(|p| {
+            p[0].input_time_base == p[1].input_time_base && p[0].input_pts < p[1].input_pts
+        })
+        && assess_frame_mapping(selected, left, None, left.len(), 0, false, false).valid
+}
+
+fn consume_pairs(
+    indices: &[u64],
+    side: u32,
+    [mut left, mut right]: [mpsc::Receiver<Vec<u8>>; 2],
+    cancel: &CancellationToken,
+    mut writer: impl FnMut(u64, [&RgbImage; 2], &CancellationToken) -> Result<()>,
+) -> Result<()> {
+    for &index in indices {
+        rig_check(cancel)?;
+        let a = frame(&mut left, side)?;
+        rig_check(cancel)?;
+        let b = frame(&mut right, side)?;
+        rig_check(cancel)?;
+        writer(index, [&a, &b], cancel)?;
+    }
+    rig_check(cancel)
+}
+
+/// Refill missing raw pairs (e.g. on resume or bridge insertion). The caller
+/// supplies the probed recording and stages output privately until this returns
+/// Ok. Only the two bounded RGB pipes, filter and stats are held here.
+pub(crate) async fn decode_rig_pairs<F>(
+    executable: &Path,
+    input: &Path,
+    selected: &[PlannedFrame],
+    video: &VideoInfo,
+    side: u32,
+    manager: &ProcessManager,
+    writer: F,
+) -> Result<()>
+where
+    F: FnMut(u64, [&RgbImage; 2], &CancellationToken) -> Result<()> + Send + 'static,
+{
+    decode_pairs::<true, _>(executable, input, selected, video, side, manager, writer).await
+}
+
+/// Preview can also stitch recordings without a calibrated stereo baseline.
+/// Keep the exact frame and timestamp checks of the dual-lens reader.
+pub(crate) async fn decode_preview_pairs<F>(
+    executable: &Path,
+    input: &Path,
+    selected: &[PlannedFrame],
+    video: &VideoInfo,
+    side: u32,
+    manager: &ProcessManager,
+    writer: F,
+) -> Result<()>
+where
+    F: FnMut(u64, [&RgbImage; 2], &CancellationToken) -> Result<()> + Send + 'static,
+{
+    decode_pairs::<false, _>(executable, input, selected, video, side, manager, writer).await
+}
+
+async fn decode_pairs<const REQUIRE_BASELINE: bool, F>(
+    executable: &Path,
+    input: &Path,
+    selected: &[PlannedFrame],
+    video: &VideoInfo,
+    side: u32,
+    manager: &ProcessManager,
+    writer: F,
+) -> Result<()>
+where
+    F: FnMut(u64, [&RgbImage; 2], &CancellationToken) -> Result<()> + Send + 'static,
+{
+    let parent = manager.child_token();
+    rig_check(&parent)?;
+    let selection = rig_selection(selected, video, side)?;
+    if !crate::video::insv::is_insv(input) {
+        return Err(InsvError::Unsupported.into());
+    }
+    let identity = crate::video::panorama::source_identity(input)?;
+    let clip = insv_source::recording(input)?;
+    if REQUIRE_BASELINE && clip.centers_m.is_none() {
+        return Err(InsvError::Unsupported.into());
+    }
+    rig_check(&parent)?;
+    let temp = tempfile::Builder::new().prefix("ooo-rig-").tempdir()?;
+    let script = temp.path().join("select.ffscript");
+    let filter = format!(
+        "{selection},scale={side}:{side}:flags=lanczos+accurate_rnd:out_range=full,format=rgb24"
+    );
+    tokio::fs::write(&script, filter).await?;
+    let pair = manager.child_process_manager();
+    let decoder = Decoder {
+        executable,
+        clip: &clip,
+        script: &script,
+        side,
+        count: selected.len(),
+        manager: &pair,
+    };
+    let run = |lens: usize, sink| {
+        let decoder = &decoder;
+        let stats = temp.path().join(format!("{lens}.stats"));
+        let track = clip.tracks[lens];
+        async move {
+            decoder
+                .run(track, &stats, sink)
+                .await
+                .inspect_err(|_| decoder.manager.cancel())
+        }
+    };
+    let (tx0, rx0) = mpsc::channel(1);
+    let (tx1, rx1) = mpsc::channel(1);
+    let indices = selected
+        .iter()
+        .map(|p| p.source_frame_index)
+        .collect::<Vec<_>>();
+    let stop = pair.clone();
+    let token = pair.child_token();
+    // If the enclosing future is dropped mid-write, signal the blocking
+    // callback too. Do not cancel the whole job when just one pipe fails.
+    let _guard = token.clone().drop_guard();
+    let consumer = tokio::task::spawn_blocking(move || {
+        consume_pairs(&indices, side, [rx0, rx1], &token, writer).inspect_err(|_| stop.cancel())
+    });
+    let (a, b, written) = tokio::join!(Box::pin(run(0, tx0)), Box::pin(run(1, tx1)), consumer);
+    rig_check(&parent)?;
+    let written = written.map_err(|e| SplatError::Process(e.to_string()))?;
+    let (left, right) = match (a, b, written) {
+        (Ok(a), Ok(b), Ok(())) => (a, b),
+        (a, b, written) => {
+            // A failed decoder can cause a secondary short read, and a
+            // failed writer cancels both decoders. Keep the original cause.
+            return Err([written.err(), a.err(), b.err()]
+                .into_iter()
+                .flatten()
+                .min_by_key(|e| match e {
+                    SplatError::Cancelled => 2,
+                    SplatError::InvalidVideo(_) => 1,
+                    _ => 0,
+                })
+                .unwrap_or(SplatError::Cancelled));
+        }
+    };
+    if !rig_records(selected, &left, &right)
+        || crate::video::panorama::source_identity(input)? != identity
+    {
+        return Err(InsvError::Mismatch.into());
+    }
+    rig_check(&parent)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn extract(
     executable: &Path,
@@ -247,6 +518,28 @@ pub(crate) async fn extract(
     observer: Option<ProcessObserver>,
     initial: Option<(&VideoInfo, Option<PathBuf>)>,
     gpu: Option<Box<GpuTarget>>,
+) -> Result<FrameExtractionResult> {
+    Box::pin(extract_with_pairs(
+        executable, input, output, mirror, selected, dimensions, log, manager, observer, initial,
+        gpu, None,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn extract_with_pairs(
+    executable: &Path,
+    input: &Path,
+    output: &Path,
+    mirror: Option<(&Path, &Path)>,
+    selected: &[PlannedFrame],
+    dimensions: (u32, u32),
+    log: Option<PathBuf>,
+    manager: &ProcessManager,
+    observer: Option<ProcessObserver>,
+    initial: Option<(&VideoInfo, Option<PathBuf>)>,
+    gpu: Option<Box<GpuTarget>>,
+    pairs: Option<PairSink>,
 ) -> Result<FrameExtractionResult> {
     let selected = validated_selected_frames(selected)?;
     let selected = selected.as_slice();
@@ -313,6 +606,7 @@ pub(crate) async fn extract(
     };
     let job = StitchJob {
         gpu,
+        pairs,
         cache: cache.and_then(|path| cache::Cache::open(path, &identity, side, png).ok()),
         output: temp.path().to_path_buf(),
         side,
@@ -438,4 +732,129 @@ pub(crate) async fn extract(
     };
     result.source_indices = Some(records.into_iter().map(|r| r.source_frame_index).collect());
     Ok(result)
+}
+
+#[cfg(test)]
+mod rig_tests {
+    use super::*;
+
+    fn selected() -> [PlannedFrame; 2] {
+        [1, 7].map(|source_frame_index| PlannedFrame {
+            source_frame_index,
+            timestamp_seconds: Some(source_frame_index as f64 / 25.),
+        })
+    }
+
+    fn video() -> VideoInfo {
+        VideoInfo {
+            duration: 1.,
+            width: 256,
+            height: 128,
+            fps: 25.,
+            total_frames: 25,
+            codec: "hevc".into(),
+            rotation: 0,
+            pixel_format: "yuv420p10le".into(),
+            has_alpha: false,
+        }
+    }
+
+    #[test]
+    fn selected_pairs_are_ordered_bounded_and_stop_at_the_last_source_index() {
+        let plan = selected();
+        let filter = rig_selection(&plan, &video(), 128).unwrap();
+        assert!(filter.starts_with("trim=end_frame=8,select="));
+        assert!(rig_selection(&plan, &video(), 129).is_err());
+        assert!(rig_selection(&[], &video(), 64).is_err());
+        let [a, b] = plan;
+        for plan in [[b, a.clone()], [a.clone(), a]] {
+            assert!(rig_selection(&plan, &video(), 64).is_err());
+        }
+        let mut plan = selected();
+        plan[1].source_frame_index = video().total_frames;
+        assert!(rig_selection(&plan, &video(), 64).is_err());
+    }
+
+    #[test]
+    fn both_stats_must_match_the_timeline_even_when_the_same_frame_is_missing_twice() {
+        let plan = selected();
+        let records = std::array::from_fn::<_, 2, _>(|i| EncodedFrameMapping {
+            output_sequence: i as u64,
+            source_frame_index: plan[i].source_frame_index,
+            input_pts: Some(40 * plan[i].source_frame_index as i64),
+            input_time_base: "1/1000".into(),
+        });
+        assert!(rig_records(&plan, &records, &records));
+        assert!(!rig_records(&plan, &records[..1], &records[..1]));
+        let mut moved = records.clone();
+        moved[1].input_pts = Some(281);
+        assert!(!rig_records(&plan, &records, &moved));
+        assert!(!rig_records(&plan, &moved, &moved));
+        let untimed = plan.map(|mut p| {
+            p.timestamp_seconds = None;
+            p
+        });
+        moved[1].input_pts = Some(40);
+        assert!(!rig_records(&untimed, &moved, &moved));
+        moved[1].input_pts = None;
+        assert!(!rig_records(&untimed, &moved, &moved));
+        moved = records;
+        moved[1].output_sequence = 0;
+        assert!(!rig_records(&untimed, &moved, &moved));
+    }
+
+    fn stream(v: &[u8]) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel(2);
+        for &value in v {
+            tx.try_send(vec![value; 16 * 16 * 3]).unwrap();
+        }
+        rx
+    }
+
+    #[test]
+    fn writer_gets_original_indices_and_ordered_unmixed_pairs_only() {
+        let stop = CancellationToken::new();
+        let mut frames = Vec::new();
+        let mut write = |index, [a, b]: [&RgbImage; 2], _: &CancellationToken| {
+            frames.push((index, a.as_raw()[0], b.as_raw()[0]));
+            Ok(())
+        };
+        consume_pairs(
+            &[1, 7],
+            16,
+            [stream(&[11, 12]), stream(&[21, 22])],
+            &stop,
+            &mut write,
+        )
+        .unwrap();
+        assert!(consume_pairs(&[8], 16, [stream(&[13]), stream(&[])], &stop, &mut write).is_err());
+        assert_eq!(frames, [(1, 11, 21), (7, 12, 22)]);
+    }
+
+    #[test]
+    fn consumer_preserves_writer_failure_and_stops_on_cancellation() {
+        for cancel in [false, true] {
+            let stop = CancellationToken::new();
+            let result = consume_pairs(
+                &[1, 7],
+                16,
+                [stream(&[1, 2]), stream(&[3, 4])],
+                &stop,
+                |i, _, token| {
+                    assert_eq!(i, 1);
+                    if cancel {
+                        token.cancel();
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::other("sink").into())
+                    }
+                },
+            );
+            if cancel {
+                assert!(matches!(result, Err(SplatError::Cancelled)));
+            } else {
+                assert!(matches!(result,Err(SplatError::Io(e)) if e.to_string() == "sink"));
+            }
+        }
+    }
 }

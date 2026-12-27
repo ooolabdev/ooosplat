@@ -187,6 +187,28 @@ pub(super) struct SourceAssets {
     pub(super) legacy_content_identity: Option<[u8; 32]>,
 }
 
+impl SourceAssets {
+    pub(super) fn foreground_root(&self) -> PathBuf {
+        if let Some(inputs) = self
+            .state
+            .as_ref()
+            .and_then(|s| s.inputs.as_ref())
+            .filter(|i| i.insv_rig.is_some())
+        {
+            if inputs
+                .sources
+                .iter()
+                .filter_map(|s| s.mask_preparation.as_ref())
+                .any(|m| m.views.values().any(|v| v.background_alpha))
+            {
+                return self.images.with_file_name("foreground_masks");
+            }
+            return self.masks.clone();
+        }
+        self.root.join("work/foreground_masks")
+    }
+}
+
 /// Read exactly the database image set, including unregistered images whose
 /// features will be reused. Extra photographs in the directory are not input.
 fn imported_source_names(colmap: &crate::project::ImportedColmapProvenance) -> Result<Vec<String>> {
@@ -340,6 +362,13 @@ async fn internal_source_assets(root: PathBuf, metadata: ProjectMetadata) -> Res
         serde_json::from_slice(&read_durable_json_bytes(root.join("state.json")).await?)?;
     if state.inputs.as_ref().is_some_and(|i| !i.reshoot_eligible) {
         return Err(invalid("外部项目没有可复用的 COLMAP 数据"));
+    }
+    if state.inputs.as_ref().is_some_and(|i| i.insv_rig.is_some()) {
+        return crate::presets::spawn_pipeline_blocking(move || {
+            insv_rig::reshoot_seed(root, metadata, state)
+        })
+        .await
+        .map_err(|e| SplatError::Process(e.to_string()))?;
     }
     let images = root.join("work/frames");
     let database = root.join("work/colmap/database.db");
@@ -601,7 +630,13 @@ pub(super) fn source_identity(source: &SourceAssets) -> Result<String> {
             hash.update(panorama::source_identity(dir)?.as_bytes());
         }
     }
-    if source.masks.is_dir() {
+    if source.masks.is_dir()
+        && !source
+            .state
+            .as_ref()
+            .and_then(|s| s.inputs.as_ref())
+            .is_some_and(|i| i.insv_rig.is_some())
+    {
         hash.update(panorama::source_identity(&source.masks)?.as_bytes());
     }
     if let Some(inputs) = source
@@ -609,7 +644,7 @@ pub(super) fn source_identity(source: &SourceAssets) -> Result<String> {
         .as_ref()
         .and_then(|state| state.inputs.as_ref())
     {
-        let foreground = source.root.join("work/foreground_masks");
+        let foreground = source.foreground_root();
         for receipt in inputs
             .sources
             .iter()
@@ -725,7 +760,7 @@ impl PipelineRunner {
             source_alpha_channel: source
                 .state
                 .as_ref()
-                .and_then(super::inputs_runner::recorded_collection_alpha_channel),
+                .and_then(super::inputs_runner::reshoot_geometry_restriction),
         })
     }
 

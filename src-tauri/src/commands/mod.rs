@@ -463,6 +463,8 @@ pub struct InputAnalysis {
 #[serde(rename_all = "camelCase")]
 pub struct InputsInspection {
     pub materials: Vec<crate::pipeline::inputs::MaterialAnalysis>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub mask_frames: std::collections::BTreeMap<String, Vec<u64>>,
     pub colmap: Option<crate::reconstruction::direct_input::Inspection>,
     pub errors: std::collections::BTreeMap<String, String>,
 }
@@ -533,6 +535,19 @@ pub async fn inspect_material_inputs(
         }
     }
     Ok(InputsInspection {
+        mask_frames: materials
+            .iter()
+            .filter_map(|m| {
+                let frames = &m.plan.as_ref()?.selected_frames;
+                if frames.is_empty() || frames.len() as u64 == m.video.as_ref()?.total_frames {
+                    return None;
+                }
+                Some((
+                    m.id.clone(),
+                    frames.iter().map(|f| f.source_frame_index).collect(),
+                ))
+            })
+            .collect(),
         materials,
         colmap,
         errors,

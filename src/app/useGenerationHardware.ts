@@ -6,17 +6,17 @@ import type { TaskDraft } from "./taskWorkspace";
 import { analyzedSourceAlpha } from '../lib/materialMasks';
 
 export function normalsOnly(draft: TaskDraft) {
-  // An explicitly chosen role is conservative until preparation knows its
-  // effective pixels. A cleared Alpha binding is not a transparent target.
+  // Removing a foreground occluder leaves a scene, not a cut-out subject.
+  // A cleared Alpha binding is not a transparent target either.
   if (draft.reshootSource?.sourceAlphaChannel) return true;
   if (draft.inputs?.mode === 'materials') {
     return draft.inputs.items.some(item => item.masks
-      ? !!(item.masks.background || item.masks.foreground)
+      ? !!item.masks.background
       : analyzedSourceAlpha(item, draft.inputAnalyses?.[item.id]) === true);
   }
   if (draft.inputs?.mode === 'colmap') {
     const masks = draft.inputs.input.masks;
-    return masks ? !!(masks.background || masks.foreground) : draft.colmapInspection?.sourceHasAlpha === true;
+    return masks ? !!masks.background : draft.colmapInspection?.sourceHasAlpha === true;
   }
   return Boolean(draft.video?.hasAlpha || draft.imageSequence?.hasAlpha
     || draft.reshootPlan?.hasAlpha

@@ -1,0 +1,35 @@
+import { expect,it,vi } from 'vitest';
+import type { LensProjection } from '../lib/maskProjection';
+import { RedOverlay, alignValidity, type MaskPixels } from './maskPainting';
+
+function render(pixels:MaskPixels, locked:MaskPixels|undefined, lens?:LensProjection) {
+  const data = new Uint8ClampedArray(16);
+  const canvas = {width:4,height:1,getContext:()=>({
+    createImageData:()=>({width:4,height:1,data}),putImageData:vi.fn(),
+  })} as unknown as HTMLCanvasElement;
+  const overlay=new RedOverlay(canvas,pixels,false,lens,[],locked);
+  return {overlay, alpha:()=>[data[3],data[7],data[11],data[15]]};
+}
+const plane=(...values:number[]):MaskPixels=>({
+  width:values.length,height:1,selected:Uint8Array.from(values),empty:false,
+});
+
+it('marks exclusion only and can never paint over a separately excluded pixel',()=>{
+  const image=plane(255,0,0,255);
+  const lock=plane(0,255);
+  const {overlay,alpha}=render(image,lock);
+  expect(alpha()).toEqual([143,143,143,0]);
+  overlay.stroke({keep:true,radius:100,points:[[0,0],[10000,0]]});
+  overlay.show();
+  expect(alpha()).toEqual([143,143,0,0]);
+  expect([...image.selected]).toEqual([255,0,0,255]);
+  expect([...lock.selected]).toEqual([0,255]);
+  expect([...alignValidity(plane(40,180),4,1)]).toEqual([40,40,180,180]);
+});
+it('shows each lens independently and never paints outside the physical lens',()=>{
+  const image=plane(255,255);
+  image.eyes=[Uint8Array.of(0,255),Uint8Array.of(255,0)];
+  const lens={raster:()=>Int32Array.of(0,-1,0,1)} as unknown as LensProjection;
+  const {alpha}=render(image,undefined,lens);
+  expect(alpha()).toEqual([143,0,0,143]);
+});

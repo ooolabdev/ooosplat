@@ -3,7 +3,7 @@
 //! per feature. Never scale a Mapper seed, a GPS alignment or a previous result.
 use crate::{
     error::{Result, SplatError},
-    pipeline::inputs::{GenerationInputs, InputCheckpoint, InputSource, InsvScale},
+    pipeline::inputs::{GenerationInputs, InputCheckpoint, InputSource, InsvRig, InsvScale},
     project::ProjectPaths,
     reconstruction::{
         direct_input::{read_model, Model, ModelImage, Point},
@@ -99,6 +99,90 @@ fn frame_ratio(
         .then_some(scale)
 }
 
+/// Independent raw stereo supplies metric *positions*, not just a nominal
+/// baseline. Move each from the stabilised midpoint to its own optical
+/// centre before matching. Never count the same stereo sample twice.
+pub(super) fn lens_ratio(
+    pair: [&ModelImage; 2],
+    side: f64,
+    rotation: [[f64; 3]; 3],
+    baseline: [f64; 3],
+    samples: &[Stereo],
+    points: &HashMap<u64, &Point>,
+) -> Option<f64> {
+    use crate::video::panorama::mul;
+    let difference = |a: [f64; 3], b: [f64; 3]| std::array::from_fn(|i| a[i] - b[i]);
+    let origins = pair.map(|eye| gps::center(&eye.pose));
+    let solved_separation = norm(difference(origins[1], origins[0]));
+    if !solved_separation.is_finite() || solved_separation <= 0. {
+        return None;
+    }
+    let orientations = pair.map(|eye| gps::rotation(eye.pose.qvec));
+    let radius = (side / 900.).clamp(1.5, 3.);
+    let mut used = HashSet::new();
+    let mut hits = Vec::new();
+    for &[direction, position] in samples {
+        let range = norm(position);
+        // direction is the *visible eye's* unit bearing, not the bearing
+        // from the midpoint. Use position for both independent projections.
+        if !(0.15..=60.).contains(&range) || (norm(direction) - 1.).abs() > 1e-5 {
+            continue;
+        }
+        let body = mul(rotation, position);
+        let mut ratios = Vec::with_capacity(2);
+        let mut ids = [None; 2];
+        for eye in [0, 1] {
+            let sign = if eye == 0 { 1. } else { -1. };
+            let [x, y, z] = std::array::from_fn(|i| body[i] + sign * 0.5 * baseline[i]);
+            let distance = norm([x, y, z]);
+            let ray = [x * sign / distance, y / distance, z * sign / distance];
+            let u = (ray[0].atan2(ray[2]) / std::f64::consts::PI + 1.) * side;
+            let v = (ray[1].atan2(ray[0].hypot(ray[2])) / std::f64::consts::PI + 0.5) * side;
+            let mut nearby = pair[eye].observations.iter().filter_map(|o| {
+                let dx = (o.x - u).abs();
+                if dx.min(2. * side - dx).hypot(o.y - v) > radius {
+                    return None;
+                }
+                let p = *points.get(&o.point?)?;
+                (p.track.len() >= 3 && p.error < 2.).then_some(p)
+            });
+            let Some(point) = nearby.next() else { continue };
+            if nearby.next().is_some() || used.contains(&point.id) {
+                continue;
+            }
+            let relative = difference(point.xyz, origins[eye]);
+            let length = norm(relative);
+            let projected = mul(orientations[eye], relative.map(|v| v / length));
+            if length > 0. && norm(difference(projected, ray)) < 0.01 {
+                ids[eye] = Some(point.id);
+                ratios.push(distance / length);
+            }
+        }
+        let Some(ratio) = consensus(ratios, 1, 0.08) else {
+            continue;
+        };
+        used.extend(ids.into_iter().flatten());
+        hits.push((ratio, direction, ids));
+    }
+    let scale = consensus(hits.iter().map(|h| h.0).collect(), 5, 0.15)?;
+    // The fixed extrinsic alone cannot set scale. Conversely, a solution
+    // inconsistent with the factory separation is unsafe to label metric.
+    if (scale * solved_separation / norm(baseline)).ln().abs() > 0.08 {
+        return None;
+    }
+    hits.retain(|h| (h.0 / scale).ln().abs() < 0.15);
+    if [0, 1]
+        .iter()
+        .any(|&eye| hits.iter().filter(|h| h.2[eye].is_some()).count() < 2)
+    {
+        return None;
+    }
+    let first = hits.first()?.1;
+    hits.iter()
+        .any(|h| norm(difference(first, h.1)) > 0.3)
+        .then_some(scale)
+}
+
 fn across_frames(ratios: &[f64]) -> Option<f64> {
     let (fit, check): (Vec<_>, Vec<_>) = ratios
         .iter()
@@ -149,12 +233,17 @@ fn read_samples(project: &Path, path: &Path, identity: &str, expected: &str) -> 
 }
 
 fn estimate(
-    project: &Path,
+    paths: &ProjectPaths,
     model: &Model,
     batches: &[Batch],
     receipts: &BTreeMap<String, String>,
+    rig: Option<&InsvRig>,
     cancel: &CancellationToken,
 ) -> Result<Option<f64>> {
+    let project = &paths.project;
+    let attitudes = rig
+        .map(|r| super::insv_rig::attitudes(paths, r))
+        .transpose()?;
     let points: HashMap<_, _> = model.points.iter().map(|p| (p.id, p)).collect();
     let images: HashMap<_, _> = model.images.iter().map(|v| (&v.pose.name, v)).collect();
     let mut recordings = Vec::new();
@@ -177,6 +266,34 @@ fn estimate(
             let Some(samples) = data.samples.get(index).filter(|s| s.len() <= 4096) else {
                 continue;
             };
+            if let (Some(rig), Some(attitudes)) = (rig, &attitudes) {
+                let (Some(&front), Some(&back), Some(orientation)) = (
+                    images.get(&format!("front/{name}")),
+                    images.get(&format!("back/{name}")),
+                    attitudes.get(index),
+                ) else {
+                    continue;
+                };
+                let Some(camera) = model
+                    .cameras
+                    .iter()
+                    .find(|c| c.id == front.pose.camera_id && c.model_id == 17)
+                else {
+                    continue;
+                };
+                let rotation = orientation.map(|row| row.map(|v| f64::from(v) / 1e8));
+                if let Some(ratio) = lens_ratio(
+                    [front, back],
+                    camera.height as f64,
+                    rotation,
+                    rig.rear_center_m,
+                    samples,
+                    &points,
+                ) {
+                    ratios.push(ratio);
+                }
+                continue;
+            }
             let Some(view) = images.get(name) else {
                 continue;
             };
@@ -238,7 +355,7 @@ fn resolve(
         .iter()
         .filter_map(|(path, id, _)| Some((id.clone(), stereo_receipt(&paths.project, path)?)))
         .collect();
-    resolve_keyed(visual, paths, &batches, cancel, &key, &receipts)
+    resolve_keyed(visual, paths, &batches, cancel, &key, &receipts, None)
 }
 
 fn resolve_keyed(
@@ -248,6 +365,7 @@ fn resolve_keyed(
     cancel: &CancellationToken,
     key: &str,
     receipts: &BTreeMap<String, String>,
+    rig: Option<&InsvRig>,
 ) -> Result<Option<PathBuf>> {
     let dir = paths.colmap.join(format!("insv-v1-{key}"));
     let target = dir.join("model");
@@ -268,7 +386,7 @@ fn resolve_keyed(
         };
     }
     let mut model = read_model(visual)?;
-    let scale = estimate(&paths.project, &model, batches, receipts, cancel)?;
+    let scale = estimate(paths, &model, batches, receipts, rig, cancel)?;
     let stage = tempfile::Builder::new()
         .prefix(".insv-scale-")
         .tempdir_in(&paths.colmap)?;
@@ -378,13 +496,22 @@ pub(super) async fn effective_model(
     let paths = paths.clone();
     let previous = checkpoint.insv_scale.clone();
     let receipts = checkpoint.insv_stereo.clone();
+    let rig = checkpoint.insv_rig.clone();
     let (model, binding) = crate::presets::spawn_pipeline_blocking(move || -> Result<_> {
         if let Some(binding) = previous {
             let path = check_binding(&paths.project, &visual, &batches, &binding)?;
             return Ok((binding.output.is_some().then_some(path), binding));
         }
         let key = binding_key(&visual, &batches)?;
-        let model = resolve_keyed(&visual, &paths, &batches, &cancel, &key, &receipts)?;
+        let model = resolve_keyed(
+            &visual,
+            &paths,
+            &batches,
+            &cancel,
+            &key,
+            &receipts,
+            rig.as_ref(),
+        )?;
         let output = model
             .as_deref()
             .map(super::gps_runner::model_identity)

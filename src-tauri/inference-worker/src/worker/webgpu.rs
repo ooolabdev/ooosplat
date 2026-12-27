@@ -164,7 +164,15 @@ impl Backend {
             }
             // A fast MatMul and the model can start in the same timestamp
             // tick. Never let a previous profile satisfy the model session.
-            let prefix = if model { "model" } else { "matmul" };
+            let prefix = if !model {
+                "matmul"
+            } else {
+                match graph.file_name().and_then(|s| s.to_str()) {
+                    Some("vision_encoder.onnx") => "encoder",
+                    Some("prompt_encoder_mask_decoder.onnx") => "decoder",
+                    _ => "model",
+                }
+            };
             let builder = builder
                 .with_devices([dev], Some(&options))
                 .map_err(|e| error(e.to_string()))?
@@ -323,6 +331,19 @@ impl Backend {
         if self.measured.load(Ordering::Relaxed) {
             return Ok(());
         }
+        self.verify_graph(session, job, before)?;
+        self.measured.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    // A mask operation runs distinct graphs. Each session must prove its own
+    // execution even after an earlier graph on this adapter was verified.
+    pub(super) fn verify_graph(
+        &self,
+        session: &mut Session,
+        job: &str,
+        before: Option<physical::Snapshot>,
+    ) -> Result<()> {
         let (index, expected) = self
             .observed
             .get()
@@ -338,7 +359,6 @@ impl Backend {
         }
         let count = Self::profile_nodes(session, false)?;
         println!("{}", self.receipt(job, count, proof)?);
-        self.measured.store(true, Ordering::Relaxed);
         Ok(())
     }
 }

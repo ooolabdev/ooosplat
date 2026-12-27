@@ -9,9 +9,9 @@ import { GeometryAssistanceSwitch } from "../components/GeometryAssistanceSwitch
 import { FrameSamplingControl } from '../components/FrameSamplingControl';
 import { FrameFpsControl } from '../components/FrameFpsControl';
 import { MaterialInputs } from '../components/MaterialInputs';
-import { sourcePath, type GenerationInputs, type MaterialAnalysis, type MaterialMasks, type MaskRole } from '../types/inputs';
+import { sourcePath, type GenerationInputs, type MaterialAnalysis, type MaterialMasks } from '../types/inputs';
 import { selectMaterialPaths,selectColmapDatabase,selectColmapFolder,classifyMaterialPaths,classifyGenerationPaths,inspectMaterialInputs,estimateMaterialInputs,startInputsPipeline,detectMaterialGps } from '../lib/backend';
-import { assignMaterialMask, maskSelectionIssue } from '../lib/materialMasks';
+import { maskSelectionIssue } from '../lib/materialMasks';
 import { analysesForDraft, inputsForDraft, maskSelectionForDraft, retainedMaterialGroups, sameMaterialGroup } from './materialMaskDraft';
 import { EngineStatusPopover } from '../components/EngineStatusPopover';
 import { isProgressEvent, stagePercent } from '../lib/progressState';
@@ -385,6 +385,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   const [showZoomControls, setShowZoomControls] = useState(false);
   const [telemetryPreferences, setTelemetryPreferences] = useState<TelemetryPreferencesState | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsStart, setSettingsStart] = useState<"interface" | "components">("interface");
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
   const updates = useUpdateNotice();
   const checkUpdatesManually = async () => {
@@ -1534,7 +1535,8 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
               }
               return { ...item, identity: null, projection: 'auto' as const };
             }
-            analyses[item.id] = analysis;
+            analyses[item.id] = result.maskFrames?.[item.id]
+              ? { ...analysis, maskFrames: result.maskFrames[item.id] } : analysis;
             const changed = item.identity !== analysis.identity && item.identity !== `legacy:${analysis.legacyIdentity ?? ''}`;
             return {
               ...item, identity: analysis.identity,
@@ -1704,7 +1706,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       : { mode: 'materials', items: inputs.items.map(item => item.id === materialId ? { ...item, masks } : item) });
   };
 
-  const chooseDraftMask = async (draftId: string, materialId: string, role: MaskRole, directory: boolean) => {
+  const chooseDraftMask = async (draftId: string, materialId: string, directory: boolean, path?: string) => {
     const target = editableMaskTarget(draftId, materialId);
     if (!target) return;
     cancelPendingMaskPicker();
@@ -1731,22 +1733,21 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       });
     };
     try {
-      const paths = await selectMaterialPaths(directory, true);
+      const paths = path ? [path] : await selectMaterialPaths(directory, true);
       if (!currentTarget() || !paths.length) return;
       const classified = await classifyMaterialPaths(paths,true);
       const current = currentTarget();
       if (!current) return;
       if (classified.length !== 1) {
-        rejectSelection(translate('zh-CN', classified.length ? 'inputs.maskPairing' : 'inputs.maskRequired'));
-        return;
+        throw new Error(translate('zh-CN', classified.length ? 'inputs.maskPairing' : 'inputs.maskRequired'));
       }
-      // Reselecting an external path explicitly requests a new identity check.
-      // Moving a currently bound mask between roles retains its frozen stamp.
-      changeDraftMasks(draftId, materialId, assignMaterialMask(current.masks, role, {
-        kind: 'external', source: classified[0].source,
-      }));
+      // The modal owns an unsaved draft. Only its Done action may change
+      // the material or trigger another inspection.
+      return classified[0].source;
     } catch (error) {
+      if (!currentTarget()) return;
       rejectSelection(inputAdmissionReason(error) ? translate('zh-CN', 'inputs.maskPairing') : messageOf(error));
+      throw error;
     } finally {
       if (pendingMaskPicker.current === request) cancelPendingMaskPicker();
     }
@@ -1758,9 +1759,11 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
         colmapBlocked={draft.inputRejection === 'colmap_disabled'}
         errors={draft.inputErrors} checking={draft.inputChecking || draft.needsValidation} disabled={draft.running} dragActive={inputDropActive}
         maskControls={{
+          gpu: hardware.selectionFor(draft),
           colmapHasAlpha: draft.colmapInspection?.sourceHasAlpha,
           onChange: (id, masks) => changeDraftMasks(draft.id, id, masks),
-          onAdd: (id, role, directory) => void chooseDraftMask(draft.id, id, role, directory),
+          quality: draft.quality,
+          onAdd: (id, _role, directory, path) => chooseDraftMask(draft.id, id, directory, path),
           onInspectorChange: cancelPendingMaskPicker,
         }}
         error={draft.inputError} onFiles={() => void chooseMaterials(false)} onFolders={() => void chooseMaterials(true)}
@@ -2754,10 +2757,10 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
         <button className="settings-action language-action" type="button" title={t("language.switchTo")} aria-label={t("language.switchTo")} onClick={toggleLocale}>
           <Languages size={16} aria-hidden="true" /><span className="visually-hidden">{t("language.target")}</span>
         </button>
-        <button className="settings-action" type="button" aria-label={t("top.settings")} onClick={() => setSettingsOpen(true)}>
+        <button className="settings-action" type="button" aria-label={t("top.settings")} onClick={() => { setSettingsStart("interface"); setSettingsOpen(true); }}>
           <Settings2 size={16} aria-hidden="true" /><span className="visually-hidden">{t("top.settings")}</span>
         </button>
-        <EngineStatusPopover engines={store.engines} model={hardware.model} />
+        <EngineStatusPopover engines={store.engines} model={hardware.model} onManage={() => { setSettingsStart("components"); setSettingsOpen(true); }} />
       </div>
       <WindowControls chrome={chrome} />
     </header>
@@ -2947,7 +2950,8 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       ? <FailureGuidanceDialog failure={failureDialog} action={failureDialogAction} onClose={closeFailureDialog} onOpenLogs={() => void openFailureLogs()} />
       : <FailureGuidanceLoading />)}
     {telemetryPreferences && !telemetryPreferences.consentDecided && <TelemetryPreferences mode="consent" preferences={telemetryPreferences} busy={telemetryBusy} onChange={(enabled) => void changeTelemetryConsent(enabled)} />}
-    {settingsOpen && <SettingsDialog appearance={appearance} preferences={telemetryPreferences} telemetryBusy={telemetryBusy} showRuntimePanel={uiPreferences.showRuntimePanel} onTelemetryChange={(enabled) => void changeTelemetryConsent(enabled)} onRuntimePanelChange={changeRuntimePanelPreference} onClose={closeSettings} updatePanel={<UpdateSettingsRow result={updates.result} busy={updates.busy} failed={updates.failed} cooldownSeconds={updates.cooldownSeconds} onCheck={() => void checkUpdatesManually()} />} onHardwareSaved={hardware.adoptHardware} />}
+    {settingsOpen && <SettingsDialog initialSection={settingsStart} engines={store.engines} model={hardware.model}
+      appearance={appearance} preferences={telemetryPreferences} telemetryBusy={telemetryBusy} showRuntimePanel={uiPreferences.showRuntimePanel} onTelemetryChange={(enabled) => void changeTelemetryConsent(enabled)} onRuntimePanelChange={changeRuntimePanelPreference} onClose={closeSettings} updatePanel={<UpdateSettingsRow result={updates.result} busy={updates.busy} failed={updates.failed} cooldownSeconds={updates.cooldownSeconds} onCheck={() => void checkUpdatesManually()} />} onHardwareSaved={hardware.adoptHardware} />}
     {unsupportedInput && !settingsOpen && !failurePresentation && !showCancellationOverlay && !gaussianImportSelectionId && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <UnsupportedInputDialog reason={unsupportedInput} onClose={() => setUnsupportedInput(null)} />}
     {preflight && !unsupportedInput && !settingsOpen && !failurePresentation && !showCancellationOverlay && !gaussianImportSelectionId && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <GenerationPreflightDialog key={preflight.questions.map(item => item.snapshot).join('|')} session={preflight} onFinish={finishPreflight} />}
     {updates.dialogRequested && updates.release && !unsupportedInput && !gaussianImportSelectionId && !preflight && !queueChecking && !settingsOpen && !failurePresentation && !showCancellationOverlay && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <UpdateNoticeDialog currentVersion={updates.result!.currentVersion} release={updates.release} onClose={updates.dismiss} />}

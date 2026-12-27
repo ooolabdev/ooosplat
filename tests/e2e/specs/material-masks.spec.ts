@@ -5,14 +5,54 @@ import { connectNativeMcp } from '../fixtures/mcp';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 
-async function selectMask(app: NativeApp, role: '背景遮罩' | '前景遮罩', index: number, folder: boolean) {
+type MaskRoleLabel = '背景遮罩' | '前景遮罩';
+const maskEditor = (app: NativeApp) => app.page.locator('dialog.custom-mask-editor');
+
+async function openMaskEditor(app: NativeApp) {
+  const editor = maskEditor(app);
+  await expect(editor).toHaveCount(0);
+  await app.page.locator('.material-inspector .material-mask-selectors .mask-custom-entry').click();
+  await expect(editor).toBeVisible();
+  await expect(editor.locator('.material-mask-trigger')).toHaveCount(2);
+  return editor;
+}
+
+async function closeMaskEditor(app: NativeApp, action: 'accept' | 'cancel') {
+  const editor = maskEditor(app);
+  await editor.locator('.mask-' + action).click();
+  await expect(editor).toHaveCount(0);
+  // Revalidating a mask can retain the last media analysis in the row.
+  await expect(app.page.locator('.draft-row.selected .project-status.preparing')).toHaveCount(0);
+  await expect(app.page.locator('.material-row.checking')).toHaveCount(0);
+}
+
+async function pickMask(app: NativeApp, role: MaskRoleLabel, index: number, folder: boolean) {
   const source = (await app.snapshot()).inputs[index];
   await app.page.evaluate(paths => (window as any).__e2eDialogResults.push(paths), [source]);
-  const control = app.page.getByRole('combobox', { name: role, exact: true });
+  const editor = maskEditor(app);
+  const control = editor.getByRole('combobox', { name: role, exact: true });
   await control.click();
-  await app.page.locator(`.material-mask-menu [data-mask-key="${folder ? 'add-folder' : 'add-files'}"]`).click();
-  await expect(app.page.locator('.material-row.checking')).toHaveCount(0);
-  await expect.poll(async () => !['none','add-files','add-folder','unknown',null].includes(await control.getAttribute('value'))).toBe(true);
+  await editor.locator(`.material-mask-menu [data-mask-key="${folder ? 'add-folder' : 'add-files'}"]`).click();
+  await expect(control.locator('.material-mask-value')).toHaveText(path.basename(source));
+  await expect(control).toHaveAttribute('value', /^\["(imageFolder|video|images)",/);
+  await expect(editor.locator('.mask-accept')).toBeEnabled();
+}
+
+async function selectMask(app: NativeApp, role: MaskRoleLabel, index: number, folder: boolean) {
+  await openMaskEditor(app);
+  await pickMask(app, role, index, folder);
+  await closeMaskEditor(app, 'accept');
+}
+
+async function moveAlphaToForeground(app: NativeApp) {
+  const editor = await openMaskEditor(app);
+  const background = editor.getByRole('combobox', { name: '背景遮罩', exact: true });
+  const foreground = editor.getByRole('combobox', { name: '前景遮罩', exact: true });
+  await expect(background).toHaveAttribute('value', 'source-alpha');
+  await foreground.click();
+  await editor.locator('.material-mask-menu [data-mask-key="source-alpha"]').click();
+  await expect(background).toHaveAttribute('value', 'none');
+  await expect(foreground).toHaveAttribute('value', 'source-alpha');
 }
 
 async function pixel(app: NativeApp, file: string, x: number, y: number) {
@@ -36,18 +76,25 @@ test.describe('material mask selector layout', () => {
     await app.page.locator('.material-row-main').first().click();
     const list = app.page.locator('.material-list');
     const inspector = app.page.locator('.material-inspector');
-    const trigger = app.page.getByRole('combobox', {name:'背景遮罩',exact:true});
-    const menu = app.page.getByRole('listbox', {name:'背景遮罩',exact:true});
+    const editor = maskEditor(app);
+    const trigger = editor.getByRole('combobox', {name:'背景遮罩',exact:true});
+    const menu = editor.getByRole('listbox', {name:'背景遮罩',exact:true});
     await expect(list.locator('.material-item')).toHaveCount(6);
     await expect(list).toHaveCSS('overflow-y', 'visible');
     await expect(list).toHaveCSS('max-height', 'none');
     await expect(inspector.locator('.media-source-type-line > .source-attribute-tags .alpha-source-status')).toBeVisible();
-    await expect(trigger).toHaveAttribute('value', 'source-alpha');
-    await expect(trigger).toHaveCSS('border-top-width', '0px');
+    await expect(inspector.locator('.material-mask-selectors .mask-ai-entry')).toBeVisible();
+    await expect(inspector.locator('.material-mask-selectors .mask-custom-entry')).toBeVisible();
+    await expect(inspector.locator('.material-mask-trigger')).toHaveCount(0);
     const checkGray = async () => {
       const detail = inspector.locator('.media-source-metadata');
       const style = await detail.evaluate(element => ({color:getComputedStyle(element).color, size:getComputedStyle(element).fontSize}));
-      await expect(inspector.locator('.material-mask-label').first()).toHaveCSS('font-size', style.size);
+      await openMaskEditor(app);
+      await app.page.mouse.move(0, 0);
+      await expect(editor.locator('.mask-path input')).toHaveCount(2);
+      await expect(trigger).toHaveAttribute('value', 'source-alpha');
+      await expect(trigger).toHaveCSS('border-top-width', '0px');
+      await expect(editor.locator('.material-mask-label').first()).toHaveCSS('font-size', style.size);
       await expect(trigger).toHaveCSS('color', style.color);
       await expect(trigger).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
       await trigger.click();
@@ -57,13 +104,17 @@ test.describe('material mask selector layout', () => {
       for (const option of await menu.getByRole('option').all()) await expect(option).toHaveCSS('color', style.color);
       expect(await menu.evaluate(element => {
         const rect=element.getBoundingClientRect();
-        return element.parentElement===document.body && rect.left>=0 && rect.top>=0 && rect.right<=innerWidth+1 && rect.bottom<=innerHeight+1;
+        const dialog=element.closest('dialog.custom-mask-editor');
+        return dialog?.parentElement===document.body && dialog.matches(':modal') &&
+          rect.left>=0 && rect.top>=0 && rect.right<=innerWidth+1 && rect.bottom<=innerHeight+1;
       })).toBe(true);
     };
     await checkGray();
     await info.attach('light-mask-dropdown', {body:await app.page.screenshot(),contentType:'image/png'});
     await trigger.press('Escape');
     await expect(menu).toHaveCount(0);
+    await expect(editor).toBeVisible();
+    await closeMaskEditor(app, 'cancel');
     await app.page.getByRole('button',{name:'设置',exact:true}).click();
     await app.page.getByRole('combobox',{name:'外观',exact:true}).selectOption('dark');
     await expect(app.page.locator('html')).toHaveAttribute('data-theme','dark');
@@ -75,22 +126,34 @@ test.describe('material mask selector layout', () => {
     await checkGray();
     await info.attach('dark-mask-dropdown-140', {body:await app.page.screenshot(),contentType:'image/png'});
     await trigger.press('Escape');
-    await selectMask(app,'背景遮罩',7,true);
+    await expect(menu).toHaveCount(0);
+    await pickMask(app,'背景遮罩',7,true);
+    await closeMaskEditor(app, 'cancel');
+    await openMaskEditor(app);
+    await expect(trigger).toHaveAttribute('value', 'source-alpha');
+    await pickMask(app,'背景遮罩',7,true);
+    await closeMaskEditor(app, 'accept');
+    await openMaskEditor(app);
     await expect(trigger.locator('.material-mask-value')).toHaveText('valid-mask');
     await trigger.click();
     await expect(menu.getByRole('option', {name:'valid-mask',exact:true})).toBeVisible();
     await menu.getByRole('option', {name:'无',exact:true}).click();
     await expect(trigger).toHaveAttribute('value','none');
-    await expect(app.page.locator('.material-row.checking')).toHaveCount(0);
+    await closeMaskEditor(app, 'accept');
+    await openMaskEditor(app);
+    await expect(trigger).toHaveAttribute('value','none');
     await trigger.click();
+    await expect(menu).toBeVisible();
     await expect(menu.getByRole('option', {name:'valid-mask',exact:true})).toHaveCount(0);
     await trigger.press('Escape');
-    await selectMask(app,'背景遮罩',7,true);
+    await pickMask(app,'背景遮罩',7,true);
+    await closeMaskEditor(app, 'accept');
+    await openMaskEditor(app);
     await expect(trigger.locator('.material-mask-value')).toHaveText('valid-mask');
-    const source = (await app.snapshot()).inputs[6];
-    await app.page.evaluate(paths => (window as any).__e2eDialogResults.push(paths), [source]);
-    await trigger.click();
-    await menu.getByRole('option',{name:'添加文件夹',exact:true}).click();
+    await pickMask(app,'背景遮罩',6,true);
+    await expect(inspector.locator('.media-retry')).toHaveCount(0);
+    await closeMaskEditor(app, 'accept');
+    await expect(inspector.locator('.source-analysis-error')).toContainText('遮罩与素材无法一一对应');
     const retry = inspector.locator('.media-retry');
     await expect(retry).toBeVisible();
     await expect(retry).toHaveText('');
@@ -103,20 +166,40 @@ test.describe('material mask selector layout', () => {
   });
 });
 
-test.describe('dual roles and normals-only geometry', () => {
+test.describe('geometry by material mask role', () => {
   test.use({scenario: {name:'dual-material-masks', geometry:true, inputs:[
     {kind:'images',name:'photos',count:30,width:256,height:256,alpha:true,transparent:true},
     {kind:'images',name:'background-mask',count:30,width:256,height:256},
   ]}});
+  test('ignoring foreground alone keeps full geometry and the training mask', async ({ app }) => {
+    await app.chooseInputs([0]);
+    await app.quality('fast');
+    await moveAlphaToForeground(app);
+    await closeMaskEditor(app, 'accept');
+    await app.setGeometryAssistance(true);
+    await app.generate();
+    const done = await app.waitTerminal();
+    const { state } = app.project(done);
+    const source = state.inputs.sources[0];
+    const receipt = source.maskPreparation.views[source.names[0]];
+    expect(receipt.backgroundTransparent).toBe(false);
+    expect(receipt.foregroundSha256).toBeTruthy();
+    expect(state.brushTraining.geometry).toMatchObject({
+      alphaChannelRestricted: false,
+      effective: { orientation: true, freeSpace: true, depthDistortion: true, postCull: true },
+    });
+    const files = Object.keys(state.brushTraining.geometry.prepared.files);
+    expect(files.some(name => name.endsWith('depth-calibration.json'))).toBe(true);
+    const args = done.calls.find(c => c.operation === 'train')!.args;
+    expect(args).toContain('--foreground-masks');
+    expect(args).toContain('--geometry-free-space');
+    expect(args[args.indexOf('--geometry-free-space') + 1]).toBe('true');
+  });
   test('foreground ignores independently of soft background alpha and is scoped to normal assistance', async ({app}) => {
     await app.chooseInputs([0]); await app.quality('fast');
-    const background=app.page.getByRole('combobox',{name:'背景遮罩',exact:true});
-    const foreground=app.page.getByRole('combobox',{name:'前景遮罩',exact:true});
-    await expect(background).toHaveAttribute('value', 'source-alpha');
-    await foreground.click();
-    await app.page.locator('.material-mask-menu [data-mask-key="source-alpha"]').click();
-    await expect(background).toHaveAttribute('value', 'none');
-    await selectMask(app,'背景遮罩',1,true);
+    await moveAlphaToForeground(app);
+    await pickMask(app,'背景遮罩',1,true);
+    await closeMaskEditor(app, 'accept');
     await app.setGeometryAssistance(true);
     await app.generate(); const done=await app.waitTerminal();
     const {state,path:project}=app.project(done);
@@ -268,7 +351,7 @@ test.describe('MCP and CLI mask recipe parity',()=>{
     const inputs={mode:'materials',items:[{id:'photos',source:{kind:'imageFolder',path:source},projection:'perspective',masks:{background:null,foreground:{kind:'external',source:{kind:'imageFolder',path:mask}}}}]};
     const client=await connectNativeMcp(app);
     const preview=await client.call('inspect_generation_input',{inputs,quality:'fast',generation_policy:{geometryAssistanceEnabled:true}});
-    expect(preview.geometry_assistance.planned_mode).toBe('normals_only');
+    expect(preview.geometry_assistance).toMatchObject({planned_mode:'full',alpha_restricted:false});
     const generation_policy={geometryAssistanceEnabled:false};
     const preflight=await client.call('inspect_generation_input',{inputs,quality:'fast',generation_policy});
     const created=await client.call('create_generation_task',{inputs,quality:'fast',generation_policy,client_request_id:'mask-entrypoint',preflight_id:preflight.preflight_id,input_source_identity:preflight.input_source_identity,gpu_selection:{localDeviceId:'e2e-gpu-0',deviceKind:'discreteGpu',selectionConfidence:'ordered'},answers:{}});

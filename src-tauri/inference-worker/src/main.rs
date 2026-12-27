@@ -4,11 +4,14 @@ fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
         [flag] if flag == "--help" => {
-            println!("ooo-splat-inference --request <manifest.json> (protocol 1, MoGe-2, ONNX Runtime 1.24)\n--probe-webgpu <request.json> (bundled adapter binding)\n--geometry-request <request.json> (geometry-compute protocol 3)\n--geometry-capability <free.json> <votes.json> (isolated capability fixture)");
+            println!("ooo-splat-inference --request <manifest.json> (protocol 1, MoGe-2, ONNX Runtime 1.24)\n--probe-webgpu <request.json> (bundled adapter binding)\n--geometry-request <request.json> (geometry-compute protocol 3)\n--geometry-capability <free.json> <votes.json> (isolated capability fixture)\n--mask-request <request.json> (mask protocol 1)");
             Ok(())
         }
         [flag, path] if flag == "--request" => {
             ooo_splat_inference::worker::run(&PathBuf::from(path))
+        }
+        [flag, path] if flag == "--mask-request" => {
+            ooo_splat_inference::worker::run_mask(&PathBuf::from(path))
         }
         [flag, path] if flag == "--probe-webgpu" => {
             ooo_splat_inference::worker::probe_webgpu(&PathBuf::from(path))
@@ -40,7 +43,14 @@ fn main() {
             );
             std::process::exit(ooo_splat_inference::GPU_INCOMPATIBLE_EXIT);
         }
-        eprintln!("inference_failed: {error}");
+        if error.is::<ooo_splat_inference::worker::EmptyMask>() {
+            std::process::exit(ooo_splat_inference::mask::EMPTY_MASK_EXIT);
+        }
+        if args.first().is_some_and(|flag| flag == "--mask-request") {
+            eprintln!("mask_inference_failed");
+        } else {
+            eprintln!("inference_failed: {error}");
+        }
         std::process::exit(1);
     }
 }

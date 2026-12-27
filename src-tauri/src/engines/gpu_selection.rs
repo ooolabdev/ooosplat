@@ -501,6 +501,17 @@ pub(crate) async fn resolve(
     Ok((plan, status))
 }
 
+/// Standalone masks may borrow an explicit choice, never select a different
+/// adapter or change the user's default to make a preview faster.
+pub(crate) async fn mask_plan(
+    paths: &EnginePaths,
+    selection: &GpuSelection,
+) -> Option<ResolvedHardwarePlan> {
+    let inventory = inventory(paths, false).await.ok()?;
+    let selected = inventory.find(selection)?;
+    Some(plan_for_selection(selected))
+}
+
 pub(crate) async fn preview_accelerations(
     paths: &EnginePaths,
     inventory: &GpuInventory,
@@ -561,32 +572,38 @@ fn selected_hardware(
             detected_nvidia_device_count: automatic.detected_nvidia_device_count,
         }
     };
-    (
-        ResolvedHardwarePlan {
-            selection: selected.selection(),
-            device_name: selected.name.clone(),
-            device_vendor: selected.vendor.clone(),
-            brush_device: selected.cubecl_device(),
-            brush_total_memory_mb: selected.total_memory_mb,
-            colmap_backend,
-            colmap_gpu_index: selected
-                .colmap_gpu_index
-                .filter(|_| selected.colmap_compatible),
-            ba_backend: if selected.colmap_compatible {
-                BaBackendPlan::CasparEligible
-            } else {
-                BaBackendPlan::Ceres
-            },
-            device_summary: format!(
-                "{} · {} · {}",
-                selected.name,
-                selected.vendor,
-                selected.cubecl_device()
-            ),
-            selection_confidence: selected.selection_confidence,
+    (plan_for_selection(selected), acceleration)
+}
+
+fn plan_for_selection(selected: &GpuDeviceOption) -> ResolvedHardwarePlan {
+    let colmap_backend = if selected.colmap_compatible {
+        ColmapBackend::Gpu
+    } else {
+        ColmapBackend::Cpu
+    };
+    ResolvedHardwarePlan {
+        selection: selected.selection(),
+        device_name: selected.name.clone(),
+        device_vendor: selected.vendor.clone(),
+        brush_device: selected.cubecl_device(),
+        brush_total_memory_mb: selected.total_memory_mb,
+        colmap_backend,
+        colmap_gpu_index: selected
+            .colmap_gpu_index
+            .filter(|_| selected.colmap_compatible),
+        ba_backend: if selected.colmap_compatible {
+            BaBackendPlan::CasparEligible
+        } else {
+            BaBackendPlan::Ceres
         },
-        acceleration,
-    )
+        device_summary: format!(
+            "{} · {} · {}",
+            selected.name,
+            selected.vendor,
+            selected.cubecl_device()
+        ),
+        selection_confidence: selected.selection_confidence,
+    }
 }
 
 async fn probe_brush_adapters(executable: &Path) -> Result<Vec<AdapterRecord>> {

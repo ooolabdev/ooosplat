@@ -60,7 +60,7 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 - **导入外部模型**：可从“已完成”分组导入标准/压缩 PLY、SOG、SPZ、SPLAT 和 KSPLAT，用于预览、编辑和导出；新导入不再关联附带的 COLMAP，外部文件保持只读。
 - **三种质量档位**：默认启用重建优化与自动补帧；快速／均衡／精细默认保留6／8／12 FPS，高级设置可分别调整每段视频的抽帧帧率，手动调整后每段最多额外补20%。普通、全景与混合素材统一按有效像素和重建轨迹计算点数上限；精细档保留原始训练分辨率。
 - **自动重试**：默认开启。显存不足且满足条件时可减少点数重试一次，补拍也可按既有规则切换方案。关闭自动重试不影响新版 Brush 的低显存模式。完成详情只标记实际发生的重试。
-- **深度与法线辅助（Beta）**：默认关闭，需要时可手动开启。内置 MoGe-2 模型和推理运行库，无需额外下载，有助于还原形状、减少浮点，但可能增加耗时。Windows 和 Ubuntu 24.04 x86_64 会分别检测推理与几何计算。通过检测的部分使用 WebGPU，其余部分在可用时使用 CPU。macOS 的辅助计算仍使用 CPU。辅助阶段出现可恢复错误时，优先完成普通生成并在结果中提示；启用遮罩或含 Alpha 的任务仅辅助表面方向，不做浮点剔除。[使用条件](docs/GENERATION_POLICY.md)
+- **深度与法线辅助（Beta）**：默认关闭，需要时可手动开启。内置 MoGe-2 模型和推理运行库，无需额外下载，有助于还原形状、减少浮点，但可能增加耗时。Windows 和 Ubuntu 24.04 x86_64 会分别检测推理与几何计算。通过检测的部分使用 WebGPU，其余部分在可用时使用 CPU。macOS 的辅助计算仍使用 CPU。辅助阶段出现可恢复错误时，优先完成普通生成并在结果中提示；使用前景遮罩去除人物等遮挡时，保留区域仍可使用完整辅助。抠除背景或使用原生透明背景时，只辅助表面方向，不做浮点剔除。[使用条件](docs/GENERATION_POLICY.md)
 - **预览剔除强度**：有几何剔除数据的项目可以在预览中调整自动隐藏的浮点。数值越大，剔除越多；过强可能隐藏真实细节，调回 0 可关闭自动剔除，不影响手动删除。
 - **透明素材**：支持透明 MOV 和 PNG，保留原始颜色与 Alpha；普通透明图片为 SfM 单独生成 Alpha 预乘 RGB 和灰度 Mask，训练仍使用原 RGBA。
 - **前景与背景遮罩**：每组素材可在详情中独立选择文件、文件夹或本素材的透明通道作为遮罩，两种遮罩可以同时使用。背景遮罩将遮住的区域作为透明背景处理；前景遮罩在训练时忽略这些区域，不要求它们变透明。外部灰度遮罩黑色表示遮住，白色表示保留；自带透明通道默认作为背景，可手动更改。
@@ -302,7 +302,7 @@ Windows 和 Ubuntu 使用 `npm run setup:engines` 下载并校验 COLMAP 和 Bru
 
 详细目录结构和校验方式见 [引擎开发包说明](engines/README.md)。
 
-若需在源码开发中测试深度与法线辅助，请在对应平台的引擎准备完成后安装 Python 3.11，并在启动前运行 `npm run prepare:inference`。普通生成和界面开发可跳过此步骤；资源首次准备或推理运行时更新时重新执行即可，日常启动仍使用 `npm run tauri -- dev`。
+在 Ubuntu 和 macOS 上从源码测试推理功能时，请先准备引擎和 Python 3.11，再运行 `npm run prepare:inference`。Windows x64 的默认开发命令会自动准备推理资源。
 
 本机需要自定义编译缓存位置时，可选用 Git 忽略的 `.ooosplat-dev.local.json`（例如 `{"env":{"CARGO_HOME":"../cargo-cache"}}`），仅本地 `npm run tauri -- dev` 读取；常规 Fork、CI 和打包无需配置此文件。
 
@@ -312,12 +312,11 @@ Windows 和 Ubuntu 使用 `npm run setup:engines` 下载并校验 COLMAP 和 Bru
 - Rust stable，目标为 `x86_64-pc-windows-msvc`。
 - Visual Studio 2022 Build Tools，包含 Desktop development with C++。
 - Tauri 2 所需的 WebView2 开发/运行环境。
+- Python 3.11 或更高版本，可通过 `python` 调用。
 
-安装依赖并启动开发模式：
+在仓库或工作树根目录启动。首次运行会自动安装缺少的 npm 依赖、恢复引擎并编译推理程序，后续启动会复用已有文件。可选抠图模型仍在应用内按需下载。
 
 ```powershell
-npm install
-npm run setup:engines
 npm run tauri -- dev
 ```
 

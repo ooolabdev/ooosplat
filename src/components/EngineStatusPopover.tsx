@@ -26,7 +26,7 @@ export function enginePanelLayout(
   };
 }
 
-export function EngineStatusPopover({ engines, model }: { engines: EngineStatus[]; model?: GeometryModelStatus }) {
+export function EngineStatusPopover({ engines, model, onManage }: { engines: EngineStatus[]; model?: GeometryModelStatus; onManage?: () => void }) {
   const { locale, t } = useI18n();
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -117,13 +117,17 @@ export function EngineStatusPopover({ engines, model }: { engines: EngineStatus[
   }} onBlur={event => {
     if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) dismiss();
   }}>
-    <button ref={trigger} id={`${id}-trigger`} className="engine-summary" type="button" aria-label={summary} data-engines-ready={!checking && coreIssueCount === 0} aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => {
-      clearTimers(); setOpen(true);
+    <button ref={trigger} id={`${id}-trigger`} className="engine-summary" type="button" aria-label={summary}
+      aria-describedby={onManage ? `${id}-shortcut` : undefined} data-engines-ready={!checking && coreIssueCount === 0}
+      aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => {
+      if (onManage) { dismiss(); onManage(); }
+      else { clearTimers(); setOpen(true); }
     }}>
       {checking ? <LoaderCircle size={16} className="spin" aria-hidden="true" />
         : issueCount ? <TriangleAlert size={16} className="engine-warning" aria-hidden="true" />
         : <CircleCheck size={16} aria-hidden="true" />}
       <span className="visually-hidden">{summary}</span>
+      {onManage && <span id={`${id}-shortcut`} className="visually-hidden">{t("parts.title")}</span>}
     </button>
     {open ? <div ref={panel} id={id} className="engine-diagnostics-panel" role="region" aria-labelledby={`${id}-trigger`} tabIndex={0} style={layout}>
       <p className="engine-status-label">{summary}</p>

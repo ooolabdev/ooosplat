@@ -8,6 +8,7 @@ pub mod engines;
 pub mod error;
 pub mod failure;
 pub mod imports;
+mod mask_models;
 pub mod mcp;
 pub mod pipeline;
 pub mod planner;
@@ -93,6 +94,8 @@ pub fn run_app() {
         .manage(telemetry::TelemetryService::new())
         .manage(updates::UpdateService::default())
         .manage(imports::ImportController::default())
+        .manage(mask_models::Transfers::default())
+        .manage(pipeline::mask_preview::Previews::default())
         .on_page_load(|webview, payload| {
             use tauri::Manager;
             if webview.label() == "main"
@@ -147,6 +150,17 @@ pub fn run_app() {
             #[cfg(feature = "e2e")]
             testing::lifecycle::e2e_deliver_late,
             commands::classify_material_paths,
+            mask_models::desktop_mask_models,
+            mask_models::install_mask_model,
+            mask_models::pause_mask_model,
+            mask_models::remove_mask_model,
+            pipeline::mask_preview::mask_preview,
+            pipeline::mask_preview::mask_custom_preview,
+            pipeline::mask_preview::batch::mask_batch,
+            pipeline::mask_preview::mask_lens_map,
+            pipeline::mask_preview::mask_filmstrip,
+            pipeline::mask_preview::release_mask_view,
+            pipeline::mask_preview::cancel_mask_preview,
             commands::classify_generation_paths,
             commands::inspect_material_inputs,
             commands::estimate_material_inputs,

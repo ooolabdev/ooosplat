@@ -57,6 +57,10 @@ pub struct CurrentBudgetDetails {
     pub erp_pixels: u64,
     pub erp_views: u64,
     pub erp_faces: u64,
+    /// Missing for historical six-face panoramas. Native dual lenses have
+    /// either two equidistant views or ten pre-mask pinhole views per sample.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rig_views_per_frame: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub excluded_erp_faces: u64,
     pub ordinary_coefficient: f64,

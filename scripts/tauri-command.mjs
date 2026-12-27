@@ -13,9 +13,13 @@ const pathKeys = new Set([
 ]);
 const scalarKeys = new Set(["CARGO_PROFILE_DEV_DEBUG", "CARGO_INCREMENTAL", "CARGO_BUILD_JOBS"]);
 
-export function localDevOverrides(root, args, parentEnv = process.env, read = readFileSync) {
+function isLocalDev(args, parentEnv) {
   const ci = Boolean(parentEnv.CI) && !["false", "0"].includes(parentEnv.CI.toLowerCase());
-  if (args[0] !== "dev" || ci || args.some(arg => ["--help", "-h", "--version", "-V"].includes(arg))) return {};
+  return args[0] === "dev" && !ci && !args.some(arg => ["--help", "-h", "--version", "-V"].includes(arg));
+}
+
+export function localDevOverrides(root, args, parentEnv = process.env, read = readFileSync) {
+  if (!isLocalDev(args, parentEnv)) return {};
   const filename = path.join(root, localDevConfig);
   let contents;
   try {
@@ -55,12 +59,19 @@ function isEntryPoint() {
 
 if (isEntryPoint()) {
   try {
-    const overrides = localDevOverrides(workspace, process.argv.slice(2));
+    const args = process.argv.slice(2);
+    const overrides = localDevOverrides(workspace, args);
     // A user may have cleared the disposable cache since the last launch.
     // Recreate only the explicitly configured temporary directories before
     // starting Tauri/Cargo; never modify the user's global environment.
     for (const key of ["TEMP", "TMP"]) if (overrides[key]) mkdirSync(overrides[key], { recursive: true });
     Object.assign(process.env, overrides);
+    // Only the ordinary local Windows entry manages its prerequisites. Leave
+    // explicit CLI options, custom runtimes, packaging and CI alone.
+    if (process.platform === "win32" && process.arch === "x64" && args.length === 1 && isLocalDev(args, process.env)) {
+      const { prepareDev } = await import("./prepare-dev.mjs");
+      prepareDev(workspace);
+    }
     // Run the installed CLI's normal entry point in this same process. This
     // preserves argument handling, console/signals and the exit behavior.
     const cli = path.join(workspace, "node_modules", "@tauri-apps", "cli", "tauri.js");

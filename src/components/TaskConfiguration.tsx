@@ -51,12 +51,12 @@ export function savedNormalsOnly(inputs: Props['inputs'], observation: Props['ge
     const alpha = (source: NonNullable<Props['inputs']>['sources'][number]) =>
       Boolean(source.video?.hasAlpha || source.imageSequence?.hasAlpha);
     return items.some(item => item.masks
-      ? Boolean(item.masks.background || item.masks.foreground)
+      ? Boolean(item.masks.background || (!inputs.maskAwareGeometry && item.masks.foreground))
       : inputs.sources.some(source => source.id === item.id && alpha(source)))
       || inputs.sources.some(source => !items.some(item => item.id === source.id) && alpha(source));
   }
   if (inputs?.request.mode === 'colmap' && inputs.request.input.masks) {
-    return Boolean(inputs.request.input.masks.background || inputs.request.input.masks.foreground);
+    return Boolean(inputs.request.input.masks.background || (!inputs.maskAwareGeometry && inputs.request.input.masks.foreground));
   }
   return Boolean(video?.hasAlpha || imageSequence?.hasAlpha);
 }

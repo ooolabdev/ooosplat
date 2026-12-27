@@ -60,7 +60,7 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 - **External model import**: Import standard/compressed PLY, SOG, SPZ, SPLAT, and KSPLAT from the Completed group for preview, editing, and export. New imports no longer attach accompanying COLMAP data. External files remain read-only.
 - **Three quality presets**: Optimizations and backfill are standard. Fast/Balanced/Detailed retain 6/8/12 FPS by default; advanced settings adjust each video's post-sampling rate. Manually changed clips allow at most 20% extra Bridge frames. Ordinary, panorama, and mixed inputs use point budgets based on effective pixels and reconstruction tracks. Detailed preserves source training resolution.
 - **Automatic retry**: Enabled by default. Allows one eligible retry with fewer splats after GPU OOM and eligible reshoot fallbacks. Turning it off does not disable low-memory training on compatible Brush builds. Completed tasks show retries that actually ran.
-- **Depth and normal assistance (Beta)**: Off by default; enable it when needed. The bundled MoGe-2 model and inference runtime help recover shape and reduce floaters without additional downloads, but may increase generation time. Windows and Ubuntu 24.04 x86_64 check inference and geometry processing separately. Each uses WebGPU if verified, or the CPU when available. On macOS, assistance still runs on the CPU. Recoverable assistance failures fall back to ordinary generation and are reported in the result. Tasks with active masks or alpha use surface normals only, without floater removal. [Requirements](docs/GENERATION_POLICY.md)
+- **Depth and normal assistance (Beta)**: Off by default; enable it when needed. The bundled MoGe-2 model and inference runtime help recover shape and reduce floaters without additional downloads, but may increase generation time. Windows and Ubuntu 24.04 x86_64 check inference and geometry processing separately. Each uses WebGPU if verified, or the CPU when available. On macOS, assistance still runs on the CPU. Recoverable assistance failures fall back to ordinary generation and are reported in the result. Foreground masks can hide people or other obstructions while retaining full assistance on visible areas. Background removal or native background alpha restricts assistance to surface normals, without floater removal. [Requirements](docs/GENERATION_POLICY.md)
 - **Floater removal in the preview**: Projects with geometry culling data have a strength slider. Higher values hide more splats and may hide real detail. Set it to 0 to turn automatic removal off without undoing manual deletions.
 - **Transparent media**: Transparent MOV and PNG files retain their original color and Alpha. Ordinary transparent photos use separate Alpha-premultiplied RGB images and grayscale masks for SfM; training keeps the original RGBA images.
 - **Foreground and background masks**: In each input's details, choose a file, folder, or the source alpha channel independently for either mask. Both can be used together. A background mask treats masked areas as transparent; a foreground mask ignores those areas during training without requiring transparency. For external grayscale masks, black marks masked areas and white marks retained areas. A source alpha channel is used as the background mask by default and can be changed.
@@ -300,7 +300,7 @@ Keep the runtime libraries, licenses, and metadata together without adding anoth
 
 See the [engine development package guide](engines/README.md) for directory layout and verification details.
 
-To test depth and normal assistance from source, install Python 3.11 after preparing the engines for your platform and run `npm run prepare:inference` before starting the app. You can skip this step for ordinary generation and UI development. Prepare the resources on first use or when the inference runtime is updated; continue to use `npm run tauri -- dev` for day-to-day development.
+On Ubuntu and macOS, prepare the engines and Python 3.11, then run `npm run prepare:inference` to test inference from source. The default Windows x64 development command prepares these resources automatically.
 
 To customize local development cache locations, optionally create the Git-ignored `.ooosplat-dev.local.json` (for example, `{"env":{"CARGO_HOME":"../cargo-cache"}}`). It is read only by local `npm run tauri -- dev` invocations; ordinary forks, CI, and packaging do not require it.
 
@@ -310,12 +310,11 @@ To customize local development cache locations, optionally create the Git-ignore
 - Rust stable, targeting `x86_64-pc-windows-msvc`.
 - Visual Studio 2022 Build Tools with Desktop development with C++.
 - The WebView2 development/runtime environment required by Tauri 2.
+- Python 3.11 or later available as `python`.
 
-Install dependencies and start development mode:
+Run this from the repository or worktree root. The first launch installs missing npm dependencies, restores the engines and builds the inference worker. Later launches reuse these files. Optional masking models are downloaded on demand in the app.
 
 ```powershell
-npm install
-npm run setup:engines
 npm run tauri -- dev
 ```
 

@@ -8,6 +8,8 @@ import { DEFAULT_APPEARANCE, loadAppearance, useAppearance, type Appearance } fr
 import { SettingsDialog } from "./SettingsDialog";
 import { getGpuSettings } from "../lib/backend";
 
+vi.mock("../lib/maskModels", () => ({ useMaskModels: () => ({ items: [] }) }));
+
 vi.mock("../lib/backend", async importOriginal => ({
   ...await importOriginal<typeof import("../lib/backend")>(),
   getGpuSettings: vi.fn().mockResolvedValue({
@@ -102,21 +104,32 @@ describe("SettingsDialog", () => {
     /></LanguageProvider>));
 
     const tabs = container.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    expect(Array.from(tabs, tab => tab.textContent)).toEqual(["界面", "硬件", "组件管理", "版本更新", "隐私", "MCP"]);
     await act(async () => tabs[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
     expect(tabs[1].getAttribute("aria-selected")).toBe("true");
     await act(async () => tabs[1].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
     expect(tabs[2].getAttribute("aria-selected")).toBe("true");
-    expect(tabs[2].textContent).toContain("版本更新");
-    expect(container.querySelector('[role="tabpanel"]')?.textContent).toContain("检查更新");
+    expect(document.activeElement).toBe(tabs[2]);
+    expect(container.querySelector('[role="tabpanel"]')?.id).toBe("settings-panel-components");
+    expect(container.querySelector('[role="tabpanel"] .part-choice[aria-pressed=true]')?.textContent).toContain("智能抠图");
+    const media = container.querySelectorAll<HTMLButtonElement>('.part-choice')[2];
+    await act(async () => media.click());
+    const fixed = container.querySelector<HTMLButtonElement>('.parts-detail [role="switch"]')!;
+    expect(fixed.disabled).toBe(true);
+    expect(fixed.getAttribute("aria-checked")).toBe("true");
+    expect(container.querySelector('.parts-detail .part-remove')).toBeNull();
     await act(async () => tabs[2].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
     expect(tabs[3].getAttribute("aria-selected")).toBe("true");
+    expect(container.querySelector('[role="tabpanel"]')?.textContent).toContain("检查更新");
+    await act(async () => tabs[3].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
+    expect(tabs[4].getAttribute("aria-selected")).toBe("true");
     const privacyToggle = container.querySelector<HTMLButtonElement>('[role="switch"]')!;
     await act(async () => privacyToggle.click());
     expect(onTelemetryChange).toHaveBeenCalledWith(false);
-    await act(async () => tabs[3].dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true })));
-    expect(document.activeElement).toBe(tabs[4]);
-    expect(tabs[4].getAttribute("aria-selected")).toBe("true");
-    await act(async () => tabs[4].dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true })));
+    await act(async () => tabs[4].dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true })));
+    expect(document.activeElement).toBe(tabs[5]);
+    expect(tabs[5].getAttribute("aria-selected")).toBe("true");
+    await act(async () => tabs[5].dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true })));
     expect(document.activeElement).toBe(tabs[0]);
     expect(tabs[0].getAttribute("aria-selected")).toBe("true");
   });

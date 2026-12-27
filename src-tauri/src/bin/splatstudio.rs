@@ -55,6 +55,34 @@ enum Commands {
     Health,
     /// Read video metadata or image-sequence information.
     Probe { input: PathBuf },
+    /// List installed and optional local mask models. Never downloads weights.
+    MaskModels,
+    /// Create a mask for one photo or zero-based source view. Requires installed models.
+    Mask {
+        input: PathBuf,
+        /// New output directory; never reused.
+        output: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        frame: u64,
+        /// Detect an English target, e.g. shoe. Otherwise select the main subject.
+        #[arg(long, conflicts_with = "recipe")]
+        target: Option<String>,
+        /// JSON recipe with points, box and per-view corrections.
+        #[arg(long)]
+        recipe: Option<PathBuf>,
+        /// Ignore the selected pixels instead of keeping them.
+        #[arg(long)]
+        foreground: bool,
+        /// Include seam and pole views when locating people in a panorama.
+        #[arg(long, requires = "foreground", conflicts_with = "recipe")]
+        panorama: bool,
+        /// Also ignore sufficiently supported shadows touching people's feet.
+        #[arg(long, requires = "foreground", conflicts_with = "recipe")]
+        shadows: bool,
+        /// Use this local GPU if compatible. A standalone mask otherwise uses CPU.
+        #[arg(long)]
+        gpu: Option<String>,
+    },
     /// Show the video frame plan or image-sequence plan.
     Plan {
         #[command(flatten)]
@@ -131,6 +159,43 @@ async fn main() {
 async fn execute(cli: Cli) -> Result<()> {
     let engines = default_engine_paths(cli.engine_dir);
     match cli.command {
+        Commands::MaskModels => {
+            println!("{}", ooo_splat::pipeline::ai_mask::model_status().await?);
+        }
+        Commands::Mask {
+            input,
+            output,
+            frame,
+            target,
+            recipe,
+            foreground,
+            panorama,
+            shadows,
+            gpu,
+        } => {
+            let request = ooo_splat::pipeline::ai_mask::Recipe::from_cli(
+                target,
+                recipe.as_deref(),
+                foreground,
+            )?;
+            let automatic_erp = recipe.is_none()
+                && foreground
+                && input
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("insv"));
+            let recipe = request.people_options(panorama, shadows, automatic_erp)?;
+            let result = ooo_splat::pipeline::ai_mask::export_view_on_device(
+                &engines,
+                &input,
+                &output,
+                frame,
+                recipe,
+                foreground,
+                gpu.as_deref(),
+            )
+            .await?;
+            println!("{result}");
+        }
         Commands::Health => {
             let (mut statuses, model) = tokio::join!(
                 engines.check_all(),
@@ -366,7 +431,15 @@ async fn execute(cli: Cli) -> Result<()> {
                 });
             if inspect {
                 let mut summaries = serde_json::to_value(&analyses)?;
-                for analysis in summaries.as_array_mut().into_iter().flatten() {
+                for (analysis, material) in summaries
+                    .as_array_mut()
+                    .into_iter()
+                    .flatten()
+                    .zip(&analyses)
+                {
+                    if let Some(frames) = material.mask_frames() {
+                        analysis["maskFrames"] = serde_json::json!(frames);
+                    }
                     if let Some(plan) = analysis
                         .get_mut("plan")
                         .and_then(serde_json::Value::as_object_mut)

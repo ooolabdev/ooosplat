@@ -3481,6 +3481,13 @@ fn source_identity(
         )
     });
     let bytes = serde_json::to_vec(&(sources, snapshot))?;
+    // New dual-lens frames and the compatibility panorama share logical
+    // names, not pixels. Keep the sealed pairing and training projection
+    // in the resume chain; historical source identities are unchanged.
+    let bytes = match &checkpoint.insv_rig {
+        Some(rig) => serde_json::to_vec(&("insv-rig-source-v1", &Sha256::digest(bytes)[..], rig))?,
+        None => bytes,
+    };
     let identity = bind_camera_policy_identity(
         &format!("{:x}", Sha256::digest(bytes)),
         checkpoint.camera_grouping_policy_version,

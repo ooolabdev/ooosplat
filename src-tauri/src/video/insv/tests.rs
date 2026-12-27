@@ -358,6 +358,8 @@ fn full_timeline_per_lens_exposure_and_rolling_rows_or_unstabilized_rgb() {
     assert!((b.at(0, 0.5)[0][2] - b.at(1, 0.5)[0][2]).abs() > 0.0005);
     let src = RgbImage::from_pixel(64, 64, Rgb([90, 120, 0]));
     let cancel = CancellationToken::new();
+    assert_lens_grid(&s, &cancel);
+    assert_rig_motion(&s, &cancel);
     let end = s.stitch(39, [&src, &src], &cancel).unwrap();
     s.stitch(10, [&src, &src], &cancel).unwrap();
     assert_eq!(end, s.stitch(39, [&src, &src], &cancel).unwrap());
@@ -367,6 +369,307 @@ fn full_timeline_per_lens_exposure_and_rolling_rows_or_unstabilized_rgb() {
     assert!(!s.stabilized());
     assert!(s.stitch(0, [&src, &src], &cancel).is_ok());
     assert!(s.stereo(0, [&src, &src], &cancel).unwrap().is_empty());
+}
+
+// A coordinate ramp lets the production sampler independently recover the
+// pixel addressed by each inverse direction, including each sensor's row time.
+fn assert_lens_grid(stitcher: &Stitcher, cancel: &CancellationToken) {
+    const N: usize = 129;
+    let ramp = RgbImage::from_fn(64, 64, |x, y| Rgb([x as u8, y as u8, 0]));
+    let mut previous = None;
+    for index in [0, 39] {
+        let map = stitcher.lens_map(index, [&ramp, &ramp], cancel).unwrap();
+        assert_eq!(map.len(), 2 * N * N * 6);
+        let frame = stitcher.frame(index, [&ramp, &ramp], cancel).unwrap();
+        for lens in 0..2 {
+            let read = |x: usize, y: usize| -> [f64; 3] {
+                let start = ((lens * N + y) * N + x) * 6;
+                std::array::from_fn(|k| {
+                    let i = start + k * 2;
+                    f64::from(i16::from_le_bytes([map[i], map[i + 1]])) / 32767.
+                })
+            };
+            assert_eq!(read(0, 0), [0.; 3]);
+            for (x, y) in [(64, 64), (40, 32), (96, 72)] {
+                let direction = read(x, y);
+                assert!((norm(&direction) - 1.).abs() < 0.0001);
+                let ray = insta360_stitch::math::apply(&frame.rotation.centre, &direction);
+                let [u, v, _] = frame.sample(lens, ray).unwrap();
+                assert!((u + 0.5 - x as f32 / 2.).abs() < 0.03);
+                assert!((v + 0.5 - y as f32 / 2.).abs() < 0.03);
+            }
+        }
+        assert!(previous.as_ref() != Some(&map));
+        previous = Some(map);
+    }
+    let stop = CancellationToken::new();
+    stop.cancel();
+    assert!(matches!(
+        stitcher.lens_map(0, [&ramp, &ramp], &stop),
+        Err(InsvError::Cancelled)
+    ));
+}
+
+fn assert_rig_motion(s: &Stitcher, cancel: &CancellationToken) {
+    use insta360_stitch::math::{apply, transpose};
+    // A high-frequency pattern makes even a fraction of a pixel of missing
+    // exposure/row correction visible. The existing ERP sampler is the oracle.
+    let raw = RgbImage::from_fn(64, 64, |x, y| Rgb([(x * 113) as u8, (y * 71) as u8, 0]));
+    let alpha = image::GrayImage::from_fn(256, 128, |x, _| image::Luma([x as u8]));
+    for index in [0, 39] {
+        let frame = s.frame(index, [&raw, &raw], cancel).unwrap();
+        let rotation = s.erp_to_rig(index).unwrap();
+        assert_eq!(rotation, frame.rotation.centre);
+        let prompts = s.prompt_views(index, [&raw, &raw], 32, cancel).unwrap();
+        for (lens, prompt) in prompts.iter().enumerate() {
+            // Check the stabilized canvas independently against the existing
+            // per-lens readout sampler, including rays from the overlap.
+            for y in [3, 15, 21, 28] {
+                let (down, h) =
+                    (std::f64::consts::PI * ((f64::from(y) + 0.5) / 32. - 0.5)).sin_cos();
+                for x in 0..63 {
+                    let (sin, cos) =
+                        (std::f64::consts::PI * ((f64::from(x) + 0.5) / 32. - 1.)).sin_cos();
+                    let body = apply(&rotation, &[h * sin, down, h * cos]);
+                    let z = if lens == 0 { body[2] } else { -body[2] };
+                    // Away from the fixture's rim the owning eye must win.
+                    if z >= -0.06 || z <= -0.3 {
+                        let eye = if z >= -0.06 { lens } else { 1 - lens };
+                        let expected = frame.sample(eye, body).unwrap().map(|v| v.round() as u8);
+                        assert_eq!(prompt.get_pixel(x, y).0, expected);
+                    }
+                }
+            }
+            let view = RigView::Pinhole(0);
+            let projected = s
+                .rig_view(index, lens, &raw, view, 65, Some(&alpha), None, cancel)
+                .unwrap();
+            let plain = s
+                .rig_view(index, lens, &raw, view, 65, None, None, cancel)
+                .unwrap();
+            assert_eq!(plain.rgb, projected.rgb);
+            assert!(plain.mask.as_raw().iter().all(|&v| v == 255));
+            for (x, y) in [(15, 8), (18, 50), (51, 30)] {
+                let ray = normalize(&[f64::from(x) - 32., f64::from(y) - 32., 32.5]);
+                let body = apply(&view.to_rig(lens).unwrap(), &ray);
+                let expected = frame.sample(lens, body).unwrap().map(|c| c.round() as u8);
+                assert_eq!(projected.rgb.get_pixel(x, y).0, expected);
+                let [u, _, w] = apply(&transpose(&rotation), &body);
+                let col = (u.atan2(w) / std::f64::consts::TAU + 0.5) * 256. - 0.5;
+                if (0.0..=255.).contains(&col) {
+                    assert_eq!(projected.mask.get_pixel(x, y)[0], col.round() as u8);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rig_prompt_views_sample_full_resolution_and_only_fill_unseen_context() {
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().join(FRONT);
+    fs::write(&path, trailer(&x6(1, 0.033), &[], true)).unwrap();
+    let s = open(&path, None).unwrap().prepare(1, 30., 3840).unwrap();
+    // A small patch around the true sensor centre catches accidental sampling
+    // in target-side coordinates. The rest of the front lens is valid black.
+    let mut front = RgbImage::new(3840, 3840);
+    let red = Rgb([190, 21, 4]);
+    for y in 1904..1940 {
+        for x in 1904..1940 {
+            front.put_pixel(x, y, red);
+        }
+    }
+    let back = RgbImage::from_raw(3840, 3840, vec![213; 3840 * 3840 * 3]).unwrap();
+    let [a, b] = s
+        .prompt_views(0, [&front, &back], 1024, &CancellationToken::new())
+        .unwrap();
+    for image in [&a, &b] {
+        assert_eq!(image.dimensions(), (2048, 1024));
+        assert_eq!(*image.get_pixel(1024, 512), red);
+        for x in [0, 2047] {
+            assert_eq!(image.get_pixel(x, 512).0, [213; 3]);
+        }
+    }
+    for x in [512, 1536] {
+        assert_eq!(a.get_pixel(x, 512).0, [0; 3]);
+        assert_eq!(b.get_pixel(x, 512).0, [213; 3]);
+    }
+}
+
+#[test]
+fn rig_views_share_only_directions_and_preserve_native_overlap() {
+    use image::{GrayImage, Luma};
+    use insta360_stitch::math::IDENTITY;
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().join(FRONT);
+    fs::write(&path, trailer(&x6(1, 0.033), &[], true)).unwrap();
+    let clip = open(&path, None).unwrap();
+    assert_eq!(clip.tracks.map(|t| t.video_index), [1, 0]);
+    assert_eq!(clip.centers_m, Some([[0.; 3], [0., 0., -0.033]]));
+    let s = clip.prepare(2, 30., 64).unwrap();
+    assert_eq!(s.erp_to_rig(1).unwrap(), IDENTITY);
+    let cancel = CancellationToken::new();
+    let alpha = GrayImage::from_fn(128, 64, |x, _| {
+        Luma([if (32..96).contains(&x) { 170 } else { 80 }])
+    });
+    let keep = GrayImage::from_fn(128, 64, |x, _| Luma([if x == 0 { 0 } else { 255 }]));
+    for (lens, color) in [Rgb([247, 3, 0]), Rgb([0, 9, 212])].into_iter().enumerate() {
+        let raw = RgbImage::from_pixel(64, 64, color);
+        let erp = s
+            .rig_view(
+                1,
+                lens,
+                &raw,
+                RigView::Spherical,
+                64,
+                Some(&alpha),
+                Some(&keep),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(erp.rgb.dimensions(), (128, 64));
+        assert_eq!(erp.mask.get_pixel(64, 32)[0], [170, 80][lens]);
+        assert_eq!(erp.mask.get_pixel(0, 32)[0], 0);
+        assert_eq!(erp.rgb.get_pixel(0, 32).0, [0; 3]);
+        // Both lenses cover a strip beyond the nominal hemisphere; neither
+        // side may receive pixels, gain or alignment from its neighbour.
+        for x in [30, 64, 97] {
+            assert_eq!(erp.rgb.get_pixel(x, 32), &color);
+            assert!(erp.mask.get_pixel(x, 32)[0] > 0);
+        }
+        let fish = s
+            .rig_view(
+                0,
+                lens,
+                &raw,
+                RigView::Fisheye,
+                65,
+                Some(&alpha),
+                Some(&keep),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(fish.rgb.dimensions(), (65, 65));
+        assert_eq!(fish.mask.get_pixel(0, 0)[0], 0);
+        assert_eq!(fish.rgb.get_pixel(32, 32), &color);
+        assert_eq!(fish.mask.get_pixel(32, 32)[0], [170, 80][lens]);
+        // Rear centre straddles the stabilized ERP meridian. A rejected
+        // foreground neighbour must survive this wrap without being averaged.
+        assert_eq!(
+            fish.foreground.unwrap().get_pixel(32, 32)[0],
+            [255, 0][lens]
+        );
+        for face in 0..5 {
+            let pin = s
+                .rig_view(
+                    0,
+                    lens,
+                    &raw,
+                    RigView::Pinhole(face),
+                    33,
+                    None,
+                    None,
+                    &cancel,
+                )
+                .unwrap();
+            assert_eq!(pin.rgb.get_pixel(16, 16), &color);
+            assert_eq!(pin.mask.get_pixel(16, 16)[0], 255);
+            assert!(pin.foreground.is_none());
+            assert_eq!(pin.mask.as_raw().contains(&0), face != 0);
+            if face == 0 {
+                for (x, y) in [(0, 32), (32, 0), (32, 32)] {
+                    assert_eq!(pin.rgb.get_pixel(x, y), &color);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rig_camera_bases_and_pixel_centres_match_export_intrinsics() {
+    use insta360_stitch::math::{apply, mul, transpose, IDENTITY};
+    for (face, forward) in [
+        [0., 0., 1.],
+        [0., -1., 0.],
+        [0., 1., 0.],
+        [-1., 0., 0.],
+        [1., 0., 0.],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let view = RigView::Pinhole(face as u8);
+        assert_eq!(view.intrinsics(128).unwrap(), [64.; 4]);
+        for lens in 0..2 {
+            let m = view.to_rig(lens).unwrap();
+            assert_eq!(mul(&transpose(&m), &m), IDENTITY);
+            let [x, y, z] = forward;
+            assert_eq!(
+                apply(&m, &[0., 0., 1.]),
+                if lens == 0 { forward } else { [-x, y, -z] }
+            );
+        }
+    }
+    assert_eq!(
+        RigView::Spherical.intrinsics(64).unwrap(),
+        [128., 64., 64., 32.]
+    );
+    let [fx, fy, cx, cy] = RigView::Fisheye.intrinsics(64).unwrap();
+    assert_eq!([fx, cx, cy], [fy, 32., 32.]);
+    assert!((32. / fx - 100_f64.to_radians()).abs() < 1e-12);
+}
+
+#[test]
+fn rig_refuses_missing_baseline_invalid_planes_and_cancelled_frames() {
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().join(FRONT);
+    let create = |base| {
+        fs::write(&path, trailer(&x6(2, base), &[], true)).unwrap();
+        open(&path, None).unwrap().prepare(1, 30., 32).unwrap()
+    };
+    let cancel = CancellationToken::new();
+    let raw = RgbImage::new(32, 32);
+    let view = RigView::Spherical;
+    assert!(matches!(
+        create(0.).rig_view(0, 0, &raw, view, 32, None, None, &cancel),
+        Err(InsvError::Unsupported)
+    ));
+    let s = create(0.03);
+    assert!(s.erp_to_rig(1).is_err());
+    assert!(s.prompt_views(1, [&raw, &raw], 16, &cancel).is_err());
+    assert!(s.prompt_views(0, [&raw, &raw], 33, &cancel).is_err());
+    assert!(s.prompt_views(0, [&raw, &raw], 0, &cancel).is_err());
+    assert!(s
+        .prompt_views(0, [&raw, &RgbImage::new(16, 16)], 16, &cancel)
+        .is_err());
+    for (frame, lens, view, side) in [
+        (1, 0, view, 32),
+        (0, 2, view, 32),
+        (0, 0, RigView::Pinhole(5), 32),
+        (0, 0, view, 0),
+    ] {
+        assert!(s
+            .rig_view(frame, lens, &raw, view, side, None, None, &cancel)
+            .is_err());
+    }
+    let gray = image::GrayImage::new(32, 32);
+    assert!(s
+        .rig_view(0, 0, &raw, view, 32, None, Some(&gray), &cancel)
+        .is_err());
+    let a = image::GrayImage::new(64, 32);
+    let b = image::GrayImage::new(32, 16);
+    assert!(s
+        .rig_view(0, 0, &raw, view, 32, Some(&a), Some(&b), &cancel)
+        .is_err());
+    cancel.cancel();
+    assert!(matches!(
+        s.prompt_views(0, [&raw, &raw], 16, &cancel),
+        Err(InsvError::Cancelled)
+    ));
+    assert!(matches!(
+        s.rig_view(0, 0, &raw, view, 32, None, None, &cancel),
+        Err(InsvError::Cancelled)
+    ));
 }
 
 fn cylinder(radius: f64) -> [RgbImage; 2] {

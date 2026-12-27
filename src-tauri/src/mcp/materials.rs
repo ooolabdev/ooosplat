@@ -39,14 +39,59 @@ fn cache() -> &'static Mutex<VecDeque<Preflight>> {
     static CACHE: OnceLock<Mutex<VecDeque<Preflight>>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
+fn ai_role() -> Value {
+    let coordinate = json!({"type":"integer","minimum":0,"maximum":10000});
+    let point = json!({"type":"array","minItems":2,"maxItems":2,"items":coordinate});
+    let points = json!({"type":"array","maxItems":64,"items":point});
+    let stroke = json!({"type":"object","additionalProperties":false,
+    "required":["frame","radius","keep","points"],"properties":{
+        "frame":{"type":"integer","minimum":0},"radius":{"type":"integer","minimum":1,"maximum":1000},
+        "keep":{"type":"boolean"},"points":{"type":"array","minItems":1,"maxItems":32768,"items":point}
+    }});
+    let mut recipe = json!({
+        "automatic":{"type":"boolean","default":false},
+        "inverted":{"type":"boolean","default":false,"description":"Reverse the role's keep/discard selection before applying brush corrections."},
+        "target":{"type":["string","null"],"minLength":1,"maxLength":128},
+        "panorama":{"type":"boolean","default":false},"shadows":{"type":"boolean","default":false},
+        "positive":points,"negative":points,
+        "bounds":{"type":["array","null"],"minItems":4,"maxItems":4,"items":coordinate}
+    });
+    let mut view = recipe.clone();
+    view["frame"] = json!({"type":"integer","minimum":0});
+    recipe["version"] = json!({"const":1});
+    recipe["strokes"] = json!({"type":"array","maxItems":1024,"items":stroke});
+    recipe["overrides"] = json!({
+        "type":"array","maxItems":1024,
+        "description":"Replacement prompts for individual views, strictly increasing by original frame/photo index. Brush edits are applied last.",
+        "items":{"type":"object","additionalProperties":false,"required":["frame"],"properties":view}
+    });
+    json!({"type":"object","additionalProperties":false,"required":["kind","recipe"],
+    "description":"Installed models only. Choose automatic:true, a target (person for people), or positive points / xyxy bounds. Coordinates 0..10000, radius relative to the shorter edge. Zero-based original frame or photo index.",
+    "properties":{"kind":{"const":"ai"},"recipe":{"type":"object","additionalProperties":false,
+        "required":["version"],"properties":recipe}}})
+}
 pub(super) fn schema() -> Value {
     let path = json!({"type":"string","minLength":1});
     let source = json!({"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","path"],"properties":{"kind":{"enum":["video","imageFolder"]},"path":path}},{"type":"object","additionalProperties":false,"required":["kind","paths"],"properties":{"kind":{"const":"images"},"paths":{"type":"array","minItems":1,"items":path}}}]});
     let mut schema = json!({"oneOf":[{"type":"object","additionalProperties":false,"required":["mode","items"],"properties":{"mode":{"const":"materials"},"items":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["id","source"],"properties":{"id":{"type":"string","minLength":1},"source":source,"identity":{"type":["string","null"]},"projection":{"enum":["auto","perspective","equirectangular"],"default":"auto"},"imageMatchingStrategy":{"enum":["sequential","exhaustive"]},"cameraRelation":{"enum":["same","different","unsure"]},"confirmedSmallImages":{"type":"boolean"},"confirmedImageOrder":{"type":"boolean"},"frameRemovalFps":{"type":["number","null"],"minimum":0.0}}}}}},{"type":"object","additionalProperties":false,"required":["mode","input"],"properties":{"mode":{"const":"colmap"},"input":{"type":"object","additionalProperties":false,"required":["model","images"],"properties":{"model":path,"images":path,"database":{"type":["string","null"]},"identity":{"type":["string","null"]}}}}}]});
     let mask_role = json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"sourceAlpha"}}},{"type":"object","additionalProperties":false,"required":["kind","source"],"properties":{"kind":{"const":"external"},"source":source,"identity":{"type":["string","null"]}}}]});
     let masks = json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"properties":{"background":mask_role,"foreground":mask_role}}]});
-    schema["oneOf"][0]["properties"]["items"]["items"]["properties"]["masks"] = masks.clone();
-    schema["oneOf"][1]["properties"]["input"]["properties"]["masks"] = masks;
+    schema["oneOf"][1]["properties"]["input"]["properties"]["masks"] = masks.clone();
+    let mut materials_masks = masks;
+    for role in ["background", "foreground"] {
+        let variants = materials_masks["oneOf"][1]["properties"][role]["oneOf"]
+            .as_array_mut()
+            .unwrap();
+        let ai = ai_role();
+        let combined = json!({
+            "type":"object","additionalProperties":false,"required":["kind","recipe","custom"],
+            "description":"Keep only pixels accepted by both the AI recipe and this separate custom mask.",
+            "properties":{"kind":{"const":"combined"},"recipe":ai["properties"]["recipe"],
+                "custom":{"oneOf":&variants[1..]}}
+        });
+        variants.extend([ai, combined]);
+    }
+    schema["oneOf"][0]["properties"]["items"]["items"]["properties"]["masks"] = materials_masks;
     if !crate::pipeline::input_admission::COLMAP_IMPORT_ENABLED {
         schema["oneOf"].as_array_mut().unwrap().retain(|branch| {
             branch
@@ -545,7 +590,15 @@ fn questions(p: &Preflight, answers: Option<&Answers>) -> Vec<Value> {
 }
 async fn public(tools: &McpTools, p: &Preflight) -> Result<Value> {
     let mut analyses = serde_json::to_value(&p.materials)?;
-    for a in analyses.as_array_mut().into_iter().flatten() {
+    for (a, material) in analyses
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .zip(&p.materials)
+    {
+        if let Some(frames) = material.mask_frames() {
+            a["maskFrames"] = json!(frames);
+        }
         if let Some(plan) = a.get_mut("plan").and_then(Value::as_object_mut) {
             plan.remove("selectedFrames");
             plan.remove("candidateFrames");
@@ -562,7 +615,12 @@ async fn public(tools: &McpTools, p: &Preflight) -> Result<Value> {
         p.policy,
         p.materials
             .iter()
-            .map(MaterialAnalysis::geometry_restriction_hint),
+            .map(MaterialAnalysis::geometry_restriction_hint)
+            .chain(p.colmap.as_ref().map(|view| {
+                view.masks
+                    .as_ref()
+                    .map_or(view.source_has_alpha, |m| Some(m.background.is_some()))
+            })),
         p.source.as_ref(),
     )
     .await;
@@ -571,7 +629,16 @@ async fn public(tools: &McpTools, p: &Preflight) -> Result<Value> {
     )
 }
 pub(super) async fn inspect(tools: &McpTools, args: Value) -> Result<Value> {
-    public(tools, &preflight(tools, parse(args)?).await?).await
+    let p = preflight(tools, parse(args)?).await?;
+    let mut result = public(tools, &p).await?;
+    if p.materials
+        .iter()
+        .filter_map(|m| m.masks.as_deref())
+        .any(|m| m.uses_ai())
+    {
+        result["mask_models"] = crate::pipeline::ai_mask::model_status().await?;
+    }
+    Ok(result)
 }
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]

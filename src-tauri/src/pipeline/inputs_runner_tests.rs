@@ -835,6 +835,64 @@ async fn inherited_preparation_policies_are_bound_to_frozen_batches_and_remain_h
 }
 
 #[test]
+fn foreground_only_geometry_uses_the_same_frozen_policy_for_preflight_and_training() {
+    use crate::pipeline::material_masks::{LensMasks, PreparedMaskSet, PreparedMaskView};
+    let root = tempfile::tempdir().unwrap();
+    let paths = ProjectPaths::existing(uuid::Uuid::nil(), root.path().into());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let view = PreparedMaskView {
+        dimensions: [16, 16],
+        usable_pixels: 128,
+        background_alpha: false,
+        background_transparent: false,
+        frame_sha256: "a".repeat(64),
+        sfm_sha256: "b".repeat(64),
+        feature_sha256: None,
+        foreground_sha256: Some("c".repeat(64)),
+        lens_masks: None,
+    };
+    let check = |last: PreparedMaskView, aware, expected, reshoot| {
+        let mut source = preparation_source("clip", &["first.png", "last.png"], None);
+        source.mask_preparation = Some(Box::new(PreparedMaskSet {
+            binding: "frozen".into(),
+            views: [
+                ("first.png".into(), view.clone()),
+                ("last.png".into(), last),
+            ]
+            .into(),
+        }));
+        let mut state = preparation_state(vec![source]);
+        state.inputs.as_mut().unwrap().mask_aware_geometry = aware;
+        assert_eq!(recorded_collection_alpha_channel(&state), Some(expected));
+        assert_eq!(
+            collection_has_alpha_channel(&paths, &state, &cancel).unwrap(),
+            expected
+        );
+        assert_eq!(reshoot_geometry_restriction(&state), Some(reshoot));
+    };
+    check(view.clone(), false, true, false);
+    check(view.clone(), true, false, false);
+    let mut dual = view.clone();
+    dual.background_alpha = true;
+    dual.background_transparent = true;
+    check(dual.clone(), false, true, true);
+    check(dual, true, true, true);
+    let mut lenses = view.clone();
+    lenses.foreground_sha256 = None;
+    lenses.lens_masks = Some(Box::default());
+    check(lenses.clone(), true, false, false);
+    let mut masks = LensMasks {
+        foreground: Some(["d".repeat(64), "e".repeat(64)]),
+        background: None,
+    };
+    lenses.lens_masks = Some(Box::new(masks.clone()));
+    check(lenses.clone(), true, false, false);
+    masks.background = Some(["f".repeat(64), "1".repeat(64)]);
+    lenses.lens_masks = Some(Box::new(masks));
+    check(lenses, true, true, true);
+}
+
+#[test]
 fn geometry_alpha_detection_uses_channel_presence_and_original_batch_metadata() {
     let root = tempfile::tempdir().unwrap();
     let frames = root.path().join("frames");

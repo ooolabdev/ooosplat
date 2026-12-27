@@ -1,6 +1,8 @@
 //! Explicit opt-in, local-only host test. The fixture is not distributed.
 #[cfg(all(windows, not(feature = "e2e")))]
 mod full_generation;
+#[cfg(all(windows, not(feature = "e2e")))]
+mod rig_samples;
 
 use super::{
     insv, insv_source,

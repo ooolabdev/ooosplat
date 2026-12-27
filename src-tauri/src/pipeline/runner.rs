@@ -30,6 +30,8 @@ mod continuation_reliability_tests;
 mod feature_progress;
 #[path = "gps_runner.rs"]
 mod gps_runner;
+#[path = "insv_rig.rs"]
+pub(super) mod insv_rig;
 #[path = "insv_scale.rs"]
 pub(super) mod insv_scale;
 use feature_progress::{FeatureGroupProgress, FeatureProgressScope};
@@ -42,7 +44,7 @@ mod geometry_runner;
 pub(super) mod input_dataset;
 #[path = "inputs_runner.rs"]
 mod inputs_runner;
-pub(crate) use inputs_runner::recorded_collection_alpha_channel;
+pub(crate) use inputs_runner::reshoot_geometry_restriction;
 #[path = "legacy_bridge_recovery.rs"]
 mod legacy_bridge_recovery;
 #[path = "legacy_work_order.rs"]
@@ -717,6 +719,7 @@ pub struct PipelineRunner {
     creation_intent: Option<crate::project::creation::ProjectCreationIntent>,
     invocation_access: Option<super::access::InvocationAccess>,
     artifact_recorder: super::artifacts::ArtifactRecorder,
+    rig_spool: insv_rig::Spool,
     inputs: Option<super::inputs::GenerationInputs>,
     camera_grouping_policy_version: std::sync::RwLock<Option<u32>>,
     ordinary_image_preparation_version: std::sync::RwLock<Option<u32>>,
@@ -836,6 +839,7 @@ impl PipelineRunner {
             project_ready: None,
             creation_intent: None,
             artifact_recorder: Default::default(),
+            rig_spool: Default::default(),
             reshoot_options: None,
             inputs: None,
             camera_grouping_policy_version: std::sync::RwLock::new(Some(
@@ -2064,7 +2068,8 @@ impl PipelineRunner {
             } else {
                 None
             };
-            Box::pin(crate::engines::ffmpeg::insv::extract(
+            let pairs = project.and_then(|p| self.rig_spool.sink(p, input, target_dimensions?.1));
+            Box::pin(crate::engines::ffmpeg::insv::extract_with_pairs(
                 &self.engines.ffmpeg,
                 input,
                 output,
@@ -2076,6 +2081,7 @@ impl PipelineRunner {
                 Some(observer),
                 Some((&video, cache)),
                 self.insv_gpu_target(input).await,
+                pairs,
             ))
             .await?
         } else if mask_timing.is_some() {
@@ -2582,7 +2588,7 @@ impl PipelineRunner {
         }
         let source_state: PipelineStateFile =
             serde_json::from_slice(&read_durable_json_bytes(project.join("state.json")).await?)?;
-        info.source_alpha_channel = inputs_runner::recorded_collection_alpha_channel(&source_state);
+        info.source_alpha_channel = inputs_runner::reshoot_geometry_restriction(&source_state);
         info.planner_enabled = source_state.planner_enabled;
         if source_state.panorama.is_some() {
             info.reason = Some("全景项目暂不支持高清补拍。".into());

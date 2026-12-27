@@ -259,7 +259,7 @@ fn cache_device(selected: &GpuDeviceOption) -> GpuDeviceOption {
     key
 }
 
-pub(super) fn qualified_index(selected: &GpuDeviceOption, sha: &str) -> Option<u32> {
+pub(in crate::pipeline) fn qualified_index(selected: &GpuDeviceOption, sha: &str) -> Option<u32> {
     let key = cache_device(selected);
     let entries = cache().lock().unwrap_or_else(|e| e.into_inner());
     let e = entries
@@ -872,7 +872,7 @@ fn outcome<T>(cancel: &CancellationToken, result: &std::result::Result<T, Issue>
 
 // The inventory decision includes every DXGI render device, even those
 // missing from Brush. An ordinal is only a hint for the worker's own MatMul.
-fn direct_index(
+pub(in crate::pipeline) fn direct_index(
     single_physical: bool,
     locked: bool,
     resources: &inference::Resources,

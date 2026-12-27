@@ -31,40 +31,71 @@ describe('unified input controls', () => {
             }
         }
     };
-    it('places the prepared mask controls only in the selected inspector, and leaves the main row unchanged', async () => {
+    const openCustomMasks = async () => {
+        expect(document.body.querySelector('dialog.custom-mask-editor')).toBeNull();
+        const entry = host.querySelector<HTMLButtonElement>('.material-inspector-mask-row .material-mask-selectors .mask-custom-entry')!;
+        expect(entry.disabled).toBe(false);
+        await act(async () => entry.click());
+        const editor = document.body.querySelector<HTMLDialogElement>('dialog.custom-mask-editor')!;
+        expect(editor.parentElement).toBe(document.body);
+        expect(editor.open).toBe(true);
+        return editor;
+    };
+    it('places mask entries in the selected inspector and commits the custom roles only on acceptance', async () => {
         const ready = { ...input, items: input.items.map(item => ({ ...item, projection: 'perspective' as const })) };
         const images: MaterialAnalysis = { ...analysis, id: 'p', identity: 'p1', video: null,
             imageSequence: { imageCount: 2, width: 800, height: 600, hasAlpha: true, requiresLargeSequenceConfirmation: false } };
         const onChange = vi.fn();
         await act(async () => root.render(<LanguageProvider><MaterialInputs
             inputs={ready} analyses={{ v: { ...analysis, video: { ...analysis.video!, hasAlpha: false } }, p: images }}
-            checking={false} disabled={false} maskControls={{ onChange }} /></LanguageProvider>));
+            checking={false} disabled={false} maskControls={{ onChange, onAdd: vi.fn() }} /></LanguageProvider>));
         expect(host.querySelector('.material-row .material-mask-selectors')).toBeNull();
         await act(async () => host.querySelectorAll<HTMLButtonElement>('.material-row-main')[1].click());
-        expect(host.querySelectorAll('.material-inspector-mask-row .material-mask-trigger')).toHaveLength(2);
-        const [bg, fg] = [...host.querySelectorAll<HTMLButtonElement>('.material-mask-trigger')];
+        expectOnlyExpanded('p');
+        const entries = host.querySelector('.material-inspector-mask-row .material-mask-selectors')!;
+        expect(entries.querySelectorAll('button')).toHaveLength(2);
+        expect(entries.querySelector<HTMLButtonElement>('.mask-ai-entry')?.disabled).toBe(false);
+        expect(host.querySelector('.material-mask-trigger')).toBeNull();
+        const editor = await openCustomMasks();
+        const controls = editor.querySelectorAll<HTMLButtonElement>('.material-mask-trigger');
+        expect(controls).toHaveLength(2);
+        const [bg, fg] = controls;
         expect(bg.value).toBe('source-alpha');
         expect(fg.value).toBe('none');
+        expect([...editor.querySelectorAll('label.material-mask-label')].map(label => label.getAttribute('for'))).toEqual([bg.id, fg.id]);
+        expect(editor.querySelectorAll('.mask-path input')).toHaveLength(2);
         await act(async () => fg.click());
-        await act(async () => document.body.querySelector<HTMLElement>('.material-mask-menu [data-mask-key="source-alpha"]')!.click());
+        const menu = editor.querySelector('.material-mask-menu')!;
+        expect([...menu.querySelectorAll<HTMLElement>('[role=option]')].map(option => option.dataset.maskKey))
+            .toEqual(['none', 'source-alpha', 'add-files', 'add-folder']);
+        await act(async () => menu.querySelector<HTMLElement>('[data-mask-key="source-alpha"]')!.click());
+        expect([bg.value, fg.value]).toEqual(['none', 'source-alpha']);
+        expect(onChange).not.toHaveBeenCalled();
+        await act(async () => editor.querySelector<HTMLButtonElement>('.mask-accept')!.click());
+        expect(editor.isConnected).toBe(false);
+        expect(onChange).toHaveBeenCalledOnce();
         expect(onChange).toHaveBeenCalledWith('p', { background: null, foreground: { kind: 'sourceAlpha' } });
         await act(async () => host.querySelectorAll<HTMLButtonElement>('.material-row-main')[0].click());
         expectOnlyExpanded('v');
-        await act(async () => host.querySelector<HTMLButtonElement>('.material-mask-trigger')!.click());
-        expect(document.body.querySelector('.material-mask-menu [data-mask-key="source-alpha"]')).toBeNull();
+        const videoEditor = await openCustomMasks();
+        await act(async () => videoEditor.querySelector<HTMLButtonElement>('.material-mask-trigger')!.click());
+        expect([...videoEditor.querySelectorAll<HTMLElement>('.material-mask-menu [role=option]')].map(option => option.dataset.maskKey))
+            .toEqual(['none', 'add-files', 'add-folder']);
     });
-    it('keeps the icon-only retry after the two selectors and removes a stale popup when switching sources', async () => {
+    it('keeps the icon-only retry after the mask entries and removes a stale editor when switching sources', async () => {
         const onRetry = vi.fn();
         const onAdd = vi.fn();
+        const onChange = vi.fn();
         const alpha = { ...analysis, video: { ...analysis.video!, hasAlpha: true } };
         const ready = { ...input, items: input.items.map(item => ({ ...item, projection: 'perspective' as const })) };
         const images: MaterialAnalysis = { ...analysis, id: 'p', identity: 'p1', video: null,
             imageSequence: { imageCount: 2, width: 800, height: 600, hasAlpha: false, requiresLargeSequenceConfirmation: false } };
         const render = (error?: string, readOnly = false) => act(async () => root.render(<LanguageProvider><MaterialInputs
             inputs={ready} analyses={{ v: alpha, p: images }} errors={error ? { v: error } : {}} checking={false} disabled={false}
-            readOnly={readOnly} onRetry={onRetry} maskControls={{ onAdd }} /></LanguageProvider>));
+            readOnly={readOnly} onRetry={onRetry} maskControls={{ onAdd, onChange }} /></LanguageProvider>));
         await render('读取失败');
         const row = host.querySelector('.material-inspector-mask-row.has-retry')!;
+        expect(row.querySelectorAll('.material-mask-selectors button')).toHaveLength(2);
         const retry = row.querySelector<HTMLButtonElement>('.media-retry')!;
         expect(retry).toBe(row.lastElementChild);
         expect(retry.textContent).toBe('');
@@ -74,13 +105,18 @@ describe('unified input controls', () => {
         await act(async () => retry.click());
         expect(onRetry).toHaveBeenCalledOnce();
         await render();
-        await act(async () => host.querySelector<HTMLButtonElement>('.material-mask-trigger')!.click());
-        expect(document.body.querySelector('.material-mask-menu')).not.toBeNull();
+        const editor = await openCustomMasks();
+        await act(async () => editor.querySelector<HTMLButtonElement>('.material-mask-trigger')!.click());
+        expect(editor.querySelector('.material-mask-menu')).not.toBeNull();
         await act(async () => host.querySelectorAll<HTMLButtonElement>('.material-row-main')[1].click());
-        expect(document.body.querySelector('.material-mask-menu')).toBeNull();
+        expect(document.body.querySelector('dialog.custom-mask-editor, .material-mask-menu')).toBeNull();
+        expect(onChange).not.toHaveBeenCalled();
         await act(async () => host.querySelectorAll<HTMLButtonElement>('.material-row-main')[0].click());
         await render('读取失败', true);
         expect(host.querySelector('.media-retry')).toBeNull();
+        expect(host.querySelector('.mask-ai-entry, .mask-custom-entry')).toBeNull();
+        expect([...host.querySelectorAll<HTMLButtonElement>('.material-mask-trigger')].map(control => [control.value, control.disabled]))
+            .toEqual([['source-alpha', true], ['none', true]]);
     });
 
     it('keeps attributes beside the selected image type without leaking another source hints', async () => {
@@ -278,11 +314,18 @@ describe('unified input controls', () => {
     });
     it('keeps COLMAP mutually exclusive and exposes the optional database selector', async () => {
         const field = vi.fn();
-        await act(async () => root.render(<LanguageProvider><MaterialInputs inputs={{ mode: 'colmap', input: { model: 'E:/sparse/0', images: 'E:/images', identity: 'model1' } }} analyses={{}} checking={false} disabled={false} onFiles={() => { }} onFolders={() => { }} onColmapField={field}/></LanguageProvider>));
+        await act(async () => root.render(<LanguageProvider><MaterialInputs inputs={{ mode: 'colmap', input: { model: 'E:/sparse/0', images: 'E:/images', identity: 'model1' } }}
+            analyses={{}} checking={false} disabled={false} onFiles={() => { }} onFolders={() => { }} onColmapField={field}
+            maskControls={{ colmapHasAlpha: false, onChange: vi.fn(), onAdd: vi.fn() }}/></LanguageProvider>));
         const buttons = host.querySelectorAll<HTMLButtonElement>('.material-input-menu button');
         expect(buttons[0].disabled && buttons[1].disabled).toBe(true);
         expect(host.textContent).toContain('使用导入结果');
         expectOnlyExpanded('colmap');
+        expect(host.querySelector('.mask-ai-entry')).toBeNull();
+        const editor = await openCustomMasks();
+        expect([...editor.querySelectorAll<HTMLButtonElement>('.material-mask-trigger')].map(control => control.value)).toEqual(['none', 'none']);
+        await act(async () => editor.querySelector<HTMLButtonElement>('.mask-cancel')!.click());
+        expect(editor.isConnected).toBe(false);
         await act(async () => host.querySelector<HTMLButtonElement>('.material-row-main')!.click());
         await act(async () => host.querySelectorAll<HTMLButtonElement>('.colmap-path')[2].click());
         expect(field).toHaveBeenCalledWith('database');

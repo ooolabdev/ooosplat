@@ -2,6 +2,8 @@
 //! can opt into the same native adapter checks for GPU panorama rendering.
 use serde::{Deserialize, Serialize};
 
+pub mod mask;
+
 #[cfg(feature = "geometry-core")]
 pub mod native_adapter;
 #[cfg(all(windows, feature = "geometry-core"))]

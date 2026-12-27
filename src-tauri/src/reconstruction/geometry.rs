@@ -14,6 +14,8 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 pub(crate) mod erp;
+mod panorama;
+pub(crate) use panorama::calibrate_panorama;
 
 pub use core::{calibration_valid, mat_vec, mul, transpose, Calibration, Depth, View};
 impl From<core::Error> for SplatError {
@@ -210,6 +212,10 @@ fn median(mut data: Vec<f64>) -> f64 {
     (data[(n - 1) / 2] + data[n / 2]) * 0.5
 }
 
+fn confidence(points: usize, coverage: f64, error: f64) -> f64 {
+    (points as f64 / 80.0).min(1.0) * coverage * ((0.12 - error) / 0.10).clamp(0.0, 1.0)
+}
+
 /// Spatial cross-validation follows OOOBrush/scripts/geometry/calibrate.py.
 pub fn fit(depth: &Depth, camera: Pinhole, observations: &[(f64, f64, f64)]) -> Calibration {
     let mut folds = [Vec::new(), Vec::new()];
@@ -264,9 +270,7 @@ pub fn fit(depth: &Depth, camera: Pinhole, observations: &[(f64, f64, f64)]) -> 
     Calibration {
         erp_parent: None,
         scale,
-        confidence: (points as f64 / 80.0).min(1.0)
-            * coverage
-            * ((0.12 - error) / 0.10).clamp(0.0, 1.0),
+        confidence: confidence(points, coverage, error),
         points,
         coverage,
         check_error: Some(error),

@@ -4,6 +4,7 @@ mod calibration;
 mod metadata;
 mod motion;
 mod render;
+mod rig;
 mod stereo;
 
 use calibration::Rig;
@@ -40,6 +41,20 @@ type Result<T> = std::result::Result<T, InsvError>;
 pub struct LensTrack {
     pub source_index: usize,
     pub video_index: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RigView {
+    Spherical,
+    Fisheye,
+    /// Forward, up, down, left, right in this eye's local frame.
+    Pinhole(u8),
+}
+
+pub(crate) struct RigImage {
+    pub(crate) rgb: RgbImage,
+    pub(crate) mask: image::GrayImage,
+    pub(crate) foreground: Option<image::GrayImage>,
 }
 
 pub struct Clip {
@@ -214,6 +229,8 @@ pub struct Stitcher {
     side: u32,
     frame_count: usize,
     timeline: Option<Timeline>,
+    // Only rig projection requests pay for the per-eye fold limits.
+    fields: [std::sync::OnceLock<Box<rig::Field>>; 2],
     #[cfg(feature = "insv-gpu")]
     gpu: std::sync::Mutex<Option<render::gpu::Renderer>>,
 }
@@ -221,6 +238,17 @@ pub struct Stitcher {
 impl Clip {
     /// side is the decoded square size and ERP height, not a sensor crop.
     pub fn prepare(&self, frame_count: usize, fps: f64, side: u32) -> Result<Stitcher> {
+        self.prepare_cancellable(frame_count, fps, side, &CancellationToken::new())
+    }
+
+    pub(crate) fn prepare_cancellable(
+        &self,
+        frame_count: usize,
+        fps: f64,
+        side: u32,
+        cancel: &CancellationToken,
+    ) -> Result<Stitcher> {
+        check_cancel(cancel)?;
         if !(1..=1_000_000).contains(&frame_count)
             || !fps.is_finite()
             || fps <= 0.0
@@ -233,7 +261,14 @@ impl Clip {
             rig: self.recording.rig.clone(),
             side,
             frame_count,
-            timeline: Timeline::build(&self.recording, self.second.as_ref(), frame_count, fps)?,
+            timeline: Timeline::build(
+                &self.recording,
+                self.second.as_ref(),
+                frame_count,
+                fps,
+                cancel,
+            )?,
+            fields: Default::default(),
             #[cfg(feature = "insv-gpu")]
             gpu: std::sync::Mutex::new(None),
         })

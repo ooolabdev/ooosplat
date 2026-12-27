@@ -4,6 +4,18 @@
 
 > 本文保留首版配方和验证记录。当前普通／ERP／混合的实际训练点数上限以[统一有效像素预算](FINE_SPLAT_BUDGET.md)为准，包括旧任务下次继续训练。
 
+## INSV
+
+新建任务时，单独导入一段可识别且具备双镜头标定和光心间距的 Insta360 原片即可，不用选择新模式。已有项目仍按原方案续跑。要让旧素材采用双镜头重建，请用原片新建任务，不要用已经拼接的 MP4。
+
+- 同一时刻的两张画面算一帧。两个镜头共用机身轨迹，各自保留光心、视野和纹理。重叠区域不混色，减少近处物体在拼接边缘变窄或出现双线的情况。
+- 定位时每个镜头生成一张独立球面图。训练时每个镜头最多生成五个透视视角；镜头之外的区域不参与训练。普通训练与几何辅助使用同样的分镜方式。编辑预览和兼容流程仍可使用展开画面。
+- 两个镜头的有效观测不足以建立轨迹时，在采用重建结果前可改用拼接画面重试一次。已采用的重建、后续补帧和续跑不切换方案。估尺证据不足时保留相对尺度，不需要手动校准。
+
+想从场景中去掉拍摄者，请在素材详情的 [AI 消除](AI_MASKS.md) 中选择「去除人物及影子」，再开启「深度与法线辅助」。人物挡住的部分不当作空地；其他帧能看到的背景仍可用于重建。选择「保留主体」或使用自定义背景遮罩时，辅助会改为仅法线。深度校准只用于对齐重建结果，不能据此判断实际尺寸。
+
+在 Windows 的 X6 素材上做过实拍验证。其他机型仍需对应原片验证。下面记录的是已拼接 MP4 的首版流程，不是 INSV 原片的限制。
+
 ## 输入和使用
 
 仅支持 FFmpeg 可解码、已拼接、单目、完整 360°×180°、2:1 等距柱状（ERP）的 MP4。不按相机品牌设白名单；不支持双鱼眼、双目、VR180、裁切全景或厂商私有原片。请先使用厂商软件导出标准单目 ERP。
@@ -110,6 +122,12 @@ node scripts/render-panorama-result.mjs "E:/path/to/completed/diagnostic-project
 - 用此前真实流水线的 2,464 条事件回放中英文生产组件，监控容器重建、错误训练节点名称及提前 100% 均为零。证据保存在 `.cache/panorama-v1/progress-ui/`；匹配回放事件保存在 `.cache/panorama-v1/matching-replay-events.json`。本轮没有重新执行生成或训练，回放不等同于原生 WebView2 人工验收。
 
 ## English summary
+
+**Native INSV.** Start a new project with a single original recording that provides calibration and two usable lens centres. Each sampled time counts as one frame. Reconstruction uses two masked spherical images with a shared camera motion and separate optical centres. Both training modes use up to five perspective views per lens. Neither stage blends the two sides of a seam. The editor can still use a panorama. If the two lenses cannot establish a trajectory, the pipeline can retry with stitched inputs before adopting a reconstruction. Existing projects retain their original processing path. Scale remains relative unless independent stereo observations support a metric result.
+
+To remove the operator, use a foreground mask for people or people and shadows. Depth and normal assistance remains available on the visible scene. An occlusion is not evidence of empty space. A background cutout limits assistance to normals. Depth calibration does not establish a metric scale.
+
+The following notes refer to the original stitched-video pipeline.
 
 The monitoring fix uses optional operation identities and actual process-execution counts. Only lifecycle events change phases; logs, heartbeats and resource samples cannot clear or resurrect runtime state. Matching substeps and registered-image counts are not stage-completion percentages. Unknown stage progress is shown as Processing. The Splat training node keeps its name throughout face preparation, validation and training, using one combined stage range. The overall header shows only a percentage, retaining the latest valid value within each task/run and staying below 100% until successful completion; the backend estimate semantics are unchanged.
 

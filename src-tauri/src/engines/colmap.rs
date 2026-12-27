@@ -1240,6 +1240,30 @@ pub async fn match_sequential(
     gpu_index: Option<u32>,
     loop_detection: bool,
 ) -> Result<()> {
+    match_sequence(
+        executable,
+        database,
+        log,
+        manager,
+        observer,
+        gpu_index,
+        loop_detection,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn match_sequence(
+    executable: &Path,
+    database: &Path,
+    log: PathBuf,
+    manager: &ProcessManager,
+    observer: Option<ProcessObserver>,
+    gpu_index: Option<u32>,
+    loop_detection: bool,
+    rig: bool,
+) -> Result<()> {
     let vocab_tree = if loop_detection {
         Some(vocabulary::prepare(executable, manager.child_token()).await?)
     } else {
@@ -1247,15 +1271,19 @@ pub async fn match_sequential(
     };
     let (use_gpu_option, gpu_index_option) =
         matching_gpu_options(executable, "sequential_matcher", manager).await?;
+    let mut args = sequential_matching_args(
+        database,
+        gpu_index,
+        use_gpu_option,
+        gpu_index_option,
+        vocab_tree.as_deref(),
+    );
+    if rig {
+        args.extend(["--SequentialMatching.expand_rig_images".into(), "1".into()]);
+    }
     run_colmap(
         executable,
-        sequential_matching_args(
-            database,
-            gpu_index,
-            use_gpu_option,
-            gpu_index_option,
-            vocab_tree.as_deref(),
-        ),
+        args,
         database.parent().unwrap_or(Path::new(".")),
         log,
         manager,
@@ -1821,6 +1849,23 @@ pub async fn extract_reshoot_group(
     observer: Option<ProcessObserver>,
     gpu: Option<u32>,
 ) -> Result<()> {
+    extract_group(
+        executable, database, options, log, manager, observer, gpu, false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn extract_group(
+    executable: &Path,
+    database: &Path,
+    options: ReshootFeatureOptions<'_>,
+    log: PathBuf,
+    manager: &ProcessManager,
+    observer: Option<ProcessObserver>,
+    gpu: Option<u32>,
+    rig: bool,
+) -> Result<()> {
     let cancel = manager.child_token();
     if cancel.is_cancelled() {
         return Err(SplatError::Cancelled);
@@ -1867,6 +1912,13 @@ pub async fn extract_reshoot_group(
             .position(|a| a == "--ImageReader.camera_model")
             .expect("model argument");
         args[index + 1] = "EQUIRECTANGULAR".into();
+        if rig {
+            let index = args
+                .iter()
+                .position(|a| a == "--ImageReader.single_camera")
+                .expect("new camera argument");
+            args[index] = "--ImageReader.single_camera_per_folder".into();
+        }
     }
     run_colmap(
         executable,
@@ -2304,6 +2356,48 @@ pub struct ReshootMapperOptions<'a> {
     pub image_list: &'a Path,
     pub fixed_cameras: Option<&'a Path>,
     pub panorama: bool,
+}
+
+/// The rig database contains *only* the two calibrated virtual cameras.
+/// Projection already consumed the physical lens distortion and rolling shutter.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn map_recording_rig(
+    executable: &Path,
+    database: &Path,
+    images: &Path,
+    output: &Path,
+    policy: MapperBaPolicy,
+    log: PathBuf,
+    manager: &ProcessManager,
+    observer: Option<ProcessObserver>,
+) -> Result<()> {
+    tokio::fs::create_dir_all(output).await?;
+    let mut args = mapper_args(database, images, None, output, false);
+    for (option, value) in [
+        ("init_min_tri_angle", "1"),
+        ("init_max_forward_motion", "1"),
+        ("ba_refine_focal_length", "0"),
+        ("ba_refine_extra_params", "0"),
+        ("ba_refine_principal_point", "0"),
+        ("ba_refine_sensor_from_rig", "0"),
+    ] {
+        args.extend([format!("--Mapper.{option}").into(), value.into()]);
+    }
+    run_mapper_with_ba(
+        executable,
+        database,
+        args,
+        output,
+        database.parent().unwrap_or(images),
+        log,
+        manager,
+        observer,
+        MapperBaPolicy {
+            panorama: true,
+            ..policy
+        },
+    )
+    .await
 }
 
 pub async fn map_reshoot(

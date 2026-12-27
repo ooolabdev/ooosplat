@@ -198,13 +198,31 @@ pub(crate) fn calculate_current(
         erp_pixels: 0,
         erp_views: 0,
         erp_faces: 0,
+        rig_views_per_frame: 0,
         excluded_erp_faces: 0,
         ordinary_coefficient,
         erp_coefficient,
         legacy_no_tracks: false,
         protection: None,
     };
-    if !input.has_erp {
+    let rig_views = if input.has_erp && mask_manifest.is_some() {
+        let (key, _): (String, serde_json::Value) = serde_json::from_slice(&std::fs::read(
+            identity_path(&project, &input.dataset.join("inputs-dataset.json"))?,
+        )?)?;
+        let parsed: serde_json::Value = serde_json::from_str(&key)?;
+        if parsed[9][0] == "insv-rig-v1" {
+            Some(if parsed[9][1].as_bool().ok_or_else(invalid)? {
+                10u64
+            } else {
+                2u64
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if !input.has_erp || rig_views.is_some() {
         // Reuse the streaming ordinary raster/track statistic. The old
         // coefficient is not authoritative for any new execution.
         let measured = calculate_internal(
@@ -214,6 +232,29 @@ pub(crate) fn calculate_current(
             mask_manifest.as_ref(),
             cancel,
         )?;
+        if let Some(per_frame) = rig_views {
+            let manifest = mask_manifest.as_ref().ok_or_else(invalid)?;
+            let count = manifest.views.values().collect::<HashSet<_>>().len() as u64;
+            if count.checked_mul(per_frame) != Some(manifest.views.len() as u64)
+                || measured.registered_images + manifest.excluded.len() as u64
+                    != manifest.views.len() as u64
+            {
+                return Err(invalid());
+            }
+            details.rig_views_per_frame = per_frame;
+            details.erp_views = count;
+            details.erp_pixels = measured.effective_pixels;
+            details.erp_faces = measured.registered_images;
+            details.excluded_erp_faces = manifest.excluded.len() as u64;
+            return make_budget(
+                input,
+                count,
+                measured.sparse_points,
+                measured.tracked_points,
+                measured.observations,
+                details,
+            );
+        }
         details.ordinary_pixels = measured.effective_pixels;
         return make_budget(
             input,
@@ -432,10 +473,22 @@ pub(super) fn validate_current(
         || sparse == 0
         || budget.registered_images == 0
         || d.erp_views > budget.registered_images
+        || !matches!(d.rig_views_per_frame, 0 | 2 | 10)
+        || (d.rig_views_per_frame != 0
+            && (d.erp_views != budget.registered_images
+                || d.ordinary_pixels != 0
+                || d.erp_faces == 0
+                || d.legacy_no_tracks))
         || d.erp_faces
             .checked_add(d.excluded_erp_faces)
             .ok_or_else(invalid)?
-            != d.erp_views.checked_mul(6).ok_or_else(invalid)?
+            != d.erp_views
+                .checked_mul(if d.rig_views_per_frame == 0 {
+                    6
+                } else {
+                    d.rig_views_per_frame
+                })
+                .ok_or_else(invalid)?
         || (d.erp_views == 0 && (d.erp_pixels != 0 || d.legacy_no_tracks))
         || d.ordinary_coefficient != ordinary
         || d.erp_coefficient != erp
@@ -902,6 +955,7 @@ mod tests {
                 erp_pixels: 0,
                 erp_views: 0,
                 erp_faces: 0,
+                rig_views_per_frame: 0,
                 excluded_erp_faces: 0,
                 ordinary_coefficient: 0.,
                 erp_coefficient: 0.,
@@ -959,6 +1013,7 @@ mod tests {
             erp_pixels: 10_000_000,
             erp_views: 1,
             erp_faces: 6,
+            rig_views_per_frame: 0,
             excluded_erp_faces: 0,
             ordinary_coefficient: 0.2,
             erp_coefficient: 0.6,
@@ -1135,6 +1190,7 @@ mod tests {
                         erp_pixels: 10_000_000,
                         erp_views: 1,
                         erp_faces: 6,
+                        rig_views_per_frame: 0,
                         excluded_erp_faces: 0,
                         ordinary_coefficient: 0.,
                         erp_coefficient: 0.,

@@ -1,6 +1,6 @@
 //! Per-material mask sources. Input admission is independent of the training
 //! engine: background alpha and foreground validity are never interchangeable.
-use super::inputs::InputSource;
+use super::{ai_mask::Recipe, inputs::InputSource};
 use crate::{
     error::{Result, SplatError},
     video::{image_projection, probe::scaled_video_dimensions, VideoInfo},
@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -33,11 +34,75 @@ fn changed() -> SplatError {
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum MaskSource {
     SourceAlpha,
+    Ai {
+        recipe: Box<Recipe>,
+    },
+    Combined {
+        recipe: Box<Recipe>,
+        custom: CustomMaskSource,
+    },
     External {
         source: InputSource,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         identity: Option<String>,
     },
+}
+
+/// A combined role can have exactly one non-AI input. The empty struct
+/// variant also rejects stray fields that serde ignores on tagged units.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum CustomMaskSource {
+    SourceAlpha {},
+    External {
+        source: InputSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<String>,
+    },
+}
+
+impl MaskSource {
+    pub fn recipe(&self) -> Option<&Recipe> {
+        match self {
+            Self::Ai { recipe } | Self::Combined { recipe, .. } => Some(recipe),
+            _ => None,
+        }
+    }
+
+    pub(super) fn checked_recipe(&self, frames: u64) -> Result<Option<Arc<Recipe>>> {
+        self.recipe()
+            .map(|recipe| {
+                recipe.check_frames(frames)?;
+                Ok(Arc::new(recipe.clone()))
+            })
+            .transpose()
+    }
+
+    pub fn uses_source_alpha(&self) -> bool {
+        matches!(
+            self,
+            Self::SourceAlpha
+                | Self::Combined {
+                    custom: CustomMaskSource::SourceAlpha {},
+                    ..
+                }
+        )
+    }
+
+    fn external_binding(&self) -> Option<(&InputSource, Option<&str>)> {
+        match self {
+            Self::External { source, identity }
+            | Self::Combined {
+                custom: CustomMaskSource::External { source, identity },
+                ..
+            } => Some((source, identity.as_deref())),
+            _ => None,
+        }
+    }
+
+    pub fn external(&self) -> Option<&InputSource> {
+        self.external_binding().map(|(source, _)| source)
+    }
 }
 
 /// Absence of this entire record on an input preserves legacy alpha semantics;
@@ -64,7 +129,54 @@ pub struct ImageView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ViewMask {
     SourceAlpha,
+    Ai(Arc<Recipe>, u64),
+    Combined(Arc<Recipe>, u64, CustomViewMask),
+    Generated(GrayImage),
+    GeneratedCombined(GrayImage, CustomViewMask),
     External(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CustomViewMask {
+    SourceAlpha,
+    External(PathBuf),
+}
+
+impl ViewMask {
+    pub(super) fn from_layers(
+        recipe: Option<&Arc<Recipe>>,
+        frame: u64,
+        custom: Option<CustomViewMask>,
+    ) -> Option<Self> {
+        match (recipe, custom) {
+            (Some(recipe), Some(custom)) => Some(Self::Combined(recipe.clone(), frame, custom)),
+            (Some(recipe), None) => Some(Self::Ai(recipe.clone(), frame)),
+            (None, Some(CustomViewMask::SourceAlpha)) => Some(Self::SourceAlpha),
+            (None, Some(CustomViewMask::External(path))) => Some(Self::External(path)),
+            (None, None) => None,
+        }
+    }
+
+    pub(super) fn pending_ai(&self) -> Option<(&Recipe, u64)> {
+        match self {
+            Self::Ai(recipe, frame) | Self::Combined(recipe, frame, _) => Some((recipe, *frame)),
+            _ => None,
+        }
+    }
+
+    /// The generated pixels already include inversion and all brush edits.
+    /// Keep the custom constraint until both are in source coordinates.
+    pub fn with_generated(&self, pixels: GrayImage) -> Result<Self> {
+        match self {
+            Self::Ai(..) => Ok(Self::Generated(pixels)),
+            Self::Combined(_, _, custom) => Ok(Self::GeneratedCombined(pixels, custom.clone())),
+            _ => Err(pairing()),
+        }
+    }
+
+    fn generated(&self) -> bool {
+        matches!(self, Self::Generated(_) | Self::GeneratedCombined(..))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -88,6 +200,17 @@ pub struct PreparedMaskView {
     pub feature_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground_sha256: Option<String>,
+    /// Only present on newly prepared dual-lens AI recordings. The preview
+    /// raster is not a substitute for either sensor's validity map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens_masks: Option<Box<LensMasks>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LensMasks {
+    pub background: Option<[String; 2]>,
+    pub foreground: Option<[String; 2]>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +221,18 @@ pub struct PreparedMaskSet {
 }
 
 impl PreparedMaskSet {
+    /// Ignore masks (including lens cut-offs) do not imply a transparent
+    /// subject. The stitched preview alone cannot prove either eye opaque.
+    pub(crate) fn removes_background(&self) -> bool {
+        self.views.values().any(|view| {
+            view.background_transparent
+                || view
+                    .lens_masks
+                    .as_ref()
+                    .is_some_and(|m| m.background.is_some())
+        })
+    }
+
     pub fn effective(&self) -> bool {
         self.views
             .values()
@@ -308,6 +443,7 @@ pub(super) fn save_png(image: &DynamicImage, path: &Path) -> Result<()> {
 
 /// SourceAlpha and external masks are decoded before any resizing. Keep
 /// training background alpha and strict foreground separate on disk.
+#[cfg(test)]
 pub fn prepare_view(
     root: &Path,
     name: &str,
@@ -317,15 +453,50 @@ pub fn prepare_view(
     preserve_camera_metadata: bool,
     cancel: &CancellationToken,
 ) -> Result<PreparedMaskView> {
+    prepare_material_view(
+        root,
+        name,
+        source,
+        roles,
+        target,
+        preserve_camera_metadata,
+        cancel,
+        Path::new(""),
+        &mut super::ai_mask::Batch::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_material_view(
+    root: &Path,
+    name: &str,
+    source: &Path,
+    roles: &ViewMasks,
+    target: Option<(u32, u32)>,
+    preserve_camera_metadata: bool,
+    cancel: &CancellationToken,
+    brush: &Path,
+    batch: &mut super::ai_mask::Batch,
+) -> Result<PreparedMaskView> {
     if !name.ends_with(".png") || relative_key(Path::new(name)).is_err() {
         return Err(pairing());
     }
     let header = image_projection::inspect(source)?;
-    let pixels = compose_pixels(
-        image_projection::decode_mask_aligned_image(source)?,
-        roles,
-        cancel,
-    )?;
+    let image = image_projection::decode_mask_aligned_image(source)?;
+    let mut resolve = |role: &Option<ViewMask>, foreground| -> Result<Option<ViewMask>> {
+        if let Some(role) = role {
+            if let Some((recipe, frame)) = role.pending_ai() {
+                let pixels = batch.generate(brush, &image, recipe, frame, foreground, cancel)?;
+                return Ok(Some(role.with_generated(pixels)?));
+            }
+        }
+        Ok(role.clone())
+    };
+    let effective = ViewMasks {
+        background: resolve(&roles.background, false)?,
+        foreground: resolve(&roles.foreground, true)?,
+    };
+    let pixels = compose_pixels(image, &effective, cancel)?;
     let pixels = match target {
         Some((width, height)) => pixels.resize_lanczos3(width, height, cancel)?,
         None => pixels,
@@ -343,6 +514,14 @@ pub fn prepare_view(
                 // background alpha remains a legitimate useful observation.
                 mask.pixels().filter(|pixel| pixel[0] > 0).count() as u64
             });
+    if usable_pixels == 0
+        && [&roles.background, &roles.foreground]
+            .into_iter()
+            .flatten()
+            .any(|role| role.pending_ai().is_some())
+    {
+        return Err(SplatError::Process(INSUFFICIENT_ERROR.into()));
+    }
     let paths = [
         root.join("frames").join(name),
         root.join("colmap_frames").join(name),
@@ -407,6 +586,7 @@ pub fn prepare_view(
             .map(|_| crate::video::panorama::fingerprint_cancellable(&paths[2], cancel))
             .transpose()?,
         foreground_sha256,
+        lens_masks: None,
     })
 }
 
@@ -555,15 +735,47 @@ impl MaterialMasks {
         self.background.iter().chain(self.foreground.iter())
     }
 
+    pub(crate) fn uses_ai(&self) -> bool {
+        self.roles().any(|role| role.recipe().is_some())
+    }
+    pub(crate) fn needs_detector(&self) -> bool {
+        self.roles()
+            .filter_map(MaskSource::recipe)
+            .any(Recipe::needs_detector)
+    }
+    pub(super) fn check_plan(&self, plan: &crate::video::FramePlan) -> Result<()> {
+        for recipe in self.roles().filter_map(MaskSource::recipe) {
+            recipe.check_plan(Some(plan))?;
+        }
+        Ok(())
+    }
+    pub(super) fn lock_models(&self) -> Result<Option<tokio::sync::RwLockReadGuard<'static, ()>>> {
+        self.uses_ai()
+            .then(crate::mask_models::acquire)
+            .transpose()
+            .map_err(|_| SplatError::Process(super::ai_mask::MISSING.into()))
+    }
+    pub(super) fn check_ai_source(
+        &self,
+        expected: Option<&str>,
+        actual: &str,
+        plan: Option<&crate::video::FramePlan>,
+    ) -> Result<()> {
+        for recipe in self.roles().filter_map(MaskSource::recipe) {
+            if expected.is_some_and(|id| id != actual) {
+                return Err(changed());
+            }
+            recipe.check_plan(plan)?;
+        }
+        Ok(())
+    }
+
     /// Caller permissions must be checked on these declarations before
     /// checking members, reading headers or opening a mask video.
     pub fn declared_paths(&self) -> Vec<PathBuf> {
         self.roles()
-            .filter_map(|mask| match mask {
-                MaskSource::External { source, .. } => Some(declared(source)),
-                MaskSource::SourceAlpha => None,
-            })
-            .flatten()
+            .filter_map(MaskSource::external)
+            .flat_map(declared)
             .collect()
     }
 
@@ -572,16 +784,21 @@ impl MaterialMasks {
         let mut unique = BTreeSet::new();
         let mut alpha = false;
         for mask in self.roles() {
-            match mask {
-                MaskSource::SourceAlpha if alpha => return Err(pairing()),
-                MaskSource::SourceAlpha => alpha = true,
-                MaskSource::External { source, .. } => {
-                    for file in members(source)? {
-                        if !unique.insert(file) {
-                            // The same file, even through another collection
-                            // spelling, may not be used for both roles.
-                            return Err(pairing());
-                        }
+            if let Some(recipe) = mask.recipe() {
+                recipe.validate()?;
+            }
+            if mask.uses_source_alpha() {
+                if alpha {
+                    return Err(pairing());
+                }
+                alpha = true;
+            }
+            if let Some(source) = mask.external() {
+                for file in members(source)? {
+                    if !unique.insert(file) {
+                        // The same file, even through another collection
+                        // spelling, may not be used for both roles.
+                        return Err(pairing());
                     }
                 }
             }
@@ -592,12 +809,8 @@ impl MaterialMasks {
 
     pub fn check_identities(&self) -> Result<()> {
         for mask in self.roles() {
-            if let MaskSource::External {
-                source,
-                identity: Some(expected),
-            } = mask
-            {
-                if stamp(source)? != *expected {
+            if let Some((source, Some(expected))) = mask.external_binding() {
+                if stamp(source)? != expected {
                     return Err(changed());
                 }
             }
@@ -616,7 +829,12 @@ impl MaterialMasks {
             .into_iter()
             .flatten()
         {
-            if let MaskSource::External { source, identity } = mask {
+            if let MaskSource::External { source, identity }
+            | MaskSource::Combined {
+                custom: CustomMaskSource::External { source, identity },
+                ..
+            } = mask
+            {
                 match source {
                     InputSource::ImageFolder { path } | InputSource::Video { path } => {
                         *path = std::fs::canonicalize(&*path)?;
@@ -653,19 +871,35 @@ impl MaterialMasks {
         let mut hash = Sha256::new();
         hash.update(b"material-mask-content-v1");
         for role in [&self.background, &self.foreground] {
-            match role {
-                None => hash.update([0u8]),
-                Some(MaskSource::SourceAlpha) => hash.update([1u8]),
-                Some(MaskSource::External { source, .. }) => {
-                    hash.update([2u8]);
-                    for file in members(source)? {
-                        let path = file.as_os_str().as_encoded_bytes();
-                        hash.update((path.len() as u64).to_le_bytes());
-                        hash.update(path);
-                        hash.update(crate::video::panorama::fingerprint_cancellable(
-                            &file, cancel,
-                        )?);
-                    }
+            let Some(role) = role else {
+                hash.update([0u8]);
+                continue;
+            };
+            // Preserve the exact v1 bytes for single inputs. A fourth tag
+            // distinguishes one combined role from two independent roles.
+            if let Some(recipe) = role.recipe() {
+                hash.update([if matches!(role, MaskSource::Combined { .. }) {
+                    4u8
+                } else {
+                    3
+                }]);
+                hash.update(Sha256::digest(serde_json::to_vec(&recipe.revisions())?));
+                hash.update(Sha256::digest(
+                    serde_json::to_vec(recipe).map_err(|_| pairing())?,
+                ));
+            }
+            if role.uses_source_alpha() {
+                hash.update([1u8]);
+            }
+            if let Some(source) = role.external() {
+                hash.update([2u8]);
+                for file in members(source)? {
+                    let path = file.as_os_str().as_encoded_bytes();
+                    hash.update((path.len() as u64).to_le_bytes());
+                    hash.update(path);
+                    hash.update(crate::video::panorama::fingerprint_cancellable(
+                        &file, cancel,
+                    )?);
                 }
             }
         }
@@ -777,13 +1011,14 @@ pub async fn inspect_material_binding(
     if let Some(video) = video {
         let source_path = std::fs::canonicalize(input.source.path())?;
         for role in frozen.roles() {
-            match role {
-                MaskSource::SourceAlpha if !video.has_alpha => return Err(pairing()),
-                MaskSource::SourceAlpha => {}
-                MaskSource::External {
-                    source: InputSource::Video { path },
-                    ..
-                } => {
+            if let Some(recipe) = role.recipe() {
+                recipe.check_frames(video.total_frames)?;
+            }
+            if role.uses_source_alpha() && !video.has_alpha {
+                return Err(pairing());
+            }
+            match role.external() {
+                Some(InputSource::Video { path }) => {
                     if *path == source_path {
                         return Err(pairing());
                     }
@@ -796,9 +1031,10 @@ pub async fn inspect_material_binding(
                     .await?;
                     check_video_metadata(video, &mask)?;
                 }
-                MaskSource::External { source, .. } => {
+                Some(source) => {
                     video_sequence(source, scaled_video_dimensions(video, u32::MAX))?;
                 }
+                None => {}
             }
         }
     } else {
@@ -837,18 +1073,30 @@ fn match_image_role(
     views: &[ImageView],
     allow_unused: bool,
 ) -> Result<Vec<Option<ViewMask>>> {
-    match role {
-        None => Ok(vec![None; views.len()]),
-        Some(MaskSource::SourceAlpha) => {
-            if !views.iter().any(|view| view.has_alpha) {
+    let Some(role) = role else {
+        return Ok(vec![None; views.len()]);
+    };
+    if allow_unused && role.recipe().is_some() {
+        return Err(pairing());
+    }
+    let recipe = role.checked_recipe(views.len() as u64)?;
+    match role.external() {
+        None => {
+            let alpha = role.uses_source_alpha();
+            if alpha && !views.iter().any(|view| view.has_alpha) {
                 return Err(pairing());
             }
             Ok(views
                 .iter()
-                .map(|view| view.has_alpha.then_some(ViewMask::SourceAlpha))
+                .enumerate()
+                .map(|(index, view)| {
+                    // In mixed groups an RGB still has no alpha restriction.
+                    let custom = (alpha && view.has_alpha).then_some(CustomViewMask::SourceAlpha);
+                    ViewMask::from_layers(recipe.as_ref(), index as u64, custom)
+                })
                 .collect())
         }
-        Some(MaskSource::External { source, .. }) => {
+        Some(source) => {
             let mut stems = BTreeMap::<String, Vec<PathBuf>>::new();
             let mut names = HashSet::new();
             for (relative, path) in mask_image_names(source)? {
@@ -862,7 +1110,7 @@ fn match_image_role(
             }
             let mut used = HashSet::new();
             let mut output = Vec::with_capacity(views.len());
-            for view in views {
+            for (index, view) in views.iter().enumerate() {
                 let mut candidates = Vec::new();
                 for key in [
                     relative_key(&view.relative_name.with_extension(""))?,
@@ -884,7 +1132,11 @@ fn match_image_role(
                 if (header.width, header.height) != view.dimensions {
                     return Err(pairing());
                 }
-                output.push(Some(ViewMask::External(mask.clone())));
+                output.push(ViewMask::from_layers(
+                    recipe.as_ref(),
+                    index as u64,
+                    Some(CustomViewMask::External(mask.clone())),
+                ));
             }
             if !allow_unused && used.len() != names.len() {
                 return Err(pairing());
@@ -959,7 +1211,39 @@ pub(super) fn decode_oriented(path: &Path) -> Result<DynamicImage> {
     })
 }
 
-fn validity(
+fn alpha_plane(image: &DynamicImage) -> Gray16 {
+    let rgba = image.to_rgba16();
+    Gray16::from_fn(image.width(), image.height(), |x, y| {
+        Luma([rgba.get_pixel(x, y)[3]])
+    })
+}
+
+pub(super) fn external_validity(
+    path: &Path,
+    dimensions: (u32, u32),
+    cancel: &CancellationToken,
+) -> Result<Gray16> {
+    if cancel.is_cancelled() {
+        return Err(SplatError::Cancelled);
+    }
+    let decoded = decode_oriented(path)?;
+    if decoded.dimensions() != dimensions {
+        return Err(pairing());
+    }
+    // Fully opaque RGBA grayscale masks use their luminance, not a
+    // meaningless constant alpha channel.
+    let mask = if crate::video::image_sequence::has_native_transparency(&decoded) {
+        alpha_plane(&decoded)
+    } else {
+        decoded.into_luma16()
+    };
+    if cancel.is_cancelled() {
+        return Err(SplatError::Cancelled);
+    }
+    Ok(mask)
+}
+
+pub(super) fn validity(
     source: &DynamicImage,
     mask: Option<&ViewMask>,
     cancel: &CancellationToken,
@@ -967,34 +1251,60 @@ fn validity(
     if cancel.is_cancelled() {
         return Err(SplatError::Cancelled);
     }
-    let decoded;
-    let (image, use_alpha) = match mask {
+    let mut plane = match mask {
         None => return Ok(None),
         Some(ViewMask::SourceAlpha) if !source.color().has_alpha() => return Ok(None),
-        Some(ViewMask::SourceAlpha) => (source, true),
-        Some(ViewMask::External(path)) => {
-            decoded = decode_oriented(path)?;
-            // Fully opaque RGBA grayscale masks use their luminance, not a
-            // meaningless constant alpha channel.
-            let use_alpha = crate::video::image_sequence::has_native_transparency(&decoded);
-            (&decoded, use_alpha)
+        Some(
+            ViewMask::SourceAlpha | ViewMask::GeneratedCombined(_, CustomViewMask::SourceAlpha),
+        ) => {
+            if !source.color().has_alpha() {
+                return Err(pairing());
+            }
+            alpha_plane(source)
         }
+        Some(ViewMask::Ai(..) | ViewMask::Combined(..)) => return Err(pairing()),
+        Some(ViewMask::Generated(mask)) => {
+            if mask.dimensions() != source.dimensions() {
+                return Err(pairing());
+            }
+            return Ok(Some(Gray16::from_fn(
+                mask.width(),
+                mask.height(),
+                |x, y| Luma([u16::from(mask.get_pixel(x, y)[0]) * 257]),
+            )));
+        }
+        Some(
+            ViewMask::External(path)
+            | ViewMask::GeneratedCombined(_, CustomViewMask::External(path)),
+        ) => external_validity(path, source.dimensions(), cancel)?,
     };
-    if image.dimensions() != source.dimensions() {
-        return Err(pairing());
+    if let Some(ViewMask::GeneratedCombined(generated, _)) = mask {
+        if generated.dimensions() != plane.dimensions() {
+            return Err(pairing());
+        }
+        for (custom, ai) in plane.rows_mut().zip(generated.rows()) {
+            if cancel.is_cancelled() {
+                return Err(SplatError::Cancelled);
+            }
+            for (value, keep) in custom.zip(ai) {
+                value[0] = value[0].min(u16::from(keep[0]) * 257);
+            }
+        }
     }
-    let mask = if use_alpha {
-        let rgba = image.to_rgba16();
-        Gray16::from_fn(image.width(), image.height(), |x, y| {
-            Luma([rgba.get_pixel(x, y)[3]])
-        })
-    } else {
-        image.to_luma16()
-    };
     if cancel.is_cancelled() {
         return Err(SplatError::Cancelled);
     }
-    Ok(Some(mask))
+    Ok(Some(plane))
+}
+
+pub(super) fn strict_foreground(mask: Gray16) -> GrayImage {
+    GrayImage::from_fn(mask.width(), mask.height(), |x, y| {
+        Luma([if mask.get_pixel(x, y)[0] >= 32_768 {
+            255
+        } else {
+            0
+        }])
+    })
 }
 
 /// Compose roles on already orientation-normalized pixels, before any resize,
@@ -1005,22 +1315,19 @@ pub fn compose_pixels(
     cancel: &CancellationToken,
 ) -> Result<MaskedPixels> {
     let background = validity(&source, roles.background.as_ref(), cancel)?;
+    let generated_background = roles.background.as_ref().is_some_and(ViewMask::generated);
+    let ai_with_alpha = source.color().has_alpha()
+        && (generated_background || roles.foreground.as_ref().is_some_and(ViewMask::generated));
+    let preserve_alpha = ai_with_alpha && generated_background;
     // An external white mask is a no-op, not a reason to introduce a
     // full-image alpha target on an RGB view. Explicit SourceAlpha keeps its
     // historical channel semantics, including fully opaque source alpha.
     let background = background.filter(|mask| {
-        !matches!(roles.background, Some(ViewMask::External(_)))
+        matches!(roles.background, Some(ViewMask::SourceAlpha))
+            || preserve_alpha
             || mask.pixels().any(|value| value[0] < u16::MAX)
     });
-    let foreground = validity(&source, roles.foreground.as_ref(), cancel)?.map(|mask| {
-        GrayImage::from_fn(mask.width(), mask.height(), |x, y| {
-            Luma([if mask.get_pixel(x, y)[0] >= 32_768 {
-                255
-            } else {
-                0
-            }])
-        })
-    });
+    let foreground = validity(&source, roles.foreground.as_ref(), cancel)?.map(strict_foreground);
     let foreground = foreground.filter(|mask| mask.pixels().any(|pixel| pixel[0] == 0));
     let high_precision = matches!(
         &source,
@@ -1037,7 +1344,11 @@ pub fn compose_pixels(
                     return Err(SplatError::Cancelled);
                 }
                 for (pixel, value) in row.zip(validity) {
-                    pixel[3] = value[0];
+                    pixel[3] = if preserve_alpha {
+                        pixel[3].min(value[0])
+                    } else {
+                        value[0]
+                    };
                 }
             }
             DynamicImage::ImageRgba16(rgba)
@@ -1049,11 +1360,19 @@ pub fn compose_pixels(
                     return Err(SplatError::Cancelled);
                 }
                 for (pixel, value) in row.zip(validity) {
-                    pixel[3] = ((u32::from(value[0]) + 128) / 257) as u8;
+                    let value = ((u32::from(value[0]) + 128) / 257) as u8;
+                    pixel[3] = if preserve_alpha {
+                        pixel[3].min(value)
+                    } else {
+                        value
+                    };
                 }
             }
             DynamicImage::ImageRgba8(rgba)
         }
+        // Ignoring moving foreground must not turn transparent source pixels
+        // into an opaque training backdrop for CLI/MCP inputs either.
+        (None, _) if ai_with_alpha && roles.background.is_none() => source,
         (None, true) => DynamicImage::ImageRgb16(source.into_rgb16()),
         (None, false) => DynamicImage::ImageRgb8(source.into_rgb8()),
     };
@@ -1257,6 +1576,7 @@ pub fn bilinear_valid(mask: &GrayImage, x: f64, y: f64, wrap_x: bool) -> bool {
 mod tests {
     use super::*;
     use image::{Rgba, RgbaImage};
+    use serde_json::json;
 
     fn gray(path: &Path, width: u32, height: u32, value: u8) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1272,6 +1592,168 @@ mod tests {
             },
             identity: None,
         }
+    }
+
+    fn combined(custom: CustomMaskSource) -> MaskSource {
+        MaskSource::Combined {
+            recipe: Box::new(
+                serde_json::from_value(json!({"version":1,"target":"person"})).unwrap(),
+            ),
+            custom,
+        }
+    }
+
+    #[test]
+    fn combined_wire_accepts_one_custom_layer_and_checks_the_recipe() {
+        let recipe = json!({"version":1,"positive":[[5000,5000]]});
+        let wire = |custom| json!({"kind":"combined","recipe":recipe,"custom":custom});
+        for custom in [
+            json!({"kind":"sourceAlpha"}),
+            json!({"kind":"external","source":{"kind":"video","path":"mask.mp4"},"identity":"saved"}),
+        ] {
+            let source: MaskSource = serde_json::from_value(wire(custom.clone())).unwrap();
+            assert_eq!(serde_json::to_value(&source).unwrap()["custom"], custom);
+            assert!(source.recipe().is_some());
+            assert_eq!(source.external().is_some(), !source.uses_source_alpha());
+        }
+        for custom in [
+            json!(null),
+            json!({"kind":"ai","recipe":recipe}),
+            wire(json!({"kind":"sourceAlpha"})),
+            json!({"kind":"sourceAlpha","custom":{"kind":"external"}}),
+            json!({"kind":"external","source":{"kind":"images","paths":[]},"recipe":recipe}),
+        ] {
+            assert!(serde_json::from_value::<MaskSource>(wire(custom)).is_err());
+        }
+        let invalid: MaterialMasks = serde_json::from_value(json!({
+            "foreground":{"kind":"combined","recipe":{"version":1},"custom":{"kind":"sourceAlpha"}}
+        }))
+        .unwrap();
+        assert!(invalid.authorized_paths().is_err());
+    }
+
+    #[test]
+    fn combined_alpha_uses_ai_admission_and_original_still_indices() {
+        let masks: MaterialMasks = serde_json::from_value(json!({
+            "background":{"kind":"combined","custom":{"kind":"sourceAlpha"},
+                "recipe":{"version":1,"automatic":true,"overrides":[{"frame":1,"target":"person"}]}}
+        }))
+        .unwrap();
+        assert!(masks.uses_ai() && masks.needs_detector());
+        assert!(!masks.is_legacy_equivalent(true));
+        assert!(masks.check_ai_source(Some("old"), "new", None).is_err());
+        assert!(masks
+            .check_plan(&crate::video::FramePlan::default())
+            .is_err());
+        let views = [false, true].map(|has_alpha| ImageView {
+            relative_name: "view.png".into(),
+            path: "view.png".into(),
+            dimensions: (4, 3),
+            has_alpha,
+        });
+        let paired = masks.pair_images(&views, false).unwrap();
+        assert!(matches!(paired[0].background, Some(ViewMask::Ai(_, 0))));
+        assert!(matches!(
+            paired[1].background,
+            Some(ViewMask::Combined(_, 1, CustomViewMask::SourceAlpha))
+        ));
+        assert!(masks.pair_images(&views, true).is_err());
+        assert!(masks.pair_images(&views[1..], false).is_err());
+        assert!(masks
+            .pair_images(&[views[0].clone(), views[0].clone()], false)
+            .is_err());
+        assert!(MaterialMasks {
+            foreground: Some(MaskSource::SourceAlpha),
+            ..masks
+        }
+        .frozen()
+        .is_err());
+    }
+
+    #[test]
+    fn combined_external_authorizes_pairs_and_freezes_the_custom_files() {
+        use crate::pipeline::{access::InvocationAccess, inputs::GenerationInputs};
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("masks");
+        let images = root.path().join("images");
+        let make = || MaterialMasks {
+            background: Some(combined(CustomMaskSource::External {
+                source: InputSource::ImageFolder { path: dir.clone() },
+                identity: None,
+            })),
+            foreground: None,
+        };
+        // Declarations must be visible to the access check before any I/O.
+        assert_eq!(make().declared_paths(), std::slice::from_ref(&dir));
+        for name in ["a.png", "b.png"] {
+            gray(&images.join(name), 4, 3, 170);
+            gray(&dir.join(name), 4, 3, 255);
+        }
+        let inputs: GenerationInputs = serde_json::from_value(json!({
+            "mode":"materials","items":[{"id":"still","source":{"kind":"imageFolder","path":images},
+                "masks":make()}]
+        }))
+        .unwrap();
+        let allowed = std::fs::canonicalize(&images).unwrap();
+        let masks_root = std::fs::canonicalize(&dir).unwrap();
+        assert!(InvocationAccess::restricted(vec![allowed.clone()])
+            .authorize_inputs(&inputs)
+            .unwrap_err()
+            .to_string()
+            .contains("PATH_NOT_AUTHORIZED"));
+        InvocationAccess::restricted(vec![allowed, masks_root.clone()])
+            .authorize_inputs(&inputs)
+            .unwrap();
+        let mut views = image_views(&InputSource::ImageFolder { path: images }).unwrap();
+        views.reverse();
+        let masks = make().frozen().unwrap();
+        let paths = masks.authorized_paths().unwrap();
+        assert_eq!(paths.len(), 3);
+        let role = masks.background.as_ref().unwrap();
+        let (source, Some(identity)) = role.external_binding().unwrap() else {
+            panic!()
+        };
+        assert_eq!(identity, stamp(source).unwrap());
+        assert_eq!(source.path(), masks_root.as_path());
+        for (index, pair) in masks.pair_images(&views, false).unwrap().iter().enumerate() {
+            let Some(ViewMask::Combined(_, frame, CustomViewMask::External(path))) =
+                &pair.background
+            else {
+                panic!()
+            };
+            assert_eq!(*frame, index as u64);
+            assert_eq!(path.file_name(), views[index].path.file_name());
+            assert!(paths.contains(path));
+        }
+        assert!(MaterialMasks {
+            foreground: Some(folder(&dir)),
+            ..make()
+        }
+        .frozen()
+        .is_err());
+        let cancel = CancellationToken::new();
+        let key = masks.content_identity(&cancel).unwrap();
+        assert_eq!(key, make().content_identity(&cancel).unwrap());
+        let mut revised = serde_json::to_value(&masks).unwrap();
+        revised["background"]["recipe"]["target"] = json!("shoe");
+        let revised: MaterialMasks = serde_json::from_value(revised).unwrap();
+        assert_ne!(key, revised.content_identity(&cancel).unwrap());
+        assert_ne!(
+            key,
+            MaterialMasks {
+                background: None,
+                foreground: masks.background.clone()
+            }
+            .content_identity(&cancel)
+            .unwrap()
+        );
+        gray(&dir.join("extra.png"), 4, 3, 255);
+        assert!(masks.check_identities().is_err());
+        assert!(masks.frozen().is_err());
+        assert!(masks.content_identity(&cancel).is_err());
+        assert_ne!(key, make().content_identity(&cancel).unwrap());
+        assert!(make().pair_images(&views, false).is_err());
     }
 
     #[test]
@@ -1336,6 +1818,162 @@ mod tests {
         }
         .frozen()
         .is_err());
+    }
+
+    #[test]
+    fn combined_pixels_limit_completed_edits_before_writing_separate_roles() {
+        let root = tempfile::tempdir().unwrap();
+        let bg = root.path().join("background.png");
+        let fg = root.path().join("foreground.png");
+        Gray16::from_raw(5, 1, vec![0, 12345, 60000, 65535, 60000])
+            .unwrap()
+            .save(&bg)
+            .unwrap();
+        Gray16::from_raw(5, 1, vec![65535, 32767, 32768, 0, 65535])
+            .unwrap()
+            .save(&fg)
+            .unwrap();
+        let image = DynamicImage::ImageRgba16(ImageBuffer::from_fn(5, 1, |x, _| {
+            Rgba([1, 2, 3, [65535, 35000, 50000, 0, 12345][x as usize]])
+        }));
+        let recipe = combined(CustomMaskSource::SourceAlpha {})
+            .checked_recipe(1)
+            .unwrap()
+            .unwrap();
+        let resolved = |path, pixels| {
+            ViewMask::Combined(recipe.clone(), 0, CustomViewMask::External(path))
+                .with_generated(GrayImage::from_raw(5, 1, pixels).unwrap())
+                .unwrap()
+        };
+        // 255 includes a finished "keep" stroke. Neither role may use it
+        // to recover a pixel discarded by that role's custom input.
+        let roles = ViewMasks {
+            background: Some(resolved(bg, vec![255, 255, 71, 255, 255])),
+            foreground: Some(resolved(fg, vec![0, 255, 128, 255, 127])),
+        };
+        let cancel = CancellationToken::new();
+        let composed = compose_pixels(image.clone(), &roles, &cancel).unwrap();
+        let rgba = composed.training.as_rgba16().unwrap();
+        assert_eq!(
+            rgba.pixels().map(|p| p[3]).collect::<Vec<_>>(),
+            [0, 12345, 71 * 257, 0, 12345]
+        );
+        assert_eq!(
+            composed.foreground.as_ref().unwrap().as_raw(),
+            &[0, 0, 255, 0, 0]
+        );
+        assert_eq!(
+            composed.effective_mask().unwrap().unwrap().as_raw(),
+            &[0, 0, 71, 0, 0]
+        );
+        let image_path = root.path().join("src.png");
+        image.save(&image_path).unwrap();
+        let view = prepare_view(
+            root.path(),
+            "v.png",
+            &image_path,
+            &roles,
+            None,
+            false,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(view.usable_pixels, 1);
+        assert!(view.background_transparent && view.foreground_sha256.is_some());
+        assert_eq!(
+            decode_oriented(&root.path().join("frames/v.png")).unwrap(),
+            composed.training
+        );
+        assert_eq!(
+            read_strict_mask(&root.path().join("foreground_masks/v.png.png"), (5, 1)).unwrap(),
+            composed.foreground.unwrap()
+        );
+    }
+
+    #[test]
+    fn combined_source_alpha_is_soft_for_background_and_binary_for_foreground() {
+        let image = DynamicImage::ImageRgba8(RgbaImage::from_fn(4, 1, |x, _| {
+            Rgba([9, 8, 7, [0, 127, 128, 255][x as usize]])
+        }));
+        let generated = |values| {
+            ViewMask::GeneratedCombined(
+                GrayImage::from_raw(4, 1, values).unwrap(),
+                CustomViewMask::SourceAlpha,
+            )
+        };
+        let cancel = CancellationToken::new();
+        let background = ViewMasks {
+            background: Some(generated(vec![255, 255, 70, 255])),
+            foreground: None,
+        };
+        let composed = compose_pixels(image.clone(), &background, &cancel).unwrap();
+        assert_eq!(
+            composed
+                .training
+                .to_rgba8()
+                .pixels()
+                .map(|p| p[3])
+                .collect::<Vec<_>>(),
+            [0, 127, 70, 255]
+        );
+        assert!(composed.foreground.is_none());
+        let foreground = ViewMasks {
+            background: None,
+            foreground: Some(generated(vec![255, 255, 128, 127])),
+        };
+        let composed = compose_pixels(image.clone(), &foreground, &cancel).unwrap();
+        assert_eq!(composed.training, image);
+        assert_eq!(composed.foreground.unwrap().as_raw(), &[0, 0, 255, 0]);
+        assert!(compose_pixels(DynamicImage::new_rgb8(4, 1), &foreground, &cancel).is_err());
+        assert!(compose_pixels(DynamicImage::new_rgba8(3, 1), &foreground, &cancel).is_err());
+        cancel.cancel();
+        assert!(matches!(
+            compose_pixels(image, &foreground, &cancel),
+            Err(SplatError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn single_layer_content_keeps_the_original_role_tags_and_hash_order() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("mask.png");
+        gray(&file, 2, 2, 120);
+        let file = std::fs::canonicalize(file).unwrap();
+        let recipe: Recipe = serde_json::from_value(json!({"version":1,"automatic":true})).unwrap();
+        let cancel = CancellationToken::new();
+        let old = MaterialMasks {
+            background: Some(folder(root.path())),
+            foreground: Some(MaskSource::Ai {
+                recipe: Box::new(recipe.clone()),
+            }),
+        };
+        let mut hash = Sha256::new();
+        hash.update(b"material-mask-content-v1");
+        hash.update([2u8]);
+        let path = file.as_os_str().as_encoded_bytes();
+        hash.update((path.len() as u64).to_le_bytes());
+        hash.update(path);
+        hash.update(crate::video::panorama::fingerprint_cancellable(&file, &cancel).unwrap());
+        hash.update([3u8]);
+        hash.update(Sha256::digest(
+            serde_json::to_vec(&recipe.revisions()).unwrap(),
+        ));
+        hash.update(Sha256::digest(serde_json::to_vec(&recipe).unwrap()));
+        assert_eq!(
+            old.content_identity(&cancel).unwrap(),
+            format!("{:x}", hash.finalize())
+        );
+        let mut hash = Sha256::new();
+        hash.update(b"material-mask-content-v1");
+        hash.update([1u8, 0]);
+        let alpha = MaterialMasks {
+            background: Some(MaskSource::SourceAlpha),
+            foreground: None,
+        };
+        assert_eq!(
+            alpha.content_identity(&cancel).unwrap(),
+            format!("{:x}", hash.finalize())
+        );
     }
 
     #[test]

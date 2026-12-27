@@ -5,7 +5,10 @@ import type { SharedTask } from '../types/tasks';
 
 export function savedTaskInputs(task: SharedTask, detail: ProjectTaskDetail | null) {
   const request = task.saved_mask_inputs;
-  return detail?.inputs ?? (request ? { request, sources: [], importedReconstruction: request.mode === 'colmap', unused: [] } : undefined);
+  return detail?.inputs ?? (request ? {
+    request, sources: [], importedReconstruction: request.mode === 'colmap', unused: [],
+    maskAwareGeometry: !task.project_id,
+  } : undefined);
 }
 
 /** Reading an existing checkpoint is cheap; never reprobe or replan submitted input. */

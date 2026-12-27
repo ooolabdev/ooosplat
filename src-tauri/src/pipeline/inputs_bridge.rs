@@ -20,7 +20,13 @@ enum JointBridgeAttempt {
 async fn bridge_candidate(
     root: PathBuf,
     count: u64,
+    rig: bool,
 ) -> Result<Option<(PathBuf, ReconstructionReport)>> {
+    // Both the candidate and the rollback authority contain physical images.
+    // The planner and the persisted checkpoint count sampling times.
+    let count = count
+        .checked_mul(if rig { 2 } else { 1 })
+        .ok_or_else(|| SplatError::Process("INPUT_CHANGED".into()))?;
     crate::presets::spawn_pipeline_blocking(move || {
         colmap::select_reconstruction_model(&root, count)
     })
@@ -155,6 +161,9 @@ impl PipelineRunner {
         }
         let authority = paths.colmap.join("authoritative");
         let initial = read_model(&authority)?;
+        let rig = c.insv_rig.is_some();
+        insv_rig::validate_model(&initial, c)?;
+        let logical = insv_rig::logical_names(&initial, rig)?;
         // Older collection checkpoints could persist Running before discovering
         // that no source had an actionable bridge frame. Re-evaluate that
         // incomplete decision once instead of carrying Running forever.
@@ -184,17 +193,17 @@ impl PipelineRunner {
                 status: PlannerBridgeStatus::NotEvaluated,
                 trigger_ratio: bridge_trigger_ratio(),
                 initial_input_images: input_images,
-                initial_registered_images: initial.images.len() as u64,
+                initial_registered_images: logical.len() as u64,
                 initial_points_3d: initial.points.len() as u64,
                 final_input_images: input_images,
-                final_registered_images: initial.images.len() as u64,
+                final_registered_images: logical.len() as u64,
                 final_points_3d: initial.points.len() as u64,
                 ..Default::default()
             });
             if let Some(allow_two_view_tracks) = state.actual_transparency {
                 observations.initial_reconstruction = Some(PlannerInitialReconstructionMetrics {
                     input_images,
-                    registered_images: initial.images.len() as u64,
+                    registered_images: logical.len() as u64,
                     points_3d: initial.points.len() as u64,
                     backend: accel.backend,
                     allow_two_view_tracks,
@@ -205,11 +214,7 @@ impl PipelineRunner {
                 .execution_plan
                 .as_ref()
                 .is_some_and(|plan| plan.bridge.new_video_sources_only);
-            let registered = initial
-                .images
-                .iter()
-                .map(|i| i.pose.name.as_str())
-                .collect::<HashSet<_>>();
+            let registered = logical.iter().map(String::as_str).collect::<HashSet<_>>();
             let mut source_plans = Vec::new();
             let mut selected_bridge_frames = 0usize;
             for s in c.sources.iter_mut() {
@@ -322,13 +327,15 @@ impl PipelineRunner {
         for dir in [&p.colmap, &p.frames, &p.colmap_frames, &p.masks] {
             tokio::fs::create_dir_all(dir).await?;
         }
-        copy_bridge_database(
-            paths,
-            paths.colmap.join("database.db"),
-            p.colmap.join("database.db"),
-            &self.process_manager.child_token(),
-        )
-        .await?;
+        if !rig {
+            copy_bridge_database(
+                paths,
+                paths.colmap.join("database.db"),
+                p.colmap.join("database.db"),
+                &self.process_manager.child_token(),
+            )
+            .await?;
+        }
         let mut updated = c.clone();
         let mut additions = vec![];
         let feature_progress = FeatureProgressScope::new(
@@ -423,6 +430,8 @@ impl PipelineRunner {
                             (dimensions.width, dimensions.height),
                             &receipt.binding,
                             timing,
+                            c.insv_rig.is_some()
+                                || receipt.views.values().any(|v| v.lens_masks.is_some()),
                         ))
                         .await?;
                         (
@@ -543,6 +552,19 @@ impl PipelineRunner {
                             &mut crate::pipeline::feature_input::WhiteTemplates::new(),
                         )?);
                 }
+                if rig {
+                    let mut ordered = s.panorama_records.iter().collect::<Vec<_>>();
+                    ordered.sort_by_key(|r| r.source_index);
+                    s.names = ordered.iter().map(|r| r.prepared_name.clone()).collect();
+                    let mask_count = video_mask_count(s);
+                    if let Some(frames) = s.frames.as_mut() {
+                        frames.extracted_frames = Some(s.names.len() as u64);
+                        if frames.mask_count.is_some() {
+                            frames.mask_count = Some(mask_count);
+                        }
+                    }
+                    continue;
+                }
                 let camera = initial
                     .images
                     .iter()
@@ -633,25 +655,40 @@ impl PipelineRunner {
             }
             pairs.flush()?;
             drop(pairs);
-            colmap::match_pairs(
-                &self.engines.colmap,
-                &p.colmap.join("database.db"),
-                &list,
-                paths.logs.join("joint-bridge-matching.log"),
-                &self.process_manager,
-                Some(self.process_observer(
-                    PipelineStage::Matching,
-                    PipelineEngine::Colmap,
-                    None,
-                    ObserverMode::Matching,
-                )),
-                accel.gpu_index(),
-            )
-            .await?;
+            if rig {
+                // A rig frame is indivisible. Reconfigure the complete ordered
+                // set in the isolated bridge database; do not append a loose
+                // camera to a pre-existing rig, or change the seed in place.
+                Box::pin(self.extract_rig_features(&p, &mut updated, quality, accel)).await?;
+                Box::pin(self.collection_matches(&p, &updated, quality, accel, false, None))
+                    .await?;
+            } else {
+                colmap::match_pairs(
+                    &self.engines.colmap,
+                    &p.colmap.join("database.db"),
+                    &list,
+                    paths.logs.join("joint-bridge-matching.log"),
+                    &self.process_manager,
+                    Some(self.process_observer(
+                        PipelineStage::Matching,
+                        PipelineEngine::Colmap,
+                        None,
+                        ObserverMode::Matching,
+                    )),
+                    accel.gpu_index(),
+                )
+                .await?;
+            }
             let (transparent, output) = match self
                 .colmap_call(
                     ColmapStep::MapperInitialization,
-                    self.collection_mapper(&p, &updated, state, Some(&authority), accel),
+                    self.collection_mapper(
+                        &p,
+                        &updated,
+                        state,
+                        (!rig).then_some(authority.as_path()),
+                        accel,
+                    ),
                 )
                 .await
             {
@@ -663,17 +700,28 @@ impl PipelineRunner {
             };
             state.actual_transparency = Some(transparent);
             let count = updated.sources.iter().map(|s| s.names.len() as u64).sum();
-            let Some((candidate, report)) = bridge_candidate(sparse_attempt(&p, state), count)
-                .await
-                .inspect_err(|error| {
-                    self.reject_colmap(ColmapStep::SubmodelCheck, output, error)
-                })?
+            let Some((candidate, mut report)) =
+                bridge_candidate(sparse_attempt(&p, state), count, rig)
+                    .await
+                    .inspect_err(|error| {
+                        self.reject_colmap(ColmapStep::SubmodelCheck, output, error)
+                    })?
             else {
                 return Ok(JointBridgeAttempt::Rejected(SplatError::Process(
                     "Bridge produced no usable sparse model".into(),
                 )));
             };
-            if report.registered_images < initial.images.len() as u64 {
+            if rig {
+                let model = read_model(&candidate)?;
+                if insv_rig::incomplete_pairs(&model, &updated)? {
+                    return Ok(JointBridgeAttempt::Rejected(SplatError::Process(
+                        NO_COLLECTION_MODEL.into(),
+                    )));
+                }
+                insv_rig::validate_model(&model, &updated)?;
+                report = insv_rig::report(&candidate, count, true)?;
+            }
+            if report.registered_images < logical.len() as u64 {
                 return Ok(JointBridgeAttempt::Rejected(SplatError::Process(
                     "Bridge registration regressed".into(),
                 )));
@@ -781,7 +829,9 @@ impl PipelineRunner {
             .iter()
             .map(|source| source.names.len() as u64)
             .sum();
-        if bridge_candidate(authority.clone(), count).await?.is_none()
+        if bridge_candidate(authority.clone(), count, checkpoint.insv_rig.is_some())
+            .await?
+            .is_none()
             || super::super::gps_runner::model_identity(&authority)? != initial_identity
         {
             return Err(SplatError::Process(
@@ -946,6 +996,11 @@ fn validate_pending_publication(
     // An observation may be completed before publication is reconciled. It
     // must never become an execution-plan or source-admission constraint.
     unchanged.telemetry = current.telemetry.clone();
+    if let (Some(old), Some(new)) = (&current.insv_rig, &mut unchanged.insv_rig) {
+        insv_rig::verify_bridge(paths, current, &pending.checkpoint, cancel)?;
+        new.generation = old.generation;
+        new.manifest_sha256.clone_from(&old.manifest_sha256);
+    }
     if !current.prepared
         || !current.bridge_used
         || pending.additions.is_empty()
@@ -968,6 +1023,11 @@ fn validate_pending_publication(
         }
         let mut unchanged = after.clone();
         unchanged.names = before.names.clone();
+        if current.insv_rig.is_some() {
+            // A new COLMAP database allocates camera ids independently.
+            // Their sensor order is checked against all rows below.
+            unchanged.camera_ids.clone_from(&before.camera_ids);
+        }
         unchanged.panorama_records = before.panorama_records.clone();
         if let Some(receipt) = &before.mask_preparation {
             let updated = after.mask_preparation.as_ref().ok_or_else(invalid)?;
@@ -1136,6 +1196,31 @@ fn validate_pending_publication(
         .map_err(|error| SplatError::Process(error.to_string()))?
         .collect::<std::result::Result<HashSet<_>, _>>()
         .map_err(|error| SplatError::Process(error.to_string()))?;
+    if let Some(rig) = &pending.checkpoint.insv_rig {
+        insv_rig::validate_model(&read_model(&model)?, &pending.checkpoint)?;
+        let expected = insv_rig::physical_names(&all_names.into_iter().collect::<Vec<_>>());
+        let saved = pending
+            .checkpoint
+            .single_requested_source()
+            .ok_or_else(invalid)?;
+        if insv_rig::camera_ids(&connection, &expected)? != saved.camera_ids {
+            return Err(invalid());
+        }
+        if database_names != expected.into_iter().collect() {
+            return Err(invalid());
+        }
+        let input = ColmapInput {
+            masks: None,
+            model,
+            images: insv_rig::root(paths, rig)?.join("images"),
+            database: Some(database),
+            identity: None,
+        };
+        if !crate::reconstruction::direct_input::inspect(&input)?.reshoot_eligible {
+            return Err(invalid());
+        }
+        return Ok(());
+    }
     if database_names != all_names {
         return Err(invalid());
     }
@@ -1347,6 +1432,41 @@ mod tests {
                 frozen
             );
         }
+    }
+
+    #[tokio::test]
+    async fn bridge_candidate_counts_both_lenses_only_for_rig_rollback() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = crate::reconstruction::direct_input::tests::fixture(root.path(), true);
+        let mut model = read_model(&fixture.model).unwrap();
+        let mut pair = std::mem::take(&mut model.images);
+        model.cameras[0] = model.cameras[1].clone();
+        model.cameras[0].id = pair[0].pose.camera_id;
+        pair[1].pose.qvec = [0., 0., 1., 0.];
+        pair[1].pose.tvec = [0., 0., -0.032];
+        model.points[0].track.clear();
+        for frame in 0..48 {
+            for (lens, template) in ["front", "back"].into_iter().zip(&pair) {
+                let mut image = template.clone();
+                image.pose.id = model.images.len() as u32 + 1;
+                image.pose.name = format!("{lens}/b0_frame_{frame:010}.png");
+                model.points[0].track.push((image.pose.id, 0));
+                model.images.push(image);
+            }
+        }
+        let authority = root.path().join("authoritative");
+        model.write(&authority).unwrap();
+
+        let (selected, report) = bridge_candidate(authority.clone(), 48, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected, authority);
+        assert_eq!((report.input_images, report.registered_images), (96, 96));
+        assert!(matches!(
+            bridge_candidate(authority, 48, false).await,
+            Err(SplatError::Process(message)) if message.contains("more registered images")
+        ));
     }
 
     #[tokio::test]

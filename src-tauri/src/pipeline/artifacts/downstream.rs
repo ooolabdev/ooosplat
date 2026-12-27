@@ -307,11 +307,13 @@ impl ArtifactRecorder {
             .iter()
             .flat_map(|s| &s.names)
             .collect::<BTreeSet<_>>();
-        let files = registered
-            .images
+        let logical = crate::pipeline::runner::insv_rig::logical_names(
+            &registered,
+            inputs.insv_rig.is_some(),
+        )?;
+        let files = logical
             .iter()
-            .map(|image| {
-                let name = &image.pose.name;
+            .map(|name| {
                 if !names.contains(name) {
                     return Err(changed());
                 }
@@ -330,7 +332,11 @@ impl ArtifactRecorder {
         if digest != expected {
             return Err(changed());
         }
-        let report = ReconstructionValidator::validate_with_input_images(count, &authority)?;
+        let report = crate::pipeline::runner::insv_rig::report(
+            &authority,
+            count,
+            inputs.insv_rig.is_some(),
+        )?;
         Ok(Some(TrainingResume {
             model: authority,
             report,
@@ -414,7 +420,13 @@ pub(super) fn verified_chain(state: &PipelineStateFile) -> Result<Option<&Artifa
     }
     let model = &state.artifact_manifests.entries[RECONSTRUCTION];
     if model.expected_count == 0
-        || model.expected_count != inputs.sources.iter().map(|s| s.adopted).sum::<u64>()
+        || model.expected_count
+            != inputs
+                .sources
+                .iter()
+                .map(|s| s.adopted)
+                .sum::<u64>()
+                .saturating_mul(if inputs.insv_rig.is_some() { 2 } else { 1 })
         || inputs.source_adoption.len() != inputs.sources.len()
         || inputs
             .source_adoption

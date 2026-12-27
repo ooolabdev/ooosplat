@@ -45,6 +45,22 @@ pub(crate) struct InsvScale {
     pub output: Option<String>,
 }
 
+/// An explicit opt-in on *new* recordings, not a default inferred during
+/// recovery. The projection is fixed even if an auxiliary probe later fails.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InsvRig {
+    pub version: u32,
+    pub pinhole: bool,
+    /// Rear optical centre in the front virtual sensor's body axes, metres.
+    pub rear_center_m: [f64; 3],
+    /// Relative to work/insv-rig-v1. Only typed random generation IDs are
+    /// persisted; a path from a deserialised manifest is never followed.
+    pub generation: uuid::Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InputCheckpoint {
@@ -54,6 +70,10 @@ pub struct InputCheckpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ordinary_image_preparation_version: Option<u32>,
     pub request: GenerationInputs,
+    /// Absence preserves the historical all-masks normals-only decision
+    /// and the original depth calibration on interrupted projects.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) mask_aware_geometry: bool,
     /// Content-bound mask inputs are frozen before the first pixel write.
     /// Absent on legacy tasks; never reset when prepared artifacts are archived.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -91,6 +111,8 @@ pub struct InputCheckpoint {
     pub gps_assistance: Option<GpsAssistance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) insv_scale: Option<InsvScale>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) insv_rig: Option<InsvRig>,
     /// Generated stereo measurements keyed by the exact recording identity.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub(crate) insv_stereo: std::collections::BTreeMap<String, String>,
@@ -114,6 +136,7 @@ impl InputCheckpoint {
             camera_grouping_policy_version: None,
             ordinary_image_preparation_version: None,
             request,
+            mask_aware_geometry: false,
             mask_bindings: Default::default(),
             execution_plan: None,
             sources: vec![],
@@ -128,6 +151,7 @@ impl InputCheckpoint {
             source_adoption: vec![],
             gps_assistance: None,
             insv_scale: None,
+            insv_rig: None,
             insv_stereo: Default::default(),
             reference_image: None,
             init_sh_degree: None,
@@ -945,12 +969,27 @@ pub struct MaterialAnalysis {
 }
 
 impl MaterialAnalysis {
-    /// Admission has not decoded all selected mask pixels yet. An enabled
-    /// role conservatively requests normals-only capability until the actual
-    /// prepared receipt proves whether it has any effect.
+    /// Retain source indices, not ordinals in the filtered timeline. The
+    /// general-purpose frame plan is intentionally omitted in agent replies.
+    pub fn mask_frames(&self) -> Option<Vec<u64>> {
+        if !self.masks.as_deref()?.uses_ai() || self.video.is_none() {
+            return None;
+        }
+        Some(
+            self.plan
+                .as_ref()?
+                .selected_frames
+                .iter()
+                .map(|f| f.source_frame_index)
+                .collect(),
+        )
+    }
+
+    /// Only background removal changes the scene into a transparent target.
+    /// An ignored foreground still needs the full geometric compute route.
     pub fn geometry_restriction_hint(&self) -> Option<bool> {
         if let Some(masks) = &self.masks {
-            return Some(masks.background.is_some() || masks.foreground.is_some());
+            return Some(masks.background.is_some());
         }
         if let Some(video) = &self.video {
             return if video.has_alpha {
@@ -1088,6 +1127,13 @@ pub async fn inspect_material(
     } else {
         value.plan = None;
         value.frame_sampling_range = None;
+    }
+    if let Some(masks) = &item.masks {
+        masks.check_ai_source(
+            item.identity.as_deref(),
+            &value.identity,
+            value.plan.as_ref(),
+        )?;
     }
     value.masks =
         super::material_masks::inspect_material_binding(engines, item, value.video.as_ref())

@@ -224,6 +224,46 @@ pub(super) fn verify_moge_base_pixels(
     verify_training_rasters(&root, Some(&source), cancel)
 }
 
+/// Registered input pixels are keyed by logical exposure, whereas the
+/// derived dataset contains one set of faces per physical sensor. Recheck
+/// both, including the link to the generation used for the actual training.
+pub(super) fn verify_moge_rig_pixels(
+    paths: &ProjectPaths,
+    inputs: &crate::pipeline::inputs::InputCheckpoint,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let rig = inputs.insv_rig.as_ref().ok_or_else(direct_input::invalid)?;
+    let model = super::insv_scale::recorded_model(&paths.project, inputs)?;
+    let authority = read_model(&model)?;
+    insv_rig::validate_model(&authority, inputs)?;
+    let pixels = insv_rig::logical_names(&authority, true)?
+        .into_iter()
+        .map(|name| {
+            let path = direct_input::image_path(&paths.frames, &name)?;
+            Ok((name, path))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let source = registered_pixel_identity_observed(pixels, cancel, None)?;
+    let root = paths.brush.join("dataset");
+    let (key, _): (String, serde::de::IgnoredAny) =
+        serde_json::from_slice(&std::fs::read(root.join("inputs-dataset.json"))?)?;
+    let key: serde_json::Value = serde_json::from_str(&key)?;
+    if key[2] != super::gps_runner::model_identity(&model)? || key[9] != rig_dataset_key(rig)? {
+        return Err(direct_input::invalid());
+    }
+    verify_training_rasters(&root, Some(&source), cancel)
+}
+
+fn rig_dataset_key(rig: &crate::pipeline::inputs::InsvRig) -> Result<serde_json::Value> {
+    Ok(serde_json::json!([
+        "insv-rig-v1",
+        rig.pinhole,
+        rig.manifest_sha256
+            .as_ref()
+            .ok_or_else(direct_input::invalid)?
+    ]))
+}
+
 pub(in crate::pipeline) fn verify_training_rasters(
     root: &Path,
     actual_source: Option<&str>,
@@ -660,7 +700,10 @@ pub(super) fn registered_training_dimensions(
 fn mask_context(
     paths: &ProjectPaths,
     cancel: &CancellationToken,
-) -> Result<Option<Box<TrainingMaskManifest>>> {
+) -> Result<(
+    Option<Box<TrainingMaskManifest>>,
+    Option<crate::pipeline::inputs::InsvRig>,
+)> {
     let state = match crate::project::manager::read_durable_json_bytes_sync(&paths.state) {
         Ok(bytes) => Some(serde_json::from_slice::<PipelineStateFile>(&bytes)?),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -709,10 +752,14 @@ fn mask_context(
         .map(|state| super::inputs_runner::inherited_masked_names(&paths.project, state))
         .transpose()?
         .unwrap_or_default();
-    if views.is_empty() && legacy.is_empty() {
-        return Ok(None);
+    let rig = state.and_then(|s| s.inputs).and_then(|c| c.insv_rig);
+    if views.is_empty() && legacy.is_empty() && rig.is_none() {
+        return Ok((None, None));
     }
-    Ok(Some(Box::new(TrainingMaskManifest::new(views, legacy)?)))
+    Ok((
+        Some(Box::new(TrainingMaskManifest::new(views, legacy)?)),
+        rig,
+    ))
 }
 
 fn save_reprojected_foreground(
@@ -997,7 +1044,7 @@ impl PipelineRunner {
         let root = paths.brush.join("dataset");
         let mask_paths = paths.clone();
         let mask_token = self.process_manager.child_token();
-        let mut mask_training =
+        let (mut mask_training, rig) =
             crate::presets::spawn_pipeline_blocking(move || mask_context(&mask_paths, &mask_token))
                 .await
                 .map_err(|error| SplatError::Process(error.to_string()))??;
@@ -1008,13 +1055,13 @@ impl PipelineRunner {
             Some(authority.images.len() as u64),
         ));
         let model_identity = super::gps_runner::model_identity(model)?;
+        let logical_names = insv_rig::logical_names(&authority, rig.is_some())?;
         let legacy_key = serde_json::to_string(&(
             &model_identity,
             crate::pipeline::inputs::InputSource::Images {
-                paths: authority
-                    .images
+                paths: logical_names
                     .iter()
-                    .map(|i| paths.frames.join(&i.pose.name))
+                    .map(|name| paths.frames.join(name))
                     .collect(),
             }
             .identity()?,
@@ -1027,10 +1074,9 @@ impl PipelineRunner {
         // A recipe binds pixels and camera coordinates, not copy timestamps.
         // Rebuilding an identical prepared frame must not alter the recipe's
         // identity solely because its mtime changed.
-        let pixels = authority
-            .images
+        let pixels = logical_names
             .iter()
-            .map(|image| (image.pose.name.clone(), paths.frames.join(&image.pose.name)))
+            .map(|name| (name.clone(), paths.frames.join(name)))
             .collect::<Vec<_>>();
         let cancel = self.process_manager.child_token();
         let progress = verification.clone();
@@ -1059,6 +1105,11 @@ impl PipelineRunner {
             key.as_array_mut()
                 .expect("tuple")
                 .push(serde_json::Value::String(masks.binding.clone()));
+            if let Some(rig) = &rig {
+                key.as_array_mut()
+                    .expect("tuple")
+                    .push(rig_dataset_key(rig)?);
+            }
             serde_json::to_string(&key)?
         } else {
             serde_json::to_string(&base_key)?
@@ -1115,8 +1166,9 @@ impl PipelineRunner {
                                 })
                             })
                             .collect::<Vec<_>>();
-                        let expected_images =
-                            ordinary.len() + (authority.images.len() - ordinary.len()) * 6;
+                        let expected_images = ordinary.len()
+                            + (authority.images.len() - ordinary.len())
+                                * rig.as_ref().map_or(6, |r| if r.pinhole { 5 } else { 1 });
                         let mask_complete = match (&mask_training, &dataset.mask_training) {
                             (Some(expected), Some(saved))
                                 if expected.binding == saved.binding
@@ -1128,11 +1180,7 @@ impl PipelineRunner {
                                 )?;
                                 actual.as_ref() == Some(saved.as_ref())
                                     && saved.views.values().collect::<HashSet<_>>()
-                                        == authority
-                                            .images
-                                            .iter()
-                                            .map(|view| &view.pose.name)
-                                            .collect::<HashSet<_>>()
+                                        == logical_names.iter().collect::<HashSet<_>>()
                             }
                             (None, None) => {
                                 training_masks::verified_manifest(
@@ -1479,7 +1527,41 @@ impl PipelineRunner {
                 p.track.clear();
             }
         }
-        if has_erp {
+        if let Some(rig) = &rig {
+            let prior = root.join("images/erp");
+            if prior.try_exists()? {
+                check_owned_derivation_path(&paths.project, &prior)?;
+                let archive = paths
+                    .brush
+                    .join(format!("paired-images-previous-{}", uuid::Uuid::new_v4()));
+                super::rename_initialization_entry(
+                    &prior,
+                    &archive,
+                    &self.process_manager.child_token(),
+                )
+                .await?;
+            }
+            let total = authority.images.len() as u64 * if rig.pinhole { 5 } else { 1 };
+            let progress = self.application_activity(
+                PipelineStage::TrainingSplats,
+                "正在准备训练图片",
+                Some(total),
+            );
+            insv_rig::dataset::build(
+                paths,
+                rig,
+                &authority,
+                &root,
+                mask_training
+                    .as_deref_mut()
+                    .ok_or_else(direct_input::invalid)?,
+                &mut references,
+                &mut derived,
+                &self.process_manager.child_token(),
+                |done| progress.update(done, total),
+            )?;
+            progress.finish();
+        } else if has_erp {
             self.events.training_substage("trainingPreparation");
             self.events
                 .stage(PipelineStage::TrainingSplats, 0., "正在准备训练图片");

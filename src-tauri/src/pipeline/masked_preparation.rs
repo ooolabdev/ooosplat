@@ -3,7 +3,7 @@
 use super::*;
 use crate::pipeline::inputs::{InputSource, MaterialInput};
 use crate::pipeline::material_masks::{
-    self as masks, MaskSource, MaterialMasks, PreparedMaskSet, ViewMask, ViewMasks,
+    self as masks, CustomViewMask, MaskSource, MaterialMasks, PreparedMaskSet, ViewMask, ViewMasks,
 };
 use crate::video::panorama::FrameTime;
 use std::collections::BTreeMap;
@@ -23,15 +23,9 @@ pub(super) fn video_timing(item: &MaterialInput, panorama: bool) -> FrameTiming 
     let external_video = item.masks.as_deref().is_some_and(|roles| {
         [&roles.background, &roles.foreground]
             .into_iter()
-            .any(|role| {
-                matches!(
-                    role,
-                    Some(MaskSource::External {
-                        source: InputSource::Video { .. },
-                        ..
-                    })
-                )
-            })
+            .flatten()
+            .filter_map(MaskSource::external)
+            .any(|source| matches!(source, InputSource::Video { .. }))
     });
     if panorama || external_video {
         FrameTiming::Synchronized
@@ -90,6 +84,8 @@ pub(super) async fn freeze_binding(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_stills(
+    brush: &Path,
+    mut batch: crate::pipeline::ai_mask::Batch,
     item: &MaterialInput,
     prefix: &str,
     root: &Path,
@@ -100,6 +96,7 @@ pub(super) fn prepare_stills(
     progress: &super::reshoot_runner::ReshootProgress,
 ) -> Result<(Vec<String>, PreparedMaskSet)> {
     let selected = item.masks.as_deref().ok_or_else(pairing)?;
+    let _lease = selected.lock_models()?;
     let views = masks::image_views(&item.source)?;
     let roles = selected.pair_images(&views, false)?;
     let mut receipt = PreparedMaskSet {
@@ -128,7 +125,9 @@ pub(super) fn prepare_stills(
         // A lossless extension is mandatory: JPEG re-encoding can spread
         // an ignored color into adjacent valid pixels before training.
         let name = format!("{prefix}{index:010}.png");
-        let prepared = masks::prepare_view(root, &name, &view.path, &roles, target, !erp, cancel)?;
+        let prepared = masks::prepare_material_view(
+            root, &name, &view.path, &roles, target, !erp, cancel, brush, &mut batch,
+        )?;
         receipt.views.insert(name.clone(), prepared);
         names.push(name);
         progress.update((index + 1) as u64, views.len() as u64);
@@ -206,17 +205,31 @@ impl PipelineRunner {
         raw: &Path,
         logs: &Path,
     ) -> Result<Vec<Option<ViewMask>>> {
+        let Some(role) = role else {
+            return Ok(vec![None; selected.len()]);
+        };
+        let recipe = role.checked_recipe(video.total_frames)?;
         let dimensions = crate::video::scaled_video_dimensions(video, u32::MAX);
-        match role {
-            None => Ok(vec![None; selected.len()]),
-            Some(MaskSource::SourceAlpha) if video.has_alpha => {
-                Ok(vec![Some(ViewMask::SourceAlpha); selected.len()])
+        let bind = |frame: &PlannedFrame, custom| {
+            ViewMask::from_layers(recipe.as_ref(), frame.source_frame_index, custom)
+        };
+        match role.external() {
+            None => {
+                if role.uses_source_alpha() && !video.has_alpha {
+                    return Err(pairing());
+                }
+                Ok(selected
+                    .iter()
+                    .map(|frame| {
+                        bind(
+                            frame,
+                            role.uses_source_alpha()
+                                .then_some(CustomViewMask::SourceAlpha),
+                        )
+                    })
+                    .collect())
             }
-            Some(MaskSource::SourceAlpha) => Err(pairing()),
-            Some(MaskSource::External {
-                source: InputSource::Video { path },
-                ..
-            }) => {
+            Some(InputSource::Video { path }) => {
                 self.authorize_external_path(path)?;
                 let mask_video = crate::engines::ffprobe::probe_video(
                     &self.engines.ffprobe,
@@ -256,13 +269,16 @@ impl PipelineRunner {
                 Ok(selected
                     .iter()
                     .map(|frame| {
-                        Some(ViewMask::External(
-                            output.join(frame_name(frame.source_frame_index)),
-                        ))
+                        bind(
+                            frame,
+                            Some(CustomViewMask::External(
+                                output.join(frame_name(frame.source_frame_index)),
+                            )),
+                        )
                     })
                     .collect())
             }
-            Some(MaskSource::External { source, .. }) => {
+            Some(source) => {
                 let source = source.clone();
                 let sequence = crate::presets::spawn_pipeline_blocking(move || {
                     masks::video_sequence(&source, dimensions)
@@ -272,12 +288,10 @@ impl PipelineRunner {
                 selected
                     .iter()
                     .map(|frame| {
-                        Ok(Some(ViewMask::External(
-                            sequence
-                                .get(&frame.source_frame_index)
-                                .ok_or_else(timeline)?
-                                .clone(),
-                        )))
+                        let file = sequence
+                            .get(&frame.source_frame_index)
+                            .ok_or_else(timeline)?;
+                        Ok(bind(frame, Some(CustomViewMask::External(file.clone()))))
                     })
                     .collect()
             }
@@ -287,6 +301,7 @@ impl PipelineRunner {
     #[allow(clippy::too_many_arguments)]
     async fn compose_video_selection(
         &self,
+        paths: &ProjectPaths,
         item: &MaterialInput,
         video: &VideoInfo,
         selected: &[PlannedFrame],
@@ -295,6 +310,7 @@ impl PipelineRunner {
         target: (u32, u32),
         binding: &str,
         logs: &Path,
+        paired: bool,
     ) -> Result<PreparedMaskSet> {
         let roles = item.masks.as_deref().ok_or_else(pairing)?;
         let background = Box::pin(self.video_role(
@@ -330,6 +346,37 @@ impl PipelineRunner {
             .collect::<Vec<_>>();
         let binding = binding.to_owned();
         let out = output.to_owned();
+        let lens_ai = paired && roles.uses_ai();
+        let dimensions = insv_rig::masks::dimensions(item, video, target, paired);
+        let mut selections = if lens_ai {
+            // The eyes must see the exact same decoded PTS / original-index
+            // pairing as the compatibility raster, including on Bridge.
+            let by_frame = selected
+                .iter()
+                .zip(&files)
+                .map(|(frame, (_, _, roles))| (frame.source_frame_index, roles.clone()))
+                .collect();
+            Box::pin(self.lens_selections(paths, item, video, selected, target.1, by_frame)).await?
+        } else {
+            BTreeMap::new()
+        };
+        let mut batch = if lens_ai {
+            crate::pipeline::ai_mask::Batch::default()
+        } else {
+            Box::pin(crate::pipeline::ai_mask::Batch::new(
+                paths,
+                item,
+                &self.engines,
+                self.resolved_hardware(),
+                Some(video.fps),
+            ))
+            .await?
+        };
+        let owner = paths.clone();
+        let frames = selected
+            .iter()
+            .map(|p| p.source_frame_index)
+            .collect::<Vec<_>>();
         let cancel = self.process_manager.child_token();
         let progress = self.application_activity(
             PipelineStage::ExtractingFrames,
@@ -337,14 +384,39 @@ impl PipelineRunner {
             Some(files.len() as u64),
         );
         let item = item.clone();
+        let brush = self.engines.brush.clone();
         crate::presets::spawn_pipeline_blocking(move || {
+            let _lease = item.masks.as_deref().ok_or_else(pairing)?.lock_models()?;
             let mut receipt = PreparedMaskSet {
                 binding: binding.clone(),
                 views: BTreeMap::new(),
             };
             for (index, (file, name, roles)) in files.iter().enumerate() {
-                let view =
-                    masks::prepare_view(&out, name, file, roles, Some(target), false, &cancel)?;
+                let mut effective = roles.clone();
+                let selection = selections.remove(&frames[index]);
+                if lens_ai {
+                    selection.as_ref().ok_or_else(pairing)?.preview(
+                        &owner,
+                        &mut effective,
+                        dimensions,
+                        &cancel,
+                    )?;
+                }
+                let mut view = masks::prepare_material_view(
+                    &out,
+                    name,
+                    file,
+                    &effective,
+                    Some(target),
+                    false,
+                    &cancel,
+                    &brush,
+                    &mut batch,
+                )?;
+                view.lens_masks = selection.map(|s| Box::new(s.masks));
+                if view.usable_pixels == 0 && lens_ai {
+                    return Err(SplatError::Process(masks::INSUFFICIENT_ERROR.into()));
+                }
                 receipt.views.insert(name.clone(), view);
                 progress.update((index + 1) as u64, files.len() as u64);
             }
@@ -373,9 +445,10 @@ impl PipelineRunner {
         target: (u32, u32),
         erp: bool,
         binding: &str,
+        paired: bool,
     ) -> Result<(PreparedFrames, PreparedMaskSet)> {
         let raw = raw_stage(&paths.project, output).await?;
-        let dimensions = crate::video::scaled_video_dimensions(&video, u32::MAX);
+        let dimensions = insv_rig::masks::dimensions(item, &video, target, paired);
         let source = raw.join("source");
         tokio::fs::create_dir_all(&source).await?;
         let result = async {
@@ -397,6 +470,10 @@ impl PipelineRunner {
             .await?;
             // The actual source selection and its PTS, not the original
             // estimate, are the sole plan used for both mask roles.
+            item.masks
+                .as_deref()
+                .ok_or_else(pairing)?
+                .check_plan(&prepared.plan)?;
             tokio::fs::copy(
                 source.join("panorama-frame-times.json"),
                 output.join("panorama-frame-times.json"),
@@ -415,6 +492,7 @@ impl PipelineRunner {
                 .await;
             }
             let receipt = Box::pin(self.compose_video_selection(
+                paths,
                 item,
                 prepared.video.as_ref().ok_or_else(timeline)?,
                 &prepared.plan.selected_frames,
@@ -423,6 +501,7 @@ impl PipelineRunner {
                 target,
                 binding,
                 &paths.logs,
+                paired,
             ))
             .await?;
             if !receipt.views.values().any(|view| view.usable_pixels > 0) {
@@ -456,6 +535,7 @@ impl PipelineRunner {
         target: (u32, u32),
         binding: &str,
         timing: FrameTiming,
+        paired: bool,
     ) -> Result<PreparedMaskSet> {
         self.authorize_external_inputs(&crate::pipeline::inputs::GenerationInputs::Materials {
             items: vec![item.clone()],
@@ -466,7 +546,7 @@ impl PipelineRunner {
         let raw = raw_stage(&paths.project, output).await?;
         let result = async {
             let source = raw.join("source/frames");
-            let dimensions = crate::video::scaled_video_dimensions(video, u32::MAX);
+            let dimensions = insv_rig::masks::dimensions(item, video, target, paired);
             let extracted = crate::engines::ffmpeg::extract_lossless_selected_frames(
                 &self.engines.ffmpeg,
                 item.source.path(),
@@ -485,6 +565,7 @@ impl PipelineRunner {
                 return Err(timeline());
             }
             Box::pin(self.compose_video_selection(
+                paths,
                 item,
                 video,
                 selected,
@@ -493,6 +574,7 @@ impl PipelineRunner {
                 target,
                 binding,
                 &paths.logs,
+                paired,
             ))
             .await
         }
@@ -542,6 +624,105 @@ pub(super) async fn move_optional_prepared_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn video() -> VideoInfo {
+        serde_json::from_value(json!({
+            "width":4,"height":2,"duration":1.0,"fps":30.0,"totalFrames":30,
+            "codec":"hevc","rotation":0
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn combined_video_uses_synchronized_timing_on_initial_and_frozen_passes() {
+        let item: MaterialInput = serde_json::from_value(json!({
+            "id":"a","source":{"kind":"video","path":"clip.mp4"},
+            "masks":{"foreground":{"kind":"combined","recipe":{"version":1,"automatic":true},
+                "custom":{"kind":"external","source":{"kind":"video","path":"mask.mp4"}}}}
+        }))
+        .unwrap();
+        let mut saved: crate::pipeline::inputs::SourceCheckpoint = serde_json::from_value(json!({
+            "id":"a","identity":"frozen","projection":"perspective","names":[],
+            "originals":[],"video":video(),"maskPreparation":{"binding":"saved","views":{}}
+        }))
+        .unwrap();
+        assert_eq!(video_timing(&item, false), FrameTiming::Synchronized);
+        assert_eq!(
+            saved_video_timing(&item, &saved).unwrap(),
+            FrameTiming::Synchronized
+        );
+        saved.mask_preparation = None;
+        assert!(saved_video_timing(&item, &saved).is_err());
+    }
+
+    #[tokio::test]
+    async fn combined_sequence_and_alpha_bind_sparse_source_frames_including_backfill() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let runner = PipelineRunner::new(EnginePaths::from_root(dir.join("absent")), |_| {});
+        let mut video = video();
+        let frames = [3, 17].map(|source_frame_index| PlannedFrame {
+            source_frame_index,
+            timestamp_seconds: None,
+        });
+        let recipe = json!({"version":1,"automatic":true});
+        let sequence: MaskSource = serde_json::from_value(json!({
+            "kind":"combined","recipe":recipe,
+            "custom":{"kind":"external","source":{"kind":"imageFolder","path":dir}}
+        }))
+        .unwrap();
+        for frame in &frames {
+            image::GrayImage::new(4, 2)
+                .save(dir.join(frame_name(frame.source_frame_index)))
+                .unwrap();
+        }
+        let paired = runner
+            .video_role(Some(&sequence), &video, &frames, dir, dir)
+            .await
+            .unwrap();
+        for (paired, frame) in paired.iter().zip(&frames) {
+            let Some(ViewMask::Combined(_, index, CustomViewMask::External(path))) = paired else {
+                panic!()
+            };
+            assert_eq!(*index, frame.source_frame_index);
+            assert_eq!(path.file_name(), dir.join(frame_name(*index)).file_name());
+        }
+        let added = &frames[1..];
+        assert_eq!(
+            runner
+                .video_role(Some(&sequence), &video, added, dir, dir)
+                .await
+                .unwrap(),
+            paired[1..]
+        );
+        let missing = [PlannedFrame {
+            source_frame_index: 1,
+            timestamp_seconds: None,
+        }];
+        assert!(
+            matches!(runner.video_role(Some(&sequence), &video, &missing, dir, dir).await,
+            Err(SplatError::Process(message)) if message == masks::TIMELINE_ERROR)
+        );
+        let alpha: MaskSource = serde_json::from_value(json!({
+            "kind":"combined","recipe":recipe,"custom":{"kind":"sourceAlpha"}
+        }))
+        .unwrap();
+        assert!(runner
+            .video_role(Some(&alpha), &video, added, dir, dir)
+            .await
+            .is_err());
+        video.has_alpha = true;
+        let paired = runner
+            .video_role(Some(&alpha), &video, added, dir, dir)
+            .await
+            .unwrap();
+        assert!(matches!(
+            paired.as_slice(),
+            [Some(ViewMask::Combined(_, 17, CustomViewMask::SourceAlpha))]
+        ));
+    }
+
     #[test]
     fn video_roles_require_the_same_actual_index_and_timestamp() {
         let selected = [PlannedFrame {

@@ -646,6 +646,7 @@ impl PipelineRunner {
                 (dimensions[0], dimensions[1]),
                 &receipt.binding,
                 plan.timing,
+                receipt.views.values().any(|v| v.lens_masks.is_some()),
             ))
             .await?;
             let cancel = self.process_manager.child_token();

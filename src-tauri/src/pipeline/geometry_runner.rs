@@ -382,14 +382,18 @@ impl PipelineRunner {
             &paths.project,
             &derived.path,
             base_identity.clone(),
-            (derived.has_erp && checkpoint.effective.needs_calibration()).then(|| {
-                geometry::erp::Source {
-                    model: authority.to_owned(),
-                    manifest: paths
-                        .work
-                        .join("geometry-training-preparation/panorama-training/manifest.json"),
-                }
+            // Rig views already carry directly transferred, per-eye measured
+            // tracks. The legacy six-face anchor table does not describe them.
+            (derived.has_erp
+                && checkpoint.effective.needs_calibration()
+                && state.inputs.as_ref().is_none_or(|c| c.insv_rig.is_none()))
+            .then(|| geometry::erp::Source {
+                model: authority.to_owned(),
+                manifest: paths
+                    .work
+                    .join("geometry-training-preparation/panorama-training/manifest.json"),
             }),
+            supervision::CalibrationPolicy::for_inputs(state.inputs.as_ref(), checkpoint.effective),
             max_resolution,
             &paths.logs,
             &self.process_manager,
@@ -992,6 +996,7 @@ mod real_smoke {
                 &dataset,
                 "reference-training-views".into(),
                 None,
+                supervision::CalibrationPolicy::Original,
                 preset.preset.max_resolution,
                 &logs,
                 &process,

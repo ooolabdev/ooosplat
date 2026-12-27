@@ -1967,6 +1967,43 @@ async fn install_map(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Frozen at collection creation. Never reinterpret a previously prepared
+/// depth map, even if a resume has to regenerate the disposable dataset.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CalibrationPolicy {
+    Original,
+    MaskAware,
+    PairedPanorama,
+}
+
+impl CalibrationPolicy {
+    pub(super) fn for_inputs(
+        inputs: Option<&super::inputs::InputCheckpoint>,
+        effective: GeometryConfig,
+    ) -> Self {
+        match inputs {
+            Some(c) if c.mask_aware_geometry && effective.needs_calibration() => {
+                if c.insv_rig.is_some() {
+                    Self::PairedPanorama
+                } else {
+                    Self::MaskAware
+                }
+            }
+            _ => Self::Original,
+        }
+    }
+
+    pub(super) fn identity(self, base: String) -> String {
+        use sha2::{Digest, Sha256};
+        let tag = match self {
+            Self::Original => return base,
+            Self::MaskAware => "masked-depth-v2",
+            Self::PairedPanorama => "paired-depth-v2",
+        };
+        format!("{:x}", Sha256::digest(format!("{tag}:{base}")))
+    }
+}
+
 /// Only this function invokes the shared inference process. All callbacks are
 /// technical records; the ordinary UI's phase and progress contract is intact.
 #[allow(clippy::too_many_arguments)]
@@ -1976,6 +2013,7 @@ pub(super) async fn prepare(
     dataset: &Path,
     base_identity: String,
     erp: Option<geometry::erp::Source>,
+    policy: CalibrationPolicy,
     max_resolution: u32,
     logs: &Path,
     process: &ProcessManager,
@@ -1993,6 +2031,7 @@ pub(super) async fn prepare(
     } else {
         base_identity
     };
+    let base_identity = policy.identity(base_identity);
     if let Some(saved) = &checkpoint.prepared {
         if saved.view_policy == compute.policy
             && saved.base_identity == base_identity
@@ -2047,17 +2086,35 @@ pub(super) async fn prepare(
     .await?;
     let effective = checkpoint.effective;
     let mut files = BTreeMap::new();
+    let mut rig_frames = BTreeMap::new();
+    let mut validity_root = None;
     let mask_dataset = dataset.to_owned();
     let mask_cancel = cancel.clone();
     if let Some(masks) =
         blocking(move || super::training_masks::verified_manifest(&mask_dataset, &mask_cancel))
             .await?
     {
+        if policy == CalibrationPolicy::PairedPanorama {
+            // All crops from both optical centres of one timestamp share a
+            // parent. Never count a second crop as independent evidence.
+            let mut frames = BTreeMap::new();
+            for view in &views {
+                let parent = masks
+                    .views
+                    .get(&view.name)
+                    .ok_or_else(|| geometry::invalid("Missing paired frame identity"))?;
+                let next = u32::try_from(frames.len()).map_err(wrap)?;
+                rig_frames.insert(view.name.clone(), *frames.entry(parent).or_insert(next));
+            }
+        }
         for path in
             std::iter::once(dataset.join("inputs-dataset.json")).chain(masks.sidecars(dataset))
         {
             files.insert(rel(root, &path)?, hash(&path, &cancel).await?);
         }
+    }
+    if policy == CalibrationPolicy::PairedPanorama && rig_frames.is_empty() {
+        return Err(geometry::invalid("Missing paired panorama training views"));
     }
     let started = std::time::Instant::now();
     let saved_manifest = checkpoint
@@ -2131,6 +2188,9 @@ pub(super) async fn prepare(
             )
         })
         .await?;
+        if !inference_inputs.masked.is_empty() {
+            validity_root = Some(inference_inputs.root.clone());
+        }
         let images = inference_inputs.images;
         for view in &views {
             let path = crate::reconstruction::direct_input::image_path(
@@ -2458,11 +2518,13 @@ pub(super) async fn prepare(
                 let output = depth.clone();
                 let normal = installed_normal.clone();
                 let token = cancel.clone();
+                let protect_edges = policy != CalibrationPolicy::Original;
                 blocking(move || {
                     super::training_masks::invalidate_moge_maps(
                         &input,
                         &output,
                         normal.as_deref(),
+                        protect_edges,
                         &token,
                     )
                 })
@@ -2515,8 +2577,16 @@ pub(super) async fn prepare(
         let free_space = effective.free_space;
         let (calibration, raster_views) = blocking(move || {
             let anchors = erp.map(|s| s.load(&model, &token)).transpose()?;
-            let cal = geometry::calibrate(&model, &views, &dataset_copy, anchors.as_ref(), &token)
-                .map_err(|e| e.in_geometry_operation(crate::error::GEOMETRY_COMPUTE_FAILURE))?;
+            let cal = if policy != CalibrationPolicy::Original
+                && (anchors.is_some() || !rig_frames.is_empty())
+            {
+                geometry::calibrate_panorama(
+                    &model, &views, &dataset_copy, anchors.as_ref(), &rig_frames,
+                    validity_root.as_deref(), &token,
+                )
+            } else {
+                geometry::calibrate(&model, &views, &dataset_copy, anchors.as_ref(), &token)
+            }.map_err(|e| e.in_geometry_operation(crate::error::GEOMETRY_COMPUTE_FAILURE))?;
             if anchors.is_some() {
                 let faces:Vec<_> = cal.values().filter(|c|c.erp_parent.is_some()).collect();
                 let parents=faces.iter().filter(|c|c.confidence>=0.4).filter_map(|c|c.erp_parent).collect::<std::collections::BTreeSet<_>>();

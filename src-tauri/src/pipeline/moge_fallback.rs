@@ -971,7 +971,10 @@ async fn verify_base(
     paths.brush = paths.work.join("brush");
     geo::blocking(move || {
         artifacts::verify_moge_transition_base(&paths, &state, &token)?;
-        input_dataset::verify_moge_base_pixels(&paths, &token)
+        match state.inputs.as_ref().filter(|c| c.insv_rig.is_some()) {
+            Some(inputs) => input_dataset::verify_moge_rig_pixels(&paths, inputs, &token),
+            None => input_dataset::verify_moge_base_pixels(&paths, &token),
+        }
     })
     .await?;
     Ok(id)
@@ -1343,7 +1346,10 @@ impl PipelineRunner {
                     .ok_or_else(|| invalid("Missing frozen geometry training recipe"))?
                     .preset
                     .max_resolution;
-                let expected_base = if training.has_erp && g.effective.needs_calibration() {
+                let expected_base = if training.has_erp
+                    && inputs.insv_rig.is_none()
+                    && g.effective.needs_calibration()
+                {
                     let erp = crate::reconstruction::geometry::erp::Source {
                         model: authority.clone(),
                         manifest: paths
@@ -1356,7 +1362,8 @@ impl PipelineRunner {
                 } else {
                     id.clone()
                 };
-                if prepared.base_identity != expected_base
+                let policy = geo::CalibrationPolicy::for_inputs(Some(inputs), g.effective);
+                if prepared.base_identity != policy.identity(expected_base)
                     || prepared.max_resolution != edge
                     || prepared.view_policy
                         != state.generation_policy.and_then(|p| p.geometry_view_policy)

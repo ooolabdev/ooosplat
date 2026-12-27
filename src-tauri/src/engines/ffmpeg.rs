@@ -1,4 +1,5 @@
 pub(crate) mod insv;
+mod mask_preview;
 
 use std::{
     collections::BTreeSet,
@@ -236,6 +237,108 @@ pub(crate) async fn extract_lossless_selected_frames(
     allow_small_shortfall: bool,
     insv_gpu: Option<Box<crate::video::insv::GpuTarget>>,
 ) -> Result<FrameExtractionResult> {
+    extract_rgba_selection(
+        executable,
+        input,
+        output,
+        selected,
+        dimensions,
+        log_path,
+        manager,
+        observer,
+        timing,
+        allow_small_shortfall,
+        insv_gpu,
+        false,
+    )
+    .await
+}
+
+/// Read one full-resolution source directly for the editor. Retain its
+/// unscaled RGBA pixels for the next prompt without a PNG disk round-trip.
+pub(crate) async fn mask_preview_frame(
+    executable: &Path,
+    input: &Path,
+    frame: u64,
+    dimensions: (u32, u32),
+    manager: &ProcessManager,
+) -> Result<image::DynamicImage> {
+    let selected = [PlannedFrame {
+        source_frame_index: frame,
+        timestamp_seconds: None,
+    }];
+    mask_preview::decode(
+        executable,
+        input,
+        &selected,
+        dimensions,
+        manager,
+        |_, image, _| Ok(image),
+    )
+    .await
+}
+
+/// Decode a strictly increasing selection in one pass. The writer receives
+/// original zero-based indices and native, display-oriented RGBA. Keep its
+/// outputs private until FFmpeg's final source mapping has been verified.
+pub(crate) async fn mask_preview_frames<F>(
+    executable: &Path,
+    input: &Path,
+    selected: &[PlannedFrame],
+    dimensions: (u32, u32),
+    manager: &ProcessManager,
+    writer: F,
+) -> Result<()>
+where
+    F: FnMut(u64, image::DynamicImage, &tokio_util::sync::CancellationToken) -> Result<()>
+        + Send
+        + 'static,
+{
+    mask_preview::decode(executable, input, selected, dimensions, manager, writer).await
+}
+
+/// Filmstrip pages use the same frame mapping but never stage native-size
+/// photos for an entire video. These pixels cannot feed generation.
+pub(crate) async fn extract_mask_thumbnails(
+    executable: &Path,
+    input: &Path,
+    output: &Path,
+    frames: &[PlannedFrame],
+    dimensions: (u32, u32),
+    manager: &ProcessManager,
+) -> Result<FrameExtractionResult> {
+    extract_rgba_selection(
+        executable,
+        input,
+        output,
+        frames,
+        dimensions,
+        None,
+        manager,
+        None,
+        FrameTiming::ByIndex,
+        false,
+        None,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn extract_rgba_selection(
+    executable: &Path,
+    input: &Path,
+    output: &Path,
+    selected: &[PlannedFrame],
+    dimensions: (u32, u32),
+    log_path: Option<PathBuf>,
+    manager: &ProcessManager,
+    observer: Option<ProcessObserver>,
+    timing: FrameTiming,
+    allow_small_shortfall: bool,
+    insv_gpu: Option<Box<crate::video::insv::GpuTarget>>,
+    thumbnail: bool,
+) -> Result<FrameExtractionResult> {
     let selected = validated_selected_frames(selected)?;
     if !input.is_file() || dimensions.0 == 0 || dimensions.1 == 0 {
         return Err(SplatError::InvalidPath(input.to_owned()));
@@ -265,12 +368,17 @@ pub(crate) async fn extract_lossless_selected_frames(
     let script = parent.join(format!("frame-selection-{id}.ffscript"));
     let stats = parent.join(format!("frame-selection-{id}-frames.stats"));
     let manifest = parent.join("frame-extraction-map.json");
-    let expression = selection_expression(&selected);
-    tokio::fs::write(
-        &script,
-        format!("select='{expression}',setpts=N/TB,format=rgba"),
-    )
-    .await?;
+    let selection = if thumbnail {
+        preview_selection(&selected)?
+    } else {
+        format!("select='{}',setpts=N/TB", selection_expression(&selected))
+    };
+    let scale = if thumbnail {
+        format!("scale={}:{}:flags=area,", dimensions.0, dimensions.1)
+    } else {
+        String::new()
+    };
+    tokio::fs::write(&script, format!("{selection},{scale}format=rgba")).await?;
     let result = manager
         .run(ProcessSpec {
             executable: executable.to_owned(),
@@ -284,8 +392,10 @@ pub(crate) async fn extract_lossless_selected_frames(
                 input.into(),
                 "-map".into(),
                 "0:v:0".into(),
-                "-filter_script:v".into(),
+                "-/filter:v".into(),
                 script.as_os_str().to_owned(),
+                "-frames:v".into(),
+                selected.len().to_string().into(),
                 "-c:v".into(),
                 "png".into(),
                 "-pix_fmt".into(),
@@ -1253,6 +1363,21 @@ async fn image_paths(directory: &Path) -> Result<Vec<PathBuf>> {
     Ok(output)
 }
 
+// A sparse select can otherwise keep asking the decoder for more frames
+// after the last match, even with an output-side -frames:v limit.
+fn preview_selection(selected: &[PlannedFrame]) -> Result<String> {
+    let end = selected
+        .last()
+        .and_then(|v| v.source_frame_index.checked_add(1))
+        .ok_or_else(|| {
+            SplatError::Process(crate::pipeline::material_masks::TIMELINE_ERROR.into())
+        })?;
+    Ok(format!(
+        "trim=end_frame={end},select='{}',setpts=N/TB",
+        selection_expression(selected)
+    ))
+}
+
 fn selection_expression(selected_frames: &[PlannedFrame]) -> String {
     let mut indices = selected_frames
         .iter()
@@ -1645,6 +1770,28 @@ mod tests {
             .iter()
             .any(|value| value.ends_with("frame_%06d.png.png")));
         assert!(!args.iter().any(|value| value.contains("colmap_frames")));
+    }
+
+    #[test]
+    fn preview_stops_after_last_original_frame_without_rebasing_indices() {
+        let frames = [0, 15, 30].map(|source_frame_index| PlannedFrame {
+            source_frame_index,
+            timestamp_seconds: None,
+        });
+        let graph = preview_selection(&frames).unwrap();
+        assert_eq!(
+            graph,
+            format!(
+                "trim=end_frame=31,select='{}',setpts=N/TB",
+                selection_expression(&frames)
+            )
+        );
+        assert!(preview_selection(&[]).is_err());
+        assert!(preview_selection(&[PlannedFrame {
+            source_frame_index: u64::MAX,
+            timestamp_seconds: None,
+        }])
+        .is_err());
     }
 
     #[test]

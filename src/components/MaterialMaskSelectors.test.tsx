@@ -4,13 +4,21 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LanguageProvider, localizePipelineMessage } from '../i18n';
 import { assignMaterialMask, effectiveMaterialMasks, maskSourceKey, MaterialMaskSelectors } from './MaterialMaskSelectors';
-import { maskSelectionIssue, maskSelectionReady } from '../lib/materialMasks';
-import type { MaskSource, MaterialMasks } from '../types/inputs';
+import { assignAiMask, maskSelectionIssue, maskSelectionReady } from '../lib/materialMasks';
+import type { MaskRecipe, MaskSource, MaterialMasks } from '../types/inputs';
 import { viewportDropdownPlacement } from './useViewportDropdown';
 
 const external = (name: string): MaskSource => ({
     kind: 'external', source: { kind: 'imageFolder', path: 'E:/masks/' + name },
 });
+
+// Exercise the selection and save boundary without starting a native preview.
+vi.mock('./MaskEditor', () => ({
+    MaskEditor: ({ role, onSave }: { role: string; onSave: (recipe: MaskRecipe) => void }) =>
+        <button data-test-editor={role} onClick={() => onSave({
+            version: 1, target: 'person', positive: [], negative: [], bounds: null, strokes: [],
+        })} />,
+}));
 
 describe('per-material mask role controls', () => {
     let host: HTMLDivElement;
@@ -28,7 +36,9 @@ describe('per-material mask role controls', () => {
         localStorage.clear();
     });
 
-    const controls = () => [...host.querySelectorAll<HTMLButtonElement>('.material-mask-trigger')];
+    const openCustom = () => act(async () => host.querySelector<HTMLButtonElement>('.mask-custom-entry')!.click());
+    const complete = () => act(async () => document.querySelector<HTMLButtonElement>('.custom-mask-editor .mask-accept')!.click());
+    const controls = () => [...document.querySelectorAll<HTMLButtonElement>('.material-mask-trigger')];
     const menu = () => document.body.querySelector<HTMLElement>('.material-mask-menu');
     const options = () => [...menu()!.querySelectorAll<HTMLElement>('[role=option]')];
     const open = async (field: HTMLButtonElement) => {
@@ -61,17 +71,73 @@ describe('per-material mask role controls', () => {
         });
     });
 
+    it('moves inverted presets to the free role and reverses frame targets without reversing brush strokes', () => {
+        const target = { target: 'person', positive: [], negative: [], bounds: null };
+        const recipe: MaskRecipe = {
+            ...target, version: 1, inverted: true,
+            overrides: [{ ...target, frame: 3, inverted: true }, { ...target, frame: 9 }],
+            strokes: [{ frame: 3, keep: true, radius: 150, points: [[3000, 4000]] }],
+        };
+        const empty = { foreground: null, background: null };
+        const moved = { ...recipe, inverted: false, overrides: [
+            { ...target, frame: 3, inverted: false }, { ...target, frame: 9, inverted: true },
+        ] };
+        expect(assignAiMask(empty, 'background', recipe)).toEqual({
+            background: null, foreground: { kind: 'ai', recipe: moved },
+        });
+        const subject = { ...recipe, automatic: true, target: null };
+        expect(assignAiMask(empty, 'foreground', subject)).toEqual({
+            background: { kind: 'ai', recipe: { ...moved, automatic: true, target: null } }, foreground: null,
+        });
+        expect(recipe.overrides?.map(view => view.inverted)).toEqual([true, undefined]);
+        expect(recipe.strokes[0].keep).toBe(true);
+    });
+
+    it('preserves a custom layer when moving the inverted preset and leaves manual targets in place', () => {
+        const recipe: MaskRecipe = {
+            version: 1, target: 'person', inverted: true, positive: [], negative: [], bounds: null, strokes: [],
+        };
+        const foreground = external('reserved');
+        expect(assignAiMask({ foreground, background: null }, 'background', recipe)).toEqual({
+            foreground: {kind:'combined', custom:foreground, recipe:{...recipe,inverted:false}}, background:null,
+        });
+        const manual: MaskRecipe = { ...recipe, target: null, positive: [[2000, 3000]] };
+        expect(assignAiMask({ foreground: null, background: null }, 'foreground', manual)).toEqual({
+            foreground: { kind: 'ai', recipe: manual }, background: null,
+        });
+    });
+
+    it('saves AI and a custom source in either order and removes each independently', () => {
+        const recipe: MaskRecipe = {version:1, target:'sky', positive:[],negative:[],bounds:null,strokes:[]};
+        const empty = {background:null, foreground:null};
+        const source = { ...external('clouds'), identity:'original' } as MaskSource;
+        const first=assignAiMask(empty,'foreground',recipe);
+        const second=assignMaterialMask(empty,'foreground',source);
+        const both=assignAiMask(second,'foreground',recipe);
+        expect(both).toEqual(assignMaterialMask(first,'foreground',source));
+        expect(both.foreground).toEqual({kind:'combined',custom:source,recipe});
+        expect(assignMaterialMask(both,'foreground',null)).toEqual(first);
+        expect(assignAiMask(both,'foreground',null)).toEqual(second);
+        expect(assignMaterialMask(both,'background',source)).toEqual({...first,background:source});
+        expect(maskSelectionReady(both,both)).toBe(true);
+        const replaced=assignMaterialMask(both,'foreground',{kind:'external',
+            source:{kind:'imageFolder',path:'E:/masks/clouds'},identity:'replacement'});
+        expect(maskSelectionIssue(both,replaced)).toBe('inputs.maskChanged');
+        expect(maskSelectionReady(both,first)).toBe(false);
+    });
+
     it('offers only current bindings with plain-text add actions and preserves the controlled value if adding is cancelled', async () => {
         const added = vi.fn();
         const selected = vi.fn();
         const render = (saved?: MaterialMasks) => act(async () => root.render(<LanguageProvider><MaterialMaskSelectors
             sourceHasAlpha saved={saved} onAdd={added} onChange={selected} /></LanguageProvider>));
         await render();
+        await openCustom();
         const [background, foreground] = controls();
         expect(background.value).toBe('source-alpha');
         expect(foreground.value).toBe('none');
         await open(background);
-        expect(menu()?.parentElement).toBe(document.body);
+        expect(menu()?.parentElement).toBe(document.querySelector('.custom-mask-editor'));
         expect(options().map(option => option.textContent)).toEqual([
             '无', '本素材透明通道', '添加文件', '添加文件夹',
         ]);
@@ -81,25 +147,83 @@ describe('per-material mask role controls', () => {
         expect(options().find(option => option.getAttribute('aria-selected') === 'true')?.querySelector('.material-mask-check svg')).not.toBeNull();
         await act(async () => background.click());
         await change(foreground, 'add-folder');
-        expect(added).toHaveBeenCalledWith('foreground', true);
+        expect(added).toHaveBeenCalledWith('foreground', true, undefined);
         expect(selected).not.toHaveBeenCalled();
         expect(foreground.value).toBe('none');
         await change(foreground, 'source-alpha');
+        expect(selected).not.toHaveBeenCalled();
+        await complete();
         expect(selected).toHaveBeenCalledWith({ background: null, foreground: { kind: 'sourceAlpha' } });
         await render({ background: external('bg'), foreground: external('fg') });
-        await open(background);
+        await openCustom();
+        await open(controls()[0]);
         expect(options().map(option => option.textContent)).toEqual(['无', '本素材透明通道', 'bg', 'fg', '添加文件', '添加文件夹']);
-        await act(async () => background.click());
-        await change(foreground, maskSourceKey(external('bg')));
+        await act(async () => controls()[0].click());
+        await change(controls()[1], maskSourceKey(external('bg')));
+        await complete();
         const moved = { background: null, foreground: external('bg') };
         expect(selected).toHaveBeenLastCalledWith(moved);
         await render(moved);
-        await open(background);
+        await openCustom();
+        await open(controls()[0]);
         expect(options().map(option => option.textContent)).toEqual(['无', '本素材透明通道', 'bg', '添加文件', '添加文件夹']);
-        await act(async () => background.click());
+        await act(async () => controls()[0].click());
+        await complete();
         await render({ background: null, foreground: null });
-        await open(foreground);
+        await openCustom();
+        await open(controls()[1]);
         expect(options().map(option => option.textContent)).toEqual(['无', '本素材透明通道', '添加文件', '添加文件夹']);
+    });
+
+    it('opens AI actions for inspected inputs and keeps saved AI masks read-only in history', async () => {
+        const material = { source: { kind: 'video' as const, path: 'clip.mp4' }, identity: 'clip', count: 2, panorama:true };
+        const onChange = vi.fn();
+        const render = (saved?: MaterialMasks, readOnly = false) => act(async () => root.render(
+            <LanguageProvider><MaterialMaskSelectors material={material} sourceHasAlpha saved={saved}
+                readOnly={readOnly} onChange={onChange} /></LanguageProvider>));
+        await render();
+        expect(controls()).toHaveLength(0);
+        expect(host.querySelector('.mask-ai-entry')?.textContent).toBe('AI 消除');
+        await act(async () => host.querySelector<HTMLButtonElement>('.mask-ai-entry')!.click());
+        expect(onChange).not.toHaveBeenCalled();
+        await act(async () => host.querySelector<HTMLButtonElement>('[data-test-editor="foreground"]')!.click());
+        const saved: MaterialMasks = { background: { kind: 'sourceAlpha' }, foreground: {
+            kind: 'ai', recipe: { version: 1, target: 'person', positive: [], negative: [], bounds: null, strokes: [] },
+        } };
+        expect(onChange).toHaveBeenCalledWith(saved);
+        await render(saved);
+        expect(host.querySelectorAll('.mask-ai-entry [aria-label]')).toHaveLength(1);
+        await render(saved, true);
+        expect(controls()[1].querySelector('.material-mask-value')?.textContent).toBe('AI 消除');
+        expect(controls()[1].disabled).toBe(true);
+        expect(host.querySelector('.mask-ai-entry')).toBeNull();
+        await act(async () => controls()[1].click());
+        expect(menu()).toBeNull();
+        expect(host.querySelector('[data-test-editor]')).toBeNull();
+        expect(onChange).toHaveBeenCalledOnce();
+    });
+
+    it('rejects a previous inspection when a prompt or frame correction changes', () => {
+        const recipe: MaskRecipe = { version: 1, target: null, positive: [[5000, 5000]], negative: [], bounds: null,
+            strokes: [{ frame: 1, keep: true, radius: 100, points: [[2500, 7500]] }] };
+        const masks = (r: MaskRecipe): MaterialMasks => ({ background: { kind: 'ai', recipe: r }, foreground: null });
+        const frozen = masks(recipe);
+        expect(maskSelectionReady(masks(structuredClone(recipe)), frozen)).toBe(true);
+        const changes: Partial<MaskRecipe>[] = [
+            { positive: [[5000, 5001]] }, { negative: [[0, 100]] }, { bounds: [0, 0, 9000, 9000] },
+            { target: 'person', positive: [] },
+            { strokes: [{ ...recipe.strokes[0], frame: 0 }] }, { strokes: [{ ...recipe.strokes[0], keep: false }] },
+            { strokes: [{ ...recipe.strokes[0], radius: 101 }] }, { strokes: [{ ...recipe.strokes[0], points: [[1, 1]] }] },
+        ];
+        for (const change of changes) {
+            const edited = masks({ ...recipe, ...change });
+            expect(maskSelectionIssue(edited, frozen)).toBe('inputs.maskPairing');
+            expect(maskSelectionReady(edited, frozen)).toBe(false);
+        }
+        const person: MaskRecipe = { ...recipe, target: 'person', positive: [] };
+        expect(maskSelectionReady(masks(person), masks({ ...person, panorama: false, shadows: false }))).toBe(true);
+        expect(maskSelectionReady(masks(person), masks({ ...person, panorama: true }))).toBe(false);
+        expect(maskSelectionReady(masks(person), masks({ ...person, shadows: true }))).toBe(false);
     });
 
     it('keeps historical values read-only and attaches both explanations to focusable labels', async () => {
@@ -121,7 +245,8 @@ describe('per-material mask role controls', () => {
     it('keeps unknown history unknown and does not offer a nonexistent source alpha', async () => {
         await act(async () => root.render(<LanguageProvider><MaterialMaskSelectors readOnly /></LanguageProvider>));
         expect(controls().map(control => control.value)).toEqual(['unknown', 'unknown']);
-        await act(async () => root.render(<LanguageProvider><MaterialMaskSelectors sourceHasAlpha={false} /></LanguageProvider>));
+        await act(async () => root.render(<LanguageProvider><MaterialMaskSelectors sourceHasAlpha={false} onChange={vi.fn()} /></LanguageProvider>));
+        await openCustom();
         expect(controls().map(control => control.value)).toEqual(['none', 'none']);
         await open(controls()[0]);
         expect(options().map(option => option.dataset.maskKey)).not.toContain('source-alpha');
@@ -133,19 +258,21 @@ describe('per-material mask role controls', () => {
         const render = (disabled = false) => act(async () => root.render(<LanguageProvider><MaterialMaskSelectors
             sourceHasAlpha disabled={disabled} onAdd={onAdd} onChange={onChange} /></LanguageProvider>));
         await render();
+        await openCustom();
         const background = controls()[0];
         await key(background, 'ArrowDown');
         expect(menu()).not.toBeNull();
         await key(background, 'Home');
         expect(document.getElementById(background.getAttribute('aria-activedescendant')!)?.dataset.maskKey).toBe('none');
         await key(background, 'Enter');
-        expect(onChange).toHaveBeenCalledWith({ background: null, foreground: null });
+        expect(onChange).not.toHaveBeenCalled();
+        expect(background.value).toBe('none');
         expect(menu()).toBeNull();
         await key(background, ' ');
         await key(background, 'End');
         await key(background, 'Enter');
-        expect(onAdd).toHaveBeenCalledWith('background', true);
-        expect(background.value).toBe('source-alpha');
+        expect(onAdd).toHaveBeenCalledWith('background', true, undefined);
+        expect(background.value).toBe('none');
         await open(background);
         await key(background, 'Escape');
         expect(menu()).toBeNull();
@@ -158,7 +285,8 @@ describe('per-material mask role controls', () => {
         await open(background);
         await render(true);
         expect(menu()).toBeNull();
-        expect(background.getAttribute('aria-expanded')).toBe('false');
+        expect(document.querySelector('.custom-mask-editor')).toBeNull();
+        expect(onChange).not.toHaveBeenCalled();
         await render();
         expect(menu()).toBeNull();
     });

@@ -6,9 +6,36 @@ export type InputSource = {
     kind: 'images';
     paths: string[];
 };
-export type MaskSource =
+/** Fixed-point source coordinates in ten-thousandths; never viewport pixels. */
+export type MaskPoint = [number, number];
+export interface MaskStroke {
+    frame: number;
+    keep: boolean;
+    radius: number;
+    points: MaskPoint[];
+}
+export interface MaskTarget {
+    target: string | null;
+    inverted?: boolean;
+    automatic?: boolean;
+    panorama?: boolean;
+    shadows?: boolean;
+    positive: MaskPoint[];
+    negative: MaskPoint[];
+    bounds: [number, number, number, number] | null;
+}
+export interface MaskRecipe extends MaskTarget {
+    version: 1;
+    overrides?: Array<MaskTarget & { frame: number }>;
+    strokes: MaskStroke[];
+}
+export type CustomMaskSource =
     | { kind: 'sourceAlpha' }
     | { kind: 'external'; source: InputSource; identity?: string | null };
+export type MaskSource =
+    | CustomMaskSource
+    | { kind: 'ai'; recipe: MaskRecipe }
+    | { kind: 'combined'; recipe: MaskRecipe; custom: CustomMaskSource };
 /** An absent record retains the previous source-alpha interpretation. */
 export interface MaterialMasks {
     background: MaskSource | null;
@@ -68,6 +95,7 @@ export interface FrameSamplingRange {
     maximum: FramePlan;
 }
 export interface MaterialAnalysis {
+    maskFrames?: number[];
     id: string;
     identity: string;
     masks?: MaterialMasks | null;
@@ -100,11 +128,13 @@ export interface ColmapInspection {
     masks?: MaterialMasks | null;
 }
 export interface InputsInspection {
+    maskFrames?: Record<string,number[]>;
     materials: MaterialAnalysis[];
     colmap: ColmapInspection | null;
     errors: Record<string, string>;
 }
 export interface SavedInputs {
+    maskAwareGeometry?: boolean;
     gpsAssistance?: GpsAssistanceSummary | null;
     request: GenerationInputs;
     sources: Array<{

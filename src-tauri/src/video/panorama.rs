@@ -598,16 +598,16 @@ pub const FACES: [(&str, M3); 6] = [
     ("up", [[1., 0., 0.], [0., 0., 1.], [0., -1., 0.]]),
     ("down", [[1., 0., 0.], [0., 0., -1.], [0., 1., 0.]]),
 ];
-fn transpose(m: M3) -> M3 {
+pub(crate) fn transpose(m: M3) -> M3 {
     std::array::from_fn(|i| std::array::from_fn(|j| m[j][i]))
 }
-fn mul(m: M3, v: V3) -> V3 {
+pub(crate) fn mul(m: M3, v: V3) -> V3 {
     m.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2])
 }
-fn product(a: M3, b: M3) -> M3 {
+pub(crate) fn product(a: M3, b: M3) -> M3 {
     transpose(transpose(b).map(|col| mul(a, col)))
 }
-fn rotation([w, x, y, z]: [f64; 4]) -> M3 {
+pub(crate) fn rotation([w, x, y, z]: [f64; 4]) -> M3 {
     [
         [
             1. - 2. * (y * y + z * z),
@@ -626,7 +626,7 @@ fn rotation([w, x, y, z]: [f64; 4]) -> M3 {
         ],
     ]
 }
-fn quaternion(m: M3) -> [f64; 4] {
+pub(crate) fn quaternion(m: M3) -> [f64; 4] {
     let trace = m[0][0] + m[1][1] + m[2][2];
     let q = if trace > 0. {
         let s = (trace + 1.).sqrt() * 2.;

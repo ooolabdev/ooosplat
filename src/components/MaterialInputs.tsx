@@ -38,9 +38,12 @@ interface Props {
   onColmapImages?: (model: string, images: string) => void;
   /** Supplied only by a mask-capable generation/detail owner. */
   maskControls?: {
+    gpu?: import('../types/pipeline').GpuSelection | null;
+    quality?: import('../types/pipeline').Quality;
+    solo?: boolean;
     colmapHasAlpha?: boolean | null;
     onChange?: (id: string, selection: MaterialMasks) => void;
-    onAdd?: (id: string, role: MaskRole, directory: boolean) => void;
+    onAdd?: (id: string, role: MaskRole, directory: boolean, path?: string) => Promise<import('../types/inputs').InputSource | undefined> | void;
     onInspectorChange?: () => void;
   };
 }
@@ -122,6 +125,8 @@ function MaterialInspector({ id, item, analysis, error, checking, disabled, read
   const count = analysis?.imageSequence?.imageCount ?? (item.source.kind === 'images' ? item.source.paths.length : 0);
   const currentAnalysis = analysis && (!item.identity || item.identity === analysis.identity
     || item.identity === `legacy:${analysis.legacyIdentity ?? ''}`) ? analysis : undefined;
+  const frames = currentAnalysis?.maskFrames?.length ? currentAnalysis.maskFrames :
+    currentAnalysis?.plan?.selectedFrames?.length ? currentAnalysis.plan.selectedFrames.map(f => f.sourceFrameIndex) : undefined;
   const retry = error && !readOnly ? onRetry : undefined;
   const mediaStatus = <MediaSourceStatus inputType={images ? 'images' : 'video'}
       checking={!analysis && !error && checking} error={error}
@@ -137,10 +142,17 @@ function MaterialInspector({ id, item, analysis, error, checking, disabled, read
     {maskControls ? <div className={`material-inspector-mask-row${retry ? ' has-retry' : ''}`}>
       {mediaStatus}
       <MaterialMaskSelectors saved={item.masks}
+      material={currentAnalysis && { source: item.source, identity: currentAnalysis.identity,
+        gpu: maskControls.gpu,
+        rigSide: maskControls.solo && item.source.kind === 'video' && /\.insv$/i.test(item.source.path)
+          ? maskControls.quality === 'fast' ? 1024 : maskControls.quality === 'balanced' ? 1536 : 0
+          : undefined,
+        panorama: item.projection === 'equirectangular' || (item.projection === 'auto' && currentAnalysis.projectionDetection.confirmedErp),
+        count: currentAnalysis.video?.totalFrames ?? count, frames }}
       sourceHasAlpha={images ? currentAnalysis?.imageSequence?.hasAlpha : currentAnalysis?.video?.hasAlpha}
       disabled={disabled} readOnly={readOnly}
       onChange={selection => maskControls.onChange?.(item.id, selection)}
-      onAdd={maskControls.onAdd ? (role, directory) => maskControls.onAdd?.(item.id, role, directory) : undefined} />
+      onAdd={maskControls.onAdd ? (role, directory, path) => maskControls.onAdd?.(item.id, role, directory, path) : undefined} />
       {retry && <MediaRetryButton disabled={disabled} onRetry={retry} />}
     </div> : mediaStatus}
     {!readOnly && images && count > 100 && analysis && !error && <ImageOrderQuestion item={item} count={count} disabled={disabled}
@@ -171,7 +183,7 @@ function ColmapInspector({ id, input, disabled, readOnly, checking, error, onRet
       <MaterialMaskSelectors saved={input.masks} sourceHasAlpha={maskControls.colmapHasAlpha}
         disabled={disabled || checking} readOnly={readOnly}
         onChange={selection => maskControls.onChange?.('colmap', selection)}
-        onAdd={maskControls.onAdd ? (role, directory) => maskControls.onAdd?.('colmap', role, directory) : undefined} />
+        onAdd={maskControls.onAdd ? (role, directory, path) => maskControls.onAdd?.('colmap', role, directory, path) : undefined} />
     </div>}
   </div>;
 }
@@ -328,7 +340,8 @@ export function MaterialInputs({ inputs, discovery, analyses, errors = {}, check
           </div>
           {activeId === item.id && <MaterialInspector id={inspectorId} item={item} analysis={analysis} error={itemError} readOnly={readOnly}
             checking={!errors[item.id] && !error && checking} disabled={disabled || !!dragActive} onProjection={onProjection}
-            onRetry={onRetry} onImageMatchingStrategy={onImageMatchingStrategy} maskControls={maskControls} />}
+            onRetry={onRetry} onImageMatchingStrategy={onImageMatchingStrategy}
+            maskControls={maskControls && { ...maskControls, solo: inputs?.mode === 'materials' && inputs.items.length === 1 }} />}
         </div>;
       })}
       </div>}

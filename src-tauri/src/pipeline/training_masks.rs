@@ -89,9 +89,13 @@ impl TrainingMaskManifest {
                 != names
             || self.excluded.iter().any(|name| {
                 !self.views.get(name).is_some_and(|parent| {
-                    self.source_views
-                        .get(parent)
-                        .is_some_and(|view| view.foreground_sha256.is_some())
+                    self.source_views.get(parent).is_some_and(|view| {
+                        view.foreground_sha256.is_some()
+                            || view
+                                .lens_masks
+                                .as_deref()
+                                .is_some_and(|m| m.foreground.is_some())
+                    })
                 })
             })
             || self
@@ -507,12 +511,11 @@ pub(crate) fn moge_inputs(
         let mut bytes = None;
         if let Some(manifest) = &manifest {
             let parent = manifest.views.get(&view.name).ok_or_else(changed)?;
-            let explicit = manifest
-                .source_views
-                .get(parent)
-                .is_some_and(|v| v.background_transparent || v.foreground_sha256.is_some());
+            let explicit = manifest.source_views.get(parent).is_some_and(|v| {
+                v.background_transparent || v.foreground_sha256.is_some() || v.lens_masks.is_some()
+            });
             let legacy = manifest.legacy_source_names.contains(parent);
-            if explicit || legacy {
+            if explicit || legacy || manifest.foreground.contains_key(&view.name) {
                 let foreground = manifest.foreground_path(dataset, &view.name);
                 let training = masks::decode_oriented(&source)?;
                 let dimensions = training.dimensions();
@@ -650,6 +653,31 @@ pub(crate) fn moge_inputs(
     })
 }
 
+/// Only on geometry maps: protect a one-pixel rim against depth bleeding
+/// across an occluder. Never erode the user's actual training/opacity mask.
+fn protect_invalid_edges(mask: &GrayImage, cancel: &CancellationToken) -> Result<GrayImage> {
+    let width = mask.width() as usize;
+    if width == 0 || mask.height() == 0 {
+        return Err(changed());
+    }
+    let mut result = mask.clone();
+    // Expand whole runs, not each invalid pixel of a fisheye border.
+    for (y, row) in mask.as_raw().chunks_exact(width).enumerate() {
+        crate::reconstruction::geometry::cancelled(cancel)?;
+        let mut x = 0;
+        while let Some(offset) = row[x..].iter().position(|&v| v == 0) {
+            x += offset;
+            let start = x.saturating_sub(1);
+            x += row[x..].iter().take_while(|&&v| v == 0).count();
+            let end = (x + 1).min(width);
+            for r in y.saturating_sub(1)..(y + 2).min(mask.height() as usize) {
+                result.as_mut()[r * width + start..r * width + end].fill(0);
+            }
+        }
+    }
+    Ok(result)
+}
+
 /// Defense in depth, including simulated/previous workers: invalidate both
 /// map rasters using the exact sanitized input's validity. Always keep the
 /// raw worker receipt and maps unchanged for diagnostics/reuse.
@@ -657,6 +685,7 @@ pub(crate) fn invalidate_moge_maps(
     sanitized: &Path,
     depth: &Path,
     normal: Option<&Path>,
+    protect_edges: bool,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let source = masks::decode_oriented(sanitized)?.into_rgba8();
@@ -664,7 +693,12 @@ pub(crate) fn invalidate_moge_maps(
     let mask = GrayImage::from_fn(source.width(), source.height(), |x, y| {
         Luma([source.get_pixel(x, y)[3]])
     });
-    let validity = masks::resize_validity_lanczos3(&mask, z.width(), z.height(), cancel)?;
+    // A resize already excludes every pixel touched by an invalid filter tap.
+    let validity = if protect_edges && mask.dimensions() == z.dimensions() {
+        protect_invalid_edges(&mask, cancel)?
+    } else {
+        masks::resize_validity_lanczos3(&mask, z.width(), z.height(), cancel)?
+    };
     for (pixel, valid) in z.pixels_mut().zip(validity.pixels()) {
         if valid[0] == 0 {
             pixel[0] = 0;
@@ -686,4 +720,48 @@ pub(crate) fn invalidate_moge_maps(
         masks::save_png(&DynamicImage::ImageRgb8(map), path)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+
+    #[test]
+    fn same_size_maps_protect_one_pixel_including_diagonals_only_for_new_tasks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = |name| tmp.path().join(name);
+        let (input, mask) = (path("input.png"), path("foreground.png"));
+        let (depth, normal) = (path("depth.png"), path("normal.png"));
+        let mut keep = GrayImage::from_pixel(5, 5, Luma([255]));
+        keep.put_pixel(2, 2, Luma([0]));
+        keep.save(&mask).unwrap();
+        image::RgbaImage::from_fn(5, 5, |x, y| image::Rgba([0, 0, 0, keep.get_pixel(x, y)[0]]))
+            .save(&input)
+            .unwrap();
+        let originals = [&input, &mask].map(|p| std::fs::read(p).unwrap());
+        for protect in [false, true] {
+            image::ImageBuffer::from_pixel(5, 5, Luma([12345u16]))
+                .save(&depth)
+                .unwrap();
+            image::RgbImage::from_pixel(5, 5, image::Rgb([128, 128, 255]))
+                .save(&normal)
+                .unwrap();
+            invalidate_moge_maps(&input, &depth, Some(&normal), protect, &Default::default())
+                .unwrap();
+            let z = crate::reconstruction::geometry::read_depth(&depth).unwrap();
+            let n = image::open(&normal).unwrap().into_rgb8();
+            for (x, y, v) in z.enumerate_pixels() {
+                let excluded = x.abs_diff(2).max(y.abs_diff(2)) <= u32::from(protect);
+                assert_eq!(v[0], if excluded { 0 } else { 12345 });
+                assert_eq!(
+                    n.get_pixel(x, y).0,
+                    if excluded { [0; 3] } else { [128, 128, 255] }
+                );
+            }
+            assert_eq!(
+                [&input, &mask].map(|p| std::fs::read(p).unwrap()),
+                originals
+            );
+        }
+    }
 }

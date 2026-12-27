@@ -1,6 +1,7 @@
 //! Rotations only. Integrate the recording once, independent of the selected
 //! frames. No inertial translation is used anywhere in stereo or stitching.
 use super::{
+    check_cancel,
     metadata::{Fields, Recording},
     Result,
 };
@@ -10,6 +11,7 @@ use insta360_stitch::{
     GravityQuats,
 };
 use std::io::Read;
+use tokio_util::sync::CancellationToken;
 
 pub(super) struct Clock {
     first_us: f64,
@@ -59,6 +61,7 @@ impl Clock {
         id: usize,
         frames: usize,
         fps: f64,
+        cancel: &CancellationToken,
     ) -> Result<Option<Vec<f64>>> {
         file.samples(id, 16, 1_050_000, |mut input, count| {
             if count < frames {
@@ -67,7 +70,10 @@ impl Clock {
             let mut times = Vec::with_capacity(frames);
             let mut previous = 0.0;
             let mut row = [0; 16];
-            for _ in 0..count {
+            for i in 0..count {
+                if i % 4096 == 0 {
+                    check_cancel(cancel)?;
+                }
                 input.read_exact(&mut row)?;
                 let end = u64::from_le_bytes(row[..8].try_into().unwrap()) as f64;
                 let duration = f64::from_le_bytes(row[8..].try_into().unwrap());
@@ -101,7 +107,13 @@ impl Clock {
         })
     }
 
-    fn attitudes(&self, file: &Recording, first: f64, last: f64) -> Result<Option<GravityQuats>> {
+    fn attitudes(
+        &self,
+        file: &Recording,
+        first: f64,
+        last: f64,
+        cancel: &CancellationToken,
+    ) -> Result<Option<GravityQuats>> {
         // Accumulate in short time buckets before integrating. This bounds
         // memory independently of raw sample rate. Reject broken clocks,
         // saturation and long gaps rather than extrapolating through them.
@@ -115,6 +127,9 @@ impl Clock {
             let mut n = 0;
             let mut sample = [0; 20];
             for i in 0..count {
+                if i % 4096 == 0 {
+                    check_cancel(cancel)?;
+                }
                 reader.read_exact(&mut sample)?;
                 let t = u64::from_le_bytes(sample[..8].try_into().unwrap()) as f64;
                 if i > 0 && (t <= previous || t - previous > 25_000.0) {
@@ -154,9 +169,11 @@ impl Clock {
             {
                 return Ok(None);
             }
+            check_cancel(cancel)?;
             let Some(sequence) = box_gravity_quats(&ts, &acc, &gyro) else {
                 return Ok(None);
             };
+            check_cancel(cancel)?;
             if sequence.quats.iter().flatten().any(|v| !v.is_finite())
                 || sequence.times.windows(2).any(|t| t[0] >= t[1])
             {
@@ -179,12 +196,13 @@ impl Timeline {
         second: Option<&Recording>,
         frames: usize,
         fps: f64,
+        cancel: &CancellationToken,
     ) -> Result<Option<Self>> {
         let Some(clock) = &first.clock else {
             return Ok(None);
         };
         let front = if first.has(4) {
-            let Some(times) = clock.exposures(first, 4, frames, fps)? else {
+            let Some(times) = clock.exposures(first, 4, frames, fps, cancel)? else {
                 return Ok(None);
             };
             times
@@ -194,9 +212,9 @@ impl Timeline {
                 .collect()
         };
         let back = if first.has(12) {
-            clock.exposures(first, 12, frames, fps)?
+            clock.exposures(first, 12, frames, fps, cancel)?
         } else if let Some(other) = second.filter(|s| s.has(4)) {
-            clock.exposures(other, 4, frames, fps)?
+            clock.exposures(other, 4, frames, fps, cancel)?
         } else {
             Some(front.clone())
         };
@@ -210,11 +228,13 @@ impl Timeline {
         }
         let start = front[0].min(back[0]) - clock.readout_us * 0.5;
         let end = front[frames - 1].max(back[frames - 1]) + clock.readout_us * 0.5;
-        Ok(clock.attitudes(first, start, end)?.map(|poses| Self {
-            poses,
-            times: [front, back],
-            readout_us: clock.readout_us,
-        }))
+        Ok(clock
+            .attitudes(first, start, end, cancel)?
+            .map(|poses| Self {
+                poses,
+                times: [front, back],
+                readout_us: clock.readout_us,
+            }))
     }
 
     fn at(&self, us: f64) -> Mat3 {

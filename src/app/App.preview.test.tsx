@@ -12,6 +12,7 @@ import { createGenerationDraft, loadTaskWorkspace, saveTaskWorkspace, TASK_WORKS
 import type { GenerationInputs, InputSource, InputsInspection, MaskRole, MaskSource, MaterialInput, MaterialMasks } from '../types/inputs';
 import { sourcePath } from '../types/inputs';
 import { maskSourceKey } from '../lib/materialMasks';
+import * as maskModels from "../lib/maskModels";
 
 const mocks = vi.hoisted(() => ({
   selectMaterialPaths:vi.fn(),selectColmapDatabase:vi.fn(),classifyMaterialPaths:vi.fn(),classifyGenerationPaths:vi.fn(),inspectMaterialInputs:vi.fn(),estimateMaterialInputs:vi.fn(),startInputsPipeline:vi.fn(),detectMaterialGps:vi.fn(),
@@ -186,16 +187,44 @@ describe("App preview workspace", () => {
   let container: HTMLDivElement;
   let root: Root;
 
-  const maskControl = (role: MaskRole) => container.querySelectorAll<HTMLButtonElement>('.material-mask-trigger')[role === 'background' ? 0 : 1];
-  const maskOptions = () => [...document.body.querySelectorAll<HTMLElement>('.material-mask-menu [role=option]')];
+  const maskEditor = () => document.body.querySelector<HTMLDialogElement>('dialog.custom-mask-editor');
+  const openMaskEditor = async () => {
+    expect(maskEditor()).toBeNull();
+    const entry = container.querySelector<HTMLButtonElement>('.material-mask-selectors .mask-custom-entry')!;
+    expect(entry.disabled).toBe(false);
+    await act(async () => entry.click());
+    const dialog = maskEditor()!;
+    expect(dialog.open).toBe(true);
+    expect(dialog.querySelectorAll('.material-mask-trigger')).toHaveLength(2);
+    return dialog;
+  };
+  const closeMaskEditor = async (action: 'accept' | 'cancel') => {
+    const button = maskEditor()!.querySelector<HTMLButtonElement>('.mask-' + action)!;
+    expect(button.disabled).toBe(false);
+    await act(async () => button.click());
+    await flush();
+    expect(maskEditor()).toBeNull();
+  };
+  const maskControl = (role: MaskRole) => maskEditor()!.querySelectorAll<HTMLButtonElement>('.material-mask-trigger')[role === 'background' ? 0 : 1];
+  const maskOptions = () => [...maskEditor()!.querySelectorAll<HTMLElement>('.material-mask-menu [role=option]')];
+  const readMaskValues = async () => {
+    await openMaskEditor();
+    const values = [maskControl('background').value, maskControl('foreground').value];
+    await closeMaskEditor('cancel');
+    return values;
+  };
   const maskOptionKeys = async (role: MaskRole) => {
+    await openMaskEditor();
     const control = maskControl(role);
     await act(async () => control.click());
     const keys = maskOptions().map(option => option.dataset.maskKey);
+    expect(keys).toContain('none');
+    expect(keys).not.toContain('ai');
     await act(async () => control.click());
+    await closeMaskEditor('cancel');
     return keys;
   };
-  const chooseMask = async (role: MaskRole, value: string) => {
+  const chooseDraftMask = async (role: MaskRole, value: string) => {
     const control = maskControl(role);
     expect(control?.disabled).toBe(false);
     await act(async () => control.click());
@@ -204,11 +233,34 @@ describe("App preview workspace", () => {
     await act(async () => option!.click());
     await flush();
   };
+  const chooseMask = async (role: MaskRole, value: string) => {
+    await openMaskEditor();
+    await chooseDraftMask(role, value);
+    expect(maskControl(role).value).toBe(value);
+    await closeMaskEditor('accept');
+  };
+  const submitMaskPath = async (role: MaskRole, path: string) => {
+    const input = maskControl(role).closest('.material-mask-role')!.querySelector<HTMLInputElement>('.mask-path input')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, path);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(maskEditor()!.querySelector<HTMLButtonElement>('.mask-accept')?.disabled).toBe(true);
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    await flush();
+  };
   const addMask = async (role: MaskRole, source: InputSource, directory = source.kind === 'imageFolder') => {
     mocks.selectMaterialPaths.mockResolvedValueOnce(source.kind === 'images' ? source.paths : [source.path]);
     mocks.classifyMaterialPaths.mockResolvedValueOnce([maskItem('mask-only', source)]);
-    await chooseMask(role, directory ? 'add-folder' : 'add-files');
+    const inspections = mocks.inspectMaterialInputs.mock.calls.length;
+    await openMaskEditor();
+    await chooseDraftMask(role, directory ? 'add-folder' : 'add-files');
     expect(mocks.selectMaterialPaths).toHaveBeenLastCalledWith(directory, true);
+    expect(maskControl(role).value).toBe(maskSourceKey(externalMask(source)));
+    expect(mocks.inspectMaterialInputs).toHaveBeenCalledTimes(inspections);
+    await closeMaskEditor('accept');
   };
   const addMaskTestMaterials = async (items: MaterialInput[]) => {
     mocks.selectMaterialPaths.mockResolvedValueOnce(items.flatMap(item => item.source.kind === 'images' ? item.source.paths : [item.source.path]));
@@ -450,7 +502,8 @@ describe("App preview workspace", () => {
     const previousChecks = vi.mocked(checkEngines).mock.calls.length;
     const details = container.querySelector<HTMLElement>(".engine-diagnostics")!;
     const trigger = details.querySelector<HTMLButtonElement>(".engine-summary")!;
-    expect(trigger.textContent).toBe("2 个引擎异常");
+    expect(trigger.getAttribute("aria-label")).toBe("2 个引擎异常");
+    expect(trigger.querySelector(".visually-hidden")?.textContent).toBe("2 个引擎异常");
     expect(trigger.textContent).not.toMatch(/ffmpeg|ffprobe|colmap|brush/i);
     expect(details.querySelector(".engine-diagnostics-panel")).toBeNull();
     await act(async () => { trigger.focus(); });
@@ -460,6 +513,32 @@ describe("App preview workspace", () => {
     expect(details.querySelector('.engine-item-flags')?.textContent).toContain("可启动否");
     expect(details.textContent).toContain("Missing runtime dependency");
     expect(vi.mocked(checkEngines).mock.calls.length).toBe(previousChecks);
+  });
+
+  it("keeps engine diagnostics on hover and opens component management directly on click", async () => {
+    const models = vi.spyOn(maskModels, "useMaskModels").mockReturnValue({ items: [] });
+    vi.useFakeTimers();
+    try {
+      await act(async () => { useAppStore.setState({ engines: [brush] }); });
+      const trigger = container.querySelector<HTMLButtonElement>(".topbar .engine-summary")!;
+      expect(trigger.querySelector(".engine-shortcut")).toBeNull();
+      expect(trigger.querySelector("svg")).not.toBeNull();
+      await act(async () => { trigger.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })); });
+      await act(async () => { vi.advanceTimersByTime(150); });
+      expect(container.querySelector(".engine-diagnostics-panel")?.textContent).toContain("Brush");
+      expect(container.querySelector(".settings-dialog")).toBeNull();
+      expect(models).not.toHaveBeenCalled();
+      await act(async () => trigger.click());
+      expect(container.querySelector(".engine-diagnostics-panel")).toBeNull();
+      expect(container.querySelector('[role="tab"][aria-selected="true"]')?.id).toBe("settings-tab-components");
+      expect(container.querySelector("#settings-panel-components .part-choice[aria-pressed=true]")?.textContent).toContain("智能抠图");
+      await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="关闭设置"]')!.click());
+      await act(async () => container.querySelector<HTMLButtonElement>('.topbar [aria-label="设置"]')!.click());
+      expect(container.querySelector('[role="tab"][aria-selected="true"]')?.id).toBe("settings-tab-interface");
+    } finally {
+      models.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("shows the current package version and a start action without a trailing arrow", () => {
@@ -829,7 +908,7 @@ describe("App preview workspace", () => {
     const finishModel = await deferModelCheck();
     mocks.inspectMaterialInputs.mockImplementation(async inputs => maskInspection(inputs, { alphaIds: ["alpha"] }));
     await addMaskTestMaterials([maskItem("alpha", { kind: "imageFolder", path: "E:/photos/alpha" })]);
-    expect(maskControl("background").value).toBe("source-alpha");
+    expect(await readMaskValues()).toEqual(['source-alpha', 'none']);
     expect(mocks.checkGeometryCapability).not.toHaveBeenCalled();
     await finishModel();
     const gpu = { localDeviceId: "test-gpu", deviceKind: "discreteGpu", selectionConfidence: "uniqueModel" };
@@ -1181,6 +1260,7 @@ describe("App preview workspace", () => {
     expect(container.querySelector('.source-input-card .video-type-select')).toBeNull();
     const masks = [...container.querySelectorAll<HTMLButtonElement>('.source-input-card .material-mask-trigger')];
     expect(masks.map(select => [select.value, select.disabled])).toEqual([['unknown', true], ['unknown', true]]);
+    expect(container.querySelector('.mask-ai-entry, .mask-custom-entry')).toBeNull();
     expect(document.body.querySelector('.material-mask-menu')).toBeNull();
     expect(mocks.probeAndPlan).not.toHaveBeenCalled();
   });
@@ -1200,8 +1280,10 @@ describe("App preview workspace", () => {
     const group = status === 'completed' ? '#completed-task-group-content' : '#unfinished-task-group-content';
     await act(async () => container.querySelector<HTMLElement>(`${group} .project-row`)!.click());
     await flush();
-    expect([maskControl('background'), maskControl('foreground')].map(control => [control.querySelector('.material-mask-value')?.textContent, control.disabled]))
+    const controls = [...container.querySelectorAll<HTMLButtonElement>('.source-input-card .material-mask-trigger')];
+    expect(controls.map(control => [control.querySelector('.material-mask-value')?.textContent, control.disabled]))
       .toEqual([['saved-bg', true], ['saved-fg.png', true]]);
+    expect(container.querySelector('.mask-ai-entry, .mask-custom-entry')).toBeNull();
     expect(document.body.querySelector('.material-mask-menu')).toBeNull();
     expect(mocks.inspectMaterialInputs).not.toHaveBeenCalled();
     expect(mocks.selectMaterialPaths).not.toHaveBeenCalled();
@@ -3145,7 +3227,9 @@ describe("App preview workspace", () => {
     mocks.inspectMaterialInputs.mockImplementation(async inputs => maskInspection(inputs, { alphaIds: ['alpha'], choiceIds: ['alpha'], imageCount: 101 }));
     await addMaskTestMaterials(items);
     expect(container.querySelector('.material-row .material-mask-selectors')).toBeNull();
-    expect([maskControl('background').value, maskControl('foreground').value]).toEqual(['source-alpha', 'none']);
+    expect(container.querySelector('.material-mask-selectors .mask-ai-entry')).not.toBeNull();
+    expect(container.querySelector('.material-mask-trigger')).toBeNull();
+    expect(await readMaskValues()).toEqual(['source-alpha', 'none']);
     expect(savedMaterialMasks('alpha')).toBeUndefined(); // untouched default retains the legacy wire shape
     await act(async () => {
       const projection = container.querySelector<HTMLSelectElement>('.video-type-select')!;
@@ -3157,7 +3241,7 @@ describe("App preview workspace", () => {
     await selectMaterial('opaque');
     await act(async () => container.querySelector<HTMLInputElement>('.material-order-options input[value="exhaustive"]')!.click());
     await flush();
-    expect([maskControl('background').value, maskControl('foreground').value]).toEqual(['none', 'none']);
+    expect(await readMaskValues()).toEqual(['none', 'none']);
     expect(await maskOptionKeys('background')).not.toContain('source-alpha');
     await selectMaterial('alpha');
 
@@ -3179,8 +3263,9 @@ describe("App preview workspace", () => {
     const fileKey = maskSourceKey(filesFrozen), folderKey = maskSourceKey(folderFrozen);
     await chooseMask('foreground', fileKey);
     expect(savedMaterialMasks('alpha')).toEqual({ background: null, foreground: filesFrozen });
-    expect(await maskOptionKeys('background')).toContain(fileKey);
-    expect(await maskOptionKeys('background')).not.toContain(folderKey);
+    const afterMove = await maskOptionKeys('background');
+    expect(afterMove).toContain(fileKey);
+    expect(afterMove).not.toContain(folderKey);
     expectNoMaskHistory();
     expect(localStorage.getItem(TASK_WORKSPACE_STORAGE_KEY)).not.toContain(folder.path);
     await addMask('background', folder);
@@ -3190,7 +3275,11 @@ describe("App preview workspace", () => {
     const classifications = mocks.classifyMaterialPaths.mock.calls.length;
     for (const [role, value] of [['background', 'add-files'], ['foreground', 'add-folder']] as const) {
       mocks.selectMaterialPaths.mockResolvedValueOnce([]);
-      await chooseMask(role, value);
+      await openMaskEditor();
+      await chooseDraftMask(role, value);
+      expect(mocks.selectMaterialPaths).toHaveBeenLastCalledWith(value === 'add-folder', true);
+      expect([maskControl('background').value, maskControl('foreground').value]).toEqual([folderKey, fileKey]);
+      await closeMaskEditor('cancel');
       expect(savedMaterialMasks('alpha')).toEqual({ background: folderFrozen, foreground: filesFrozen });
     }
     expect(mocks.inspectMaterialInputs).toHaveBeenCalledTimes(inspections);
@@ -3200,8 +3289,9 @@ describe("App preview workspace", () => {
     expect(savedMaterialMasks('opaque')).toBeUndefined();
     await selectMaterial('alpha');
     await chooseMask('foreground', 'none');
-    expect(await maskOptionKeys('foreground')).not.toContain(fileKey);
-    expect(await maskOptionKeys('foreground')).toContain(folderKey);
+    const afterClear = await maskOptionKeys('foreground');
+    expect(afterClear).not.toContain(fileKey);
+    expect(afterClear).toContain(folderKey);
     expectNoMaskHistory();
     expect(localStorage.getItem(TASK_WORKSPACE_STORAGE_KEY)).not.toContain(imageFiles.paths[0]);
     await addMask('foreground', imageFiles);
@@ -3223,6 +3313,68 @@ describe("App preview workspace", () => {
     expect(mocks.startInputsPipeline.mock.calls[0][0].items[1].masks).toBeUndefined();
   });
 
+  it.each(['cancel', 'accept'] as const)('keeps a pasted path and an Alpha move local to the custom editor until %s', async action => {
+    mocks.inspectMaterialInputs.mockImplementation(async inputs => maskInspection(inputs, { alphaIds: ['alpha'] }));
+    await addMaskTestMaterials([maskItem('alpha', { kind: 'imageFolder', path: 'E:/photos' })]);
+    const source: InputSource = { kind: 'imageFolder', path: 'E:/masks/manual mask' };
+    mocks.classifyMaterialPaths.mockResolvedValueOnce([maskItem('pasted', source)]);
+    const inspections = mocks.inspectMaterialInputs.mock.calls.length;
+    const pickers = mocks.selectMaterialPaths.mock.calls.length;
+    await openMaskEditor();
+    await chooseDraftMask('foreground', 'source-alpha');
+    await submitMaskPath('background', '  "' + source.path + '"  ');
+    expect(mocks.selectMaterialPaths).toHaveBeenCalledTimes(pickers);
+    expect(mocks.classifyMaterialPaths).toHaveBeenLastCalledWith([source.path], true);
+    expect(maskControl('background').value).toBe(maskSourceKey(externalMask(source)));
+    expect(maskControl('foreground').value).toBe('source-alpha');
+    expect(savedMaterialMasks('alpha')).toBeUndefined();
+    expect(localStorage.getItem(TASK_WORKSPACE_STORAGE_KEY)).not.toContain(source.path);
+    expect(mocks.inspectMaterialInputs).toHaveBeenCalledTimes(inspections);
+    await closeMaskEditor(action);
+    if (action === 'cancel') {
+      expect(await readMaskValues()).toEqual(['source-alpha', 'none']);
+      expect(savedMaterialMasks('alpha')).toBeUndefined();
+      expect(mocks.inspectMaterialInputs).toHaveBeenCalledTimes(inspections);
+    } else {
+      expect(mocks.inspectMaterialInputs).toHaveBeenCalledTimes(inspections + 1);
+      expect(savedMaterialMasks('alpha')).toEqual({
+        background: externalMask(source, maskStamp(source)), foreground: { kind: 'sourceAlpha' },
+      });
+    }
+    expectNoMaskHistory();
+  });
+
+  it('keeps the saved binding and blocks generation and the queue after an unsupported pasted mask path', async () => {
+    mocks.inspectMaterialInputs.mockImplementation(async inputs => maskInspection(inputs));
+    await addMaskTestMaterials([maskItem('photos', { kind: 'imageFolder', path: 'E:/photos' })]);
+    const original: InputSource = { kind: 'imageFolder', path: 'E:/valid-mask' };
+    await addMask('foreground', original);
+    const inspections = mocks.inspectMaterialInputs.mock.calls.length;
+    const pickers = mocks.selectMaterialPaths.mock.calls.length;
+    mocks.classifyMaterialPaths.mockRejectedValueOnce({ code: 'UNSUPPORTED_INPUT', reason: 'unsupported_input' });
+    await openMaskEditor();
+    await submitMaskPath('foreground', 'E:/invalid.zip');
+    expect(maskEditor()!.querySelector('.custom-note[role="alert"]')?.textContent).toContain('遮罩与素材无法一一对应');
+    expect(mocks.selectMaterialPaths).toHaveBeenCalledTimes(pickers);
+    expect(mocks.classifyMaterialPaths).toHaveBeenLastCalledWith(['E:/invalid.zip'], true);
+    expect(maskControl('foreground').value).toBe(maskSourceKey(externalMask(original)));
+    await closeMaskEditor('cancel');
+    expect(savedMaterialMasks('photos')).toEqual({ background: null, foreground: externalMask(original, maskStamp(original)) });
+    expect(mocks.inspectMaterialInputs).toHaveBeenCalledTimes(inspections);
+    expect(container.querySelector('.source-analysis-error')?.textContent).toContain('遮罩与素材无法一一对应，请检查文件名和分辨率。');
+    expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(true);
+    const queue = container.querySelector<HTMLButtonElement>('.queue-toggle')!;
+    await act(async () => queue.click());
+    await flush();
+    expect(queue.getAttribute('aria-checked')).toBe('false');
+    expect(container.querySelector('.queue-input-notice')?.textContent).toContain('素材或任务问题');
+    expect(mocks.startInputsPipeline).not.toHaveBeenCalled();
+    await act(async () => container.querySelector<HTMLButtonElement>('.media-retry')!.click());
+    await flush();
+    expect(container.querySelector('.source-analysis-error')).toBeNull();
+    expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(false);
+  });
+
   it.each(['generation', 'reshoot'] as const)('blocks %s on an invalid pairing, keeps the chosen source and revalidates it on retry', async kind => {
     if (kind === 'reshoot') {
       mocks.inspectReshootSource.mockResolvedValue({ projectId: project.id, projectName: project.name, quality: 'balanced',
@@ -3242,8 +3394,7 @@ describe("App preview workspace", () => {
     await addMaskTestMaterials([maskItem('alpha', { kind: 'imageFolder', path: 'E:/capture' })]);
     await addMask('foreground', source);
     expect(container.querySelector('.source-analysis-error')?.textContent).toContain('遮罩与素材无法一一对应');
-    expect(maskControl('background').value).toBe('source-alpha');
-    expect(maskControl('foreground').value).toBe(maskSourceKey(externalMask(source)));
+    expect(await readMaskValues()).toEqual(['source-alpha', maskSourceKey(externalMask(source))]);
     expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(true);
     await act(async () => container.querySelector<HTMLButtonElement>('.primary-action')!.click());
     expect(mocks.startInputsPipeline).not.toHaveBeenCalled();
@@ -3291,17 +3442,24 @@ describe("App preview workspace", () => {
       }));
     }
     const inspections = mocks.inspectMaterialInputs.mock.calls.length;
-    await chooseMask('background', 'add-files');
+    const classifications = mocks.classifyMaterialPaths.mock.calls.length;
+    const editor = await openMaskEditor();
+    await chooseDraftMask('background', 'add-files');
+    expect(editor.querySelector<HTMLButtonElement>('.mask-accept')?.disabled).toBe(true);
     expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(true);
     await selectMaterial('b');
+    expect(maskEditor()).toBeNull();
     await selectMaterial('a');
     expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(false);
+    await openMaskEditor();
     await act(async () => finish());
     await flush();
+    expect(mocks.classifyMaterialPaths).toHaveBeenCalledTimes(classifications + (stage === 'classification' ? 1 : 0));
     expect(mocks.inspectMaterialInputs).toHaveBeenCalledTimes(inspections);
     expect(savedMaterialMasks('a')).toBeUndefined();
     expect(savedMaterialMasks('b')).toBeUndefined();
     expect(maskControl('background').value).toBe('none');
+    await closeMaskEditor('cancel');
     expectNoMaskHistory();
   });
 
@@ -3315,21 +3473,27 @@ describe("App preview workspace", () => {
       finishOld = () => outcome === 'success' ? resolve(maskInspection(inputs)) : reject(new Error('遮罩文件已发生变化，请重新选择遮罩。'));
     }));
     await addMask('background', source);
+    await openMaskEditor();
     expect(maskControl('background').value).toBe(maskSourceKey(externalMask(source)));
     expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(true);
-    await chooseMask('foreground', maskSourceKey(externalMask(source)));
+    expect(container.querySelector('.generation-hardware-states')?.textContent).toContain('当前素材仅使用法线辅助');
+    await chooseDraftMask('foreground', maskSourceKey(externalMask(source)));
+    expect(maskControl('background').value).toBe('none');
+    await closeMaskEditor('accept');
     const latest = { background: null, foreground: externalMask(source, maskStamp(source)) };
     expect(savedMaterialMasks('video')).toEqual(latest);
     await act(async () => finishOld());
     await flush();
     expect(savedMaterialMasks('video')).toEqual(latest);
     expect(container.querySelector('.material-error, .source-analysis-error')).toBeNull();
+    await openMaskEditor();
     expect(maskControl('background').value).toBe('none');
     expect(maskControl('foreground').value).toBe(maskSourceKey(externalMask(source)));
     expect(maskControl('foreground').title).toContain('遮罩视频已选择');
-    expect(container.querySelector('.generation-hardware-states')?.textContent).toContain('当前素材仅使用法线辅助');
+    expect(container.querySelector('.generation-hardware-states')?.textContent).not.toContain('当前素材仅使用法线辅助');
     const capabilityChecks = mocks.checkGeometryCapabilities.mock.calls.length;
-    await chooseMask('foreground', 'none');
+    await chooseDraftMask('foreground', 'none');
+    await closeMaskEditor('accept');
     expect(savedMaterialMasks('video')).toEqual({ background: null, foreground: null });
     expect(container.querySelector('.generation-hardware-states')?.textContent).not.toContain('当前素材仅使用法线辅助');
     expect(mocks.checkGeometryCapabilities.mock.calls.length).toBe(capabilityChecks);
@@ -3345,11 +3509,16 @@ describe("App preview workspace", () => {
       mocks.classifyMaterialPaths.mockImplementationOnce(() => new Promise<MaterialInput[]>(resolve => {
         finish = () => resolve([maskItem('late', { kind: 'imageFolder', path })]);
       }));
-      await chooseMask('background', 'add-folder');
-      if (action === 'move') await chooseMask('foreground', 'source-alpha');
-      else {
+      const editor = await openMaskEditor();
+      await chooseDraftMask('background', 'add-folder');
+      expect(editor.querySelector<HTMLButtonElement>('.mask-accept')?.disabled).toBe(true);
+      if (action === 'move') {
+        await chooseDraftMask('foreground', 'source-alpha');
+        await closeMaskEditor('accept');
+      } else {
         await act(async () => container.querySelector<HTMLButtonElement>('.material-remove')!.click());
         await flush();
+        expect(maskEditor()).toBeNull();
       }
       const inspections = mocks.inspectMaterialInputs.mock.calls.length;
       await act(async () => finish());
@@ -3367,9 +3536,11 @@ describe("App preview workspace", () => {
     let finish!: (paths: string[]) => void;
     mocks.selectMaterialPaths.mockImplementationOnce(() => new Promise<string[]>(resolve => { finish = resolve; }));
     const classifications = mocks.classifyMaterialPaths.mock.calls.length;
-    await chooseMask('foreground', 'add-files');
+    await openMaskEditor();
+    await chooseDraftMask('foreground', 'add-files');
     await act(async () => container.querySelector<HTMLButtonElement>('.new-task-group .group-add-action')!.click());
     await flush();
+    expect(maskEditor()).toBeNull();
     expect(container.querySelector('.material-empty')).not.toBeNull();
     await act(async () => container.querySelector<HTMLElement>(`[data-draft-id="${firstId}"]`)!.click());
     await flush();
@@ -3389,10 +3560,12 @@ describe("App preview workspace", () => {
       maskItem('two', { kind: 'imageFolder', path: 'E:/masks/two' }),
     ]);
     const inspections = mocks.inspectMaterialInputs.mock.calls.length;
-    await chooseMask('foreground', 'add-folder');
+    await openMaskEditor();
+    await chooseDraftMask('foreground', 'add-folder');
     expect(mocks.inspectMaterialInputs).toHaveBeenCalledTimes(inspections);
     expect(maskControl('background').value).toBe('source-alpha');
     expect(maskControl('foreground').value).toBe('none');
+    await closeMaskEditor('cancel');
     expect(savedMaterialMasks('alpha')).toBeUndefined();
     expect(container.querySelector('.source-analysis-error')?.textContent).toContain('遮罩与素材无法一一对应');
     expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(true);
@@ -3428,8 +3601,9 @@ describe("App preview workspace", () => {
     expect(container.querySelector<HTMLButtonElement>('.primary-action')?.disabled).toBe(true);
     expect(container.textContent).toContain('遮罩文件已发生变化，请重新选择遮罩。');
     expectNoMaskHistory();
-    expect(await maskOptionKeys('background')).toContain(maskSourceKey(original));
-    expect(await maskOptionKeys('background')).not.toContain(maskSourceKey(externalMask(spare)));
+    const restoredKeys = await maskOptionKeys('background');
+    expect(restoredKeys).toContain(maskSourceKey(original));
+    expect(restoredKeys).not.toContain(maskSourceKey(externalMask(spare)));
     expect(localStorage.getItem(TASK_WORKSPACE_STORAGE_KEY)).not.toContain(spare.path);
     await addMask('background', source);
     expect(mocks.inspectMaterialInputs.mock.calls.at(-1)?.[0].items[0].masks.background).toEqual(externalMask(source));

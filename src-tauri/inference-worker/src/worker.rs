@@ -3,9 +3,12 @@ use super::*;
 use ort::{ep, session::Session};
 use std::io::Write;
 
+mod masking;
 mod moge2;
 mod probe;
 mod webgpu;
+
+pub use masking::{run as run_mask, EmptyMask};
 
 struct NativeTrace {
     job: String,
