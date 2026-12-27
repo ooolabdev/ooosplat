@@ -313,6 +313,158 @@ pub enum FreeVote {
     Conflict,
 }
 
+// Fast path for `dx.hypot(dy) <= FREE_BACK_PROJECTION` (2.5; 2.5^2 = 6.25).
+// The [6.24, 6.26] band leaves >1e12 f64 ULPs of slack on both sides of 6.25,
+// so overflow/underflow cannot misclassify; boundary and NaN values fall back
+// to libm `hypot`.
+#[inline]
+fn within_back_projection(dx: f64, dy: f64) -> bool {
+    let d2 = dx * dx + dy * dy;
+    if d2 < 6.24 {
+        true
+    } else if d2 > 6.26 {
+        false
+    } else {
+        dx.hypot(dy) <= FREE_BACK_PROJECTION
+    }
+}
+
+/// Source-pixel values shared across all neighbor views in `free_pair`.
+pub(crate) struct FreeSource {
+    x: f64,
+    y: f64,
+    ray_world: V3,
+    world: V3,
+    ray_norm: f64,
+}
+
+impl FreeSource {
+    #[inline]
+    pub(crate) fn new(
+        view: &View,
+        view_t: M3,
+        raw_depth: u16,
+        source_cal: Calibration,
+        px: usize,
+        py: usize,
+    ) -> Self {
+        let (x, y) = (4.0 * px as f64 + 0.5, 4.0 * py as f64 + 0.5);
+        let ray = view.ray(x, y);
+        let z = raw_depth as f64 * source_cal.scale / 65535.0;
+        let ray_world = mat_vec(view_t, ray);
+        let world = add(view.center, mul(ray_world, z));
+        Self {
+            x,
+            y,
+            ray_world,
+            world,
+            ray_norm: -1.0,
+        }
+    }
+
+    #[inline]
+    fn ray_norm(&mut self) -> f64 {
+        if self.ray_norm < 0.0 {
+            self.ray_norm = norm(self.ray_world);
+        }
+        self.ray_norm
+    }
+}
+
+/// View-pair invariants shared across all source pixels in `free_pair`.
+pub(crate) struct FreeNeighbor<'a> {
+    other: &'a View,
+    neighbor: &'a Grid,
+    other_cal: Calibration,
+    other_scale: f64,
+    center_delta: V3,
+    width: usize,
+    width_f: f64,
+    height_f: f64,
+}
+
+impl<'a> FreeNeighbor<'a> {
+    #[inline]
+    pub(crate) fn new(
+        view: &View,
+        source_cal: Calibration,
+        other: &'a View,
+        neighbor: &'a Grid,
+        other_cal: Calibration,
+    ) -> Option<Self> {
+        if (source_cal.erp_parent.is_some() && source_cal.erp_parent == other_cal.erp_parent)
+            || other_cal.confidence < RELIABLE_CONFIDENCE
+        {
+            return None;
+        }
+        let (w, h) = (neighbor.raw.width(), neighbor.raw.height());
+        Some(Self {
+            other,
+            neighbor,
+            other_cal,
+            other_scale: other_cal.scale / 65535.0,
+            center_delta: sub(other.center, view.center),
+            width: w as usize,
+            width_f: w as f64,
+            height_f: h as f64,
+        })
+    }
+}
+
+#[inline]
+pub(crate) fn eval_free_pair(
+    view: &View,
+    src: &mut FreeSource,
+    nb: &FreeNeighbor<'_>,
+    (cos_min, cos_max): (f64, f64),
+) -> FreeVote {
+    let vec = sub(src.world, nb.other.center);
+    let cam_z = dot(nb.other.rotation[2], vec);
+    if cam_z <= 0.0 {
+        return FreeVote::Unknown;
+    }
+    let camera = [
+        dot(nb.other.rotation[0], vec),
+        dot(nb.other.rotation[1], vec),
+        cam_z,
+    ];
+    let uv = nb.other.project(camera);
+    let xx = ((uv[0] - 0.5) / 4.0).round_ties_even();
+    let yy = ((uv[1] - 0.5) / 4.0).round_ties_even();
+    if !(xx >= 0.0 && yy >= 0.0 && xx < nb.width_f && yy < nb.height_f) {
+        return FreeVote::Unknown;
+    }
+    let index = yy as usize * nb.width + xx as usize;
+    if !nb.neighbor.valid[index] {
+        return FreeVote::Unknown;
+    }
+    let cosine = dot(src.ray_world, vec) / (src.ray_norm() * norm(vec)).max(MIN_DENOMINATOR);
+    if !(cosine < cos_min && cosine > cos_max) {
+        return FreeVote::Unknown;
+    }
+    let observed = nb.neighbor.raw.as_raw()[index] as f64 * nb.other_scale;
+    let err = (observed - cam_z).abs() / cam_z.max(MIN_DENOMINATOR);
+    if err > FREE_CONFLICT {
+        return FreeVote::Conflict;
+    }
+    if err <= FREE_AGREEMENT && owns_positive(nb.other_cal, camera) {
+        let back_world = add(mul(vec, observed / cam_z), nb.center_delta);
+        let back_z = dot(view.rotation[2], back_world);
+        if back_z > 0.0 {
+            let back = [
+                dot(view.rotation[0], back_world),
+                dot(view.rotation[1], back_world),
+                back_z,
+            ];
+            let p = view.project(back);
+            if within_back_projection(p[0] - src.x, p[1] - src.y) {
+                return FreeVote::Support;
+            }
+        }
+    }
+    FreeVote::Unknown
+}
+
 /// Exact reference for one view pair, also used for GPU boundary correction.
 #[allow(clippy::too_many_arguments)]
 pub fn free_pair(
@@ -323,64 +475,24 @@ pub fn free_pair(
     neighbor: &Grid,
     other_cal: Calibration,
     idx: usize,
-    (cos_min, cos_max): (f64, f64),
+    cosines: (f64, f64),
 ) -> FreeVote {
-    if (source_cal.erp_parent.is_some() && source_cal.erp_parent == other_cal.erp_parent)
-        || !grid.valid[idx]
-        || other_cal.confidence < RELIABLE_CONFIDENCE
-    {
+    if !grid.valid[idx] {
         return FreeVote::Unknown;
     }
+    let Some(nb) = FreeNeighbor::new(view, source_cal, other, neighbor, other_cal) else {
+        return FreeVote::Unknown;
+    };
     let w = grid.raw.width() as usize;
-    let (x, y) = (4.0 * (idx % w) as f64 + 0.5, 4.0 * (idx / w) as f64 + 0.5);
-    let ray = view.ray(x, y);
-    let z = grid.raw.as_raw()[idx] as f64 * source_cal.scale / 65535.0;
-    let world = view.world(ray, z);
-    let vec = sub(world, other.center);
-    let camera = mat_vec(other.rotation, vec);
-    if camera[2] <= 0.0 {
-        return FreeVote::Unknown;
-    }
-    let uv = other.project(camera);
-    let xx = ((uv[0] - 0.5) / 4.0).round_ties_even();
-    let yy = ((uv[1] - 0.5) / 4.0).round_ties_even();
-    if !(xx >= 0.0
-        && yy >= 0.0
-        && xx < neighbor.raw.width() as f64
-        && yy < neighbor.raw.height() as f64)
-    {
-        return FreeVote::Unknown;
-    }
-    let index = yy as usize * neighbor.raw.width() as usize + xx as usize;
-    if !neighbor.valid[index] {
-        return FreeVote::Unknown;
-    }
-    let ray_world = mat_vec(transpose(view.rotation), ray);
-    let cosine = dot(ray_world, vec) / (norm(ray_world) * norm(vec)).max(MIN_DENOMINATOR);
-    if !(cosine < cos_min && cosine > cos_max) {
-        return FreeVote::Unknown;
-    }
-    let observed = neighbor.raw.as_raw()[index] as f64 * (other_cal.scale / 65535.0);
-    let err = (observed - camera[2]).abs() / camera[2].max(MIN_DENOMINATOR);
-    if err > FREE_CONFLICT {
-        return FreeVote::Conflict;
-    }
-    if err <= FREE_AGREEMENT && owns_positive(other_cal, camera) {
-        let back = mat_vec(
-            view.rotation,
-            add(
-                mul(vec, observed / camera[2]),
-                sub(other.center, view.center),
-            ),
-        );
-        if back[2] > 0.0 {
-            let p = view.project(back);
-            if (p[0] - x).hypot(p[1] - y) <= FREE_BACK_PROJECTION {
-                return FreeVote::Support;
-            }
-        }
-    }
-    FreeVote::Unknown
+    let mut src = FreeSource::new(
+        view,
+        transpose(view.rotation),
+        grid.raw.as_raw()[idx],
+        source_cal,
+        idx % w,
+        idx / w,
+    );
+    eval_free_pair(view, &mut src, &nb, cosines)
 }
 
 pub fn write_free_map(grid: &Grid, votes: &[u8], conflict: &[bool], path: &Path) -> Result<()> {
@@ -429,6 +541,9 @@ pub fn free_space_maps(
         let mut votes = vec![0u8; n];
         let mut conflict = vec![false; n];
         if source_cal.confidence >= RELIABLE_CONFIDENCE && grid.valid.iter().any(|v| *v) {
+            let view_t = transpose(view.rotation);
+            let gw = grid.raw.width() as usize;
+            let raw = grid.raw.as_raw();
             for (j, other) in views.iter().enumerate() {
                 if i == j || cal[&other.key()].confidence < RELIABLE_CONFIDENCE {
                     continue;
@@ -436,16 +551,26 @@ pub fn free_space_maps(
                 cancelled(cancel)?;
                 let neighbor = cache.get(j, views, cal, dataset)?;
                 let other_cal = cal[&other.key()];
+                let Some(nb) = FreeNeighbor::new(view, source_cal, other, &neighbor, other_cal)
+                else {
+                    continue;
+                };
+                let (mut px, mut py) = (0usize, 0usize);
                 for idx in 0..n {
+                    let (cx, cy) = (px, py);
+                    px += 1;
+                    if px == gw {
+                        px = 0;
+                        py += 1;
+                    }
                     if idx % 4096 == 0 {
                         cancelled(cancel)?;
                     }
                     if !grid.valid[idx] || conflict[idx] {
                         continue;
                     }
-                    match free_pair(
-                        view, &grid, source_cal, other, &neighbor, other_cal, idx, cosines,
-                    ) {
+                    let mut src = FreeSource::new(view, view_t, raw[idx], source_cal, cx, cy);
+                    match eval_free_pair(view, &mut src, &nb, cosines) {
                         FreeVote::Unknown => {}
                         FreeVote::Support => votes[idx] = votes[idx].saturating_add(1),
                         FreeVote::Conflict => conflict[idx] = true,
@@ -868,4 +993,175 @@ pub fn compute_votes(
     writer.flush()?;
     writer.get_ref().sync_all()?;
     Ok(Some(max_eligible))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    fn free_pair_reference(
+        view: &View,
+        grid: &Grid,
+        source_cal: Calibration,
+        other: &View,
+        neighbor: &Grid,
+        other_cal: Calibration,
+        idx: usize,
+        (cos_min, cos_max): (f64, f64),
+    ) -> FreeVote {
+        if (source_cal.erp_parent.is_some() && source_cal.erp_parent == other_cal.erp_parent)
+            || !grid.valid[idx]
+            || other_cal.confidence < RELIABLE_CONFIDENCE
+        {
+            return FreeVote::Unknown;
+        }
+        let w = grid.raw.width() as usize;
+        let (x, y) = (4.0 * (idx % w) as f64 + 0.5, 4.0 * (idx / w) as f64 + 0.5);
+        let ray = view.ray(x, y);
+        let z = grid.raw.as_raw()[idx] as f64 * source_cal.scale / 65535.0;
+        let world = view.world(ray, z);
+        let vec = sub(world, other.center);
+        let camera = mat_vec(other.rotation, vec);
+        if camera[2] <= 0.0 {
+            return FreeVote::Unknown;
+        }
+        let uv = other.project(camera);
+        let xx = ((uv[0] - 0.5) / 4.0).round_ties_even();
+        let yy = ((uv[1] - 0.5) / 4.0).round_ties_even();
+        if !(xx >= 0.0
+            && yy >= 0.0
+            && xx < neighbor.raw.width() as f64
+            && yy < neighbor.raw.height() as f64)
+        {
+            return FreeVote::Unknown;
+        }
+        let index = yy as usize * neighbor.raw.width() as usize + xx as usize;
+        if !neighbor.valid[index] {
+            return FreeVote::Unknown;
+        }
+        let ray_world = mat_vec(transpose(view.rotation), ray);
+        let cosine = dot(ray_world, vec) / (norm(ray_world) * norm(vec)).max(MIN_DENOMINATOR);
+        if !(cosine < cos_min && cosine > cos_max) {
+            return FreeVote::Unknown;
+        }
+        let observed = neighbor.raw.as_raw()[index] as f64 * (other_cal.scale / 65535.0);
+        let err = (observed - camera[2]).abs() / camera[2].max(MIN_DENOMINATOR);
+        if err > FREE_CONFLICT {
+            return FreeVote::Conflict;
+        }
+        if err <= FREE_AGREEMENT && owns_positive(other_cal, camera) {
+            let back = mat_vec(
+                view.rotation,
+                add(
+                    mul(vec, observed / camera[2]),
+                    sub(other.center, view.center),
+                ),
+            );
+            if back[2] > 0.0 {
+                let p = view.project(back);
+                if (p[0] - x).hypot(p[1] - y) <= FREE_BACK_PROJECTION {
+                    return FreeVote::Support;
+                }
+            }
+        }
+        FreeVote::Unknown
+    }
+
+    #[test]
+    fn within_back_projection_matches_hypot_including_boundaries_and_specials() {
+        let cases = [
+            (0.0, 0.0),
+            (-0.0, -0.0),
+            (1.5, 2.0),
+            (-1.5, -2.0),
+            (2.5, 0.0),
+            (-2.5, 0.0),
+            (0.0, 2.5),
+            (2.5_f64.next_down(), 0.0),
+            (2.5_f64.next_up(), 0.0),
+            (6.24_f64.sqrt(), 0.0),
+            (6.26_f64.sqrt(), 0.0),
+            (2.49, 0.0),
+            (2.51, 0.0),
+            (3.0, 0.0),
+            (1e-300, 1e-300),
+            (1e200, 0.0),
+            (f64::INFINITY, 0.0),
+            (f64::NEG_INFINITY, 0.0),
+            (f64::INFINITY, f64::NAN),
+            (f64::NAN, 0.0),
+            (0.0, f64::NAN),
+            (1.5, f64::NAN),
+        ];
+        for (dx, dy) in cases {
+            assert_eq!(
+                within_back_projection(dx, dy),
+                dx.hypot(dy) <= FREE_BACK_PROJECTION,
+                "mismatch for ({dx}, {dy})"
+            );
+        }
+    }
+
+    #[test]
+    fn hoisted_free_pair_matches_reference_across_outcomes_and_guards() {
+        let make_view = |name: &str, cx: f64, yaw: f64| -> View {
+            let (s, c) = yaw.sin_cos();
+            View {
+                name: name.to_string(),
+                camera: Pinhole {
+                    width: 64,
+                    height: 64,
+                    fx: 48.0,
+                    fy: 48.0,
+                    cx: 32.0,
+                    cy: 32.0,
+                },
+                rotation: [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]],
+                center: [cx, 0.0, 0.0],
+            }
+        };
+        let make_cal = |scale: f64, confidence: f64, erp_parent: Option<u32>| Calibration {
+            erp_parent,
+            scale,
+            confidence,
+            points: 100,
+            coverage: 1.0,
+            check_error: None,
+        };
+        let v0 = make_view("a.png", 0.0, 0.0);
+        let v1 = make_view("b.png", 0.15, 0.02);
+        let v2 = make_view("c.png", 0.15, 0.02);
+        let depth_ok = Depth::from_pixel(64, 64, Luma([32768]));
+        let depth_conflict = Depth::from_pixel(64, 64, Luma([50000]));
+        let cal_ok = make_cal(4.0, 0.9, None);
+        let cal_low = make_cal(4.0, 0.1, None);
+        let cal_erp_a = make_cal(4.0, 0.9, Some(7));
+        let cal_erp_b = make_cal(4.0, 0.9, Some(7));
+        let g0 = Grid::new(&v0, &depth_ok, cal_ok);
+        let g1 = Grid::new(&v1, &depth_ok, cal_ok);
+        let g2 = Grid::new(&v2, &depth_conflict, cal_ok);
+        let cos = free_cosines();
+
+        let (mut saw_support, mut saw_conflict, mut saw_unknown) = (false, false, false);
+        for (other, neighbor, sc, oc) in [
+            (&v1, &g1, cal_ok, cal_ok),
+            (&v2, &g2, cal_ok, cal_ok),
+            (&v1, &g1, cal_ok, cal_low),
+            (&v1, &g1, cal_erp_a, cal_erp_b),
+            (&v1, &g1, cal_erp_a, cal_ok),
+        ] {
+            for idx in 0..g0.valid.len() {
+                let got = free_pair(&v0, &g0, sc, other, neighbor, oc, idx, cos);
+                let want = free_pair_reference(&v0, &g0, sc, other, neighbor, oc, idx, cos);
+                assert_eq!(got, want, "mismatch at idx={idx}");
+                match got {
+                    FreeVote::Support => saw_support = true,
+                    FreeVote::Conflict => saw_conflict = true,
+                    FreeVote::Unknown => saw_unknown = true,
+                }
+            }
+        }
+        assert!(saw_support && saw_conflict && saw_unknown);
+    }
 }
