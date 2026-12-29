@@ -48,6 +48,19 @@ fn inference_manifest_bytes(manifest_dir: &std::path::Path) -> (PathBuf, Vec<u8>
 }
 
 fn main() {
+    // A private profile is bound at compile time for real-engine Windows QA.
+    // A runtime environment variable can never redirect an installed client.
+    println!("cargo:rustc-check-cfg=cfg(ooosplat_native_qa)");
+    println!("cargo:rerun-if-env-changed=OOOSPLAT_NATIVE_QA_ROOT");
+    if env::var_os("OOOSPLAT_NATIVE_QA_ROOT").is_some() {
+        assert!(
+            env::var("PROFILE").as_deref() == Ok("debug")
+                && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+                && env::var_os("CARGO_FEATURE_E2E").is_none(),
+            "A private native QA profile requires an ordinary debug Windows build"
+        );
+        println!("cargo:rustc-cfg=ooosplat_native_qa");
+    }
     let manifest_dir = PathBuf::from(
         env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set by Cargo"),
     );

@@ -204,6 +204,10 @@ pub struct PreparedMaskView {
     /// raster is not a substitute for either sensor's validity map.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lens_masks: Option<Box<LensMasks>>,
+    /// Only delegated AI preparations carry an upper bound for local edits.
+    /// It travels with the view through renames, recovery and Bridge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) review: Option<Box<super::runner::review_masks::Receipt>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -478,6 +482,33 @@ pub(super) fn prepare_material_view(
     brush: &Path,
     batch: &mut super::ai_mask::Batch,
 ) -> Result<PreparedMaskView> {
+    prepare_reviewable_view(
+        root,
+        name,
+        source,
+        roles,
+        target,
+        preserve_camera_metadata,
+        cancel,
+        brush,
+        batch,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_reviewable_view(
+    root: &Path,
+    name: &str,
+    source: &Path,
+    roles: &ViewMasks,
+    target: Option<(u32, u32)>,
+    preserve_camera_metadata: bool,
+    cancel: &CancellationToken,
+    brush: &Path,
+    batch: &mut super::ai_mask::Batch,
+    freeze: Option<super::runner::review_masks::Freeze<'_>>,
+) -> Result<PreparedMaskView> {
     if !name.ends_with(".png") || relative_key(Path::new(name)).is_err() {
         return Err(pairing());
     }
@@ -496,11 +527,42 @@ pub(super) fn prepare_material_view(
         background: resolve(&roles.background, false)?,
         foreground: resolve(&roles.foreground, true)?,
     };
+    let review = freeze
+        .map(|f| f.capture(&image, target, cancel))
+        .transpose()?;
     let pixels = compose_pixels(image, &effective, cancel)?;
     let pixels = match target {
         Some((width, height)) => pixels.resize_lanczos3(width, height, cancel)?,
         None => pixels,
     };
+    let metadata = (preserve_camera_metadata
+        && header.orientation == 1
+        && pixels.training.dimensions() == (header.width, header.height))
+        .then_some(source);
+    let require_usable = [&roles.background, &roles.foreground]
+        .into_iter()
+        .flatten()
+        .any(|role| role.pending_ai().is_some());
+    write_prepared_pixels(root, name, pixels, metadata, require_usable, review, cancel)
+}
+
+/// Republish an edited, already oriented view through exactly the same
+/// training / premultiplied SfM / binary validity writers as preparation.
+pub(super) fn write_prepared_pixels(
+    root: &Path,
+    name: &str,
+    pixels: MaskedPixels,
+    metadata: Option<&Path>,
+    require_usable: bool,
+    mut review: Option<Box<super::runner::review_masks::Receipt>>,
+    cancel: &CancellationToken,
+) -> Result<PreparedMaskView> {
+    if !name.ends_with(".png") || relative_key(Path::new(name)).is_err() {
+        return Err(pairing());
+    }
+    if let Some(receipt) = &mut review {
+        receipt.measure(&pixels, cancel)?;
+    }
     let dimensions = pixels.training.dimensions();
     let background_alpha = pixels.training.color().has_alpha();
     let background_transparent =
@@ -514,12 +576,7 @@ pub(super) fn prepare_material_view(
                 // background alpha remains a legitimate useful observation.
                 mask.pixels().filter(|pixel| pixel[0] > 0).count() as u64
             });
-    if usable_pixels == 0
-        && [&roles.background, &roles.foreground]
-            .into_iter()
-            .flatten()
-            .any(|role| role.pending_ai().is_some())
-    {
+    if usable_pixels == 0 && require_usable {
         return Err(SplatError::Process(INSUFFICIENT_ERROR.into()));
     }
     let paths = [
@@ -556,10 +613,6 @@ pub(super) fn prepare_material_view(
             }
         }
     }
-    let metadata = (preserve_camera_metadata
-        && header.orientation == 1
-        && dimensions == (header.width, header.height))
-        .then_some(source);
     crate::video::image_sequence::write_mask_aware_sfm_png(
         metadata,
         &feature,
@@ -587,6 +640,7 @@ pub(super) fn prepare_material_view(
             .transpose()?,
         foreground_sha256,
         lens_masks: None,
+        review,
     })
 }
 

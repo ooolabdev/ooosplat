@@ -1,10 +1,9 @@
-import { test, expect, e2eExecutable, type NativeApp } from '../fixtures/native';
+import { test, expect, type NativeApp } from '../fixtures/native';
 import { McpClient } from '../fixtures/mcp';
 import { ordinary, flags } from '../expected/recipes';
-import { spawn } from 'node:child_process';
 import net from 'node:net';
 import path from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { readdir } from 'node:fs/promises';
 
 async function mcpBalanced(app: NativeApp, requestV7 = false, assistance: boolean | 'default' = false) {
   const server = net.createServer(); await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -35,19 +34,21 @@ test('MCP preflight, creation and start use the same final balanced recipe', asy
 
 async function cliFast(app: NativeApp, assistance: boolean | 'default' = false) {
   const input = (await app.snapshot()).inputs[0];
-  await app.stop();
-  const token = await readFile(path.join(app.root, '.owner'), 'utf8');
-  const result = await new Promise<{code:number|null;output:string}>((resolve,reject) => {
-    const assistanceArgs = assistance === 'default' ? [] : ['--geometry-assistance', String(assistance)];
-    const child=spawn(e2eExecutable('splatstudio-e2e'), ['generate', input, '--quality','fast',...assistanceArgs,'--gpu','e2e-gpu-0','--projects-root',path.join(app.root,'cli-projects')], {
-      cwd:path.resolve('.'), windowsHide:true,env:{...process.env,OOOSPLAT_E2E_ROOT:app.root,OOOSPLAT_E2E_TOKEN:token,TEMP:path.join(app.root,'temp'),TMP:path.join(app.root,'temp')},stdio:['ignore','pipe','pipe'],
-    });
-    let output='';child.stdout.on('data',data=>output+=data);child.stderr.on('data',data=>output+=data);
-    child.once('error',reject);child.once('exit',code=>resolve({code,output}));
-  });
-  expect(result.code,result.output).toBe(0);
-  await app.start();
-  return app.snapshot();
+  const projects = path.join(app.root, 'cli-projects');
+  const assistanceArgs = assistance === 'default' ? [] : ['--geometry-assistance', String(assistance)];
+  const result = await app.runCli([
+    'generate', input, '--quality', 'fast', ...assistanceArgs, '--gpu', 'e2e-gpu-0', '--projects-root', projects,
+  ]);
+  expect(result.code, result.output).toBe(0);
+  expect(await readdir(projects)).not.toContain('.cli-task-records');
+  const snapshot = await app.snapshot();
+  expect(snapshot.tasks).toHaveLength(1);
+  const [task] = snapshot.tasks;
+  expect(task.status).toBe('completed');
+  expect(path.dirname(app.project(snapshot, task.task_id).path)).toBe(projects);
+  expect(task.result).toBeTruthy();
+  expect(JSON.parse(result.stdout)).toEqual(task.result);
+  return snapshot;
 }
 
 test('CLI generation uses the same final fast recipe without acquiring a real GPU', async ({ app }) => {

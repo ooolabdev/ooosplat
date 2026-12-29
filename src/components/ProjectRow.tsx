@@ -1,19 +1,24 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react';
-import { Check, CircleAlert, Eye, Film, LoaderCircle, MapPin, Pencil, Play, Trash2, X } from 'lucide-react';
+import { Check, Eye, Film, LoaderCircle, MapPin, Pencil, Play, Trash2, X } from 'lucide-react';
 import { localizePipelineMessage, useI18n, type TranslationKey } from '../i18n';
 import { isRenameShortcut, nameError } from '../app/projectAliases';
-import { taskBasename, taskFormatBytes, taskStatusLabel } from '../app/taskPresentation';
+import { taskAwaitingAgent, taskBasename, taskFormatBytes, taskStatusLabel } from '../app/taskPresentation';
 import { useTaskElapsed } from '../app/useTaskElapsed';
 import { displayPath } from '../lib/displayPath';
 import { taskFailureContext } from '../lib/pipelineError';
 import type { ProjectSummary } from '../types/pipeline';
 import { taskCanContinue, taskIsActive, type SharedTask } from '../types/tasks';
 import { CompactError } from './CompactError';
-import { InputAdoptionWarning } from './InputAdoptionWarning';
+import { GenerationNotices } from './InputAdoptionWarning';
+import type { ExecutionRecord } from '../app/executionHistory';
+import { useExecutionLabels } from './DesktopControl';
+import { RowAgent } from './NewTaskRow';
+import { elapsedBetween } from './TaskHistory';
 
 interface Props {
   project: ProjectSummary | null;
   task?: SharedTask;
+  activity?: ExecutionRecord;
   alias?: string | null;
   rename?: {
     editing: boolean;
@@ -22,6 +27,7 @@ interface Props {
   };
   selected: boolean;
   busy: boolean;
+  readOnly?: boolean;
   previewing: boolean;
   previewDisabled: boolean;
   deleting: boolean;
@@ -91,22 +97,45 @@ function RecordNameEditor({ name, original, save, close }: {
 }
 
 /** The original project row, also used for submitted tasks before project creation. */
-export function ProjectRow({ project, task, alias, rename, selected, busy, previewing, previewDisabled, deleting, revealing, onSelect, onSelectTask, onPreview, onReshoot, onResume, onReveal, onDelete }: Props) {
-  const { locale, t, formatDate, formatDuration } = useI18n();
-  const status = task?.status ?? project?.status ?? 'created';
-  const active = task ? taskIsActive(task) : status === 'running';
-  const taskElapsed = useTaskElapsed(task);
-  // A detail read is presentation only; continuation validates the project in the shared service.
-  const canResume = project && taskCanContinue(task ?? { status: project.status });
-  const select = () => { if (onSelectTask) onSelectTask(); else if (project) onSelect(project); };
-  const path = task?.project_path ?? project?.projectPath ?? task?.input_path ?? '';
-  const visiblePath = displayPath(path);
-  const failure = task ? task.error?.message : project?.failureMessage;
-  const duration = task?.run_id ? taskElapsed : project?.durationMs ?? null;
+export function ProjectRow({ project, task, activity, alias, rename, selected, busy, readOnly, previewing, previewDisabled, deleting, revealing, onSelect, onSelectTask, onPreview, onReshoot, onResume, onReveal, onDelete }: Props) {
+  const { locale, t, formatDate, formatDuration, formatNumber } = useI18n();
+  const labels = useExecutionLabels();
+  const steps = project?.taskKind === 'steps';
+  const adopted = !!project?.adoptedArtifactId;
   const imported = project?.taskKind === 'import';
+  const status = adopted && !project?.finalPly && project?.status === 'completed' ? 'interrupted'
+    : project && (adopted || steps) ? project.status : task?.status ?? project?.status ?? 'created';
+  const published = status === 'completed' && !!project?.finalPly;
+  const stepOnly = steps && !adopted && !published;
+  const working = activity?.operationId && ['preparing', 'running', 'cancelling'].includes(activity.status ?? '') ? activity : null;
+  const active = task ? taskIsActive(task) : status === 'running';
+  const locked = readOnly || active || !!working || deleting;
+  const taskElapsed = useTaskElapsed(task);
+  // Only the original generation owns the preset, elapsed time and warnings.
+  const original = !steps && !adopted && !imported;
+  const quality = original ? task?.custom_training ? 'custom' : task?.quality ?? project?.quality : null;
+  const duration = stepOnly && activity ? elapsedBetween(activity)
+    : original ? (task?.run_id ? taskElapsed : project?.durationMs) : null;
+  const date = stepOnly ? activity?.endedAt ?? activity?.startedAt ?? project?.createdAt
+    : project?.completedAt ?? project?.createdAt ?? task?.created_at;
   const missingValue = imported ? '/' : '—';
+  const extraction = stepOnly && activity?.kind === 'extract';
+  const kind = activity && labels.parts(activity).kind;
+  const stepName = kind && kind !== activity?.kind ? kind : t(working ? 'control.current' : 'history.unknown');
+  const format = activity?.imageFormat ?? activity?.format;
+  const failure = published && adopted ? null : stepOnly ? activity?.error ?? project?.failureMessage
+    : original && task ? task.error?.message : project?.failureMessage;
+  const stepTone = working ? 'running' : activity?.status === 'completed' && activity.kind === 'training'
+    ? 'waiting' : activity?.status ?? 'preparing';
+  const tone = stepOnly ? stepTone : active && !published ? 'running' : status;
+  const matchesResult = stepOnly || (original && !!task) ||
+    (adopted && activity?.status === 'completed' && activity.artifactId === project?.adoptedArtifactId);
+  // Continuation validates the project in the shared service without an extra detail read.
+  const canResume = project && original && status !== 'completed' && taskCanContinue(task ?? { status: project.status });
+  const select = () => { if (onSelectTask) onSelectTask(); else if (project) onSelect(project); };
+  const visiblePath = displayPath(project?.projectPath ?? task?.project_path ?? task?.input_path ?? '');
   const title = alias ?? project?.name ?? taskBasename(task?.input_path ?? '');
-  const editor = project && !active && !deleting && !previewing ? rename : undefined;
+  const editor = project && !locked && !previewing ? rename : undefined;
   const titleButton = useRef<HTMLButtonElement>(null);
   const restoreFocus = useRef(false);
   useLayoutEffect(() => {
@@ -117,7 +146,7 @@ export function ProjectRow({ project, task, alias, rename, selected, busy, previ
   }, [editor?.editing]);
   // Keep the row's selection marker for desktop automation. The actual toggle is
   // a sibling of other actions so screen readers can reach the editor and buttons.
-  return <article className={selected ? 'project-row selected' : 'project-row'} data-task-id={task?.task_id} tabIndex={-1} aria-pressed={selected} onClick={() => {
+  return <article className={selected ? 'project-row selected' : 'project-row'} data-project-id={project?.id} data-task-id={task?.task_id} tabIndex={-1} aria-pressed={selected} onClick={() => {
     if (!editor?.editing) { titleButton.current?.focus({ preventScroll: true }); select(); }
   }} onKeyDown={event => {
     if (editor?.editing || event.currentTarget.closest('[hidden]')) return;
@@ -132,7 +161,7 @@ export function ProjectRow({ project, task, alias, rename, selected, busy, previ
   }}>
     <div className="project-row-main">
       <div className="project-title-line">
-        <span className={`project-status ${active ? 'running' : status}`} />
+        <span className={`project-status ${tone}`} />
         {editor?.editing && project
           ? <RecordNameEditor key={project.id} name={title} original={project.name} save={editor.save} close={focusTitle => {
             restoreFocus.current = focusTitle;
@@ -144,26 +173,33 @@ export function ProjectRow({ project, task, alias, rename, selected, busy, previ
             {editor && <button type="button" className="record-rename" aria-label={t('project.rename')} title={t('project.rename')}
               onClick={event => { event.stopPropagation(); editor.setEditing(true); }}><Pencil size={14} /></button>}
           </>}
-        <span className="status-copy">{taskStatusLabel(locale, status)}</span>
+        <span className="status-copy">{stepOnly ? labels.stepStatus(activity) : taskStatusLabel(locale, status, taskAwaitingAgent(task))}</span>
       </div>
       <p className="project-path" title={visiblePath}>{visiblePath}</p>
-      {task?.source === 'mcp' && <p className="task-origin">{locale === 'zh-CN' ? '由 AI Agent 创建' : 'Created by AI Agent'}</p>}
-      {failure && <p className="project-failure"><CompactError message={failure} context={taskFailureContext(task?.error)} /></p>}
-      {project?.taskKind !== "import" && project?.registeredRatio != null && project.registeredRatio < 0.8 && <p className="project-quality-warning" role="status"><CircleAlert size={13} />{t('result.lowRegistration', { value: (project.registeredRatio * 100).toFixed(1) })}</p>}
-      <InputAdoptionWarning warning={task?.result?.warning} />
+      {working ? <div className="project-activity" role="status">
+        <LoaderCircle className="spin" size={13} />
+        <RowAgent activity={working} />
+        <span>{stepName}</span>
+        {Number.isFinite(working.progress) && <strong>{labels.progress(working)}</strong>}
+      </div> : <RowAgent task={original ? task : undefined} activity={matchesResult ? activity : undefined} />}
+      {failure && <p className="project-failure"><CompactError message={failure} context={original ? taskFailureContext(task?.error) : undefined} /></p>}
+      {original && <GenerationNotices project={project} warning={task?.result?.warning} />}
     </div>
     <dl className="project-stats">
-      <div><dt>PLY</dt><dd>{project?.fileSize == null ? missingValue : taskFormatBytes(project.fileSize, locale)}</dd></div>
-      <div><dt>{t('project.date')}</dt><dd>{formatDate(project?.completedAt ?? project?.createdAt ?? task?.created_at ?? '')}</dd></div>
-      <div><dt>{t('project.elapsed')}</dt><dd>{duration == null || imported ? missingValue : formatDuration(duration)}</dd></div>
-      <div><dt>{t('project.quality')}</dt><dd>{imported || (!task?.quality && !project?.quality) ? missingValue : t(`quality.${task?.quality ?? project?.quality ?? 'balanced'}`)}</dd></div>
+      {extraction ? <div><dt>{t('step.frameCount')}</dt><dd>{activity.frameCount == null ? '—' : t('common.images', { count: formatNumber(activity.frameCount) })}</dd></div>
+        : stepOnly ? <div><dt>{t('project.step')}</dt><dd>{activity ? stepName : '—'}</dd></div>
+        : <div><dt>PLY</dt><dd>{!published || project?.fileSize == null ? missingValue : taskFormatBytes(project.fileSize, locale)}</dd></div>}
+      <div><dt>{t('project.date')}</dt><dd>{date && Number.isFinite(Date.parse(date)) ? formatDate(date) : '—'}</dd></div>
+      <div><dt>{t('project.elapsed')}</dt><dd>{duration == null ? missingValue : formatDuration(duration)}</dd></div>
+      {stepOnly ? <div><dt>{t('project.format')}</dt><dd>{format?.toUpperCase() || '—'}</dd></div>
+        : <div><dt>{t('project.quality')}</dt><dd>{quality ? t(`quality.${quality}`) : missingValue}</dd></div>}
     </dl>
     {project && <div className="project-actions" inert={editor?.editing}>
-      {status === 'completed' && <button className="preview-link" type="button" disabled={previewDisabled || !project.finalPly} onClick={event => { event.stopPropagation(); select(); onPreview(project); }}>{previewing ? <LoaderCircle className="spin" size={14} /> : <Eye size={14} />}{t(previewing ? 'project.opening' : 'project.preview')}</button>}
-      {status === 'completed' && <button className="reshoot-link" type="button" title={project.reshootEligible===false ? project.reshootReason ? localizePipelineMessage(locale, project.reshootReason) : t('reshoot.ineligible') : undefined} disabled={previewDisabled || !project.finalPly || (project.reshootEligible===false)} onClick={event => { event.stopPropagation(); select(); onReshoot(project); }}><Film size={14} />{t('project.reshoot')}</button>}
-      {canResume && <button className="resume-link" type="button" disabled={busy} onClick={event => { event.stopPropagation(); select(); onResume(project, task?.run_id ?? undefined); }}><Play size={14} fill="currentColor" />{t('project.continue')}</button>}
+      {published && <button className="preview-link" type="button" disabled={previewDisabled} onClick={event => { event.stopPropagation(); select(); onPreview(project); }}>{previewing ? <LoaderCircle className="spin" size={14} /> : <Eye size={14} />}{t(previewing ? 'project.opening' : 'project.preview')}</button>}
+      {published && !steps && !adopted && <button className="reshoot-link" type="button" title={project.reshootEligible===false ? project.reshootReason ? localizePipelineMessage(locale, project.reshootReason) : t('reshoot.ineligible') : undefined} disabled={readOnly || previewDisabled || project.reshootEligible === false} onClick={event => { event.stopPropagation(); select(); onReshoot(project); }}><Film size={14} />{t('project.reshoot')}</button>}
+      {canResume && <button className="resume-link" type="button" disabled={busy || locked} onClick={event => { event.stopPropagation(); select(); onResume(project, task?.run_id ?? undefined); }}><Play size={14} fill="currentColor" />{t('project.continue')}</button>}
       <button type="button" disabled={revealing} onClick={event => { event.stopPropagation(); select(); onReveal(project); }}>{revealing ? <LoaderCircle className="spin" size={14} /> : <MapPin size={14} />}{t('project.reveal')}</button>
-      <button className="danger-link" type="button" disabled={busy || active || deleting} onClick={event => { event.stopPropagation(); onDelete(project); }}>{deleting ? <LoaderCircle className="spin" size={14} /> : <Trash2 size={14} />}{t('project.delete')}</button>
+      <button className="danger-link" type="button" disabled={busy || locked} onClick={event => { event.stopPropagation(); onDelete(project); }}>{deleting ? <LoaderCircle className="spin" size={14} /> : <Trash2 size={14} />}{t('project.delete')}</button>
     </div>}
   </article>;
 }

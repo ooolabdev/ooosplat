@@ -46,7 +46,10 @@ test('appearance switches by keyboard and restores dark before the Windows windo
   await expect(appearance).toHaveValue('dark');
   await expect(appearance).toBeFocused();
   await expect(app.page.locator('html')).toHaveCSS('color-scheme', 'dark');
-  await expect(app.page.getByRole('dialog', { name: '设置中心', exact: true })).toHaveCSS('background-color', 'rgb(24, 27, 33)');
+  // The settings rail uses --paper; the body is the raised dialog surface.
+  const settings = app.page.getByRole('dialog', { name: '设置中心', exact: true });
+  await expect(settings.locator('.settings-rail')).toHaveCSS('background-color', 'rgb(24, 27, 33)');
+  await expect(settings).toHaveCSS('background-color', 'rgb(28, 32, 40)');
   await expect.poll(() => app.page.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke('plugin:window|theme', { label: 'main' }))).toBe('dark');
   expect(JSON.parse(await readFile(path.join(app.root, 'app-data', 'appearance.json'), 'utf8'))).toEqual({ mode: 'dark' });
   await info.attach('dark-settings', { body: await app.page.screenshot(), contentType: 'image/png' });

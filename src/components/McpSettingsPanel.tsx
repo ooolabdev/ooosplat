@@ -5,20 +5,24 @@ import { displayPath } from '../lib/displayPath';
 import type { McpConnection, McpSettings } from '../types/tasks';
 import { useI18n } from '../i18n';
 
-export function McpSettingsPanel() {
-  const { locale } = useI18n();
+export function McpSettingsPanel({ expanded = true }: { expanded?: boolean }) {
+  const { locale, t } = useI18n();
   const desktop = '__TAURI_INTERNALS__' in window;
   const zh = locale === 'zh-CN';
   const [connection, setConnection] = useState<McpConnection | null>(null);
   const [settings, setSettings] = useState<McpSettings>({ enabled: false, port: 39877, inputRoots: [] });
   const [busy, setBusy] = useState(false);
+  const [readFailed, setReadFailed] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   useEffect(() => {
+    if (!expanded || connection || readFailed) return;
     let disposed = false;
     void getMcpSettings().then(value => { if (!disposed) { setConnection(value); setSettings(value.settings); } })
-      .catch(() => { if (!disposed) setMessage(zh ? '无法读取 MCP 设置' : 'Could not read MCP settings'); });
+      .catch(() => { if (!disposed) setReadFailed(true); });
     return () => { disposed = true; };
-  }, [zh]);
+  }, [expanded, connection, readFailed]);
+  // Keep unsaved edits when the advanced section is collapsed without rendering its technical details.
+  if (!expanded) return null;
   const apply = async (next: McpSettings) => {
     setBusy(true); setMessage(null);
     try { const value = await setMcpSettings(next); setConnection(value); setSettings(value.settings); }
@@ -40,19 +44,24 @@ export function McpSettingsPanel() {
   };
   const defaultRoot = connection?.defaultInputRoot;
   const visibleDefaultRoot = defaultRoot ? displayPath(defaultRoot) : null;
-  const canSave = desktop && !busy && Number.isInteger(settings.port) && settings.port >= 1 && settings.port <= 65535;
+  const editable = desktop && !busy && !!connection;
+  const canSave = editable && Number.isInteger(settings.port) && settings.port >= 1 && settings.port <= 65535;
   return <section className="mcp-settings">
     <div className="settings-section-heading"><h3>{zh ? '本地 AI Agent 连接' : 'Local AI Agent connection'}</h3><p>{zh ? '让本机 MCP 客户端操作 OOOSplat 中的生成任务。' : 'Let local MCP clients work with generation tasks in OOOSplat.'}</p></div>
+    {readFailed && <div className="mcp-save-row" role="alert">
+      <p className="mcp-feedback error">{zh ? '无法读取 MCP 设置' : 'Could not read MCP settings'}</p>
+      <button type="button" className="mcp-action" onClick={() => setReadFailed(false)}>{t('common.retry')}</button>
+    </div>}
 
     <section className="mcp-section" aria-label={zh ? 'MCP 服务' : 'MCP service'}>
       <div className="mcp-control-row"><div><strong>{zh ? '启用 MCP' : 'Enable MCP'}</strong><p>{zh ? '关闭连接入口不会取消已接受的生成任务。' : 'Disabling the connection keeps accepted generation tasks running.'}</p></div>
-        <button type="button" role="switch" aria-label={zh ? '启用 MCP' : 'Enable MCP'} aria-checked={connection?.listening ?? false} disabled={busy || !desktop} className={connection?.listening ? 'settings-switch enabled' : 'settings-switch'} onClick={() => void apply({ ...settings, enabled: !connection?.listening })}><span /></button>
+        <button type="button" role="switch" aria-label={zh ? '启用 MCP' : 'Enable MCP'} aria-checked={connection?.listening ?? false} disabled={!editable} className={connection?.listening ? 'settings-switch enabled' : 'settings-switch'} onClick={() => void apply({ ...settings, enabled: !connection?.listening })}><span /></button>
       </div>
-      <div className="mcp-control-row"><div><label htmlFor="mcp-port">{zh ? '本地端口' : 'Local port'}</label><p>{zh ? '修改后点击保存设置。' : 'Save settings to apply a new port.'}</p></div><input className="mcp-port" id="mcp-port" type="number" min={1} max={65535} value={settings.port} disabled={busy || !desktop} onChange={event => setSettings(current => ({ ...current, port: Number(event.target.value) }))} /></div>
+      <div className="mcp-control-row"><div><label htmlFor="mcp-port">{zh ? '本地端口' : 'Local port'}</label><p>{zh ? '修改后点击保存设置。' : 'Save settings to apply a new port.'}</p></div><input className="mcp-port" id="mcp-port" type="number" min={1} max={65535} value={settings.port} disabled={!editable} onChange={event => setSettings(current => ({ ...current, port: Number(event.target.value) }))} /></div>
     </section>
 
     <section className="mcp-section" aria-label={zh ? '素材授权目录' : 'Authorized input directories'}>
-      <div className="mcp-section-heading"><h4>{zh ? '素材授权目录' : 'Authorized input directories'}</h4><button className="mcp-action" type="button" disabled={busy || !desktop} onClick={() => void addRoot()}>{zh ? '添加目录' : 'Add directory'}</button></div>
+      <div className="mcp-section-heading"><h4>{zh ? '素材授权目录' : 'Authorized input directories'}</h4><button className="mcp-action" type="button" disabled={!editable} onClick={() => void addRoot()}>{zh ? '添加目录' : 'Add directory'}</button></div>
       <p className="mcp-note">{zh ? '将视频或图片放入默认目录即可使用，也可以添加其他素材目录。' : 'Place videos or images in the default directory, or authorize additional folders.'}</p>
       {visibleDefaultRoot ? <div className="mcp-default-root"><div className="mcp-root-heading"><strong>{zh ? '默认素材目录' : 'Default input directory'}</strong><span>{zh ? '自动授权' : 'Automatically authorized'}</span></div><p className="mcp-root-path" title={visibleDefaultRoot}>{visibleDefaultRoot}</p><p className="mcp-note">{zh ? '启用 MCP 时自动创建，位置为项目根目录下的 Inputs。' : 'Created when MCP is enabled, under the projects root as Inputs.'}</p><button className="mcp-action" type="button" onClick={() => void copy(visibleDefaultRoot)}>{zh ? '复制目录路径' : 'Copy directory path'}</button></div> : <p className="mcp-note">{zh ? '默认目录会随桌面应用的项目根目录设置显示。' : 'The desktop app supplies the default directory from its projects root.'}</p>}
       {settings.inputRoots.length > 0 && <ul className="mcp-root-list" aria-label={zh ? '其他授权目录' : 'Additional authorized directories'}>{settings.inputRoots.map(root => { const visibleRoot = displayPath(root); return <li className="mcp-root-row" key={root}><p className="mcp-root-path" title={visibleRoot}>{visibleRoot}</p><button className="mcp-action" type="button" disabled={busy || !desktop} onClick={() => setSettings(current => ({ ...current, inputRoots: current.inputRoots.filter(item => item !== root) }))}>{zh ? '移除' : 'Remove'}</button></li>; })}</ul>}

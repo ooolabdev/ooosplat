@@ -861,6 +861,14 @@ mod pagination_regressions {
         task.status = TaskStatus::Completed;
         task.run_id = Some(run_id);
         task.runs.push(TaskRun {
+            source: None,
+            agent_created: None,
+            stages: Vec::new(),
+            step_history: Default::default(),
+            training_changes: None,
+            status: None,
+            control_revision: None,
+            operation_id: None,
             run_id,
             kind: "generation".into(),
             continued_from_status: None,

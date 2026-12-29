@@ -94,8 +94,12 @@ pub(super) fn prepare_stills(
     binding: &str,
     cancel: &CancellationToken,
     progress: &super::reshoot_runner::ReshootProgress,
+    agent_review: bool,
 ) -> Result<(Vec<String>, PreparedMaskSet)> {
     let selected = item.masks.as_deref().ok_or_else(pairing)?;
+    let review_key = (agent_review && selected.uses_ai())
+        .then(|| review_masks::source_key(item))
+        .transpose()?;
     let _lease = selected.lock_models()?;
     let views = masks::image_views(&item.source)?;
     let roles = selected.pair_images(&views, false)?;
@@ -125,8 +129,23 @@ pub(super) fn prepare_stills(
         // A lossless extension is mandatory: JPEG re-encoding can spread
         // an ignored color into adjacent valid pixels before training.
         let name = format!("{prefix}{index:010}.png");
-        let prepared = masks::prepare_material_view(
-            root, &name, &view.path, &roles, target, !erp, cancel, brush, &mut batch,
+        let prepared = masks::prepare_reviewable_view(
+            root,
+            &name,
+            &view.path,
+            &roles,
+            target,
+            !erp,
+            cancel,
+            brush,
+            &mut batch,
+            review_key.as_deref().map(|key| review_masks::Freeze {
+                work: root,
+                key,
+                frame: index as u64,
+                roles: &roles,
+                lens_native: None,
+            }),
         )?;
         receipt.views.insert(name.clone(), prepared);
         names.push(name);
@@ -231,25 +250,25 @@ impl PipelineRunner {
             }
             Some(InputSource::Video { path }) => {
                 self.authorize_external_path(path)?;
-                let mask_video = crate::engines::ffprobe::probe_video(
+                let mask_video = Box::pin(crate::engines::ffprobe::probe_video(
                     &self.engines.ffprobe,
                     path,
                     None,
                     &self.process_manager,
-                )
+                ))
                 .await?;
                 masks::check_video_metadata(video, &mask_video)?;
-                let times = crate::video::panorama::read_actual_frame_times(
+                let times = Box::pin(crate::video::panorama::read_actual_frame_times(
                     &self.engines.ffprobe,
                     path,
                     &mask_video,
                     &self.process_manager,
                     FrameTiming::Synchronized,
-                )
+                ))
                 .await?;
                 let selected = aligned_video_frames(selected, &times, video.total_frames)?;
                 let output = raw.join("frames");
-                let extracted = crate::engines::ffmpeg::extract_lossless_selected_frames(
+                let extracted = Box::pin(crate::engines::ffmpeg::extract_lossless_selected_frames(
                     &self.engines.ffmpeg,
                     path,
                     &output,
@@ -261,7 +280,7 @@ impl PipelineRunner {
                     FrameTiming::Synchronized,
                     false,
                     None,
-                )
+                ))
                 .await?;
                 if extracted.frame_count != selected.len() as u64 {
                     return Err(timeline());
@@ -347,6 +366,10 @@ impl PipelineRunner {
         let binding = binding.to_owned();
         let out = output.to_owned();
         let lens_ai = paired && roles.uses_ai();
+        let review_key = (self.stage_control.agent_review && roles.uses_ai())
+            .then(|| review_masks::source_key(item))
+            .transpose()?;
+        let lens_native = lens_ai.then(|| crate::video::scaled_video_dimensions(video, u32::MAX));
         let dimensions = insv_rig::masks::dimensions(item, video, target, paired);
         let mut selections = if lens_ai {
             // The eyes must see the exact same decoded PTS / original-index
@@ -402,7 +425,7 @@ impl PipelineRunner {
                         &cancel,
                     )?;
                 }
-                let mut view = masks::prepare_material_view(
+                let mut view = masks::prepare_reviewable_view(
                     &out,
                     name,
                     file,
@@ -412,6 +435,13 @@ impl PipelineRunner {
                     &cancel,
                     &brush,
                     &mut batch,
+                    review_key.as_deref().map(|key| review_masks::Freeze {
+                        work: &owner.work,
+                        key,
+                        frame: frames[index],
+                        roles,
+                        lens_native,
+                    }),
                 )?;
                 view.lens_masks = selection.map(|s| Box::new(s.masks));
                 if view.usable_pixels == 0 && lens_ai {
@@ -547,7 +577,7 @@ impl PipelineRunner {
         let result = async {
             let source = raw.join("source/frames");
             let dimensions = insv_rig::masks::dimensions(item, video, target, paired);
-            let extracted = crate::engines::ffmpeg::extract_lossless_selected_frames(
+            let extracted = Box::pin(crate::engines::ffmpeg::extract_lossless_selected_frames(
                 &self.engines.ffmpeg,
                 item.source.path(),
                 &source,
@@ -559,7 +589,7 @@ impl PipelineRunner {
                 timing,
                 false,
                 self.insv_gpu_target(item.source.path()).await,
-            )
+            ))
             .await?;
             if extracted.frame_count != selected.len() as u64 {
                 return Err(timeline());

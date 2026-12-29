@@ -1,5 +1,5 @@
 //! Bounded, application-owned UI notification buffers. Durable logs stay on disk.
-use super::{TaskRecord, TaskStatus};
+use super::{TaskError, TaskRecord, TaskStatus};
 use crate::pipeline::{EventKind, PipelineEvent, PipelineStage};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -15,6 +15,10 @@ pub(super) const MAX_PENDING_LOG_BYTES: usize = 64 * 1024;
 /// Only fields consumed by the UI. Full records remain available to query tools.
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_created: Option<bool>,
     /// The immutable request is available even if creation failed before a
     /// project checkpoint was written. Expose only explicit mask selections
     /// to the local read-only detail, without inventing historical defaults.
@@ -31,6 +35,8 @@ pub struct TaskView {
     pub input_path: PathBuf,
     pub input_type: crate::project::ProjectInputType,
     pub quality: crate::presets::Quality,
+    #[serde(skip_serializing_if = "is_false")]
+    pub custom_training: bool,
     pub source: Option<String>,
     pub task_kind: String,
     pub source_project_id: Option<Uuid>,
@@ -72,15 +78,77 @@ fn is_false(value: &bool) -> bool {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RunView {
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_created: Option<bool>,
+    pub status: Option<TaskStatus>,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
     pub run_id: Uuid,
     pub kind: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<PipelineStage>,
+    #[serde(skip_serializing_if = "VecDeque::is_empty")]
+    pub step_history: VecDeque<super::RunStep>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<TaskError>,
+    /// The journal itself is paged by task_id + run_id on demand.
+    #[serde(skip_serializing_if = "is_false")]
+    pub has_activity: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_observations: Option<Box<crate::pipeline::run_observation::RunObservations>>,
+}
+
+fn display_error(task: &TaskRecord, error: &TaskError) -> TaskError {
+    use crate::diagnostics::redact::{private_values, sanitize};
+    let mut paths = vec![task.input_path.clone(), task.projects_root.clone()];
+    paths.extend(task.project_path.iter().cloned());
+    let mut summary = error.clone();
+    // Preserve the primary error at the start of a multiline diagnostic.
+    // Sanitize the complete message before cutting through a path or token.
+    summary.message = sanitize(&error.message, &private_values(&paths));
+    if let Some((offset, _)) = summary.message.char_indices().nth(512) {
+        summary.message.truncate(offset);
+        summary.message.push('…');
+    }
+    // Log names can be derived from arbitrary filenames. The desktop already
+    // looks up registered sources by execution identity when opening details.
+    summary.log_sources.clear();
+    summary
+}
+
+impl RunView {
+    fn from_run(task: &TaskRecord, run: &super::TaskRun) -> Self {
+        let current = Some(run.run_id) == task.run_id;
+        Self {
+            source: run.source.clone(),
+            agent_created: run.agent_created,
+            status: run.status.or_else(|| current.then_some(task.status)),
+            started_at: run.started_at,
+            ended_at: run.ended_at,
+            run_id: run.run_id,
+            kind: run.kind.clone(),
+            stages: run.stages.clone(),
+            step_history: run.desktop_steps(),
+            error: run
+                .error
+                .as_ref()
+                .or_else(|| task.current_run_error(run))
+                .map(|error| display_error(task, error)),
+            has_activity: !task.project_deleted && run.logs.values().any(|log| log.activity),
+            run_observations: run.run_observations.clone(),
+        }
+    }
 }
 
 impl From<&TaskRecord> for TaskView {
     fn from(task: &TaskRecord) -> Self {
         Self {
+            agent_created: task.agent_created,
+            review: task
+                .review
+                .as_deref()
+                .map(super::review::ReviewState::summary),
             saved_mask_inputs: task
                 .request_parameters
                 .as_ref()
@@ -124,6 +192,7 @@ impl From<&TaskRecord> for TaskView {
             input_path: task.input_path.clone(),
             input_type: task.input_type,
             quality: task.quality,
+            custom_training: task.custom_training(),
             source: task.source.clone(),
             task_kind: task.task_kind.clone(),
             source_project_id: task.source_project_id,
@@ -149,18 +218,13 @@ impl From<&TaskRecord> for TaskView {
             total: task.total,
             unit: task.unit.clone(),
             eta_seconds: task.eta_seconds,
-            error: task.error.clone(),
+            error: task.error.as_ref().map(|error| display_error(task, error)),
             result: task.result.clone(),
             runs: task
                 .runs
-                .iter()
-                .rev()
-                .find(|run| Some(run.run_id) == task.run_id)
-                .map(|run| RunView {
-                    run_id: run.run_id,
-                    kind: run.kind.clone(),
-                    run_observations: run.run_observations.clone(),
-                })
+                .last()
+                .filter(|r| Some(r.run_id) == task.run_id)
+                .map(|r| RunView::from_run(task, r))
                 .into_iter()
                 .collect(),
             recent_events: Vec::new(),
@@ -172,6 +236,15 @@ impl From<&TaskRecord> for TaskView {
 impl TaskView {
     pub(super) fn snapshot(task: &TaskRecord) -> Self {
         let mut view = Self::from(task);
+        // Only explicit desktop snapshots include the historical rows.
+        // Live log/progress events must stay bounded to their own run.
+        if task.runs.len() != view.runs.len() {
+            view.runs = task
+                .runs
+                .iter()
+                .map(|r| RunView::from_run(task, r))
+                .collect();
+        }
         if task.status.active() {
             // There is only one active generation; retain its bounded live
             // tail for immediate progress and log recovery.

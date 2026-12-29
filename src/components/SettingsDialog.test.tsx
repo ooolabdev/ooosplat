@@ -7,6 +7,7 @@ import { LanguageProvider } from "../i18n";
 import { DEFAULT_APPEARANCE, loadAppearance, useAppearance, type Appearance } from "../app/appearance";
 import { SettingsDialog } from "./SettingsDialog";
 import { getGpuSettings } from "../lib/backend";
+import * as agentApi from "../lib/agentConnections";
 
 vi.mock("../lib/maskModels", () => ({ useMaskModels: () => ({ items: [] }) }));
 
@@ -104,7 +105,7 @@ describe("SettingsDialog", () => {
     /></LanguageProvider>));
 
     const tabs = container.querySelectorAll<HTMLButtonElement>('[role="tab"]');
-    expect(Array.from(tabs, tab => tab.textContent)).toEqual(["界面", "硬件", "组件管理", "版本更新", "隐私", "MCP"]);
+    expect(Array.from(tabs, tab => tab.textContent)).toEqual(["界面", "硬件", "组件管理", "版本更新", "隐私", "Agent 接入"]);
     await act(async () => tabs[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
     expect(tabs[1].getAttribute("aria-selected")).toBe("true");
     await act(async () => tabs[1].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
@@ -152,6 +153,36 @@ describe("SettingsDialog", () => {
     await act(async () => container.querySelector<HTMLButtonElement>('#settings-tab-privacy')!.click());
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("damaged telemetry settings");
     expect(container.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("finds Agent connections by client name or alias and jumps to MCP settings on an exact MCP search", async () => {
+    window.localStorage.setItem("ooo-splat-language", "en");
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    mounted.push({ root, container });
+    const read = vi.spyOn(agentApi, "getAgentIntegrations").mockResolvedValue({
+      clients: agentApi.agentClients.map(client => ({ client, state: "available" })), onboarded: false,
+    });
+    try {
+      await act(async () => root.render(<LanguageProvider><TestSettings /></LanguageProvider>));
+      const input = container.querySelector<HTMLInputElement>('[type="search"]')!;
+      for (const query of ["claude", "WorkBuddy", "DSH", "codex", "MCP"]) {
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, query);
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        expect(container.querySelector('[role="tab"]')?.textContent).toBe("Agent connections");
+      }
+      expect(read).not.toHaveBeenCalled();
+      await act(async () => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+      expect(read).toHaveBeenCalledOnce();
+      expect(document.activeElement?.id).toBe("settings-tab-mcp");
+      expect(container.querySelector(".settings-heading")?.textContent).toContain("Agent connections");
+      expect(container.querySelector('[data-agent-action="advanced"]')?.getAttribute("aria-expanded")).toBe("true");
+      expect(container.querySelector(".mcp-settings")).not.toBeNull();
+      expect(container.querySelector('[data-agent-action="dismiss"]')).toBeNull();
+    } finally { read.mockRestore(); }
   });
 
   it("defaults to light for legacy preferences and follows changes only in system mode", async () => {

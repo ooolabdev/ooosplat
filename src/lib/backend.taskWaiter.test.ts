@@ -9,6 +9,9 @@ vi.mock('@tauri-apps/api/event', () => ({ listen: mocks.listen }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ confirm: vi.fn(), open: vi.fn(), save: vi.fn() }));
 vi.mock('@tauri-apps/plugin-opener', () => ({ revealItemInDir: vi.fn() }));
 import { continueTaskPipeline, resumePipeline, startInputsPipeline, startPipeline, startReshootPipeline } from './backend';
+import { beginGaussianHtmlExport, beginGaussianImport, beginGaussianVideoExport, cancelSharedTask, relinkImportedProject } from './backend';
+import { isTaskAdmissionConflict } from './taskAdmission';
+import { setDesktopControl, stopAndExitDesktop, getDesktopSnapshot, watchGaussianCancellation } from './desktopControl';
 
 const result: PipelineResult = {
   projectId: 'project', projectPath: 'E:/project', finalPly: 'E:/project/final.ply',
@@ -46,6 +49,79 @@ afterEach(() => {
 });
 
 describe('identified task result waiter', () => {
+  it.each(['CONTROL_CHANGED','CONTROL_NOT_GRANTED','ACTIVE_CHANGED','CLIENT_EXITING','CLIENT_NOT_READY','TASK_BUSY','STALE_RUN_ID'])(
+    'distinguishes %s from an execution failure', code => {
+      expect(isTaskAdmissionConflict({ code })).toBe(true);
+      expect(isTaskAdmissionConflict({ code: 'pipeline_failed' })).toBe(false);
+    });
+
+  it('releases the waiter at a validated stop point without returning a final model', async () => {
+    mocks.invoke.mockResolvedValueOnce(receipt()).mockResolvedValueOnce(task());
+    const pending = continueTaskPipeline('task', 'old-run', null, 9);
+    const failure = expect(pending).rejects.toEqual({ code: 'TASK_WAITING', taskId: 'task', runId: 'current-run', projectId: 'project' });
+    await flush();
+    emit(task({ status: 'waiting', revision: 11, substage: 'reconstruction' }));
+    await failure;
+    expect(unsubscribe).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('sends the captured control revision on all GUI admissions, including zero', async () => {
+    mocks.invoke.mockImplementation(async (command: string) => {
+      if (command === 'create_gui_task') return task();
+      if (command === 'get_shared_task') return task({ status: 'completed', result });
+      return receipt();
+    });
+    await startInputsPipeline({ mode: 'materials', items: [] }, 'balanced', 'root', 'draft',
+      { version: 8, autoRetryEnabled: true, frameSamplingRatio: null }, null, undefined, null, 0);
+    await startPipeline('clip', 'balanced', 'root', true, 'draft', undefined, undefined, undefined, undefined, undefined, 1);
+    await resumePipeline('project', 'run', null, 2);
+    await startReshootPipeline({ sourceProjectId: 'project', reshootPath: 'clip', inputType: 'video', projectsRoot: 'root' }, 3);
+    await continueTaskPipeline('task', 'run', null, 4);
+    await cancelSharedTask('task', 'run', 5);
+    await beginGaussianVideoExport('project', 'portrait', 8, 6);
+    await beginGaussianHtmlExport('project', 8, {} as import('../types/pipeline').GaussianHtmlView, 'en', 7);
+    await beginGaussianImport({ probeId: 'probe', modelId: 'model', colmapId: null, projectName: 'name' }, 8);
+    await relinkImportedProject('project', 'selection', 9);
+    expect(mocks.invoke.mock.calls.filter(([command]) => command !== 'get_shared_task').map(([command, args]) =>
+      [command, args.controlRevision])).toEqual([
+      ['start_gui_inputs', 0], ['create_gui_task', 1], ['start_gui_task', 1], ['resume_gui_task', 2],
+      ['start_gui_reshoot', 3], ['start_gui_task', 4], ['cancel_shared_task', 5],
+      ['begin_gaussian_video_export', 6], ['begin_gaussian_html_export', 7], ['begin_gaussian_import', 8],
+      ['relink_imported_project', 9],
+    ]);
+  });
+
+  it('binds both control transfer and native exit to the exact active work, including explicit idle nulls', async () => {
+    for (const [active, activeRunId] of [[null, null], ['operation', null], ['task', 'run']] as const) {
+      const snapshot = { revision: 1, agent: true, connected: true, offline: false, settling: false, active, activeRunId, operations: [] };
+      mocks.invoke.mockResolvedValueOnce(snapshot);
+      const target = await getDesktopSnapshot();
+      const expected = { revision: 1, expectedActive: active, expectedRunId: activeRunId };
+      await setDesktopControl(target, false, true);
+      expect(mocks.invoke).toHaveBeenLastCalledWith('set_desktop_control', { ...expected, agent: false, stop: true });
+      await stopAndExitDesktop(target);
+      expect(mocks.invoke).toHaveBeenLastCalledWith('stop_and_exit_desktop', expected);
+    }
+    mocks.invoke.mockResolvedValueOnce({ agent: false, revision: 0 });
+    await expect(getDesktopSnapshot()).rejects.toThrow('Invalid desktop snapshot');
+  });
+
+  it('keeps an early video cancellation only for its exact reservation', async () => {
+    const abort = vi.fn();
+    const watch = await watchGaussianCancellation('video', abort);
+    const [event, notify] = mocks.listen.mock.calls[0];
+    expect(event).toBe('gaussian-video-export-cancel-requested');
+    notify({ payload: { exportId: 'other' } });
+    notify({ payload: { exportId: 'video' } });
+    expect(abort).not.toHaveBeenCalled();
+    watch.bind('video');
+    notify({ payload: { exportId: 'video' } });
+    watch.release();
+    expect(abort).toHaveBeenCalledOnce();
+    expect(unsubscribe).toHaveBeenCalledOnce();
+  });
+
   it.each(['failed', 'cancelled', 'interrupted', 'completed'] as const)('ignores a delayed old-run %s event and accepts only the admitted result', async status => {
     let snapshot!: (value: SharedTask) => void;
     mocks.invoke.mockResolvedValueOnce(receipt()).mockImplementationOnce(() => new Promise(resolve => { snapshot = resolve; }));

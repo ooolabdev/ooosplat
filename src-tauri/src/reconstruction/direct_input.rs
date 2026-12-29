@@ -1041,7 +1041,13 @@ pub fn inspect(input: &ColmapInput) -> Result<Inspection> {
             return Ok(value.clone());
         }
     }
-    let value = inspect_impl(input)?;
+    // A missing or incompatible feature cache does not prevent training.
+    let value = inspect_impl(input, |model| {
+        Ok(input
+            .database
+            .as_ref()
+            .is_some_and(|db| database_matches(db, model).unwrap_or(false)))
+    })?;
     let stamp = quick_stamp(input, &value.names)?;
     if cache.len() >= 8 {
         cache.pop_front();
@@ -1101,7 +1107,25 @@ fn quick_stamp(input: &ColmapInput, names: &[String]) -> Result<String> {
     }
     Ok(format!("{:x}", hash.finalize()))
 }
-fn inspect_impl(input: &ColmapInput) -> Result<Inspection> {
+
+/// Check the paired database against the exact model read here, inside the
+/// same change-detection window. Never cache this as a flat reshoot proof.
+pub(crate) fn validate_rig_publication(
+    input: &ColmapInput,
+    validate: impl FnOnce(&Path, &Model) -> Result<()>,
+) -> Result<()> {
+    let database = input.database.as_deref().ok_or_else(invalid)?;
+    inspect_impl(input, |model| {
+        validate(database, model)?;
+        Ok(false)
+    })?;
+    Ok(())
+}
+
+fn inspect_impl(
+    input: &ColmapInput,
+    check_database: impl FnOnce(&Model) -> Result<bool>,
+) -> Result<Inspection> {
     let model_stamp = quick_stamp(input, &[])?;
     let model = read_model(&input.model)?;
     if quick_stamp(input, &[])? != model_stamp {
@@ -1201,10 +1225,7 @@ fn inspect_impl(input: &ColmapInput) -> Result<Inspection> {
         return Err(SplatError::Process("INPUT_CHANGED".into()));
     }
     // A database must preserve feature observation indices, not merely file names.
-    let reshoot_eligible = input
-        .database
-        .as_ref()
-        .is_some_and(|db| database_matches(db, &model).unwrap_or(false));
+    let reshoot_eligible = check_database(&model)?;
     if quick_stamp(input, &names)? != before {
         return Err(SplatError::Process("INPUT_CHANGED".into()));
     }
@@ -1225,6 +1246,36 @@ fn inspect_impl(input: &ColmapInput) -> Result<Inspection> {
         names,
     })
 }
+
+/// A feature index in a sparse track refers to the same row in the database.
+/// For an unregistered image there is no track, but its matrix must be valid.
+pub(crate) fn keypoints_match(
+    rows: usize,
+    columns: usize,
+    data: &[u8],
+    observations: Option<&[Observation]>,
+) -> bool {
+    if !(2..=6).contains(&columns)
+        || rows.checked_mul(columns * 4) != Some(data.len())
+        || observations.is_some_and(|points| points.len() != rows)
+    {
+        return false;
+    }
+    for (index, bytes) in data.chunks_exact(columns * 4).enumerate() {
+        let x = f32::from_le_bytes(bytes[..4].try_into().unwrap()) as f64;
+        let y = f32::from_le_bytes(bytes[4..8].try_into().unwrap()) as f64;
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        if let Some(points) = observations {
+            if (x - points[index].x).abs() > 0.001 || (y - points[index].y).abs() > 0.001 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn database_matches(path: &Path, model: &Model) -> Result<bool> {
     let db = open_immutable_database(path)?;
     for camera in &model.cameras {
@@ -1291,27 +1342,13 @@ fn database_matches(path: &Path, model: &Model) -> Result<bool> {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(database_read_error)?;
-        let data = data.unwrap_or_default();
-        if !(2..=6).contains(&columns)
-            || data.len()
-                != i.observations
-                    .len()
-                    .checked_mul(columns)
-                    .and_then(|n| n.checked_mul(4))
-                    .ok_or_else(invalid)?
-        {
+        if !keypoints_match(
+            i.observations.len(),
+            columns,
+            &data.unwrap_or_default(),
+            Some(&i.observations),
+        ) {
             return Ok(false);
-        }
-        for (point, bytes) in i.observations.iter().zip(data.chunks_exact(columns * 4)) {
-            let x = f32::from_le_bytes(bytes[..4].try_into().unwrap()) as f64;
-            let y = f32::from_le_bytes(bytes[4..8].try_into().unwrap()) as f64;
-            if !x.is_finite()
-                || !y.is_finite()
-                || (x - point.x).abs() > 0.001
-                || (y - point.y).abs() > 0.001
-            {
-                return Ok(false);
-            }
         }
         let (rows, columns, bytes): (usize, usize, Option<usize>) = db
             .query_row(

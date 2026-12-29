@@ -2,7 +2,7 @@ export type Quality = "fast" | "balanced" | "high";
 export interface GenerationPolicy { version: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9; autoRetryEnabled: boolean; geometryAssistanceEnabled?: boolean; frameSamplingRatio: number | null; frameSamplingFps?:number|null; }
 export type EngineKind = "ffmpeg" | "ffprobe" | "colmap" | "brush";
 export type RunPhase = "idle" | "analyzing" | "running" | "completed" | "failed" | "cancelled";
-export type ProjectStatus = "running" | "completed" | "failed" | "cancelled" | "interrupted";
+export type ProjectStatus = "running" | "completed" | "failed" | "cancelled" | "interrupted" | "waiting";
 
 export type ColmapBackend = "cpu" | "gpu";
 export type GpuDetectionState = "ready" | "temporarilyUnavailable" | "unavailable";
@@ -214,7 +214,8 @@ export interface PipelineResult {
 export interface ProjectSummary {
   id: string;
   workspaceTaskId?: string | null;
-  taskKind?: "generation" | "reshoot" | "import";
+  taskKind?: "generation" | "reshoot" | "import" | "steps";
+  adoptedArtifactId?: string | null;
   name: string;
   status: ProjectStatus;
   projectPath: string;

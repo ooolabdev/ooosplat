@@ -1,5 +1,7 @@
 # MCP 生成与模型导出升级验证
 
+> 本文记录历史版本的验收结果，工具数量以当时的版本为准。当前分支的 21 个工具、Agent 接管与审核协议见 [MCP 接口说明](mcp-v1.md)。
+
 ## 0.9.0 适配与 Issue #95 — 2026-11-30
 
 - `get_app_status.engines[].cpu_only` 的 `boolean/null` 输出声明与 `EngineStatus::cpu_only` 一致；保留 `true`、`false` 和未知／不适用，不改变引擎选择。使用实际 rmcp HTTP 客户端的工具发现结果校验结构化响应，同时回放报告中的 macOS 空值组合；旧布尔专用声明的负对照必须失败。

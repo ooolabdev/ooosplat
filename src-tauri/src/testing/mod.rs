@@ -102,6 +102,8 @@ pub struct Fault {
     #[serde(default)]
     pub cpu_preflight_ms: Option<u64>,
     pub gpu_probe_ms: Option<u64>,
+    /// Emit a Brush iteration through the real observer before entering a test gate.
+    pub training_iteration: Option<u64>,
     #[serde(default)]
     pub registered: Option<usize>,
     #[serde(default)]
@@ -115,6 +117,12 @@ pub struct Fault {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Scenario {
     pub name: String,
+    /// Opt-in dense registration fixture for review routing.
+    #[serde(default)]
+    pub review_fixture: bool,
+    /// Explicit simulated segmentation worker; never load real weights.
+    #[serde(default)]
+    pub mask_fixture: bool,
     pub inputs: Vec<InputFixture>,
     pub allowed_operations: Vec<String>,
     #[serde(default)]
@@ -347,6 +355,27 @@ pub fn engines_root() -> Result<PathBuf> {
 }
 pub fn bundled_geometry() -> bool {
     HARNESS.get().is_some_and(|h| h.scenario.geometry_bundled)
+}
+
+pub(crate) fn mask_fixture() -> bool {
+    HARNESS.get().is_some_and(|h| h.scenario.mask_fixture)
+}
+
+/// Simulate only the selection, before foreground inversion, per-frame
+/// corrections, alpha composition, receipt writing and artifact validation.
+pub(crate) fn mask_selection(width: u32, height: u32) -> Result<image::GrayImage> {
+    let h = host()?;
+    if !h.scenario.mask_fixture || width < 4 || height == 0 {
+        return Err(invalid("mask inference not declared or invalid fixture"));
+    }
+    save_evidence(
+        &h.root
+            .join(format!("mask-call-{}.json", uuid::Uuid::new_v4())),
+        &serde_json::json!({"width":width,"height":height,"selectedColumns":width/4}),
+    )?;
+    Ok(image::GrayImage::from_fn(width, height, |x, _| {
+        image::Luma([if x < width / 4 { 255 } else { 0 }])
+    }))
 }
 pub fn geometry_manifest() -> Option<PathBuf> {
     HARNESS

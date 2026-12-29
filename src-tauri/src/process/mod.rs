@@ -507,13 +507,15 @@ impl ProcessManager {
         let _active = ActiveRunGuard::new(&self.active_runs);
         #[cfg(feature = "e2e")]
         if crate::testing::enabled() {
-            return crate::testing::execute(
+            // The simulator has one dispatch future for every engine. Keep
+            // it out of the already nested pipeline and Bridge futures.
+            return Box::pin(crate::testing::execute(
                 spec,
                 environment,
                 self.lifecycle.clone(),
                 self.cancellation.clone(),
                 self.complete_stdout_limit,
-            )
+            ))
             .await;
         }
         if !spec.executable.is_file() {

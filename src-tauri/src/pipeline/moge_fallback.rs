@@ -898,7 +898,9 @@ pub(super) fn check_no_output(paths: &ProjectPaths, state: &PipelineStateFile) -
     let folder = paths
         .work
         .join("brush")
-        .join(format!("collection-training-{attempt}"));
+        .join(crate::pipeline::stage_control::training_dir_name(
+            state, attempt,
+        ));
     if artifacts::has_training_output(state)
         || paths
             .work
@@ -1130,6 +1132,11 @@ async fn adapt_budget(
             } else {
                 old_edge
             };
+            let edge = edge.min(
+                crate::pipeline::stage_control::overrides(state)
+                    .max_resolution
+                    .unwrap_or(u32::MAX),
+            );
             let new_input = input(base, edge);
             let token = cancel.clone();
             let budget =
@@ -1137,7 +1144,7 @@ async fn adapt_budget(
             let mut template = original;
             template.preset.max_resolution = edge;
             let protection_enabled = protection.hardware_cap.is_some();
-            splat_budget::apply_current_budget(
+            splat_budget::apply_current_budget_with_limit(
                 &mut state.brush_training,
                 budget,
                 template,
@@ -1145,6 +1152,7 @@ async fn adapt_budget(
                 initial,
                 protection_enabled,
                 protection.storage,
+                protection.user_max_splats,
             )?;
             state.brush_training.initial_resolved = Some(original);
         }

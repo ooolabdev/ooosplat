@@ -1,8 +1,10 @@
 #![recursion_limit = "256"]
 
+mod agent_integrations;
 mod appearance;
 mod auxiliary_log;
 pub mod commands;
+pub mod desktop;
 pub mod diagnostics;
 pub mod engines;
 pub mod error;
@@ -25,6 +27,14 @@ pub mod video;
 compile_error!("The e2e harness must never be included in a release build");
 #[cfg(feature = "e2e")]
 pub mod testing;
+
+#[cfg(all(
+    ooosplat_native_qa,
+    any(not(windows), not(debug_assertions), feature = "e2e", test)
+))]
+compile_error!("Native QA cannot be used in release, simulated or unit-test builds");
+#[cfg(ooosplat_native_qa)]
+mod native_qa;
 
 #[cfg(all(test, windows, target_env = "msvc"))]
 mod windows_manifest_tests {
@@ -66,6 +76,8 @@ pub fn run_app() {
     let builder = tauri::Builder::default();
     #[allow(unused_mut)]
     let mut context = tauri::generate_context!();
+    #[cfg(ooosplat_native_qa)]
+    native_qa::verify_app(&context.config().identifier);
     #[cfg(feature = "e2e")]
     testing::configure_context(&mut context).expect("isolated WebView2 configuration");
     #[cfg(windows)]
@@ -96,6 +108,14 @@ pub fn run_app() {
         .manage(imports::ImportController::default())
         .manage(mask_models::Transfers::default())
         .manage(pipeline::mask_preview::Previews::default())
+        .on_window_event(|window, event| {
+            use tauri::Manager;
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" && !desktop::can_close(window.app_handle()) {
+                    api.prevent_close();
+                }
+            }
+        })
         .on_page_load(|webview, payload| {
             use tauri::Manager;
             if webview.label() == "main"
@@ -118,13 +138,27 @@ pub fn run_app() {
             tasks.spawn_checkpoint_writer();
             let mcp = app.state::<mcp::McpController>().inner().clone();
             let handle = app.handle().clone();
+            let server = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = desktop::transport::serve(server).await {
+                    tracing::error!(code=%error.code,"Local command transport unavailable");
+                }
+            });
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = tasks.initialize().await {
                     tracing::error!(code=%e.code,"Task registry initialization failed");
+                    return;
                 }
                 if let Err(e) = tasks.import_projects().await {
                     tracing::warn!(code=%e.code,"Some legacy projects could not be imported");
                 }
+                if let Err(e) = tasks.operations.load(&tasks).await {
+                    tracing::error!(code=%e.code,"Could not restore operation receipts");
+                    return;
+                }
+                tasks.control.ready();
+                tasks.spawn_review_expiry();
+                agent_integrations::refresh_managed();
                 if let Ok(settings) = project::catalog::load_settings().await {
                     if settings.mcp.enabled {
                         let _ = mcp.configure(handle, settings.mcp).await;
@@ -135,6 +169,19 @@ pub fn run_app() {
         })
         .manage(mcp::McpController::default())
         .invoke_handler(tauri::generate_handler![
+            desktop::desktop_snapshot,
+            desktop::project_step_results,
+            desktop::decide_project_step,
+            agent_integrations::agent_integrations,
+            agent_integrations::agent_connection_guide,
+            agent_integrations::manage_agent_integration,
+            agent_integrations::dismiss_agent_onboarding,
+            desktop::list_reconstruction_candidates,
+            desktop::inspect_reconstruction_candidate,
+            desktop::decide_reconstruction_candidate,
+            desktop::set_desktop_control,
+            desktop::cancel_desktop_operation,
+            desktop::stop_and_exit_desktop,
             appearance::get_appearance,
             appearance::set_appearance,
             #[cfg(windows)]
@@ -245,8 +292,14 @@ pub fn run_app() {
         ])
         .build(context)
         .expect("failed to build OOOSplat")
-        .run(|_, event| {
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { ref api, .. } = event {
+                if !desktop::can_close(app) {
+                    api.prevent_exit();
+                }
+            }
             if matches!(event, tauri::RunEvent::Exit) {
+                desktop::transport::shutdown();
                 // Exit is final (a window close request can be vetoed). Give
                 // owned probe jobs time to reap, including the Unix TERM grace.
                 tauri::async_runtime::block_on(async {

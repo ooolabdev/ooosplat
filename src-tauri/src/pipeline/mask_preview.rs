@@ -350,6 +350,7 @@ impl Media {
 struct Request {
     id: Uuid,
     session: Option<Uuid>,
+    page_epoch: u64,
     process: ProcessManager,
 }
 
@@ -358,6 +359,7 @@ type Slot = Mutex<Option<Request>>;
 #[derive(Default)]
 pub(crate) struct Previews {
     view: Slot,
+    inference: Slot,
     strip: Slot,
     map: Slot,
     custom: Slot,
@@ -422,13 +424,19 @@ fn begin<'a>(
     id: Uuid,
     session: Option<Uuid>,
     process: &ProcessManager,
+    page_epoch: u64,
 ) -> Result<Active<'a>> {
     let request = Request {
         id,
         session,
+        page_epoch,
         process: process.clone(),
     };
-    if let Some(previous) = slot.lock().map_err(|_| failed())?.replace(request) {
+    let mut current = slot.lock().map_err(|_| failed())?;
+    if current.as_ref().is_some_and(|r| r.page_epoch > page_epoch) {
+        return Err(SplatError::Cancelled);
+    }
+    if let Some(previous) = current.replace(request) {
         previous.process.cancel();
     }
     Ok(Active(slot, id))
@@ -452,17 +460,21 @@ fn changed() -> SplatError {
     SplatError::Process(IDENTITY_ERROR.into())
 }
 
-#[tauri::command]
-pub(crate) fn cancel_mask_preview(previews: tauri::State<'_, Previews>, id: Uuid) {
+pub(crate) fn cancel_unloaded_masks(previews: tauri::State<'_, Previews>, epoch: u64) {
+    cancel_matching(&previews, |r| r.page_epoch < epoch);
+}
+
+fn cancel_matching(previews: &Previews, matches: impl Fn(&Request) -> bool) {
     for slot in [
         &previews.view,
+        &previews.inference,
         &previews.strip,
         &previews.map,
         &previews.custom,
         &previews.batch,
     ] {
         if let Ok(current) = slot.lock() {
-            if let Some(request) = current.as_ref().filter(|v| v.id == id) {
+            if let Some(request) = current.as_ref().filter(|v| matches(v)) {
                 request.process.cancel();
             }
         }
@@ -470,19 +482,13 @@ pub(crate) fn cancel_mask_preview(previews: tauri::State<'_, Previews>, id: Uuid
 }
 
 #[tauri::command]
+pub(crate) fn cancel_mask_preview(previews: tauri::State<'_, Previews>, id: Uuid) {
+    cancel_matching(&previews, |r| r.id == id);
+}
+
+#[tauri::command]
 pub(crate) fn release_mask_view(previews: tauri::State<'_, Previews>, session: Uuid) {
-    for slot in [
-        &previews.view,
-        &previews.map,
-        &previews.custom,
-        &previews.batch,
-    ] {
-        if let Ok(current) = slot.lock() {
-            if let Some(request) = current.as_ref().filter(|v| v.session == Some(session)) {
-                request.process.cancel();
-            }
-        }
-    }
+    cancel_matching(&previews, |r| r.session == Some(session));
     if let Ok(mut slot) = previews.media.lock() {
         let owned = slot.as_ref().is_some_and(|media| {
             media
@@ -542,7 +548,13 @@ pub(crate) async fn mask_lens_map(
         return Err(failed());
     }
     let process = ProcessManager::new();
-    let _active = begin(&previews.map, id, Some(session), &process)?;
+    let _active = begin(
+        &previews.map,
+        id,
+        Some(session),
+        &process,
+        crate::commands::gui_page_epoch(&app),
+    )?;
     let cancel = process.child_token();
     let media = previews.admit(source, identity, &cancel).await?;
     let selected = media.select(Some(session), frame, &cancel)?;
@@ -570,7 +582,13 @@ pub(crate) async fn mask_filmstrip(
         return Err(failed());
     }
     let process = ProcessManager::new();
-    let _active = begin(&previews.strip, id, None, &process)?;
+    let _active = begin(
+        &previews.strip,
+        id,
+        None,
+        &process,
+        crate::commands::gui_page_epoch(&app),
+    )?;
     let cancel = process.child_token();
     let media = previews.admit(source, identity, &cancel).await?;
     let mut strip = image::RgbaImage::new(160 * frames.len() as u32, 96);
@@ -700,7 +718,13 @@ pub(crate) async fn mask_custom_preview(
         masks,
     } = preview;
     let process = ProcessManager::new();
-    let _active = begin(&previews.custom, id, Some(session), &process)?;
+    let _active = begin(
+        &previews.custom,
+        id,
+        Some(session),
+        &process,
+        crate::commands::gui_page_epoch(&app),
+    )?;
     let cancel = process.child_token();
     let media = previews.admit(source, identity, &cancel).await?;
     let selected = media.select(Some(session), frame, &cancel)?;
@@ -737,6 +761,27 @@ pub(crate) async fn mask_preview(
     app: tauri::AppHandle,
     previews: tauri::State<'_, Previews>,
     preview: Preview,
+    control_revision: Option<u64>,
+) -> std::result::Result<Response, tauri::ipc::InvokeError> {
+    let epoch = crate::commands::gui_page_epoch(&app);
+    // Admission precedes touching a slot. A busy or stale submission must not
+    // displace an inference that has already been accepted.
+    let permit = preview
+        .recipe
+        .as_ref()
+        .map(|_| crate::desktop::reserve_at(&app, "gui", "mask", control_revision))
+        .transpose()?;
+    render_preview(&app, &previews, preview, epoch, permit)
+        .await
+        .map_err(Into::into)
+}
+
+async fn render_preview(
+    app: &tauri::AppHandle,
+    previews: &Previews,
+    preview: Preview,
+    epoch: u64,
+    permit: Option<crate::desktop::Permit>,
 ) -> Result<Response> {
     let Preview {
         id,
@@ -750,9 +795,15 @@ pub(crate) async fn mask_preview(
         lenses,
         rig_side,
     } = preview;
-    let engines = crate::commands::paths_for_app(&app);
-    let process = ProcessManager::new();
-    let _active = begin(&previews.view, id, session, &process)?;
+    let engines = crate::commands::paths_for_app(app);
+    let (slot, process) = match &permit {
+        Some(p) => (&previews.inference, p.process().clone()),
+        None => (&previews.view, ProcessManager::new()),
+    };
+    let _active = begin(slot, id, session, &process, epoch)?;
+    if epoch != crate::commands::gui_page_epoch(app) {
+        return Err(SplatError::Cancelled);
+    }
     let cancel = process.child_token();
     let media = previews.admit(source, identity, &cancel).await?;
     let selected = media.select(session, frame, &cancel)?;
@@ -778,9 +829,12 @@ pub(crate) async fn mask_preview(
             let requested = requested.clone();
             let views = Box::pin(batch::LensViews::new(&media, info, rig_side, &cancel)).await?;
             let pair = Box::pin(views.preview(&media, &selected, &engines, &process)).await?;
+            check(&cancel)?;
             let mut batch = Box::pin(Batch::standalone(&engines, gpu.as_ref())).await;
             batch.enable_preview_cache();
             return blocking(move || {
+                let _permit = permit;
+                check(&cancel)?;
                 let pixels = views.mask(
                     frame,
                     &pair,
@@ -811,6 +865,9 @@ pub(crate) async fn mask_preview(
     let mut batch = Batch::standalone(&engines, gpu.as_ref().filter(|_| recipe.is_some())).await;
     batch.enable_preview_cache();
     blocking(move || {
+        // A blocking inference must retain the reservation even if the IPC
+        // consumer goes away before the worker has stopped.
+        let _permit = permit;
         check(&cancel)?;
         let mask;
         let image = if let Some(recipe) = recipe {
@@ -864,15 +921,61 @@ mod tests {
     }
 
     #[test]
+    fn read_only_photos_do_not_replace_ai_and_old_page_cleanup_skips_the_new_view() {
+        let control = crate::desktop::Control::default();
+        let permit = control.acquire("gui", "mask", &Default::default()).unwrap();
+        let worker = permit.clone();
+        let previews = Previews::default();
+        let session = Uuid::new_v4();
+        let ai = begin(
+            &previews.inference,
+            Uuid::new_v4(),
+            Some(session),
+            permit.process(),
+            1,
+        )
+        .unwrap();
+        let read = ProcessManager::new();
+        let _view = begin(&previews.view, Uuid::new_v4(), Some(session), &read, 2).unwrap();
+        assert!(!permit.token().is_cancelled());
+        assert!(matches!(
+            begin(
+                &previews.view,
+                Uuid::new_v4(),
+                None,
+                &ProcessManager::new(),
+                1
+            ),
+            Err(SplatError::Cancelled)
+        ));
+        assert_eq!(
+            control
+                .acquire("gui", "mask", &Default::default())
+                .err()
+                .unwrap()
+                .code,
+            "TASK_BUSY"
+        );
+        cancel_matching(&previews, |r| r.page_epoch < 2);
+        assert!(worker.token().is_cancelled());
+        assert!(!read.child_token().is_cancelled());
+        drop(ai);
+        drop(permit);
+        assert!(control.busy());
+        drop(worker);
+        assert!(!control.busy());
+    }
+
+    #[test]
     fn maps_have_an_independent_cancel_slot_and_share_only_the_current_pair() {
         let state = Previews::default();
         let id = Uuid::new_v4();
         let photo = ProcessManager::new();
         let map = ProcessManager::new();
         let next = ProcessManager::new();
-        let _photo = begin(&state.view, Uuid::new_v4(), Some(id), &photo).unwrap();
-        let old = begin(&state.map, Uuid::new_v4(), Some(id), &map).unwrap();
-        let _new = begin(&state.map, Uuid::new_v4(), Some(id), &next).unwrap();
+        let _photo = begin(&state.view, Uuid::new_v4(), Some(id), &photo, 1).unwrap();
+        let old = begin(&state.map, Uuid::new_v4(), Some(id), &map, 1).unwrap();
+        let _new = begin(&state.map, Uuid::new_v4(), Some(id), &next, 1).unwrap();
         drop(old);
         assert!(map.child_token().is_cancelled());
         assert!(!photo.child_token().is_cancelled());

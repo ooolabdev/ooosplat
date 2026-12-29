@@ -563,7 +563,7 @@ fn safe_error_code(error: &SplatError, stage: Option<TelemetryStage>) -> Telemet
             }
         }
         SplatError::Json(_) => TelemetryErrorCode::Unknown,
-        SplatError::Cancelled => TelemetryErrorCode::Unknown,
+        SplatError::Cancelled | SplatError::StageStopped(_) => TelemetryErrorCode::Unknown,
         SplatError::BrushOutOfMemory(_) => TelemetryErrorCode::BrushOutOfMemory,
         SplatError::BrushDeviceLost(_) => TelemetryErrorCode::BrushDeviceLost,
         SplatError::EngineProcess(failure)

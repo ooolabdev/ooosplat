@@ -129,8 +129,38 @@ impl Model {
         })
     }
 }
+/// Passive discovery only. A matching file length is not proof of installation.
+/// Check each directory before looking at its children, including Windows
+/// reparse points. Never open weights, create directories or follow a model link.
+pub(crate) fn installation_hint(model: &Model, profile: &Path) -> &'static str {
+    let root = profile.join("mask-models");
+    let dir = model.dir(&root);
+    for path in [profile, root.as_path(), dir.as_path()] {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if is_link(&meta) || !meta.is_dir() => return "invalid",
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return "missing",
+            Err(_) => return "unknown",
+        }
+    }
+    for file in &model.files {
+        match fs::symlink_metadata(dir.join(file.name())) {
+            Ok(meta) if !is_link(&meta) && meta.is_file() && meta.len() == file.bytes => {}
+            Ok(_) => return "invalid",
+            // A published model directory with missing members is incomplete.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return "invalid",
+            Err(_) => return "unknown",
+        }
+    }
+    "unverified"
+}
+
 // The worker independently verifies every referenced digest before execution.
 pub(crate) async fn verify_installed(text: bool) -> Result<()> {
+    #[cfg(feature = "e2e")]
+    if crate::testing::mask_fixture() {
+        return Ok(());
+    }
     tokio::task::spawn_blocking(move || {
         let _lease = acquire()?;
         let root = root()?;

@@ -651,6 +651,7 @@ impl ProjectManager {
             editing: Default::default(),
             reshoot: None,
             imported: None,
+            steps: None,
         };
         let metadata_path = project.join("project.json");
         atomic_write_json(&metadata_path, &metadata).await?;
@@ -818,6 +819,20 @@ pub async fn atomic_write_json<T: serde::Serialize>(path: &Path, value: &T) -> R
     atomic_write_json_with_context(path, value, &AtomicWriteContext::default()).await
 }
 
+/// Observe cancellation up to the rename, including while the temporary
+/// file is being flushed. Once installed, the selection must report success.
+pub(super) async fn atomic_write_selection(
+    path: &Path,
+    metadata: &ProjectMetadata,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let context = AtomicWriteContext {
+        cancel_before_replace: Some(cancel.clone()),
+        ..Default::default()
+    };
+    atomic_write_json_with_context(path, metadata, &context).await
+}
+
 pub(crate) async fn read_durable_json_bytes(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     let path = path.as_ref().to_path_buf();
     tokio::task::spawn_blocking(move || read_durable_json_bytes_sync(path))
@@ -868,6 +883,7 @@ pub(crate) async fn atomic_write_json_for_preparation<T: serde::Serialize>(
 struct AtomicWriteContext {
     preparation: bool,
     json_role: Option<&'static str>,
+    cancel_before_replace: Option<CancellationToken>,
     // Per-call injection avoids thread-local/global hooks leaking across async
     // tests or unrelated checkpoint writes.
     #[cfg(test)]
@@ -914,11 +930,18 @@ impl AtomicWriteContext {
     }
 
     fn before(&self, step: &'static str) -> Result<()> {
+        if step == "replace_state"
+            && self
+                .cancel_before_replace
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(SplatError::Cancelled);
+        }
         #[cfg(test)]
         if let Some((_, code)) = self.failures.iter().find(|(name, _)| *name == step) {
             return Err(self.error(step, std::io::Error::from_raw_os_error(*code)));
         }
-        let _ = step;
         Ok(())
     }
 

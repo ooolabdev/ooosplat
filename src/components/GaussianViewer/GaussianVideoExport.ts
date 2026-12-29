@@ -142,12 +142,16 @@ export async function encodeGaussianVideo({
   });
   output.addVideoTrack(source, { frameRate: GAUSSIAN_VIDEO_FPS });
 
+  let cancellation: Promise<void> | undefined;
   const cancelOutput = () => {
-    if (output.state !== "canceled" && output.state !== "finalized") void output.cancel();
+    if (output.state !== "canceled" && output.state !== "finalized") {
+      cancellation ??= output.cancel().catch(() => undefined);
+    }
   };
   signal.addEventListener("abort", cancelOutput, { once: true });
 
   try {
+    signal.throwIfAborted();
     await output.start();
     const frameDuration = 1 / GAUSSIAN_VIDEO_FPS;
     for (let frame = 0; frame < GAUSSIAN_VIDEO_FRAME_COUNT; frame += 1) {
@@ -179,9 +183,8 @@ export async function encodeGaussianVideo({
     }
     return new Uint8Array(target.buffer);
   } catch (error) {
-    if (output.state !== "canceled" && output.state !== "finalized") {
-      await output.cancel().catch(() => undefined);
-    }
+    cancelOutput();
+    await cancellation;
     throw error;
   } finally {
     signal.removeEventListener("abort", cancelOutput);

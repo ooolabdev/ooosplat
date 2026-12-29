@@ -11,6 +11,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::ipc::{InvokeBody, Request, Response};
+use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
@@ -150,6 +151,7 @@ struct SelectionSession {
 #[derive(Clone)]
 struct ImportSession {
     id: Uuid,
+    work: std::sync::Arc<crate::commands::GuiSession>,
     model: ModelCandidate,
     colmap: Option<ImportedColmapProvenance>,
     project_name: String,
@@ -157,7 +159,6 @@ struct ImportSession {
     staging_path: PathBuf,
     output_temporary: PathBuf,
     output_written: u64,
-    cancellation: tokio_util::sync::CancellationToken,
     completing: bool,
 }
 
@@ -602,37 +603,10 @@ fn validate_new_import_colmap(colmap_id: Option<Uuid>) -> Result<()> {
     Ok(())
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path)?;
-    let mut hash = Sha256::new();
-    let mut buffer = vec![0_u8; MAX_CHUNK_BYTES];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hash.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", hash.finalize()))
-}
-
-fn fingerprint(path: &Path) -> Result<ExternalFileFingerprint> {
-    let metadata = path.metadata()?;
-    Ok(ExternalFileFingerprint {
-        sha256: sha256_file(path)?,
-        file_size: metadata.len(),
-        modified_ms: metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|value| value.as_millis() as u64),
-    })
-}
-
-fn fingerprint_files(paths: &[PathBuf]) -> Result<ExternalFileFingerprint> {
-    if paths.len() == 1 {
-        return fingerprint(&paths[0]);
-    }
+fn fingerprint_files(
+    paths: &[PathBuf],
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<ExternalFileFingerprint> {
     let mut ordered = paths.to_vec();
     ordered.sort();
     let mut hash = Sha256::new();
@@ -640,6 +614,9 @@ fn fingerprint_files(paths: &[PathBuf]) -> Result<ExternalFileFingerprint> {
     let mut modified_ms = None;
     let mut buffer = vec![0_u8; MAX_CHUNK_BYTES];
     for path in ordered {
+        if cancel.is_cancelled() {
+            return Err(SplatError::Cancelled);
+        }
         let metadata = path.metadata()?;
         file_size = file_size.saturating_add(metadata.len());
         modified_ms = modified_ms.max(
@@ -649,14 +626,20 @@ fn fingerprint_files(paths: &[PathBuf]) -> Result<ExternalFileFingerprint> {
                 .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
                 .map(|value| value.as_millis() as u64),
         );
-        hash.update(
-            path.file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or("")
-                .as_bytes(),
-        );
+        // A single-file fingerprint has always covered only the bytes.
+        if paths.len() != 1 {
+            hash.update(
+                path.file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("")
+                    .as_bytes(),
+            );
+        }
         let mut file = File::open(path)?;
         loop {
+            if cancel.is_cancelled() {
+                return Err(SplatError::Cancelled);
+            }
             let read = file.read(&mut buffer)?;
             if read == 0 {
                 break;
@@ -846,9 +829,32 @@ pub async fn probe_gaussian_import(
 
 #[tauri::command]
 pub async fn begin_gaussian_import(
+    app: tauri::AppHandle,
     imports: tauri::State<'_, ImportController>,
     tasks: tauri::State<'_, crate::commands::PipelineController>,
     request: BeginGaussianImportRequest,
+    control_revision: Option<u64>,
+) -> std::result::Result<GaussianImportSessionInfo, tauri::ipc::InvokeError> {
+    let work = crate::commands::GuiSession::reserve(&app, "import", control_revision)?;
+    reserve_import(
+        &app,
+        &imports,
+        &tasks,
+        request,
+        work,
+        control_revision.is_some(),
+    )
+    .await
+    .map_err(Into::into)
+}
+
+async fn reserve_import(
+    app: &tauri::AppHandle,
+    imports: &ImportController,
+    tasks: &crate::commands::PipelineController,
+    request: BeginGaussianImportRequest,
+    work: std::sync::Arc<crate::commands::GuiSession>,
+    browser_ack: bool,
 ) -> Result<GaussianImportSessionInfo> {
     validate_new_import_colmap(request.colmap_id)?;
     let _admission = imports.admission().await;
@@ -893,7 +899,12 @@ pub async fn begin_gaussian_import(
     });
     let final_path = unique_project_path(&projects_root, &project_name);
     let staging_path = projects_root.join(format!(".import-{}.tmp", Uuid::new_v4()));
-    tokio::fs::create_dir_all(staging_path.join("cache")).await?;
+    work.check(app)?;
+    tokio::fs::create_dir(&staging_path).await?;
+    if let Err(error) = tokio::fs::create_dir(staging_path.join("cache")).await {
+        let _ = tokio::fs::remove_dir(&staging_path).await;
+        return Err(error.into());
+    }
     let output_temporary = staging_path.join("cache").join("model.ply.tmp");
     let import_id = Uuid::new_v4();
     let response = GaussianImportSessionInfo {
@@ -910,8 +921,26 @@ pub async fn begin_gaussian_import(
         needs_conversion: !model.direct_ply,
         output_name: "model.ply".into(),
     };
+    if let Err(error) = work.check(app) {
+        let _ = tokio::fs::remove_dir_all(&staging_path).await;
+        return Err(error);
+    }
+    let emitter = app.clone();
+    work.on_stop(async move {
+        if !browser_ack
+            || emitter
+                .emit(
+                    "gaussian-import-cancel-requested",
+                    serde_json::json!({"importId":import_id}),
+                )
+                .is_err()
+        {
+            let _ = cancel_gaussian_import(emitter.state(), import_id).await;
+        }
+    });
     *active = Some(ImportSession {
         id: import_id,
+        work,
         model,
         colmap,
         project_name,
@@ -919,7 +948,6 @@ pub async fn begin_gaussian_import(
         staging_path,
         output_temporary,
         output_written: 0,
-        cancellation: tokio_util::sync::CancellationToken::new(),
         completing: false,
     });
     Ok(response)
@@ -961,9 +989,9 @@ pub async fn read_gaussian_import_chunk(
     let active = state.active.lock().await;
     let session = active
         .as_ref()
-        .filter(|value| value.id == id)
+        .filter(|value| value.id == id && !value.completing)
         .ok_or_else(|| SplatError::Process("Gaussian 导入会话不存在或已结束".into()))?;
-    if session.cancellation.is_cancelled() {
+    if session.work.cancel.is_cancelled() {
         return Err(SplatError::Cancelled);
     }
     let path = if filename.is_empty() {
@@ -986,7 +1014,11 @@ pub async fn read_gaussian_import_chunk(
             .cloned()
             .ok_or_else(|| SplatError::Process("导入文件不在已授权清单中".into()))?
     };
+    let work = session.work.clone();
     let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        if work.cancel.is_cancelled() {
+            return Err(SplatError::Cancelled);
+        }
         let mut file = File::open(path)?;
         file.seek(SeekFrom::Start(offset))?;
         let mut bytes = vec![0; length];
@@ -1016,9 +1048,9 @@ pub async fn write_gaussian_import_chunk(
     let mut active = state.active.lock().await;
     let session = active
         .as_mut()
-        .filter(|value| value.id == id)
+        .filter(|value| value.id == id && !value.completing)
         .ok_or_else(|| SplatError::Process("Gaussian 导入会话不存在或已结束".into()))?;
-    if session.cancellation.is_cancelled() {
+    if session.work.cancel.is_cancelled() {
         return Err(SplatError::Cancelled);
     }
     let offset = request
@@ -1032,7 +1064,11 @@ pub async fn write_gaussian_import_chunk(
     }
     let path = session.output_temporary.clone();
     let data = bytes.to_vec();
+    let work = session.work.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
+        if work.cancel.is_cancelled() {
+            return Err(SplatError::Cancelled);
+        }
         let mut options = std::fs::OpenOptions::new();
         options.create(true).append(true);
         let mut file = options.open(path)?;
@@ -1050,6 +1086,13 @@ pub async fn complete_gaussian_import(
     state: tauri::State<'_, ImportController>,
     request: CompleteGaussianImportRequest,
 ) -> Result<catalog::ProjectSummary> {
+    finish_import(&state, request).await
+}
+
+async fn finish_import(
+    state: &ImportController,
+    request: CompleteGaussianImportRequest,
+) -> Result<catalog::ProjectSummary> {
     let session = {
         let mut active = state.active.lock().await;
         let session = active
@@ -1059,8 +1102,9 @@ pub async fn complete_gaussian_import(
         session.completing = true;
         session.clone()
     };
+    let mut installed = false;
     let result = async {
-        if session.cancellation.is_cancelled() {
+        if session.work.cancel.is_cancelled() {
             return Err(SplatError::Cancelled);
         }
         if request
@@ -1090,15 +1134,17 @@ pub async fn complete_gaussian_import(
             tokio::fs::rename(&session.output_temporary, &published).await?;
             Some(PathBuf::from("cache").join("model.ply"))
         };
-        if session.cancellation.is_cancelled() {
+        if session.work.cancel.is_cancelled() {
             return Err(SplatError::Cancelled);
         }
         let source_files = session.model.allowed_files.clone();
         let source_format = session.model.format;
-        let fingerprint = tokio::task::spawn_blocking(move || fingerprint_files(&source_files))
-            .await
-            .map_err(|error| SplatError::Process(error.to_string()))??;
-        if session.cancellation.is_cancelled() {
+        let work = session.work.clone();
+        let fingerprint =
+            tokio::task::spawn_blocking(move || fingerprint_files(&source_files, &work.cancel))
+                .await
+                .map_err(|error| SplatError::Process(error.to_string()))??;
+        if session.work.cancel.is_cancelled() {
             return Err(SplatError::Cancelled);
         }
         let validation_model_path = canonical_relative
@@ -1114,6 +1160,7 @@ pub async fn complete_gaussian_import(
             .unwrap_or_else(|| session.model.path.clone());
         let metadata = ProjectMetadata {
             schema_version: crate::project::metadata::schema_version(),
+            steps: None,
             app_id: PROJECT_APP_ID.into(),
             id,
             workspace_task_id: None,
@@ -1154,21 +1201,35 @@ pub async fn complete_gaussian_import(
             }),
         };
         atomic_write_json(&session.staging_path.join("project.json"), &metadata).await?;
-        if session.cancellation.is_cancelled() {
+        if session.work.cancel.is_cancelled() {
             return Err(SplatError::Cancelled);
         }
+        if session.project_path.try_exists()? {
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+        }
         tokio::fs::rename(&session.staging_path, &session.project_path).await?;
-        if session.cancellation.is_cancelled() {
+        installed = true;
+        if session.work.cancel.is_cancelled() {
             return Err(SplatError::Cancelled);
         }
         let summary = catalog::summarize_project_metadata(&session.project_path, metadata).await?;
-        if session.cancellation.is_cancelled() {
+        if session.work.cancel.is_cancelled() {
             return Err(SplatError::Cancelled);
         }
         catalog::register_project(id, &session.project_path).await?;
         Ok(summary)
     }
     .await;
+    if result.is_err() {
+        // Before rename the proposed name can already belong to somebody
+        // else. Keep the session occupied through cleanup of our own tree.
+        let owned = if installed {
+            &session.project_path
+        } else {
+            &session.staging_path
+        };
+        let _ = tokio::fs::remove_dir_all(owned).await;
+    }
     let mut active = state.active.lock().await;
     if active
         .as_ref()
@@ -1176,12 +1237,20 @@ pub async fn complete_gaussian_import(
     {
         active.take();
     }
-    drop(active);
-    if result.is_err() {
-        let _ = tokio::fs::remove_dir_all(&session.staging_path).await;
-        let _ = tokio::fs::remove_dir_all(&session.project_path).await;
-    }
     result
+}
+
+pub(crate) async fn cancel_unloaded_import(state: tauri::State<'_, ImportController>, epoch: u64) {
+    let id = state
+        .active
+        .lock()
+        .await
+        .as_ref()
+        .filter(|s| s.work.page_epoch < epoch)
+        .map(|s| s.id);
+    if let Some(id) = id {
+        let _ = cancel_gaussian_import(state, id).await;
+    }
 }
 
 #[tauri::command]
@@ -1189,23 +1258,43 @@ pub async fn cancel_gaussian_import(
     state: tauri::State<'_, ImportController>,
     import_id: Uuid,
 ) -> Result<()> {
+    cancel_import(&state, import_id).await;
+    Ok(())
+}
+
+async fn cancel_import(state: &ImportController, import_id: Uuid) {
     let mut active = state.active.lock().await;
     if active.as_ref().is_some_and(|value| value.id == import_id) {
         let session = active.as_ref().expect("import session checked above");
-        session.cancellation.cancel();
+        session.work.cancel.cancel();
         if !session.completing {
             let session = active.take().expect("import session checked above");
-            let _ = tokio::fs::remove_dir_all(session.staging_path).await;
+            drop(active);
+            let _ = tokio::fs::remove_dir_all(&session.staging_path).await;
         }
     }
-    Ok(())
 }
 
 #[tauri::command]
 pub async fn relink_imported_project(
+    app: tauri::AppHandle,
     state: tauri::State<'_, ImportController>,
     project_id: Uuid,
     selection_id: Uuid,
+    control_revision: Option<u64>,
+) -> std::result::Result<catalog::ProjectSummary, tauri::ipc::InvokeError> {
+    let work = crate::commands::GuiSession::reserve(&app, "import", control_revision)?;
+    relink(&app, &state, project_id, selection_id, work)
+        .await
+        .map_err(Into::into)
+}
+
+async fn relink(
+    app: &tauri::AppHandle,
+    state: &ImportController,
+    project_id: Uuid,
+    selection_id: Uuid,
+    work: std::sync::Arc<crate::commands::GuiSession>,
 ) -> Result<catalog::ProjectSummary> {
     let (root, mut metadata) = catalog::load_registered_project(project_id).await?;
     let imported = metadata
@@ -1233,9 +1322,12 @@ pub async fn relink_imported_project(
     } else {
         vec![candidate.clone()]
     };
-    let fingerprint = tokio::task::spawn_blocking(move || fingerprint_files(&candidates))
-        .await
-        .map_err(|error| SplatError::Process(error.to_string()))??;
+    work.check(app)?;
+    let reader = work.clone();
+    let fingerprint =
+        tokio::task::spawn_blocking(move || fingerprint_files(&candidates, &reader.cancel))
+            .await
+            .map_err(|error| SplatError::Process(error.to_string()))??;
     if fingerprint.sha256 != imported.source_fingerprint.sha256
         || fingerprint.file_size != imported.source_fingerprint.file_size
     {
@@ -1247,6 +1339,7 @@ pub async fn relink_imported_project(
     imported.source_fingerprint.modified_ms = fingerprint.modified_ms;
     metadata.source_path = candidate;
     metadata.schema_version = crate::project::metadata::schema_version();
+    work.check(app)?;
     atomic_write_json(&root.join("project.json"), &metadata).await?;
     let (_, _, summary) = catalog::load_registered_project_summary(project_id).await?;
     Ok(summary)
@@ -1263,21 +1356,11 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
-    #[tokio::test]
-    async fn desktop_mcp_shares_the_import_admission_gate_and_refuses_active_imports() {
-        use super::{ImportController, ImportSession, ModelCandidate, Uuid};
-        use crate::mcp::generation_admission;
-        let imports = ImportController::default();
-        let held = imports.admission().await;
-        let pending = generation_admission(Some(&imports));
-        tokio::pin!(pending);
-        tokio::select! {
-            biased;
-            _ = &mut pending => panic!("MCP bypassed the desktop import gate"),
-            _ = std::future::ready(()) => {}
-        }
-        *imports.active.lock().await = Some(ImportSession {
+    fn test_session(work: std::sync::Arc<crate::commands::GuiSession>) -> super::ImportSession {
+        use super::{ImportSession, ModelCandidate, Uuid};
+        ImportSession {
             id: Uuid::new_v4(),
+            work,
             model: ModelCandidate {
                 id: Uuid::new_v4(),
                 path: "model.ply".into(),
@@ -1294,9 +1377,25 @@ mod tests {
             staging_path: Default::default(),
             output_temporary: Default::default(),
             output_written: 0,
-            cancellation: Default::default(),
             completing: false,
-        });
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_mcp_shares_the_import_admission_gate_and_refuses_active_imports() {
+        use super::ImportController;
+        use crate::mcp::generation_admission;
+        let imports = ImportController::default();
+        let held = imports.admission().await;
+        let pending = generation_admission(Some(&imports));
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("MCP bypassed the desktop import gate"),
+            _ = std::future::ready(()) => {}
+        }
+        *imports.active.lock().await =
+            Some(test_session(crate::commands::test_gui_session("import")));
         drop(held);
         assert_eq!(pending.await.unwrap_err().code, "TASK_BUSY");
         assert!(generation_admission(None).await.unwrap().is_none());
@@ -1305,6 +1404,55 @@ mod tests {
         assert!(imports.admission.try_lock().is_err());
         drop(admission);
         assert!(imports.admission.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn import_stop_cleans_only_owned_staging_and_keeps_the_slot_through_completion() {
+        use super::{
+            cancel_import, finish_import, CompleteGaussianImportRequest, ImportController, Uuid,
+        };
+        let imports = ImportController::default();
+        let control = crate::desktop::Control::default();
+        let root = tempdir().unwrap();
+        let destination = root.path().join("existing");
+        fs::create_dir(&destination).unwrap();
+        fs::write(destination.join("keep"), b"existing").unwrap();
+        for commit in [false, true] {
+            let permit = control
+                .acquire("gui", "import", &Default::default())
+                .unwrap();
+            let (operation, revision) = (permit.id(), permit.revision());
+            let mut session = test_session(crate::commands::GuiSession::new(permit, 1));
+            let id = session.id;
+            let staging = root.path().join(format!(".import-{id}.tmp"));
+            fs::create_dir(&staging).unwrap();
+            session.staging_path = staging.clone();
+            session.project_path = destination.clone();
+            *imports.active.lock().await = Some(session);
+            cancel_import(&imports, Uuid::new_v4()).await;
+            assert!(imports.is_active().await);
+            control.cancel(operation, revision).unwrap();
+            assert!(control.busy());
+            if commit {
+                let result = finish_import(
+                    &imports,
+                    CompleteGaussianImportRequest {
+                        import_id: id,
+                        splat_count: 1,
+                        sh_bands: 0,
+                        model: None,
+                    },
+                )
+                .await;
+                assert!(matches!(result, Err(SplatError::Cancelled)));
+            } else {
+                cancel_import(&imports, id).await;
+            }
+            assert!(!staging.exists());
+            assert_eq!(fs::read(destination.join("keep")).unwrap(), b"existing");
+            assert!(!imports.is_active().await);
+            assert!(!control.busy());
+        }
     }
 
     #[test]
@@ -1457,14 +1605,22 @@ mod tests {
         let second = root.path().join("means.webp");
         fs::write(&first, b"metadata").unwrap();
         fs::write(&second, b"pixels").unwrap();
-        let original = fingerprint_files(&[first.clone(), second.clone()]).unwrap();
-        let reversed = fingerprint_files(&[second.clone(), first]).unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let original = fingerprint_files(&[first.clone(), second.clone()], &cancel).unwrap();
+        let reversed = fingerprint_files(&[second.clone(), first], &cancel).unwrap();
         assert_eq!(original.sha256, reversed.sha256);
         assert_eq!(original.file_size, reversed.file_size);
 
         fs::write(&second, b"changed").unwrap();
-        let changed = fingerprint_files(&[second]).unwrap();
+        let changed = fingerprint_files(&[second], &cancel).unwrap();
         assert_ne!(original.sha256, changed.sha256);
+        use sha2::{Digest, Sha256};
+        assert_eq!(changed.sha256, format!("{:x}", Sha256::digest(b"changed")));
+        cancel.cancel();
+        assert!(matches!(
+            fingerprint_files(&[root.path().join("unused")], &cancel),
+            Err(SplatError::Cancelled)
+        ));
     }
 
     #[test]

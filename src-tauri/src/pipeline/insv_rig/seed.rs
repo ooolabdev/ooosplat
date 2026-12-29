@@ -73,6 +73,7 @@ pub(in crate::pipeline::runner) fn reshoot_seed(
                     feature_sha256: Some(valid),
                     foreground_sha256: Some(fg),
                     lens_masks: None,
+                    review: None,
                 },
             );
             let mut recorded = logical.clone();

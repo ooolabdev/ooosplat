@@ -1,9 +1,7 @@
-import { test, expect, e2eExecutable, type NativeApp } from '../fixtures/native';
+import { test, expect, type NativeApp } from '../fixtures/native';
 import { completed, derive, generate } from '../fixtures/lifecycle';
 import { McpClient } from '../fixtures/mcp';
 import net from 'node:net';
-import { spawn } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const hardMessage = '至少需要2张有重叠的图片才能生成模型，请继续添加图片。';
@@ -90,27 +88,16 @@ test.describe('two singleton sources', () => {
   });
   test('CLI can inspect a loose image but cannot start a singleton task even with the small-count flag', async ({ app }) => {
     const file = path.join((await app.snapshot()).inputs[0], 'image-0000.png');
-    await app.stop();
-    const token = await readFile(path.join(app.root,'.owner'),'utf8');
-    const cli = async (...extra: string[]) => new Promise<{code:number|null;output:string}>((resolve,reject) => {
-      const child = spawn(e2eExecutable('splatstudio-e2e'), [
-        'generate',file,'--quality','fast','--projects-root',path.join(app.root,'cli-projects'),...extra,
-      ], {cwd:path.resolve('.'),windowsHide:true,
-        env:{...process.env,OOOSPLAT_E2E_ROOT:app.root,OOOSPLAT_E2E_TOKEN:token,TEMP:path.join(app.root,'temp'),TMP:path.join(app.root,'temp')},
-        stdio:['ignore','pipe','pipe']});
-      let output='';
-      child.stdout.on('data',data=>output+=data);
-      child.stderr.on('data',data=>output+=data);
-      child.once('error',reject);
-      child.once('exit',code=>resolve({code,output}));
-    });
+    const cli = (...extra: string[]) => app.runCli([
+      'generate', file, '--quality', 'fast', '--projects-root', path.join(app.root, 'cli-projects'), ...extra,
+    ]);
     const inspected = await cli('--inspect');
     expect(inspected.code, inspected.output).toBe(0);
     expect(inspected.output).toMatch(/"imageCount"\s*:\s*1/);
     const rejected = await cli('--accept-small-image-warning');
     expect(rejected.code).toBe(1);
     expect(rejected.output).toContain(hardMessage);
-    await app.start();
+    expect(rejected.output).not.toContain('CLIENT_NOT_RUNNING');
     await assertNoTask(app);
   });
 });

@@ -7,6 +7,7 @@ import { test, expect, brushRecheck, expectBrushHelp, expectCapabilitySequence, 
 import { flags } from '../expected/recipes';
 import { omitRequestField } from '../fixtures/checkpoint';
 import { connectNativeMcp } from '../fixtures/mcp';
+import { expectTaskConfiguration } from './desktop-projects';
 
 const photos = { name: 'gpu-photos', kind: 'images' as const, count: 30, width: 128, height: 96 };
 const twinA: GpuFixture = { id: 'qa-rtx-a', name: 'RTX Fixture Twin', vendorId: 0x10de, deviceId: 0x2489,
@@ -390,7 +391,10 @@ test.describe('historical work order without a saved GPU', () => {
     expect(app.task(restored, id).resolved_hardware).toBeUndefined();
     expect(app.project(restored, id).state.gpuSelection).toBeUndefined();
     expect(app.project(restored, id).state.resolvedHardware).toBeUndefined();
-    await expect(app.gpuSelector()).toHaveAttribute('data-device-id', 'qa-rtx-b');
+    const config = await expectTaskConfiguration(app, id, photos.name, 'fast');
+    const selector = config.getByRole('combobox', { name: '使用显卡', exact: true });
+    await expect(selector).toBeEnabled();
+    await expect(selector).toHaveAttribute('data-device-id', 'qa-rtx-b');
     return { id, firstRunId: initial.run_id as string, task, stateFile, taskFile };
   }
 
@@ -528,7 +532,7 @@ test.describe('automatic queue with per-draft GPU choices', () => {
     const draft = app.page.locator('.project-row[data-draft-id][aria-pressed="true"]');
     await app.chooseInputs([0], false); await app.quality('fast');
     const first = (await draft.getAttribute('data-draft-id'))!;
-    await app.page.locator('.new-task-group .group-add-action').click();
+    await app.page.locator('.projects-pane .new-task-group .group-add-action').click();
     await app.chooseInputs([1], false); await app.selectGpu('qa-rtx-a'); await app.quality('fast');
     await app.setGeometryAssistance(true);
     const second = (await draft.getAttribute('data-draft-id'))!;

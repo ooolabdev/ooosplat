@@ -18,7 +18,9 @@ pub(crate) fn geometry_operation(detail: &str) -> bool {
 
 /// Typed rejection of a new input. Existing execution failures retain their
 /// historical string IPC representation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, thiserror::Error)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum InputAdmissionReason {
     #[error("暂不支持导入 COLMAP 文件或文件夹。")]
@@ -65,6 +67,9 @@ pub enum SplatError {
     InvalidPath(PathBuf),
     #[error("任务已取消")]
     Cancelled,
+    /// Internal, resumable control flow. Never emit this as a task failure.
+    #[error("已保存步骤，等待继续：{0}")]
+    StageStopped(String),
     #[error("外部进程执行失败：{0}")]
     Process(String),
     #[error("{0}")]
@@ -94,7 +99,7 @@ impl SplatError {
         }
     }
     pub(crate) fn in_geometry_operation(self, operation: &'static str) -> Self {
-        if matches!(self, Self::Cancelled) {
+        if matches!(self, Self::Cancelled | Self::StageStopped(_)) {
             return self;
         }
         let source = if let Self::GeometryUnavailable { detail } = &self {

@@ -308,6 +308,7 @@ it('translates only known application activity labels, counts and quiet suffixes
     ['正在检查可复用结果', 'Checking reusable results'],
     ['正在检查图片焦距信息', 'Checking image focal-length metadata'],
     ['正在恢复结果发布', 'Resuming result publication'],
+    ['正在进行 AI 消除', 'Applying AI removal'],
     ['正在准备训练图片', 'Preparing training images'],
     ['正在保存生成检查点', 'Saving generation checkpoint'],
   ]) {

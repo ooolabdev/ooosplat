@@ -28,7 +28,7 @@ test.describe('saved concrete GPU', () => {
     expect(settings.hardware.defaultGpu.localDeviceId).toBe('e2e-gpu-1');
     expect(settings.hardware.askOnMultipleGpus).toBe(true);
     await app.page.locator('.settings-heading button').click();
-    await app.page.locator('.new-task-group .group-add-action').click();
+    await app.page.locator('.projects-pane .new-task-group .group-add-action').click();
     await expect(app.gpuSelector()).toHaveAttribute('data-device-id','e2e-gpu-1');
     await app.chooseInputs(); await app.quality('fast'); await app.generate();
     const s = await app.waitCompleted(2);

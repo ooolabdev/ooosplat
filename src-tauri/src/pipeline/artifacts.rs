@@ -48,6 +48,36 @@ pub(super) fn expansion_model_manifest(
     capture_reconstruction_cancellable(paths, "expansion-check", upstream, None, cancel)
 }
 
+/// Review reads the actual effective model separately. Check its visual
+/// authority against the saved files without parsing the sparse points twice.
+pub(super) fn verify_review_authority(
+    paths: &ProjectPaths,
+    state: &PipelineStateFile,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    // GPS-assisted matching can register a different set of views. Check
+    // adoption against the effective model, not the initial visual count.
+    let saved = downstream::verified_manifest_chain(state)?
+        .ok_or_else(super::stage_control::invalid_artifact)?;
+    let root = paths.colmap.join("authoritative");
+    validate_recovery_path(&paths.project, &root)?;
+    let files = reusable_model_files(&root)?
+        .iter()
+        .map(|path| describe_file_cancellable(&paths.project, path, true, cancel))
+        .collect::<Result<Vec<_>>>()?;
+    let current = make_manifest(
+        &saved.attempt_id,
+        &saved.upstream_identity,
+        saved.expected_count,
+        None,
+        files,
+    )?;
+    if !downstream::same_model(saved, &current)? {
+        return Err(super::stage_control::invalid_artifact());
+    }
+    Ok(())
+}
+
 /// No-op expansion is a reuse decision, not a fresh adoption. Check the
 /// actual authoritative model against the previously recorded dependency.
 pub(super) async fn unchanged_model_for_expansion(
@@ -1136,6 +1166,9 @@ fn capture_with_cache(
             paths.masks.clone(),
             paths.foreground_masks(),
         ];
+        if let Some(binding) = super::stage_control::correction_binding(state) {
+            roots.push(binding.root(paths).join("correction"));
+        }
         if state.reshoot.is_some() {
             roots.extend([
                 paths.work.join("reshoot-snapshot-v3"),
@@ -1301,9 +1334,10 @@ fn capture_training_tail(
             .as_ref()
             .and_then(|value| value.recipe.as_ref())
             .map_or(0, |recipe| recipe.training_fallbacks);
-        let root = paths
-            .brush
-            .join(format!("collection-training-{training_attempt}"));
+        let root = paths.brush.join(super::stage_control::training_dir_name(
+            state,
+            training_attempt,
+        ));
         let manifest = cache.stage(
             BRUSH_CANDIDATE,
             serde_json::to_vec(&(
@@ -1356,6 +1390,7 @@ impl ArtifactRecorder {
         check_cancel(cancel)?;
         let paths = paths.clone();
         let mut normalized = Box::new(state.clone());
+        let waiting = super::stage_control::waiting_step(state);
         let worker_cancel = cancel.clone();
         let cache = self.cache.clone();
         let (normalized, changed) = crate::presets::spawn_pipeline_blocking(move || {
@@ -1367,7 +1402,21 @@ impl ArtifactRecorder {
                 run_id,
                 &worker_cancel,
                 &mut cache,
-            )?;
+            )
+            .map_err(|error| match error {
+                // Invalid headers in previously verified project rasters
+                // are not new input admission failures.
+                SplatError::InvalidVideo(_) if waiting.is_some() => {
+                    super::stage_control::invalid_artifact()
+                }
+                other => other,
+            })?;
+            if waiting.is_some() {
+                if super::stage_control::waiting_step(&normalized) != waiting {
+                    return Err(super::stage_control::invalid_artifact());
+                }
+                super::stage_control::verify_waiting(&normalized)?;
+            }
             Ok::<_, SplatError>((normalized, changed))
         })
         .await
@@ -1398,6 +1447,86 @@ pub(super) async fn recover_collection_candidate(
     .map_err(|error| SplatError::Process(error.to_string()))?
 }
 
+/// A crash can land between freeze_geometry_raw's durable write and the
+/// ordinary Brush manifest write. Recover only from that verified original,
+/// without reopening the working database or inventing a new Brush recipe.
+pub(super) async fn restore_review_training_receipt(
+    paths: &ProjectPaths,
+    state: &mut PipelineStateFile,
+    candidate: &Path,
+    run_id: Option<Uuid>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    if state
+        .artifact_manifests
+        .entries
+        .contains_key(BRUSH_CANDIDATE)
+    {
+        return Ok(());
+    }
+    let invalid = super::stage_control::invalid_artifact;
+    let raw = state
+        .brush_training
+        .geometry
+        .as_ref()
+        .and_then(|g| g.raw.as_ref())
+        .ok_or_else(invalid)?;
+    let dataset = state
+        .artifact_manifests
+        .entries
+        .get(TRAINING_DATASET)
+        .ok_or_else(invalid)?;
+    if state.artifact_manifests.version != ARTIFACT_MANIFEST_VERSION
+        || !state.brush_complete
+        || !downstream::intact(dataset)?
+        || candidate.strip_prefix(&paths.project).ok() != Some(raw.relative_path.as_path())
+        || raw.recipe_identity != candidate_recipe_identity(state)?
+        || state.validated_output.as_ref().is_none_or(|o| {
+            o.file_size != raw.output.file_size || o.splat_count != raw.output.splat_count
+        })
+    {
+        return Err(invalid());
+    }
+    let project = paths.project.clone();
+    let candidate = candidate.to_owned();
+    let token = cancel.clone();
+    let file = crate::presets::spawn_pipeline_blocking(move || {
+        validate_recovery_path(&project, &candidate)?;
+        describe_file_cancellable(&project, &candidate, true, &token)
+    })
+    .await
+    .map_err(|e| SplatError::Process(e.to_string()))??;
+    if file.sha256.as_ref() != Some(&raw.sha256) || file.file_size != raw.output.file_size {
+        return Err(invalid());
+    }
+    let receipt = make_manifest(
+        &attempt_label(run_id),
+        &dataset.artifact_identity,
+        raw.output.splat_count,
+        Some(raw.recipe_identity.clone()),
+        vec![file],
+    )?;
+    state
+        .artifact_manifests
+        .entries
+        .insert(BRUSH_CANDIDATE.into(), receipt);
+    Ok(())
+}
+
+pub(super) fn review_training_receipt(state: &PipelineStateFile) -> Result<&ArtifactManifest> {
+    let entries = &state.artifact_manifests.entries;
+    let invalid = super::stage_control::invalid_artifact;
+    let dataset = entries.get(TRAINING_DATASET).ok_or_else(invalid)?;
+    let candidate = entries.get(BRUSH_CANDIDATE).ok_or_else(invalid)?;
+    if candidate.upstream_identity != dataset.artifact_identity
+        || !downstream::intact(candidate)?
+        || !downstream::intact(dataset)?
+    {
+        return Err(invalid());
+    }
+    Ok(candidate)
+}
+
 fn verified_collection_candidate(
     paths: &ProjectPaths,
     state: &PipelineStateFile,
@@ -1407,6 +1536,15 @@ fn verified_collection_candidate(
     // Even a raw geometry candidate is downstream of this durable old barrier.
     if super::legacy_focal_cache::pending_archive(state) {
         return Ok(None);
+    }
+    if state.brush_complete
+        && state
+            .inputs
+            .as_ref()
+            .and_then(|i| i.stage_control.as_deref())
+            .is_some_and(|c| c.mask_generation.is_some())
+    {
+        ArtifactRecorder::verify_corrected_inputs(paths, state, cancel)?;
     }
     if let Some(raw) = state
         .brush_training
@@ -1491,6 +1629,22 @@ fn normalize_collection_inner(
     let Some(mut checkpoint) = state.inputs.clone() else {
         return Ok(false);
     };
+    let revised_masks = checkpoint
+        .stage_control
+        .as_deref()
+        .is_some_and(|c| c.mask_generation.is_some());
+    if checkpoint.insv_rig.is_some()
+        && (revised_masks
+            || super::stage_control::waiting_step(state)
+                == Some(super::work_order::CompletedStep::Masks))
+    {
+        super::runner::insv_rig::verify_mask_handoff(paths, &checkpoint, cancel).map_err(
+            |error| match error {
+                SplatError::Cancelled => SplatError::Cancelled,
+                _ => super::stage_control::invalid_artifact(),
+            },
+        )?;
+    }
     // A contradictory saved policy is not a disposable cache miss. Reject it
     // before candidate fast paths or invalidation can reinterpret old cameras.
     validate_collection_camera_policy(state, &checkpoint)?;
@@ -1530,6 +1684,10 @@ fn normalize_collection_inner(
         retained
             .entries
             .insert(PREPARED.into(), previous.entries[PREPARED].clone());
+    } else if revised_masks {
+        // This version contains reviewed edits. Normal cache reconstruction
+        // would silently lose those edits or overwrite the original pixels.
+        return Err(super::stage_control::invalid_artifact());
     } else {
         let masked_preparation = checkpoint
             .sources
@@ -1780,7 +1938,12 @@ fn normalize_collection_inner(
     // consumed rescue budget. The executor validates compatibility before it
     // starts work again; normalization only determines artifact trust.
 
-    state.stage = if !prepared {
+    // A delegated decision is still pending until its validated checkpoint
+    // is consumed. Persisting the next execution stage here would hide that
+    // decision from restart recovery if preparation is interrupted.
+    state.stage = if super::stage_control::review_waiting(state).is_some() {
+        state.stage
+    } else if !prepared {
         PipelineStage::Created
     } else if !state.features_complete && !checkpoint.imported_reconstruction {
         PipelineStage::ExtractingFeatures
@@ -2224,10 +2387,15 @@ fn capture_prepared_cancellable(
     if checkpoint.sources.is_empty() {
         return Err(untrusted_artifact());
     }
+    super::stage_control::correction::verify_evidence(paths, state, cancel)?;
     let mut names = BTreeSet::new();
     let mut files = Vec::new();
     let mut expected_foreground = BTreeMap::new();
     let mut bound = BTreeSet::new();
+    let hash_prepared = checkpoint
+        .stage_control
+        .as_deref()
+        .is_some_and(|c| c.hash_prepared);
     for source in &checkpoint.sources {
         if source.names.is_empty() {
             return Err(untrusted_artifact());
@@ -2272,7 +2440,7 @@ fn capture_prepared_cancellable(
                 files.push(describe_file_cancellable(
                     &paths.project,
                     &path,
-                    false,
+                    hash_prepared,
                     cancel,
                 )?);
             }
@@ -2610,9 +2778,10 @@ fn capture_candidate_cancellable(
         .as_ref()
         .and_then(|value| value.recipe.as_ref())
         .map_or(0, |recipe| recipe.training_fallbacks);
-    let root = paths
-        .brush
-        .join(format!("collection-training-{training_attempt}"));
+    let root = paths.brush.join(super::stage_control::training_dir_name(
+        state,
+        training_attempt,
+    ));
     let mut candidate = None;
     for path in [root.join("final.ply.tmp"), root.join("final.ply.tmp.ply")] {
         if let Some(info) = usable_validation(inspect_gaussian_ply(&path).map(Some), cancel)? {
@@ -2722,6 +2891,27 @@ pub(super) fn candidate_recipe_identity(state: &PipelineStateFile) -> Result<Str
     let identity = bind_camera_policy_identity(&identity, state.camera_grouping_policy_version)?;
     let identity =
         bind_ordinary_preparation_identity(&identity, state.ordinary_image_preparation_version)?;
+    // A handoff, catalog revision or observation must never invalidate a
+    // verified candidate. An explicit recipe change or a different selected
+    // reconstruction must, even if the computed budget happens to be equal.
+    let identity = match state
+        .inputs
+        .as_ref()
+        .and_then(|i| i.stage_control.as_deref())
+    {
+        Some(control) if !control.overrides.is_empty() || control.selected.is_some() => {
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&(
+                    "controlled-brush-recipe-v1",
+                    identity,
+                    control.overrides,
+                    control.selected,
+                ))?)
+            )
+        }
+        _ => identity,
+    };
     if let Some(geometry) = state.brush_training.geometry.as_ref() {
         let recipe = (
             "geometry-candidate-v1",

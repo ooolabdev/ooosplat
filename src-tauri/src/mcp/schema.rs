@@ -1,5 +1,120 @@
 use serde_json::{json, Value};
 
+fn review_text() -> Value {
+    json!({"type":"string","minLength":1,"maxLength":1024,"pattern":r"\S"})
+}
+
+fn evidence_id() -> Value {
+    json!({"type":"string","pattern":"^[0-9a-fA-F]{64}$","minLength":64,"maxLength":64})
+}
+
+fn review_plan() -> Value {
+    json!({"type":"object","additionalProperties":false,"required":["goal"],"properties":{
+        "goal":review_text(),
+        "maxRetries":{"type":"integer","minimum":0,"maximum":5,"default":2},
+        "timeoutMinutes":{"type":"integer","minimum":1,"maximum":1440,"default":30},
+        "output":{"type":"string","enum":["ply","compressed-ply","sog","spz"],"default":"ply",
+            "description":"Requested deliverable format. This does not authorize export."}
+    }})
+}
+
+pub(super) fn review_inspection(id: &Value) -> Value {
+    let index = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+    let size = json!({"type":"integer","minimum":1,"maximum":2048});
+    json!({
+        "task_id":id,"run_id":id,
+        "offset":{"type":"integer","minimum":0,"maximum":u32::MAX,"default":0},
+        "limit":{"type":"integer","minimum":1,"maximum":32,"default":8},
+        "view":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"Opaque view ID from mask evidence."},
+        "crop":{"type":"object","additionalProperties":false,"required":["x","y","width","height"],
+            "properties":{"x":index,"y":index,"width":size,"height":size}}
+    })
+}
+
+pub(super) fn extend_review(name: &str, schema: &mut Value) {
+    match name {
+        "create_generation_task" => {
+            schema["properties"]["review"] = review_plan();
+            schema["if"] = json!({"required":["review"]});
+            schema["then"] = json!({"required":["control_revision","agent_session"],
+                "not":{"anyOf":[{"required":["source_project_id"]},{"required":["reshoot_options"]}]}});
+        }
+        "inspect_agent_review" => {
+            schema["dependentRequired"] = json!({"crop":["view"]});
+            schema["if"] = json!({"required":["view"]});
+            schema["then"] = json!({"properties":{"offset":{"const":0}}});
+        }
+        "decide_agent_review" => {
+            let training = json!({"anyOf":[{"required":["trainingSteps"]},{"required":["maxResolution"]},{"required":["maxSplats"]}]});
+            let reconstruction =
+                json!({"anyOf":[{"required":["matching"]},{"required":["maxFeatures"]}]});
+            let visual = json!({"required":["visual"],"properties":{"visual":{"const":true}}});
+            schema["allOf"] = json!([
+                {"if":{"properties":{"decision":{"const":"correct"}}},
+                 "then":{"required":["patch"],"allOf":[visual]},"else":{"not":{"required":["patch"]}}},
+                {"if":{"properties":{"decision":{"const":"retry"}}},
+                 "then":{"required":["overrides"],"properties":{"overrides":{"oneOf":[training,reconstruction]}}},
+                 "else":{"properties":{"overrides":{"maxProperties":0}}}},
+                {"if":{"required":["overrides"],"properties":{"overrides":training}},"then":visual}
+            ]);
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn review_decision(id: &Value) -> Value {
+    let point = json!({"type":"array","minItems":2,"maxItems":2,
+        "items":{"type":"integer","minimum":0,"maximum":u32::MAX}});
+    let patch = json!({"type":"object","additionalProperties":false,"required":["view","strokes"],
+        "description":"One inspected mask view in full-size pixels. Use at most 4096 points across all strokes.",
+        "properties":{
+            "view":{"type":"string","pattern":"^[0-9a-f]{64}$"},
+            "strokes":{"type":"array","minItems":1,"maxItems":64,"items":{
+                "type":"object","additionalProperties":false,"required":["mode","radius","points"],
+                "properties":{"mode":{"type":"string","enum":["restore","exclude"]},
+                    "radius":{"type":"integer","minimum":1,"maximum":1024},
+                    "points":{"type":"array","minItems":1,"maxItems":4096,"items":point}}
+            }}
+        }
+    });
+    json!({
+        "task_id":id,"run_id":id,"evidence":evidence_id(),
+        "decision":{"type":"string","enum":["approve","correct","reject","retry"]},
+        "reason":review_text(),"visual":{"type":"boolean","default":false},
+        "patch":patch,
+        "overrides":{"type":"object","additionalProperties":false,"properties":{
+            "trainingSteps":{"type":"integer","minimum":1,"maximum":1_000_000},
+            "maxResolution":{"type":"integer","minimum":1,"maximum":16_384},
+            "maxSplats":{"type":"integer","minimum":1,"maximum":100_000_000},
+            "matching":{"type":"string","enum":["sequential","exhaustive"]},
+            "maxFeatures":{"type":"integer","minimum":1,"maximum":65_536}
+        }}
+    })
+}
+
+fn review_summary() -> Value {
+    let mut schema = review_plan();
+    schema["required"] = json!([
+        "goal",
+        "maxRetries",
+        "timeoutMinutes",
+        "output",
+        "pending",
+        "deadline",
+        "closed",
+        "history"
+    ]);
+    schema["properties"]["pending"] = json!({"enum":["masks","reconstruction","delivery",null]});
+    schema["properties"]["deadline"] = json!({"type":["string","null"],"format":"date-time"});
+    schema["properties"]["closed"] = json!({"type":"boolean"});
+    schema["properties"]["history"] = json!({"type":"array","items":{"type":"object",
+        "required":["stage","decision","reason","at","runId"],"properties":{
+        "stage":{"type":"string"},"decision":{"type":"string"},"reason":{"type":"string"},
+        "at":{"type":"string","format":"date-time"},"runId":{"type":"string","format":"uuid"}
+    }}});
+    schema
+}
+
 fn geometry_resources() -> Value {
     json!({"type":"object","required":["default_enabled","development_only","resources_bundled","resource_state","resource_ready","detail"],"properties":{
         "default_enabled":{"type":"boolean"},"development_only":{"type":"boolean"},"resources_bundled":{"type":"boolean"},
@@ -64,12 +179,14 @@ pub(super) fn output(name: &str) -> Value {
     let id = json!({"type":"string","format":"uuid"});
     let nullable_id = json!({"type":["string","null"],"format":"uuid"});
     let nullable_number = json!({"type":["number","null"]});
-    let status = json!({"type":"string","enum":["created","starting","running","cancelling","completed","failed","cancelled","interrupted"]});
+    let status = json!({"type":"string","enum":["created","starting","running","cancelling","completed","failed","cancelled","interrupted","waiting"]});
     let error = json!({"type":["object","null"],"properties":{"code":{"type":"string"},"message":{"type":"string"},"failed_stage":{"type":["string","null"]},"engine":{"type":["string","null"]},"exit_code":{"type":["integer","null"]},"classification":{"type":["string","null"]},"classification_is_heuristic":{"type":"boolean"},"failure_id":nullable_id,"log_sources":{"type":"array","items":{"type":"string"}}}});
     let mut task = json!({"type":"object","required":["task_id","run_id","project_id","status","stage","revision","source","quality","input_path","error","result"],"properties":{
-        "task_id":id,"run_id":nullable_id,"project_id":nullable_id,"project_path":{"type":["string","null"]},"input_path":{"type":"string"},"projects_root":{"type":"string"},"quality":{"type":"string","enum":["fast","balanced","high"]},"source":{"type":["string","null"],"enum":["gui","mcp",null]},"configuration_inferred":{"type":"boolean"},"project_deleted":{"type":"boolean"},"input_type":{"type":"string","enum":["video","images"]},"task_kind":{"type":"string"},"status":status,"stage":{"type":["string","null"]},"revision":{"type":"integer","minimum":1},"sequence":{"type":"integer","minimum":0},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"},"elapsed_ms":{"type":"integer","minimum":0},"planner_enabled":{"type":"boolean"},"configuration":{"type":"object"},"actual_configuration":{"type":["object","null"]},"progress":{"type":["number","null"],"description":"Last observed actual stage percentage, never an estimated overall percentage."},"estimated_progress":{"type":["number","null"],"description":"Estimated overall percentage from existing stage mapping."},"current":{"type":["integer","null"]},"total":{"type":["integer","null"]},"unit":{"type":["string","null"]},"eta_seconds":nullable_number,"error":error,"result":{"type":["object","null"],"properties":{"final_ply":{"type":"string"},"file_size":{"type":"integer"},"splat_count":{"type":"integer"}}},"runs":{"type":"array","items":{"type":"object","properties":{"run_id":id,"kind":{"type":"string"},"started_at":{"type":"string"},"ended_at":{"type":["string","null"]},"log_sources":{"type":"array","items":{"type":"string"}}}}}
+        "task_id":id,"run_id":nullable_id,"project_id":nullable_id,"project_path":{"type":["string","null"]},"input_path":{"type":"string"},"projects_root":{"type":"string"},"quality":{"type":"string","enum":["fast","balanced","high"]},"source":{"type":["string","null"],"enum":["gui","mcp","cli",null]},"configuration_inferred":{"type":"boolean"},"project_deleted":{"type":"boolean"},"input_type":{"type":"string","enum":["video","images"]},"task_kind":{"type":"string"},"status":status,"stage":{"type":["string","null"]},"revision":{"type":"integer","minimum":1},"sequence":{"type":"integer","minimum":0},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"},"elapsed_ms":{"type":"integer","minimum":0},"planner_enabled":{"type":"boolean"},"configuration":{"type":"object"},"actual_configuration":{"type":["object","null"]},"progress":{"type":["number","null"],"description":"Last observed actual stage percentage, never an estimated overall percentage."},"estimated_progress":{"type":["number","null"],"description":"Estimated overall percentage from existing stage mapping."},"current":{"type":["integer","null"]},"total":{"type":["integer","null"]},"unit":{"type":["string","null"]},"eta_seconds":nullable_number,"error":error,"result":{"type":["object","null"],"properties":{"final_ply":{"type":"string"},"file_size":{"type":"integer"},"splat_count":{"type":"integer"}}},"runs":{"type":"array","items":{"type":"object","properties":{"run_id":id,"kind":{"type":"string"},"started_at":{"type":"string"},"ended_at":{"type":["string","null"]},"log_sources":{"type":"array","items":{"type":"string"}}}}}
     }});
     task["properties"]["generation_policy"] = json!({"type":["object","null"]});
+    task["properties"]["review"] = review_summary();
+    task["properties"]["review"]["type"] = json!(["object", "null"]);
     for version in [
         "ordinary_image_preparation_version",
         "camera_grouping_policy_version",
@@ -99,8 +216,7 @@ pub(super) fn output(name: &str) -> Value {
     task["properties"]["error"]["properties"]["termination"] = json!({"type":["object","null"]});
     task["properties"]["runs"]["items"]["properties"]["brush_executions_truncated"] =
         json!({"type":"boolean"});
-    task["properties"]["runs"]["items"]["properties"]["continued_from_status"] =
-        json!({"type":["string","null"],"enum":["failed","cancelled","interrupted",null]});
+    task["properties"]["runs"]["items"]["properties"]["continued_from_status"] = json!({"type":["string","null"],"enum":["failed","cancelled","interrupted","waiting",null]});
     task["properties"]["runs"]["items"]["properties"]["brush_executions"] = json!({"type":"array","maxItems":8,"items":{"type":"object","properties":{
         "operation":{"type":["object","null"]},"started_at":{"type":"string"},"ended_at":{"type":["string","null"]},"exit_code":{"type":["integer","null"]},
         "backend":{"type":["string","null"]},"device":{"type":["object","null"],"properties":{"name":{"type":"string"},"total_memory_mb":{"type":["integer","null"]},"driver_version":{"type":["string","null"]}}},"configuration":{"type":["object","null"]}
@@ -110,6 +226,32 @@ pub(super) fn output(name: &str) -> Value {
     }});
     task["properties"]["runs"]["items"]["properties"]["run_observations"] = run_observations();
     let mut success = match name {
+        "inspect_agent_review" => {
+            json!({"type":"object","required":["taskId","runId","stage","identity","evidence","review","remainingRetries"],
+            "oneOf":[
+                {"properties":{"stage":{"const":"reconstruction"}}},
+                {"required":["images","views"],"properties":{"stage":{"const":"masks"},
+                    "images":{"type":"array","minItems":2},"views":{"type":"array","minItems":1}}},
+                {"required":["images","sha256"],"properties":{"stage":{"const":"delivery"},
+                    "images":{"type":"array","minItems":3},"sha256":evidence_id()}}
+            ],"properties":{
+                "taskId":id,"runId":id,"stage":{"type":"string","enum":["masks","reconstruction","delivery"]},
+                "identity":evidence_id(),"evidence":evidence_id(),"review":review_summary(),
+                "remainingRetries":{"type":"integer","minimum":0,"maximum":5},
+                "images":{"type":["array","null"],"items":{"type":"object","required":["file","sha256","view","width","height"],"properties":{
+                    "file":{"type":"string","minLength":1,"description":"Absolute local evidence image path."},
+                    "view":{"type":"string","minLength":1},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1},
+                    "sha256":evidence_id()
+                }}}
+            }})
+        }
+        "decide_agent_review" => {
+            json!({"type":"object","required":["taskId","runId","status"],"properties":{
+                "taskId":id,"runId":id,"status":status,"accepted":{"type":"boolean"},
+                "revision":{"type":"integer","minimum":1},"stage":{"type":"string"},
+                "code":{"type":"string"},"requiresInspection":{"type":"boolean"},"result":{"type":"object"}
+            }})
+        }
         "inspect_generation_input" => {
             json!({"type":"object","required":["preflight_id","input_source_identity","input","plan","questions","gps","gpu"],"properties":{"preflight_id":id,"input_source_identity":{"type":"string"},"input":{"type":"object"},"source":{"type":["object","null"]},"generation_policy":{"type":"object"},"plan":{"type":"object"},"plan_is_estimate":{"const":true},"max_splats":{"type":"null"},"questions":{"type":"array","items":{"type":"object"}},"gps":{"type":"object"},"gpu":{"type":"object","required":["recommended_device_id","devices"],"properties":{"recommended_device_id":{"type":["string","null"]},"devices":{"type":"array","items":{"type":"object"}}}}}})
         }
@@ -138,6 +280,7 @@ pub(super) fn output(name: &str) -> Value {
         _ => json!({"type":"object"}),
     };
     if name == "get_app_status" {
+        success["properties"]["desktop_capabilities"] = json!({"type":"object"});
         success["properties"]["generation_policy_version"] = json!({"type":"integer","minimum":1});
         success["properties"]["model_export"] = json!({"type":"object","required":["executor_ready","formats","active_export"],"properties":{
             "executor_ready":{"type":"boolean"},"busy":{"type":"boolean"},"formats":{"type":"array","items":{"enum":["ply","compressed_ply","spz","sog"]}},"active_export":{"type":["object","null"]}
@@ -158,5 +301,12 @@ pub(super) fn output(name: &str) -> Value {
             }}}}
         }}
     }});
-    json!({"type":"object","anyOf":[success,failure]})
+    let mut variants = vec![success, failure];
+    if name == "get_app_status" {
+        variants.push(json!({"type":"object","additionalProperties":false,
+            "required":["app_version","control","desktop_capabilities","capabilities_only"],
+            "properties":{"app_version":{"type":"string"},"control":{"type":"object"},
+                "desktop_capabilities":{"type":"object"},"capabilities_only":{"const":true}}}));
+    }
+    json!({"type":"object","anyOf":variants})
 }

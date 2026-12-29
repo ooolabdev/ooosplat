@@ -145,6 +145,11 @@ impl PipelineRunner {
         state: &mut PipelineStateFile,
         reason: &str,
     ) -> Result<()> {
+        if stage_control::waiting_step(state).is_some()
+            || stage_control::has_reconstruction_choice(state)
+        {
+            return Err(stage_control::invalid_artifact());
+        }
         if super::moge_fallback::protects_base(state) {
             return Err(SplatError::Process(format!(
                 "Cannot rebuild the saved MoGe reconstruction: {reason}"

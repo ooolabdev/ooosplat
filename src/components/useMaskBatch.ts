@@ -72,7 +72,7 @@ export function useMaskBatch(material: PreviewSource, session: string, recipe: M
       const checks = await invoke<number[]>('mask_batch',{request:{
         id,session,source:material.source,identity:material.identity,frames:plan.todo,
         gpu:material.gpu??null,rigSide:material.rigSide,recipe,foreground,
-      },onProgress});
+      },onProgress,...(material.controlRevision == null ? {} : { controlRevision: material.controlRevision })});
       if (request.current!==id) return;
       const warnings = new Set(checks);
       for (const frame of plan.todo) {

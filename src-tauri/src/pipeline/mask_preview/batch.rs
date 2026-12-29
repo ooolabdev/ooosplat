@@ -26,6 +26,7 @@ pub(crate) struct Progress {
 }
 
 struct Processor {
+    _permit: crate::desktop::Permit,
     brush: PathBuf,
     ai: Batch,
     recipe: Recipe,
@@ -216,6 +217,22 @@ pub(crate) async fn mask_batch(
     previews: tauri::State<'_, Previews>,
     request: BatchRequest,
     on_progress: Channel<Progress>,
+    control_revision: Option<u64>,
+) -> std::result::Result<Vec<u64>, tauri::ipc::InvokeError> {
+    let epoch = crate::commands::gui_page_epoch(&app);
+    let permit = crate::desktop::reserve_at(&app, "gui", "mask", control_revision)?;
+    run_batch(&app, &previews, request, on_progress, epoch, permit)
+        .await
+        .map_err(Into::into)
+}
+
+async fn run_batch(
+    app: &tauri::AppHandle,
+    previews: &Previews,
+    request: BatchRequest,
+    on_progress: Channel<Progress>,
+    epoch: u64,
+    permit: crate::desktop::Permit,
 ) -> Result<Vec<u64>> {
     let BatchRequest {
         id,
@@ -228,16 +245,21 @@ pub(crate) async fn mask_batch(
         foreground,
         rig_side,
     } = request;
-    let engines = crate::commands::paths_for_app(&app);
-    let process = ProcessManager::new();
-    let _active = begin(&previews.batch, id, Some(session), &process)?;
+    let engines = crate::commands::paths_for_app(app);
+    let process = permit.process().clone();
+    let _active = begin(&previews.batch, id, Some(session), &process, epoch)?;
+    if epoch != crate::commands::gui_page_epoch(app) {
+        return Err(SplatError::Cancelled);
+    }
     let cancel = process.child_token();
     let media = previews.admit(source, identity, &cancel).await?;
     recipe.validate()?;
     let mut ai = Box::pin(Batch::standalone(&engines, gpu.as_ref())).await;
+    check(&cancel)?;
     ai.enable_preview_cache();
     let warnings = Arc::new(Mutex::new(Vec::new()));
     let mut worker = Processor {
+        _permit: permit.clone(),
         warnings: warnings.clone(),
         brush: engines.brush.clone(),
         ai,

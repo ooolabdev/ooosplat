@@ -71,7 +71,8 @@ import {
 } from "../../lib/backend";
 import { ownedBinaryChunk } from "../../lib/binaryChunk";
 import { previewAssetUrl as withPreviewAssetRevision } from "../../lib/previewAssetUrl";
-import { getCurrentLocale, translate, useI18n, type TranslationKey } from "../../i18n";
+import { getCurrentLocale, localizePipelineMessage, translate, useI18n, type TranslationKey } from "../../i18n";
+import { pipelineErrorMessage } from "../../lib/pipelineError";
 import { combinedDeletionMask, countMaskBits, useGaussianTransformStore } from "../../stores/gaussianTransformStore";
 import type {
   GaussianCrop,
@@ -143,6 +144,7 @@ import { CullingControl } from "./CullingControl";
 import { PreviewEditFocus } from "./PreviewEditFocus";
 import { PlyExportDialog, type PlyExportDialogState } from "./PlyExportDialog";
 import { createModelExport, type ModelExportOperation } from "../../lib/modelExport";
+import { watchGaussianCancellation } from "../../lib/desktopControl";
 import type { ModelFormat } from "../../lib/modelExportTypes";
 
 type ViewerMode = "adjust" | "preview";
@@ -825,6 +827,7 @@ const LoadedSplatScene = forwardRef<SplatSceneApi, SplatSceneProps>(function Loa
     const previousGridVisible = gridRef.current?.isVisible ?? false;
     const previousOrbitAxisVisible = orbitAxisGuideRef.current?.isVisible ?? false;
     const logo = await loadWatermarkLogo(appLogo);
+    signal.throwIfAborted();
     const outputCanvas = document.createElement("canvas");
     outputCanvas.width = width;
     outputCanvas.height = height;
@@ -1062,14 +1065,17 @@ const phaseLabelKeys: Record<PreviewAnimationPhase, TranslationKey> = {
   orbit: "animation.orbit",
 };
 
-export function GaussianViewer({ previewSessionId, displayName, onExit, onDisposed, pipelineRunning }: {
+export function GaussianViewer({ previewSessionId, displayName, onExit, onDisposed, pipelineRunning, readOnly = false, controlRevision }: {
   previewSessionId: number;
   displayName?: string;
   onExit: () => void | Promise<void>;
   onDisposed: (projectId: string, previewSessionId: number) => void;
   pipelineRunning: boolean;
+  readOnly?: boolean;
+  controlRevision?: number;
 }) {
   const { locale, t, formatNumber } = useI18n();
+  const exportError = (error: unknown) => localizePipelineMessage(locale, pipelineErrorMessage(error) ?? t("error.generic"));
   const store = useGaussianTransformStore();
   const viewSession = useMemo<PreviewViewSession>(() => ({ presented: false, lastView: null }), [previewSessionId, store.descriptor?.projectId]);
   const effectiveDeletedMask = useMemo(() => {
@@ -1081,13 +1087,13 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
   const persistenceRef = useRef<PreviewEditPersistence | null>(null);
   const selectionQueue = useRef<Promise<void>>(Promise.resolve());
   const videoAbortRef = useRef<AbortController | null>(null);
-  const videoSessionRef = useRef<GaussianVideoExportSession | null>(null);
   const htmlSessionRef = useRef<GaussianVideoExportSession | null>(null);
   const htmlCancelRef = useRef(false);
   const exportBusyRef = useRef(false);
   const viewportElementRef = useRef<HTMLDivElement | null>(null);
   const [mode, setMode] = useState<ViewerMode>("adjust");
-  const [gizmoMode, setGizmoMode] = useState<GizmoMode>(readGizmoMode);
+  const [preferredGizmoMode, setGizmoMode] = useState<GizmoMode>(readGizmoMode);
+  const gizmoMode = readOnly ? "off" : preferredGizmoMode;
   const [gizmoDragging, setGizmoDragging] = useState(false);
   const [orthographicView, setOrthographicView] = useState<GaussianOrthographicView | null>(null);
   const [orthographicProjection, setOrthographicProjection] = useState(false);
@@ -1290,8 +1296,6 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
 
   useEffect(() => () => {
     videoAbortRef.current?.abort();
-    const session = videoSessionRef.current;
-    if (session) void cancelGaussianVideoExport(session.exportId);
     htmlCancelRef.current = true;
     if (htmlSessionRef.current) void cancelGaussianHtmlExport(htmlSessionRef.current.exportId);
   }, []);
@@ -1327,7 +1331,7 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
     finally { exportBusyRef.current = false; setSavingEdits(false); }
   };
   const exportGaussian = async (format: ModelFormat, retry = false) => {
-    if (!store.descriptor || busy || exportBusyRef.current || (retry && gaussianExportDialog.phase !== "error")) return;
+    if (readOnly || pipelineRunning || !store.descriptor || busy || exportBusyRef.current || (retry && gaussianExportDialog.phase !== "error")) return;
     exportBusyRef.current = true;
     setGaussianExportDialog({ phase: "preparing" });
     setGaussianExportProgress(0);
@@ -1345,7 +1349,7 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
         setGaussianExportDialog(event.phase === "awaitingConfirmation"
           ? { phase: event.phase, exportId: event.exportId, confirmationId: event.confirmationId, adjustment: event.adjustment }
           : { phase: event.phase });
-      });
+      }, undefined, controlRevision);
       modelOperationRef.current = operation;
       const result = await operation.export();
       if (attempt !== modelAttemptRef.current) return;
@@ -1353,8 +1357,10 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
       setGaussianExportDialog({ phase: "completed", path: result.path, fileSize: result.fileSize, coordinateAdjustment: result.coordinateAdjustment });
     } catch (error) {
       if (attempt === modelAttemptRef.current) {
-        modelOperationRef.current = null; exportBusyRef.current = false;
-        setGaussianExportDialog({ phase: "error", error: error instanceof Error ? error.message : String(error) });
+        if (error instanceof DOMException && error.name === "AbortError") {
+          setGaussianExportProgress(0);
+          setGaussianExportDialog({ phase: "closed" });
+        } else setGaussianExportDialog({ phase: "error", error: exportError(error) });
       }
     } finally {
       if (attempt === modelAttemptRef.current) { modelOperationRef.current = null; exportBusyRef.current = false; }
@@ -1386,7 +1392,7 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
   };
 
   const exportVideo = async () => {
-    if (!store.descriptor || !sceneApiRef.current || busy || exportBusyRef.current || !videoCapability.supported) return;
+    if (readOnly || pipelineRunning || !store.descriptor || !sceneApiRef.current || busy || exportBusyRef.current || !videoCapability.supported) return;
     const guide = captureGuideRef.current;
     const canvas = guide?.parentElement?.querySelector("canvas");
     if (!guide || !(canvas instanceof HTMLCanvasElement)) {
@@ -1409,14 +1415,18 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
     setVideoProgress({ phase: "rendering", currentFrame: 0, totalFrames: GAUSSIAN_VIDEO_FRAME_COUNT, progress: 0 });
     const abortController = new AbortController();
     videoAbortRef.current = abortController;
+    let cancellation: Awaited<ReturnType<typeof watchGaussianCancellation>> | undefined;
+    let session: GaussianVideoExportSession | undefined;
     let committed = false;
     try {
       await flushEdits();
       const current = useGaussianTransformStore.getState();
       if (current.saveState === "error") throw new Error(current.saveError ?? t("viewer.editsUnsaved"));
+      if (controlRevision != null) cancellation = await watchGaussianCancellation("video", () => abortController.abort());
       abortController.signal.throwIfAborted();
-      const session = await beginGaussianVideoExport(store.descriptor.projectId, orientation, current.editing.revision);
-      videoSessionRef.current = session;
+      session = await beginGaussianVideoExport(store.descriptor.projectId, orientation, current.editing.revision, controlRevision);
+      cancellation?.bind(session.exportId);
+      abortController.signal.throwIfAborted();
       setVideoPhase("rendering");
       const bytes = await sceneApiRef.current.exportVideo({
         signal: abortController.signal,
@@ -1431,20 +1441,22 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
       setVideoPhase("saving");
       const result = await commitGaussianVideoExport(session.exportId, bytes);
       committed = true;
-      videoSessionRef.current = null;
       setVideoResult(result);
       setVideoPhase("completed");
     } catch (error) {
       if (!abortController.signal.aborted) {
-        setVideoError(error instanceof Error ? error.message : String(error));
+        setVideoError(exportError(error));
         setVideoPhase("error");
-      } else {
-        setVideoPhase("idle");
       }
     } finally {
-      const session = videoSessionRef.current;
-      if (session && !committed) await cancelGaussianVideoExport(session.exportId).catch(() => undefined);
-      videoSessionRef.current = null;
+      cancellation?.release();
+      // Native cancellation releases the slot. Only acknowledge it after the
+      // render loop and WebCodecs have finished shutting down.
+      if (session && !committed) {
+        await cancelGaussianVideoExport(session.exportId, !abortController.signal.aborted)
+          .catch(error => setVideoError(exportError(error)));
+      }
+      if (!committed && abortController.signal.aborted) setVideoPhase("idle");
       if (videoAbortRef.current === abortController) videoAbortRef.current = null;
       exportBusyRef.current = false;
     }
@@ -1452,14 +1464,13 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
 
   const cancelVideo = () => {
     videoAbortRef.current?.abort();
-    if(videoSessionRef.current)void cancelGaussianVideoExport(videoSessionRef.current.exportId).catch((error:unknown)=>setVideoError(String(error)));
   };
   const cancelHtml = () => {
     htmlCancelRef.current = true;
     if (htmlSessionRef.current) void cancelGaussianHtmlExport(htmlSessionRef.current.exportId).catch((error: unknown) => setHtmlError(String(error)));
   };
   const exportHtml = async () => {
-    if (!store.descriptor || !sceneApiRef.current || exportBusyRef.current) return;
+    if (readOnly || pipelineRunning || !store.descriptor || !sceneApiRef.current || exportBusyRef.current) return;
     exportBusyRef.current = true;
     htmlCancelRef.current = false;
     setHtmlConfirm(false); setHtmlBusy(true); setHtmlError(null); setHtmlResult(null);
@@ -1469,13 +1480,13 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
       const current = useGaussianTransformStore.getState();
       if (current.saveState === "error") throw new Error(current.saveError ?? t("viewer.editsUnsaved"));
       if (htmlCancelRef.current) return;
-      const session = await beginGaussianHtmlExport(store.descriptor.projectId, current.editing.revision, sceneApiRef.current.snapshotView(), locale);
+      const session = await beginGaussianHtmlExport(store.descriptor.projectId, current.editing.revision, sceneApiRef.current.snapshotView(), locale, controlRevision);
       htmlSessionRef.current = session;
       if (htmlCancelRef.current) { await cancelGaussianHtmlExport(session.exportId); return; }
       const result = await commitGaussianHtmlExport(session.exportId);
       setHtmlResult(result);
     } catch (error) {
-      if (!htmlCancelRef.current) setHtmlError(error instanceof Error ? error.message : String(error));
+      if (!htmlCancelRef.current) setHtmlError(exportError(error));
     } finally {
       if (htmlSessionRef.current) await cancelGaussianHtmlExport(htmlSessionRef.current.exportId).catch(() => undefined);
       htmlSessionRef.current = null; exportBusyRef.current = false; setHtmlBusy(false);
@@ -1641,7 +1652,7 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
     };
     const keyDown = (event: KeyboardEvent) => {
       if (sceneApiRef.current?.isMouseLookActive()) return;
-      if (mode !== "adjust" || !store.descriptor || busy) return;
+      if (readOnly || mode !== "adjust" || !store.descriptor || busy) return;
       if (store.tool !== "transform" && viewport.phase === "ready" && isInvertSelectionShortcut(event)) {
         event.preventDefault();
         invertSelection();
@@ -1678,11 +1689,11 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
       window.removeEventListener("keydown", mouseLookEscape, true);
       window.removeEventListener("keydown", keyDown);
     };
-  }, [beginFocusReturn, returnCanvasFocus, busy, invertSelection, mode, store.descriptor?.projectId, store.tool, viewport.phase]);
+  }, [beginFocusReturn, returnCanvasFocus, busy, invertSelection, mode, readOnly, store.descriptor?.projectId, store.tool, viewport.phase]);
 
   const rectanglePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (consumeMouseLookPointer(event, sceneApiRef.current)) return;
-    if (mode !== "adjust" || store.tool !== "rectangle" || event.button !== 0 || busy || viewport.phase !== "ready") return;
+    if (readOnly || mode !== "adjust" || store.tool !== "rectangle" || event.button !== 0 || busy || viewport.phase !== "ready") return;
     if ((event.target as Element).closest("button,input,aside")) return;
     sceneApiRef.current?.stopNavigation();
     rectangleFocusRef.current = beginFocusReturn();
@@ -1809,7 +1820,8 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
     </header>
     <div className="preview-commandbar">
       <div className="preview-commandbar-left">
-        {mode === "adjust" && <div className="preview-editor-tools" role="toolbar" aria-label={t("viewer.toolsAria")}>
+        {readOnly && <span className="preview-control-note">{t("control.readOnly")}</span>}
+        {!readOnly && mode === "adjust" && <div className="preview-editor-tools" role="toolbar" aria-label={t("viewer.toolsAria")}>
           {toolItems.map(({ id, label, icon: Icon }) => <button key={id} type="button" className={store.tool === id ? "active" : ""} aria-pressed={store.tool === id} disabled={busy || viewport.phase !== "ready"} onClick={() => void switchTool(id)}><Icon size={14} />{label}</button>)}
         </div>}
       </div>
@@ -1823,7 +1835,7 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
         </div>}
       </div>
       <div className="preview-header-actions">
-        {mode === "adjust" ? <>
+        {mode === "adjust" ? !readOnly && <>
           {store.tool !== "transform" && <button type="button" title={`${t("viewer.invertSelectionTitle")} · ${invertShortcutLabel}`} aria-keyshortcuts="Control+I Meta+I" aria-pressed={store.tool === "rectangle" ? undefined : Boolean(store.editing.crop?.inverted)} disabled={busy || viewport.phase !== "ready" || (store.tool !== "rectangle" && store.editing.crop === null)} onClick={invertSelection}><InvertSelectionIcon size={14} />{t("viewer.invertSelection")}</button>}
           <button type="button" title={t("viewer.undoTitle")} disabled={store.history.length === 0 || busy} onClick={() => runHistory("undo")}><Undo2 size={14} />{t("viewer.undo")}</button>
           <button type="button" title={t("viewer.redoTitle")} disabled={store.future.length === 0 || busy} onClick={() => runHistory("redo")}><Redo2 size={14} />{t("viewer.redo")}</button>
@@ -1834,7 +1846,7 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
         </>}
         {videoBusy ? <button type="button" className="video-cancel" onClick={cancelVideo}><X size={14} />{t("viewer.cancelExport")}</button>
           : htmlBusy ? <button type="button" className="video-cancel" onClick={cancelHtml}><X size={14} />{t("viewer.cancelExport")}</button>
-          : <PreviewExportMenu mode={mode} disabled={busy || viewport.phase !== "ready"} videoSupported={videoCapability.supported} videoReason={videoCapability.reason} onModel={format => void exportGaussian(format)} onVideo={() => void exportVideo()} onHtml={() => setHtmlConfirm(true)} />}
+          : <PreviewExportMenu mode={mode} disabled={readOnly || pipelineRunning || busy || viewport.phase !== "ready"} videoSupported={videoCapability.supported} videoReason={videoCapability.reason} onModel={format => void exportGaussian(format)} onVideo={() => void exportVideo()} onHtml={() => setHtmlConfirm(true)} />}
       </div>
     </div>
     {pipelineRunning && <div className="preview-resource-note">{t("viewer.resourceNote")}</div>}
@@ -1853,10 +1865,10 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
         {cropFreezing && <div className="viewport-overlay"><LoaderCircle className="spin" size={22} /><strong>{t("viewer.freezing")}</strong><span>{t("viewer.wait")}</span></div>}
         {cropFreezeError && !cropFreezing && <div className="viewport-overlay error"><strong>{t("viewer.freezeFailed")}</strong><p>{cropFreezeError}</p><div className="viewport-error-actions"><button type="button" onClick={() => setCropFreezeError(null)}>{t("viewer.backToEdit")}</button></div></div>}
         {selectionDrag && <div className={`rectangle-selection-box mode-${selectionDrag.selectionMode}`} style={selectionRectStyle} aria-hidden="true" />}
-        {mode === "adjust" && store.tool === "transform" && <TransformPanel transform={store.transform} onBegin={store.beginTransaction} onChange={store.setTransformLive} onCommit={store.commitTransaction} onFocusCanvas={returnCanvasFocus} onRotationChange={changeRotation} gizmoMode={gizmoMode} onGizmoModeChange={changeGizmoMode} disabled={busy || viewport.phase !== "ready"}>
-          <CullingControl disabled={operationBusy || gizmoDragging || selectionBusy || selectionDrag !== null || viewport.phase !== "ready"} onFocusCanvas={returnCanvasFocus} onError={error => setViewport(current => ({ ...current, phase: "error", error: String(error) }))} />
+        {mode === "adjust" && store.tool === "transform" && <TransformPanel transform={store.transform} onBegin={store.beginTransaction} onChange={store.setTransformLive} onCommit={store.commitTransaction} onFocusCanvas={returnCanvasFocus} onRotationChange={changeRotation} gizmoMode={gizmoMode} onGizmoModeChange={changeGizmoMode} disabled={readOnly || busy || viewport.phase !== "ready"}>
+          <CullingControl disabled={readOnly || operationBusy || gizmoDragging || selectionBusy || selectionDrag !== null || viewport.phase !== "ready"} onFocusCanvas={returnCanvasFocus} onError={error => setViewport(current => ({ ...current, phase: "error", error: String(error) }))} />
         </TransformPanel>}
-        {mode === "adjust" && (store.tool === "sphere" || store.tool === "box") && <SelectionPanel crop={store.editing.crop} kind={store.tool} onBegin={store.beginCropTransaction} onChange={store.setCropLive} onCommit={store.commitCropTransaction} onFocusCanvas={returnCanvasFocus} onEnable={() => { const tool = useGaussianTransformStore.getState().tool; if (tool === "sphere" || tool === "box") enableCrop(tool); }}>
+        {!readOnly && mode === "adjust" && (store.tool === "sphere" || store.tool === "box") && <SelectionPanel crop={store.editing.crop} kind={store.tool} onBegin={store.beginCropTransaction} onChange={store.setCropLive} onCommit={store.commitCropTransaction} onFocusCanvas={returnCanvasFocus} onEnable={() => { const tool = useGaussianTransformStore.getState().tool; if (tool === "sphere" || tool === "box") enableCrop(tool); }}>
           <CullingControl disabled={operationBusy || gizmoDragging || selectionBusy || selectionDrag !== null || viewport.phase !== "ready"} onFocusCanvas={returnCanvasFocus} onError={error => setViewport(current => ({ ...current, phase: "error", error: String(error) }))} />
         </SelectionPanel>}
         {mode === "preview" && <div className="animation-hud">
@@ -1909,7 +1921,7 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
       format={modelFormat}
     />
     {htmlConfirm && <div className="gaussian-save-backdrop" role="dialog" aria-modal="true" aria-labelledby="html-export-title" aria-describedby="html-export-description" onKeyDown={event => { if(event.key === "Escape")setHtmlConfirm(false); }}>
-      <div className="gaussian-save-dialog"><div className="gaussian-save-symbol"><FileCode2 size={19} /></div><div><h2 id="html-export-title">{t("export.html")}</h2><p id="html-export-description">{t("export.htmlWarning", {size:formatBytes(Math.ceil(store.descriptor.fileSize*4/3),locale)})}</p></div><div className="gaussian-save-actions"><button autoFocus type="button" className="secondary" onClick={() => setHtmlConfirm(false)}>{t("common.cancel")}</button><button type="button" className="primary" onClick={() => void exportHtml()}><Download size={14} />{t("export.label")}</button></div></div>
+      <div className="gaussian-save-dialog"><div className="gaussian-save-symbol"><FileCode2 size={19} /></div><div><h2 id="html-export-title">{t("export.html")}</h2><p id="html-export-description">{t("export.htmlWarning", {size:formatBytes(Math.ceil(store.descriptor.fileSize*4/3),locale)})}</p></div><div className="gaussian-save-actions"><button autoFocus type="button" className="secondary" onClick={() => setHtmlConfirm(false)}>{t("common.cancel")}</button><button type="button" className="primary" disabled={readOnly || pipelineRunning} onClick={() => void exportHtml()}><Download size={14} />{t("export.label")}</button></div></div>
     </div>}
     {pendingNavigation && <div className="gaussian-save-backdrop" role="dialog" aria-modal="true" aria-labelledby="gaussian-save-title" aria-describedby="gaussian-save-description" onKeyDown={event => { if (event.key === "Escape" && !navigationSaving) setPendingNavigation(null); }}>
       <div className="gaussian-save-dialog">

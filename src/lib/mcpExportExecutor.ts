@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { create } from "zustand";
 import { createModelExport, type ModelExportOperation } from "./modelExport";
+import { createDesktopRender, type DesktopView } from "./desktopRender";
 import type { ModelFormat, ModelProgress } from "./modelExportTypes";
 import type { GaussianTransform } from "../types/pipeline";
 import { useGaussianTransformStore } from "../stores/gaussianTransformStore";
@@ -11,11 +12,12 @@ export const useMcpExportActivity = create<{
   projectId: string | null; editorProjectId: string | null; editorBusy: boolean;
 }>(() => ({ projectId: null, editorProjectId: null, editorBusy: false }));
 
-interface Work {
+type Work = {
   exportId: string; executorId: string; sessionId: string; projectId: string;
-  format: ModelFormat; transform: GaussianTransform; editRevision: number;
-}
-interface Control { exportId: string; executorId: string; action: "confirm" | "cancel"; confirmationId?: number }
+  transform: GaussianTransform; editRevision: number;
+} & ({ format: ModelFormat } | { format: "png"; render: DesktopView });
+type Operation = Pick<ModelExportOperation, "cancel" | "confirmAdjustment"> & { export(): Promise<unknown> };
+interface Control { exportId: string; executorId: string; sessionId?: string; action: "confirm" | "cancel"; confirmationId?: number }
 let singleton: Promise<() => Promise<void>> | undefined;
 
 /** One application-level host, independent of preview mounting or MCP connections. */
@@ -25,7 +27,7 @@ export function startMcpExportExecutor() {
 async function install(): Promise<() => Promise<void>> {
   const executorId = crypto.randomUUID();
   let disposed = false;
-  let current: { work: Work; operation: ModelExportOperation } | undefined;
+  let current: { work: Work; operation: Operation; stopping?: boolean } | undefined;
   let updates = Promise.resolve();
   const report = (work: Work, data: object) => {
     // Keep lifecycle/confirmation updates ahead of subsequent progress messages.
@@ -67,14 +69,16 @@ async function install(): Promise<() => Promise<void>> {
     // The backend reserved this exact saved revision and owns the source/output paths.
     updates = Promise.resolve();
     useMcpExportActivity.setState({ projectId: work.projectId });
-    const operation = createModelExport(work.projectId, work.transform, work.editRevision, work.format, update => progress(work, update), work.sessionId);
+    const operation = work.format === "png"
+      ? createDesktopRender(work.sessionId, work.render, update => progress(work, update))
+      : createModelExport(work.projectId, work.transform, work.editRevision, work.format, update => progress(work, update), work.sessionId);
     current = { work, operation };
     report(work, { phase: "preparing", progress: null });
     void operation.export().then(() => {
       // Only complete_gaussian_model_export can publish/mark the job completed.
       release(work);
     }).catch(error => {
-      if (!disposed && current?.work.exportId === work.exportId && !(error instanceof DOMException && error.name === "AbortError")) {
+      if (!disposed && current?.work.exportId === work.exportId && !current.stopping) {
         report(work, { phase: "failed", progress: null, error: String(error) });
       }
       release(work);
@@ -86,9 +90,14 @@ async function install(): Promise<() => Promise<void>> {
       const message = event.payload;
       if (disposed || message.executorId !== executorId || current?.work.exportId !== message.exportId) return;
       const { work, operation } = current;
+      if (current.stopping || (message.sessionId != null && message.sessionId !== work.sessionId)) return;
       if (message.action === "cancel") {
-        void operation.cancel().catch(() => undefined).finally(() => release(work));
+        current.stopping = true;
+        void operation.cancel().catch(async () => {
+          await invoke("mcp_export_executor_stopped", { executorId }).catch(() => undefined);
+        }).finally(() => release(work));
       } else if (message.confirmationId == null || !operation.confirmAdjustment(work.sessionId, message.confirmationId)) {
+        current.stopping = true;
         report(work, { phase: "failed", progress: null, errorCode: "STALE_CONFIRMATION", error: "SPZ confirmation no longer matches this export." });
         void operation.cancel().catch(() => undefined).finally(() => release(work));
       }

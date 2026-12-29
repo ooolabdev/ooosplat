@@ -91,6 +91,41 @@ METAL_PROOF = {"dawnBackend": "Metal", "dawnAdapterCount": 1, "bindingEvidence":
 
 
 class InferenceBundleTests(unittest.TestCase):
+    def test_optional_cli_health_requires_the_running_desktop_and_its_own_installed_pack(self):
+        layouts = ((WINDOWS, "install", "install/engines", "brush/brush_app.exe", ".exe"),
+                   (MAC, "Contents/MacOS", "Contents/Resources/engines", "macos/arm64/bin/brush_app", ""),
+                   (LINUX, "usr/bin", "usr/lib/ooo-splat/engines", "linux/brush/brush_app", ""))
+        for target, binary_dir, engines, brush, suffix in layouts:
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temp, mock.patch.object(bundle.subprocess, "run") as run:
+                base = Path(temp).resolve()
+                directory = base / binary_dir
+                directory.mkdir(parents=True)
+                pack = base / engines / "inference/bundle"
+                pack.mkdir(parents=True)
+                expected = base / engines / brush
+                expected.parent.mkdir(parents=True)
+                expected.touch()
+                desktop = directory / ("ooo-splat" + suffix)
+                desktop.touch()
+                for name in ("ooosplat", "splatstudio"):
+                    cli = directory / (name + suffix)
+                    cli.touch()
+                    run.return_value = subprocess.CompletedProcess([], 1, "", "CLIENT_NOT_RUNNING")
+                    with self.assertRaisesRegex(ValueError, "CLIENT_NOT_RUNNING"):
+                        bundle.check_installed_cli(cli, pack, target, base)
+                    status = [{"kind": "brush", "geometryModel": {"state": "ready"}, "path": str(expected)}]
+                    run.return_value = subprocess.CompletedProcess([], 0, json.dumps(status), "")
+                    bundle.check_installed_cli(cli, pack, target, base)
+                    self.assertEqual(run.call_args.args[0], [cli, "health"])
+                    status[0]["path"] = str(desktop)
+                    run.return_value = subprocess.CompletedProcess([], 0, json.dumps(status), "")
+                    with self.assertRaisesRegex(ValueError, "installation"):
+                        bundle.check_installed_cli(cli, pack, target, base)
+                run.reset_mock()
+                with self.assertRaisesRegex(ValueError, "alongside"):
+                    bundle.check_installed_cli(desktop, pack, target, base)
+                run.assert_not_called()
+
     def test_locked_sources_and_no_python_or_preview_sdk_payload(self):
         lock = bundle.load_lock()
         self.assertEqual(lock["model"]["size"], 419411850)

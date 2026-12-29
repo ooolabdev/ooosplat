@@ -695,6 +695,32 @@ def map_metrics(cpu, gpu):
     return result
 
 
+def check_installed_cli(cli, root, target, work):
+    """Optional manual check against an already running desktop from this installation."""
+    cli = cli.resolve(strict=True)
+    suffix = ".exe" if target == "windows-x86_64" else ""
+    engines = root.resolve(strict=True).parent.parent
+    if target == "windows-x86_64":
+        binaries, brush = engines.parent, engines / "brush/brush_app.exe"
+    elif target == "macos-aarch64":
+        binaries, brush = engines.parent.parent / "MacOS", engines / "macos/arm64/bin/brush_app"
+    else:
+        binaries, brush = engines.parents[2] / "bin", engines / "linux/brush/brush_app"
+    if (cli.name not in ("ooosplat" + suffix, "splatstudio" + suffix) or cli.parent != binaries
+            or not (binaries / ("ooo-splat" + suffix)).is_file()):
+        raise ValueError("--cli must point to ooosplat or splatstudio alongside the desktop from --pack")
+    env = clean_environment()
+    env["RUST_LOG"] = "off"
+    result = subprocess.run([cli, "health"], cwd=work, env=env, capture_output=True,
+                            text=True, encoding="utf-8", errors="replace", timeout=120)
+    if result.returncode:
+        raise ValueError(f"Start the desktop from this package before --cli smoke: {result.stderr[-1000:]}")
+    status = json.loads(result.stdout)
+    if not any(e.get("kind") == "brush" and (e.get("geometryModel") or {}).get("state") == "ready"
+               and Path(e["path"]).samefile(brush) for e in status):
+        raise ValueError("The running desktop did not discover this installation's inference pack")
+
+
 def smoke(root, lock, target, cli=None, gpu_name=None, sample=None, *, native_webgpu_candidate=False, binding=None):
     strict_native = target in NATIVE_GPU_TARGETS
     if native_webgpu_candidate or (strict_native and (gpu_name is not None or binding is not None)):
@@ -805,13 +831,7 @@ def smoke(root, lock, target, cli=None, gpu_name=None, sample=None, *, native_we
         return maps
 
     if cli is not None:
-        cli_env = clean_environment()
-        cli_env["RUST_LOG"] = "off"
-        result = subprocess.run([cli.resolve(strict=True), "health"], cwd=work, env=cli_env, capture_output=True,
-                                text=True, encoding="utf-8", errors="replace", timeout=120, check=True)
-        status = json.loads(result.stdout)
-        if not any((e.get("geometryModel") or {}).get("state") == "ready" for e in status):
-            raise ValueError("Installed application could not discover the inference pack without development variables")
+        check_installed_cli(cli, root, target, work)
         report["installedResourceDiscovery"] = True
     cpu = infer("cpu")
     if gpu_name is not None:
@@ -848,7 +868,7 @@ def parse_args(argv=None):
     parser.add_argument("--platform", choices=["windows-x86_64", "linux-x86_64", "macos-aarch64"], default=host_platform())
     parser.add_argument("--pack", type=Path, default=DESTINATION)
     parser.add_argument("--model-file", type=Path, help="Reuse an exact hash-matching local model (build only)")
-    parser.add_argument("--cli", type=Path, help="Check the installed CLI resource discovery before real inference")
+    parser.add_argument("--cli", type=Path, help="Also check ooosplat or splatstudio health. Open the desktop from --pack first.")
     parser.add_argument("--gpu-name", help="Require WebGPU dispatch and CPU/GPU parity on this device (Linux and macOS releases default to CPU smoke)")
     parser.add_argument("--sample", type=Path, help="Local PNG required for Linux and Apple Silicon GPU smoke tests")
     parser.add_argument("--native-webgpu-candidate", action="store_true",
@@ -859,6 +879,8 @@ def parse_args(argv=None):
         parser.add_argument(f"--gpu-{name}-id", type=lambda value: int(value, 0),
                             help=f"{platform_name} {name} ID for native smoke (decimal or 0x-prefixed)")
     args = parser.parse_args(argv)
+    if args.cli is not None and args.action != "smoke":
+        parser.error("--cli is only valid for smoke with a running desktop")
     # Tauri runs prepare and verify in separate npm processes. Only those
     # build steps inherit this opt-in. Never infer it from a pack on disk.
     if args.action in ("prepare", "verify") and CANDIDATE_ENV in os.environ:

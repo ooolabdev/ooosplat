@@ -14,6 +14,7 @@ import type { SharedTask, TaskUpdate, StartReceipt, McpConnection, McpSettings, 
 import { taskIsActive } from "../types/tasks";
 
 const inTauri = () => "__TAURI_INTERNALS__" in window;
+const withControlRevision = (controlRevision?: number) => controlRevision == null ? {} : { controlRevision };
 
 export async function selectMaterialPaths(directory:boolean, mask = false):Promise<string[]> {
   if(!inTauri())return [];
@@ -36,8 +37,8 @@ export const classifyGenerationPaths=(paths:string[]):Promise<import('../types/i
 export const detectMaterialGps=(item:import('../types/inputs').MaterialInput,identity:string):Promise<boolean>=>invoke('detect_material_gps',{item,identity});
 export const inspectMaterialInputs=(inputs:import('../types/inputs').GenerationInputs,quality:Quality,generationPolicy:import('../types/pipeline').GenerationPolicy):Promise<import('../types/inputs').InputsInspection>=>invoke('inspect_material_inputs',{inputs,quality,generationPolicy});
 export const estimateMaterialInputs=(inputs:import('../types/inputs').GenerationInputs,quality:Quality,generationPolicy:import('../types/pipeline').GenerationPolicy):Promise<RuntimeEstimate|null>=>invoke('estimate_material_inputs',{inputs,quality,generationPolicy});
-export async function startInputsPipeline(inputs:import('../types/inputs').GenerationInputs,quality:Quality,projectsRoot:string,workspaceTaskId:string,generationPolicy:import('../types/pipeline').GenerationPolicy,sourceProjectId?:string|null,reshootOptions?:import('../types/pipeline').ReshootOptions,gpuSelection?:GpuSelection|null):Promise<PipelineResult>{
-  const receipt=await invoke<StartReceipt>('start_gui_inputs',{inputs,quality,projectsRoot,workspaceTaskId,generationPolicy,sourceProjectId:sourceProjectId??null,reshootOptions:reshootOptions??null,...(gpuSelection?{gpuSelection}:{})});
+export async function startInputsPipeline(inputs:import('../types/inputs').GenerationInputs,quality:Quality,projectsRoot:string,workspaceTaskId:string,generationPolicy:import('../types/pipeline').GenerationPolicy,sourceProjectId?:string|null,reshootOptions?:import('../types/pipeline').ReshootOptions,gpuSelection?:GpuSelection|null,controlRevision?:number):Promise<PipelineResult>{
+  const receipt=await invoke<StartReceipt>('start_gui_inputs',{inputs,quality,projectsRoot,workspaceTaskId,generationPolicy,sourceProjectId:sourceProjectId??null,reshootOptions:reshootOptions??null,...(gpuSelection?{gpuSelection}:{}),...withControlRevision(controlRevision)});
   return waitForSharedTask(receipt);
 }
 
@@ -57,14 +58,14 @@ export async function selectImageSequence(): Promise<string | null> {
 
 export async function selectGaussianImportSource(kind: "file" | "folder"): Promise<GaussianImportSelection | null> { return inTauri() ? invoke("select_gaussian_import_source", { kind }) : null; }
 export async function probeGaussianImport(selectionId: string): Promise<GaussianImportProbe> { return invoke("probe_gaussian_import", { selectionId }); }
-export async function beginGaussianImport(request: { probeId: string; modelId: string; colmapId: string | null; projectName: string }): Promise<GaussianImportSession> { return invoke("begin_gaussian_import", { request }); }
+export async function beginGaussianImport(request: { probeId: string; modelId: string; colmapId: string | null; projectName: string }, controlRevision?: number): Promise<GaussianImportSession> { return invoke("begin_gaussian_import", { request, ...withControlRevision(controlRevision) }); }
 export async function readGaussianImportChunk(importId: string, filename: string, offset: number, length: number): Promise<ArrayBuffer | Uint8Array> {
   return invoke("read_gaussian_import_chunk", undefined, { headers: { "x-ooosplat-import-id": importId, "x-ooosplat-import-file": filename, "x-ooosplat-offset": String(offset), "x-ooosplat-length": String(length) } });
 }
 export async function writeGaussianImportChunk(importId: string, offset: number, bytes: Uint8Array): Promise<number> { return invoke("write_gaussian_import_chunk", bytes, { headers: { "x-ooosplat-import-id": importId, "x-ooosplat-offset": String(offset) } }); }
 export async function completeGaussianImport(request: { importId: string; splatCount: number; shBands: number; model: string | null }): Promise<ProjectSummary> { return invoke("complete_gaussian_import", { request }); }
 export async function cancelGaussianImport(importId: string): Promise<void> { return invoke("cancel_gaussian_import", { importId }); }
-export async function relinkImportedProject(projectId: string, selectionId: string): Promise<ProjectSummary> { return invoke("relink_imported_project", { projectId, selectionId }); }
+export async function relinkImportedProject(projectId: string, selectionId: string, controlRevision?: number): Promise<ProjectSummary> { return invoke("relink_imported_project", { projectId, selectionId, ...withControlRevision(controlRevision) }); }
 
 
 export async function confirmLargeImageSequence(imageCount: number): Promise<boolean> {
@@ -161,36 +162,38 @@ export async function onInputDragDrop(handler: (event: NativeInputDragEvent) => 
     });
   });
 }
-export async function startPipeline(path: string, quality: Quality, projectsRoot: string, plannerEnabled = true, workspaceTaskId?: string, videoProjection?: import("../types/pipeline").VideoProjection, videoSourceIdentity?: string, imageMatchingStrategy?: import("../types/pipeline").ImageMatchingStrategy, generationPolicy?: import('../types/pipeline').GenerationPolicy, gpuSelection?:GpuSelection|null): Promise<PipelineResult> {
-  const task = await invoke<SharedTask>("create_gui_task", { path, quality, projectsRoot, plannerEnabled, workspaceTaskId, inputProjection: videoProjection, inputSourceIdentity: videoSourceIdentity, imageMatchingStrategy, ...(generationPolicy ? { generationPolicy } : {}), ...(gpuSelection?{gpuSelection}:{}) });
-  const receipt = await startGuiTask(task.task_id, undefined, gpuSelection);
+export async function startPipeline(path: string, quality: Quality, projectsRoot: string, plannerEnabled = true, workspaceTaskId?: string, videoProjection?: import("../types/pipeline").VideoProjection, videoSourceIdentity?: string, imageMatchingStrategy?: import("../types/pipeline").ImageMatchingStrategy, generationPolicy?: import('../types/pipeline').GenerationPolicy, gpuSelection?:GpuSelection|null, controlRevision?: number): Promise<PipelineResult> {
+  const task = await invoke<SharedTask>("create_gui_task", { path, quality, projectsRoot, plannerEnabled, workspaceTaskId, inputProjection: videoProjection, inputSourceIdentity: videoSourceIdentity, imageMatchingStrategy, ...(generationPolicy ? { generationPolicy } : {}), ...(gpuSelection?{gpuSelection}:{}), ...withControlRevision(controlRevision) });
+  const receipt = await startGuiTask(task.task_id, undefined, gpuSelection, controlRevision);
   return waitForSharedTask(receipt);
 }
-export async function resumePipeline(projectId: string, expectedRunId?: string, gpuSelection?:GpuSelection|null): Promise<PipelineResult> {
-  const receipt = await invoke<StartReceipt>("resume_gui_task", { projectId, ...(expectedRunId ? { expectedRunId } : {}), ...(gpuSelection?{gpuSelection}:{}) });
+export async function resumePipeline(projectId: string, expectedRunId?: string, gpuSelection?:GpuSelection|null, controlRevision?: number): Promise<PipelineResult> {
+  const receipt = await invoke<StartReceipt>("resume_gui_task", { projectId, ...(expectedRunId ? { expectedRunId } : {}), ...(gpuSelection?{gpuSelection}:{}), ...withControlRevision(controlRevision) });
   return waitForSharedTask(receipt);
 }
 export async function inspectReshootSource(projectId: string): Promise<ReshootSourceInfo> { return invoke("inspect_reshoot_source", { projectId, recipeVersion: 2 }); }
 export async function probeReshootInput(projectId: string, path: string, inputType: InputType, quality: Quality = "balanced", plannerEnabled = true, generationPolicy?: import('../types/pipeline').GenerationPolicy, videoAnalysis?: import('../types/pipeline').VideoAnalysis): Promise<ReshootInputInfo> { return invoke("probe_reshoot_input", { projectId, path, inputType, recipeVersion: 2, quality, plannerEnabled, generationPolicy, videoAnalysis }); }
-export async function startReshootPipeline(request: { sourceProjectId: string; reshootPath: string; inputType: InputType; projectsRoot: string; workspaceTaskId?: string; quality?: Quality; plannerEnabled?: boolean; generationPolicy?: import('../types/pipeline').GenerationPolicy; reshootOptions?: import('../types/pipeline').ReshootOptions; gpuSelection?:GpuSelection|null }): Promise<PipelineResult> {
-  const receipt = await invoke<StartReceipt>("start_gui_reshoot", { request });
+export async function startReshootPipeline(request: { sourceProjectId: string; reshootPath: string; inputType: InputType; projectsRoot: string; workspaceTaskId?: string; quality?: Quality; plannerEnabled?: boolean; generationPolicy?: import('../types/pipeline').GenerationPolicy; reshootOptions?: import('../types/pipeline').ReshootOptions; gpuSelection?:GpuSelection|null }, controlRevision?: number): Promise<PipelineResult> {
+  const receipt = await invoke<StartReceipt>("start_gui_reshoot", { request, ...withControlRevision(controlRevision) });
   return waitForSharedTask(receipt);
 }
-export async function cancelPipeline(): Promise<void> { return invoke("cancel_pipeline"); }
+export async function cancelPipeline(controlRevision?: number): Promise<void> {
+  return controlRevision == null ? invoke("cancel_pipeline") : invoke("cancel_pipeline", { controlRevision });
+}
 export async function prepareErrorReport(failureId: string): Promise<ErrorReportDraft> { return invoke("prepare_error_report", { failureId }); }
 export async function sendErrorReport(draftId: string): Promise<ErrorReportReceipt> { return invoke("send_error_report", { draftId }); }
 export async function onPipelineEvent(handler: (event: PipelineEvent) => void): Promise<UnlistenFn> { return inTauri() ? listen<PipelineEvent>("pipeline-event", ({ payload }) => handler(payload)) : () => undefined; }
 export async function initializeTelemetry(): Promise<TelemetryPreferences> { return invoke("initialize_telemetry"); }
 export async function setTelemetryConsent(enabled: boolean): Promise<TelemetryPreferences> { return invoke("set_telemetry_consent", { enabled }); }
 
-export async function prepareGaussianPreview(projectId: string): Promise<GaussianPreviewDescriptor & { assetUrl: string; editMaskAssetUrl: string | null }> {
+export async function prepareGaussianPreview(projectId: string, readOnly = false): Promise<GaussianPreviewDescriptor & { assetUrl: string; editMaskAssetUrl: string | null }> {
   let descriptor: GaussianPreviewDescriptor;
   try {
     descriptor = await invoke<GaussianPreviewDescriptor>("prepare_gaussian_preview", { projectId });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const damagedEditState = message.includes("编辑") && (message.includes("位图") || message.includes("损坏") || message.includes("校验") || message.includes("数量不匹配"));
-    if (!damagedEditState) throw error;
+    if (readOnly || !damagedEditState) throw error;
     const locale = getCurrentLocale();
     const accepted = await confirm(translate(locale, "dialog.editRecovery", { detail: message }), {
       title: translate(locale, "dialog.editRecoveryTitle"),
@@ -215,7 +218,7 @@ export async function readGaussianPreviewChunk(readToken: string, offset: number
 }
 export async function releaseGaussianPreview(projectId: string): Promise<void> { return invoke("release_gaussian_preview", { projectId }); }
 export async function saveGaussianTransform(projectId: string, transform: GaussianTransform): Promise<GaussianTransform> { return invoke("save_gaussian_transform", { projectId, transform }); }
-export async function exportTransformedGaussian(projectId: string, transform: GaussianTransform, editRevision?: number): Promise<GaussianExportResult> { return invoke("export_transformed_gaussian", { projectId, transform, editRevision }); }
+export async function exportTransformedGaussian(projectId: string, transform: GaussianTransform, editRevision?: number, controlRevision?: number): Promise<GaussianExportResult> { return invoke("export_transformed_gaussian", { projectId, transform, editRevision, ...withControlRevision(controlRevision) }); }
 export async function readGaussianCullingMask(projectId: string, token: string, threshold: number): Promise<Uint8Array> {
   const bytes = await invoke<ArrayBuffer | Uint8Array>("read_gaussian_culling_mask", { projectId, token, threshold });
   return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -228,14 +231,16 @@ export async function commitGaussianEditSave(editId: string, mask: Uint8Array): 
 }
 export async function resetGaussianEdits(projectId: string): Promise<GaussianEditState> { return invoke("reset_gaussian_edits", { projectId }); }
 export async function onGaussianExportProgress(handler: (event: GaussianExportProgress) => void): Promise<UnlistenFn> { return listen<GaussianExportProgress>("gaussian-export-progress", ({ payload }) => handler(payload)); }
-export async function beginGaussianVideoExport(projectId: string, orientation: import("../types/pipeline").VideoOrientation = "portrait", editRevision?:number): Promise<GaussianVideoExportSession> { return invoke("begin_gaussian_video_export", { projectId, orientation, ...(editRevision === undefined ? {} : {editRevision}) }); }
+export async function beginGaussianVideoExport(projectId: string, orientation: import("../types/pipeline").VideoOrientation = "portrait", editRevision?:number, controlRevision?: number): Promise<GaussianVideoExportSession> { return invoke("begin_gaussian_video_export", { projectId, orientation, ...(editRevision === undefined ? {} : {editRevision}), ...withControlRevision(controlRevision) }); }
 export async function commitGaussianVideoExport(exportId: string, bytes: Uint8Array): Promise<GaussianVideoExportResult> {
   return invoke("commit_gaussian_video_export", bytes, { headers: { "x-ooosplat-export-id": exportId } });
 }
-export async function cancelGaussianVideoExport(exportId: string): Promise<void> { return invoke("cancel_gaussian_video_export", { exportId }); }
+export async function cancelGaussianVideoExport(exportId: string, failed?: boolean): Promise<void> {
+  return invoke("cancel_gaussian_video_export", { exportId, ...(failed ? { failed } : {}) });
+}
 
-export async function beginGaussianHtmlExport(projectId: string, editRevision: number, view: import("../types/pipeline").GaussianHtmlView, locale: string): Promise<GaussianVideoExportSession> {
-  return invoke("begin_gaussian_html_export", { projectId, editRevision, view, locale });
+export async function beginGaussianHtmlExport(projectId: string, editRevision: number, view: import("../types/pipeline").GaussianHtmlView, locale: string, controlRevision?: number): Promise<GaussianVideoExportSession> {
+  return invoke("begin_gaussian_html_export", { projectId, editRevision, view, locale, ...withControlRevision(controlRevision) });
 }
 export async function commitGaussianHtmlExport(exportId: string): Promise<import("../types/pipeline").GaussianHtmlExportResult> { return invoke("commit_gaussian_html_export", { exportId }); }
 export async function cancelGaussianHtmlExport(exportId: string): Promise<void> { return invoke("cancel_gaussian_html_export", { exportId }); }
@@ -252,7 +257,7 @@ export async function revealFile(path: string): Promise<void> {
   await revealItemInDir(path);
 }
 
-export async function confirmAndDeleteProject(project: ProjectSummary, beforeDelete?: () => void | Promise<void>, displayName = project.name): Promise<boolean> {
+export async function confirmAndDeleteProject(project: ProjectSummary, beforeDelete?: () => void | Promise<void>, displayName = project.name, controlRevision?: number): Promise<boolean> {
   const locale = getCurrentLocale();
   const accepted = await confirm(translate(locale, "dialog.deleteProject", { name: displayName }), {
     title: translate(locale, "dialog.deleteTitle"),
@@ -262,15 +267,15 @@ export async function confirmAndDeleteProject(project: ProjectSummary, beforeDel
   });
   if (!accepted) return false;
   await beforeDelete?.();
-  await invoke("delete_project", { projectId: project.id });
+  await invoke("delete_project", { projectId: project.id, ...(controlRevision == null ? {} : { controlRevision }) });
   return true;
 }
 
-export async function exportPly(result: Pick<PipelineResult, 'finalPly'>): Promise<string | null> {
+export async function exportPly(result: Pick<PipelineResult, 'finalPly'>, controlRevision?: number): Promise<string | null> {
   const locale = getCurrentLocale();
   const destination = await save({ title: translate(locale, "dialog.savePlyTitle"), defaultPath: "final.ply", filters: [{ name: "Gaussian Splat PLY", extensions: ["ply"] }] });
   if (!destination) return null;
-  await invoke("export_ply", { sourcePath: result.finalPly, destinationPath: destination });
+  await invoke("export_ply", { sourcePath: result.finalPly, destinationPath: destination, ...withControlRevision(controlRevision) });
   return destination;
 }
 
@@ -280,13 +285,13 @@ export async function getSharedTask(taskId: string): Promise<SharedTask> { retur
 export async function getMapperConnectionHint(taskId: string, runId: string): Promise<MapperConnectionHint | null> {
   return invoke("get_mapper_connection_hint", { taskId, runId });
 }
-export async function startGuiTask(taskId: string, retryFailedRunId?: string, gpuSelection?:GpuSelection|null): Promise<StartReceipt> { return invoke("start_gui_task", { taskId, ...(retryFailedRunId ? {retryFailedRunId} : {}), ...(gpuSelection?{gpuSelection}:{}) }); }
+export async function startGuiTask(taskId: string, retryFailedRunId?: string, gpuSelection?:GpuSelection|null, controlRevision?: number): Promise<StartReceipt> { return invoke("start_gui_task", { taskId, ...(retryFailedRunId ? {retryFailedRunId} : {}), ...(gpuSelection?{gpuSelection}:{}), ...withControlRevision(controlRevision) }); }
 /** Continue an identified task even when it failed before project creation. */
-export async function continueTaskPipeline(taskId: string, expectedRunId: string, gpuSelection?:GpuSelection|null): Promise<PipelineResult> {
-  const receipt = await startGuiTask(taskId, expectedRunId, gpuSelection);
+export async function continueTaskPipeline(taskId: string, expectedRunId: string, gpuSelection?:GpuSelection|null, controlRevision?: number): Promise<PipelineResult> {
+  const receipt = await startGuiTask(taskId, expectedRunId, gpuSelection, controlRevision);
   return waitForSharedTask(receipt);
 }
-export async function cancelSharedTask(taskId: string, runId: string): Promise<SharedTask> { return invoke("cancel_shared_task", { taskId, runId }); }
+export async function cancelSharedTask(taskId: string, runId: string, controlRevision?: number): Promise<SharedTask> { return invoke("cancel_shared_task", { taskId, runId, ...withControlRevision(controlRevision) }); }
 export async function onTaskUpdate(handler: (update: TaskUpdate) => void): Promise<UnlistenFn> { return inTauri() ? listen<TaskUpdate>("task-update", ({ payload }) => handler(payload)) : () => undefined; }
 export async function getMcpSettings(): Promise<McpConnection> { return inTauri() ? invoke("get_mcp_settings") : { settings: { enabled: false, port: 39877, inputRoots: [] }, listening: false, address: null, error: null }; }
 export async function setMcpSettings(settings: McpSettings): Promise<McpConnection> { return invoke("set_mcp_settings", { settings }); }
@@ -328,6 +333,7 @@ async function waitForSharedTask(receipt: StartReceipt): Promise<PipelineResult>
       if (taskIsActive(task)) return;
       const result = task.result;
       if (task.status === 'completed' && result) finish(() => resolve(result));
+      else if (task.status === 'waiting') fail({ code: 'TASK_WAITING', taskId: task.task_id, runId: task.run_id, projectId: task.project_id });
       else fail({ code: task.status === 'cancelled' ? 'cancelled' : 'pipeline_failed', message: task.error?.message ?? task.status, failedStage: task.error?.failed_stage, engine: task.error?.engine, failureKind: task.error?.classification, classificationVersion: task.error?.classification_version, classificationIsHeuristic: task.error?.classification_is_heuristic, termination: task.error?.termination, failureId: task.error?.failure_id, projectId: task.project_id, taskId: task.task_id, runId: task.run_id });
     };
     const query = async () => {

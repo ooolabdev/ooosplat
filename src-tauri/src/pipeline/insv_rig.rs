@@ -50,6 +50,19 @@ pub(super) fn attitudes(
 }
 const EYES: [&str; 2] = ["front", "back"];
 
+/// A controlled masks checkpoint covers both sensor rasters as well as the
+/// editing panorama. Never enter decoder recovery to validate a handoff.
+pub(in crate::pipeline) fn verify_mask_handoff(
+    paths: &ProjectPaths,
+    inputs: &InputCheckpoint,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let rig = inputs.insv_rig.as_ref().ok_or_else(changed)?;
+    let frozen = project::Manifest::open(paths, rig)?;
+    frozen.check_source(inputs.single_requested_source().ok_or_else(changed)?)?;
+    frozen.verify_lenses(&root(paths, rig)?, cancel)
+}
+
 fn changed() -> SplatError {
     SplatError::Process("INPUT_CHANGED".into())
 }

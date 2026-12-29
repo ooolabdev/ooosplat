@@ -2,6 +2,7 @@ pub mod catalog;
 pub mod creation;
 pub mod manager;
 pub mod metadata;
+pub mod steps;
 
 pub use manager::{ProjectImportObserver, ProjectImportProgress, ProjectManager, ProjectPaths};
 pub use metadata::{

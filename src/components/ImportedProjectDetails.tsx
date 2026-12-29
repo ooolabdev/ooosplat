@@ -4,7 +4,7 @@ import { taskBasename } from "../app/taskPresentation";
 import { displayPath } from "../lib/displayPath";
 import type { ProjectTaskDetail } from "../types/pipeline";
 
-export function ImportedProjectDetails({ detail, onRevealSource, onRelink }: { detail: ProjectTaskDetail; onRevealSource: () => void; onRelink: () => void }) {
+export function ImportedProjectDetails({ detail, onRevealSource, onRelink }: { detail: ProjectTaskDetail; onRevealSource: () => void; onRelink?: () => void }) {
   const { t } = useI18n();
   const imported = detail.imported;
   if (!imported) return null;
@@ -16,7 +16,7 @@ export function ImportedProjectDetails({ detail, onRevealSource, onRelink }: { d
       <button className="path-picker compact imported-source-picker" type="button" disabled={!imported.sourceAvailable} title={sourcePath} onClick={onRevealSource}>
         <FileBox size={18} /><span><strong>{taskBasename(sourcePath)}</strong><small>{sourcePath}</small></span><ExternalLink size={15} aria-hidden="true" />
       </button>
-      {!imported.sourceAvailable && <><p className="project-quality-warning"><CircleAlert size={14} />{t("import.sourceUnavailable")}</p><button className="imported-project-relink" type="button" onClick={onRelink}>{t("import.relink")}</button></>}
+      {!imported.sourceAvailable && <><p className="project-quality-warning"><CircleAlert size={14} />{t("import.sourceUnavailable")}</p><button className="imported-project-relink" type="button" disabled={!onRelink} onClick={onRelink}>{t("import.relink")}</button></>}
     </div>
     {imported.reshootEligible && colmapPath && <div className="form-section">
       <label className="field-label">{t("import.colmap")}</label>

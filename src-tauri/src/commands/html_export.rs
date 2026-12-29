@@ -1,7 +1,7 @@
 //! Offline export: model bytes never cross IPC and never become one large String.
 use super::{
-    catalog, parse_project_id, preview_client_path, GaussianVideoExportReservation,
-    PreviewController,
+    catalog, parse_project_id, preview_client_path, ExportKind, ExportOutcome,
+    GaussianVideoExportReservation, PreviewController,
 };
 use crate::{
     error::{Result, SplatError},
@@ -89,11 +89,11 @@ impl HtmlView {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(super) struct HtmlExportSession {
     pub(super) export_id: Uuid,
+    pub(super) work: std::sync::Arc<super::GuiSession>,
     pub(super) project_id: Uuid,
-    pub(super) cancel: CancellationToken,
     pub(super) running: bool,
     root: PathBuf,
     destination: PathBuf,
@@ -130,7 +130,7 @@ fn next_html_path(root: &Path) -> PathBuf {
     }
     unreachable!()
 }
-fn cancelled(token: &CancellationToken) -> Result<()> {
+pub(super) fn cancelled(token: &CancellationToken) -> Result<()> {
     if token.is_cancelled() {
         Err(SplatError::Cancelled)
     } else {
@@ -151,15 +151,46 @@ fn claim_session(slot: &mut Option<HtmlExportSession>, id: Uuid) -> Result<HtmlE
 
 #[tauri::command]
 pub async fn begin_gaussian_html_export(
+    app: tauri::AppHandle,
     state: State<'_, PreviewController>,
     project_id: String,
     edit_revision: u64,
     view: HtmlView,
     locale: HtmlLocale,
+    control_revision: Option<u64>,
+) -> std::result::Result<GaussianVideoExportReservation, tauri::ipc::InvokeError> {
+    let work = super::GuiSession::reserve(&app, "export", control_revision)?;
+    let project_id = parse_project_id(&project_id)?;
+    work.start_export(
+        app.state::<super::PipelineController>().operations.clone(),
+        project_id,
+        ExportKind::Html,
+    )
+    .await?;
+    let reserved = reserve_html(
+        app,
+        &state,
+        project_id,
+        edit_revision,
+        view,
+        locale,
+        work.clone(),
+    )
+    .await;
+    work.reservation(reserved).await.map_err(Into::into)
+}
+
+async fn reserve_html(
+    app: tauri::AppHandle,
+    state: &PreviewController,
+    id: Uuid,
+    edit_revision: u64,
+    view: HtmlView,
+    locale: HtmlLocale,
+    work: std::sync::Arc<super::GuiSession>,
 ) -> Result<GaussianVideoExportReservation> {
     view.validate()?;
     let _lifecycle = state.lifecycle.lock().await;
-    let id = parse_project_id(&project_id)?;
     if state
         .active
         .lock()
@@ -190,10 +221,16 @@ pub async fn begin_gaussian_html_export(
     }
     let export_id = Uuid::new_v4();
     let destination = next_html_path(&root);
+    work.check(&app)?;
+    // HTML has no browser worker. A stop between begin and commit can retire
+    // the reservation directly. A claimed writer releases only after cleanup.
+    work.on_stop(async move {
+        let _ = cancel_gaussian_html_export(app.state(), export_id.to_string()).await;
+    });
     *slot = Some(HtmlExportSession {
         export_id,
+        work,
         project_id: id,
-        cancel: CancellationToken::new(),
         running: false,
         root,
         destination: destination.clone(),
@@ -216,13 +253,16 @@ pub async fn cancel_gaussian_html_export(
     let id = Uuid::parse_str(&export_id)
         .map_err(|_| SplatError::Process("Invalid HTML export token".into()))?;
     let mut slot = state.html_export.lock().await;
+    cancel_session(&mut slot, id).await;
+    Ok(())
+}
+
+async fn cancel_session(slot: &mut Option<HtmlExportSession>, id: Uuid) {
     if let Some(session) = slot.as_ref().filter(|s| s.export_id == id) {
-        session.cancel.cancel();
-        if !session.running {
+        if session.work.stop_export(session.running, None).await {
             *slot = None;
         }
     }
-    Ok(())
 }
 
 #[tauri::command]
@@ -238,6 +278,10 @@ pub async fn commit_gaussian_html_export(
         claim_session(&mut slot, id)?
     };
     let result = run_export(&app, &state, &session).await;
+    session
+        .work
+        .finish_export(ExportOutcome::from_result(&result))
+        .await;
     let mut slot = state.html_export.lock().await;
     if slot.as_ref().is_some_and(|s| s.export_id == id) {
         *slot = None;
@@ -252,7 +296,7 @@ async fn run_export(
 ) -> Result<HtmlExportResult> {
     let _export = state.export.lock().await;
     let _metadata = state.metadata_write.lock().await;
-    cancelled(&session.cancel)?;
+    cancelled(&session.work.cancel)?;
     let (root, source, metadata) =
         catalog::registered_editable_ply_for_project(session.project_id).await?;
     if metadata.editing.revision != session.revision || metadata.transform != session.transform {
@@ -315,7 +359,7 @@ async fn run_export(
                     deleted_mask: Some(&mask),
                 },
                 |done, total| progress("model", done as f64 / total.max(1) as f64 * 45.0),
-                || cancelled(&session.cancel),
+                || cancelled(&session.work.cancel),
             )?;
             progress("packing", 45.0);
             write_html(
@@ -325,10 +369,10 @@ async fn run_export(
                 &session.view,
                 session.locale,
                 &info,
-                &session.cancel,
+                &session.work.cancel,
                 |done, total| progress("packing", 45.0 + done as f64 / total.max(1) as f64 * 54.0),
             )?;
-            cancelled(&session.cancel)?;
+            cancelled(&session.work.cancel)?;
             // Same-volume hard link publishes a complete file atomically without
             // overwriting an existing user file, unlike rename on Unix.
             publish_html_file(&html, &session.destination)?;
@@ -630,15 +674,26 @@ mod tests {
         assert!(legacy.validate().is_ok());
     }
 
-    #[test]
-    fn forged_expired_and_reused_tokens_are_rejected() {
+    #[tokio::test]
+    async fn forged_expired_and_reused_tokens_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = crate::tasks::TaskService::at(dir.path().to_owned());
+        let project_id = Uuid::new_v4();
         let id = Uuid::new_v4();
+        let control = &service.control;
+        let permit = control
+            .acquire("gui", "export", &Default::default())
+            .unwrap();
+        let work = crate::commands::GuiSession::new(permit, 1);
+        work.start_export(service.operations.clone(), project_id, ExportKind::Html)
+            .await
+            .unwrap();
         let mut slot = None;
         assert!(claim_session(&mut slot, id).is_err());
         slot = Some(HtmlExportSession {
             export_id: id,
-            project_id: Uuid::new_v4(),
-            cancel: CancellationToken::new(),
+            work,
+            project_id,
             running: false,
             root: PathBuf::new(),
             destination: PathBuf::new(),
@@ -649,8 +704,29 @@ mod tests {
         });
         assert!(claim_session(&mut slot, Uuid::new_v4()).is_err());
         assert!(!slot.as_ref().unwrap().running);
-        assert_eq!(claim_session(&mut slot, id).unwrap().export_id, id);
+        cancel_session(&mut slot, Uuid::new_v4()).await;
+        assert_eq!(service.operations.views().await[0]["status"], "running");
+        let writer = claim_session(&mut slot, id).unwrap();
+        assert!(!writer.work.cancel.is_cancelled());
+        assert_eq!(writer.export_id, id);
         assert!(claim_session(&mut slot, id).is_err());
+        cancel_session(&mut slot, id).await;
+        assert!(writer.work.cancel.is_cancelled());
+        assert!(slot.is_some());
+        assert_eq!(service.operations.views().await[0]["status"], "running");
+        drop(slot);
+        assert!(control.busy());
+        let result: Result<HtmlExportResult> = Err(SplatError::Cancelled);
+        writer
+            .work
+            .finish_export(ExportOutcome::from_result(&result))
+            .await;
+        drop(writer);
+        assert!(!control.busy());
+        let rows = service.operations.views().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["projectId"], serde_json::json!(project_id));
+        assert_eq!(rows[0]["status"], "cancelled");
     }
     #[test]
     fn streaming_html_is_self_contained_and_does_not_touch_the_model() {

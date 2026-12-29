@@ -19,6 +19,37 @@ pub enum GenerationAction {
     Publish,
 }
 
+/// A Mapper output is provisional until Bridge, expansion, GPS and rig
+/// validation have all finished. Only the reconciled model can be handed off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CompletedStep {
+    Masks,
+    Features,
+    Matching,
+    Reconstruction,
+    TrainingDataset,
+    Geometry,
+    Training,
+}
+
+impl GenerationAction {
+    pub(super) fn previous_checkpoint(self) -> Option<CompletedStep> {
+        use CompletedStep::*;
+        match self {
+            Self::PrepareInputs | Self::ReconcileReconstruction => None,
+            Self::ExtractFeatures => Some(Masks),
+            Self::MatchImages => Some(Features),
+            Self::Reconstruct => Some(Matching),
+            Self::PrepareTraining => Some(Reconstruction),
+            Self::Train => Some(TrainingDataset),
+            // Both publish-only recovery and the regular scheduler share
+            // the final PLY and reshoot-proof checks in publish_work_order.
+            Self::Publish => None,
+        }
+    }
+}
+
 /// Invocation-local validated objects. They are rebuilt from saved artifacts
 /// after restart, not another set of durable completion flags.
 #[derive(Debug, Default, Clone, Copy)]

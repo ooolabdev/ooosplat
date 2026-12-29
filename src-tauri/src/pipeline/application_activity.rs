@@ -30,7 +30,7 @@ pub(in crate::pipeline) struct ApplicationActivity {
     counts: std::sync::Mutex<Option<(u64, u64)>>,
     cancel: tokio_util::sync::CancellationToken,
     timer: tokio::task::JoinHandle<()>,
-    progress_events: bool,
+    count_unit: Option<&'static str>,
 }
 
 impl ApplicationActivity {
@@ -50,7 +50,7 @@ impl ApplicationActivity {
             .unwrap_or_else(|p| p.into_inner())
             .current
             .clone();
-        let value = Self::create(scoped, stage, cancel, label, false);
+        let value = Self::create(scoped, stage, cancel, label, None);
         value.emit(EventKind::Log, total.map(|n| (0, n)));
         value
     }
@@ -63,7 +63,24 @@ impl ApplicationActivity {
         label: &'static str,
         total: Option<u64>,
     ) -> Self {
-        let value = Self::create(events.begin_application(stage), stage, cancel, label, true);
+        Self::begin_counted(events, stage, cancel, label, total, "files")
+    }
+
+    pub(super) fn begin_counted(
+        events: &EventSink,
+        stage: PipelineStage,
+        cancel: &tokio_util::sync::CancellationToken,
+        label: &'static str,
+        total: Option<u64>,
+        unit: &'static str,
+    ) -> Self {
+        let value = Self::create(
+            events.begin_application(stage),
+            stage,
+            cancel,
+            label,
+            Some(unit),
+        );
         value.emit(EventKind::Stage, total.map(|n| (0, n)));
         value
     }
@@ -77,7 +94,7 @@ impl ApplicationActivity {
         label: &'static str,
         total: Option<u64>,
     ) -> Self {
-        let value = Self::create(events.begin_application(stage), stage, cancel, label, false);
+        let value = Self::create(events.begin_application(stage), stage, cancel, label, None);
         value.emit(EventKind::Stage, total.map(|n| (0, n)));
         value
     }
@@ -87,7 +104,7 @@ impl ApplicationActivity {
         stage: PipelineStage,
         cancel: &tokio_util::sync::CancellationToken,
         label: &'static str,
-        progress_events: bool,
+        count_unit: Option<&'static str>,
     ) -> Self {
         let now = Instant::now();
         let clock = Arc::new(std::sync::Mutex::new(PreparationClock {
@@ -123,7 +140,7 @@ impl ApplicationActivity {
             counts: Default::default(),
             cancel: cancel.clone(),
             timer,
-            progress_events,
+            count_unit,
         }
     }
 
@@ -131,7 +148,7 @@ impl ApplicationActivity {
         if self.cancel.is_cancelled() {
             return;
         }
-        let wire_count = count.filter(|_| self.progress_events);
+        let wire_count = count.filter(|_| self.count_unit.is_some());
         self.events.send(
             self.stage,
             Some(PipelineEngine::System),
@@ -145,7 +162,7 @@ impl ApplicationActivity {
             ),
             wire_count.map(|v| v.0),
             wire_count.map(|v| v.1),
-            wire_count.map(|_| "files"),
+            wire_count.and(self.count_unit),
         );
     }
 
@@ -173,7 +190,7 @@ impl ApplicationActivity {
         drop(clock);
         if log {
             self.emit(
-                if self.progress_events {
+                if self.count_unit.is_some() {
                     EventKind::Progress
                 } else {
                     EventKind::Log
@@ -317,6 +334,43 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(captured.lock().unwrap().len(), count);
+    }
+
+    #[tokio::test]
+    async fn lens_counters_are_distinct_from_the_following_file_pass() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let output = captured.clone();
+        let runner = PipelineRunner::new(EnginePaths::from_root("not-used"), move |event| {
+            output.lock().unwrap().push(event)
+        });
+        let stage = PipelineStage::ExtractingFrames;
+        let masks = ApplicationActivity::begin_counted(
+            &runner.events,
+            stage,
+            &runner.process_manager.child_token(),
+            "正在进行 AI 消除",
+            Some(48),
+            "maskedFramePairs",
+        );
+        masks.update(48, 48);
+        masks.finish();
+        let images = runner.application_activity(stage, "正在准备训练图片", Some(48));
+        images.update(48, 48);
+        images.finish();
+        let events = captured.lock().unwrap();
+        let counts = events
+            .iter()
+            .filter_map(|e| Some((e.unit.as_deref()?, e.current?, e.total?)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            counts,
+            [
+                ("maskedFramePairs", 0, 48),
+                ("maskedFramePairs", 48, 48),
+                ("files", 0, 48),
+                ("files", 48, 48),
+            ]
+        );
     }
 
     #[tokio::test]

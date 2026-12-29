@@ -38,12 +38,21 @@ name = "ooo-splat"
 path = "src/main.rs"
 
 [[bin]]
+name = "ooosplat"
+path = "src/bin/ooosplat.rs"
+
+[[bin]]
 name = "splatstudio"
 path = "src/bin/splatstudio.rs"
 
 [[bin]]
 name = "ooo-splat-e2e"
 path = "src/bin/e2e_app.rs"
+required-features = ["e2e"]
+
+[[bin]]
+name = "ooosplat-e2e"
+path = "src/bin/ooosplat_e2e.rs"
 required-features = ["e2e"]
 
 [[bin]]
@@ -84,7 +93,7 @@ tauri-plugin-clipboard-manager = "=2.3.2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
@@ -96,6 +105,8 @@ uuid = { version = "1", features = ["serde", "v4"] }
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_Pipes",
   "Win32_Storage_FileSystem",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_JobObjects",

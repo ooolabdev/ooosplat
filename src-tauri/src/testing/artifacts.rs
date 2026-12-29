@@ -8,6 +8,15 @@ use rusqlite::{params, Connection};
 use std::{collections::BTreeMap, io::Write};
 
 const POINTS: usize = 32;
+
+fn fixture_points() -> usize {
+    if host().is_ok_and(|h| h.scenario.review_fixture) {
+        256
+    } else {
+        POINTS
+    }
+}
+
 pub(super) fn geometry_compute(h: &Harness, args: &[String]) -> Result<String> {
     use ooo_splat_inference::geometry_job as job;
     let path = safe_path(
@@ -272,6 +281,9 @@ fn schema(db: &Connection) -> Result<()> {
     Ok(())
 }
 fn xy(n: usize) -> (f64, f64) {
+    if host().is_ok_and(|h| h.scenario.review_fixture) {
+        return (32.0 + (n % 16) as f64, 8.0 + (n / 16) as f64);
+    }
     if host().is_ok_and(|h| h.scenario.geometry) {
         // Two samples in every 4x4 coverage tile of the 256x256 fixture.
         return (
@@ -756,7 +768,7 @@ pub(super) fn features(args: &[String]) -> Result<String> {
             "INSERT INTO frame_data VALUES(?1,?2,0,?1)",
             params![id, camera],
         ))?;
-        let keypoints = (0..POINTS)
+        let keypoints = (0..fixture_points())
             .flat_map(|n| {
                 let (x, y) = xy(n);
                 [x as f32, y as f32]
@@ -765,11 +777,11 @@ pub(super) fn features(args: &[String]) -> Result<String> {
             .collect::<Vec<_>>();
         sql(db.execute(
             "INSERT INTO keypoints VALUES(?1,?2,2,?3)",
-            params![id, POINTS, keypoints],
+            params![id, fixture_points(), keypoints],
         ))?;
         sql(db.execute(
             "INSERT INTO descriptors(image_id,rows,cols,data) VALUES(?1,?2,128,?3)",
-            params![id, POINTS, vec![0_u8; POINTS * 128]],
+            params![id, fixture_points(), vec![0_u8; fixture_points() * 128]],
         ))?;
         lifecycle::partial(
             Path::new(database),
@@ -837,15 +849,15 @@ pub(super) fn matches(args: &[String]) -> Result<String> {
             transaction = true;
         }
         let pair_id = a as u64 * 2_147_483_647 + b as u64;
-        let bytes = (0..POINTS as u32)
+        let bytes = (0..fixture_points() as u32)
             .flat_map(|n| [n, n])
             .flat_map(u32::to_le_bytes)
             .collect::<Vec<_>>();
         sql(db.execute(
             "INSERT OR REPLACE INTO matches VALUES(?1,?2,2,?3)",
-            params![pair_id, POINTS, bytes],
+            params![pair_id, fixture_points(), bytes],
         ))?;
-        sql(db.execute("INSERT OR REPLACE INTO two_view_geometries(pair_id,rows,cols,data,config) VALUES(?1,?2,2,?3,2)",params![pair_id,POINTS,bytes]))?;
+        sql(db.execute("INSERT OR REPLACE INTO two_view_geometries(pair_id,rows,cols,data,config) VALUES(?1,?2,2,?3,2)",params![pair_id,fixture_points(),bytes]))?;
         let first = rows.iter().find(|r| r.0 == a).unwrap().1.as_str();
         let second = rows.iter().find(|r| r.0 == b).unwrap().1.as_str();
         let batch = |name: &str| {
@@ -1032,7 +1044,7 @@ fn mapper_impl(
                     qvec: [1., 0., 0., 0.],
                     tvec: [n as f64 * 0.1, 0., 0.],
                 },
-                observations: (0..POINTS)
+                observations: (0..fixture_points())
                     .map(|i| {
                         let (x, y) = xy(i);
                         Observation {
@@ -1044,7 +1056,7 @@ fn mapper_impl(
                     .collect(),
             })
             .collect(),
-        points: (0..POINTS)
+        points: (0..fixture_points())
             .map(|i| Point {
                 id: i as u64 + 1,
                 xyz: [i as f64 * 0.01, 0.2, 3.],
@@ -1112,7 +1124,7 @@ fn mapper_impl(
                 .first_mut()
                 .and_then(|image| image.observations.first_mut())
                 .ok_or_else(|| invalid("missing observation in broken Mapper fixture"))?;
-            observation.point = Some(POINTS as u64 + 1);
+            observation.point = Some(fixture_points() as u64 + 1);
         }
         model.write(&out.join("0"))?;
     }

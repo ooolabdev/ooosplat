@@ -20,6 +20,8 @@ jobs:
         shell: pwsh
         run: rustup show active-toolchain
       - run: npm ci
+      - name: Check native build evidence and desktop CLI scripts
+        run: node --test scripts/playwright-e2e-evidence.test.mjs scripts/smoke-desktop-cli.test.mjs
       - name: Check test types
         run: npx tsc -p tests/e2e/tsconfig.json
       - name: Run native E2E without generation engines
@@ -33,4 +35,5 @@ jobs:
             .cache/e2e/artifacts
             .cache/e2e/runs/*/app-output.log
             .cache/e2e/runs/*/invocations.json
+          include-hidden-files: true
           retention-days: 7

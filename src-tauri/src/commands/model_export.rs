@@ -1,5 +1,5 @@
 //! Token-scoped exports. Binary IPC exposes only edited views and owned outputs.
-use super::{preview_client_path, PreviewController};
+use super::{preview_client_path, ExportKind, ExportOutcome, GuiSession, PreviewController};
 use crate::{
     error::{Result, SplatError},
     project::{catalog, manager::atomic_replace_file, GaussianTransform},
@@ -20,7 +20,7 @@ use std::{
 };
 use tauri::{
     ipc::{InvokeBody, Request, Response},
-    Emitter, State,
+    Emitter, Manager, State,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
@@ -35,6 +35,8 @@ pub enum ModelFormat {
     CompressedPly,
     Spz,
     Sog,
+    // Only a registered desktop render can reserve this output.
+    Png,
 }
 impl ModelFormat {
     pub(crate) fn extension(self) -> &'static str {
@@ -43,6 +45,7 @@ impl ModelFormat {
             Self::CompressedPly => "compressed.ply",
             Self::Spz => "spz",
             Self::Sog => "sog",
+            Self::Png => "png",
         }
     }
     fn filename(self) -> &'static str {
@@ -51,7 +54,65 @@ impl ModelFormat {
             Self::CompressedPly => "edit.compressed.ply",
             Self::Spz => "edit.spz",
             Self::Sog => "edit.sog",
+            Self::Png => "render.png",
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub(crate) struct RenderView {
+    pub eye: [f32; 3],
+    pub target: [f32; 3],
+    pub up: [f32; 3],
+    pub fov: f32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SavedDelivery {
+    Mcp,
+    Cli,
+    Render(RenderView),
+}
+impl SavedDelivery {
+    pub(crate) fn view(self) -> Option<RenderView> {
+        match self {
+            Self::Render(view) => Some(view),
+            _ => None,
+        }
+    }
+    fn destination(self, root: &std::path::Path, id: Uuid, format: ModelFormat) -> Result<PathBuf> {
+        if self.view().is_some() != (format == ModelFormat::Png) {
+            return Err(error("Invalid desktop delivery format"));
+        }
+        let prefix = match self {
+            Self::Mcp => "mcp",
+            Self::Cli => "cli",
+            Self::Render(_) => "render",
+        };
+        Ok(mcp_directory(root, false)?.join(format!("{prefix}-{id}.{}", format.extension())))
+    }
+}
+
+/// The browser owns its Worker. Its cancel IPC comes after terminate(), while
+/// the last native session reference may still be finishing blocking file I/O.
+#[derive(Clone)]
+pub(crate) struct SessionControl {
+    pub cancel: CancellationToken,
+    pub drained: CancellationToken,
+    claimed: Arc<AtomicBool>,
+}
+impl SessionControl {
+    pub(crate) fn new(parent: &CancellationToken) -> Self {
+        Self {
+            cancel: parent.child_token(),
+            drained: CancellationToken::new(),
+            claimed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+    pub(crate) fn claimed(&self) -> bool {
+        self.claimed.load(Ordering::SeqCst)
     }
 }
 #[derive(Default)]
@@ -61,6 +122,7 @@ struct Encoding {
     sh_bands: u8,
     format: Option<ModelFormat>,
     written: u64,
+    writer: Option<Arc<File>>,
 }
 pub(super) struct ModelExportSession {
     pub(super) id: Uuid,
@@ -70,17 +132,53 @@ pub(super) struct ModelExportSession {
     output: PathBuf,
     format: ModelFormat,
     destination: Option<PathBuf>,
+    render: Option<RenderView>,
     publishing: AtomicBool,
+    owns_output: AtomicBool,
     revision: u64,
     transform: GaussianTransform,
     cancel: CancellationToken,
+    claimed: Arc<AtomicBool>,
     operation: Mutex<()>,
     encoding: Mutex<Encoding>,
     _guard: OwnedMutexGuard<()>,
+    gui: Option<Arc<GuiSession>>,
+    _drained: tokio_util::sync::DropGuard,
+}
+impl ModelExportSession {
+    pub(super) fn belongs_to_preview(&self) -> bool {
+        self.destination.is_none()
+    }
+    fn check_gui_adjustment(&self) -> Result<()> {
+        running(self)?;
+        if self.format != ModelFormat::Spz
+            || !self.belongs_to_preview()
+            || !self
+                .gui
+                .as_ref()
+                .is_some_and(|work| !work.permit.handoff().is_cancelled())
+        {
+            return Err(SplatError::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn check_output_root(&self) -> Result<()> {
+        if let Some(destination) = &self.destination {
+            let directory = mcp_directory(&self.root, false)?;
+            if destination.parent() != Some(directory.as_path()) {
+                return Err(error("PATH_NOT_AUTHORIZED: Export directory changed"));
+            }
+        }
+        Ok(())
+    }
 }
 impl Drop for ModelExportSession {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.output);
+        self.encoding.get_mut().writer.take();
+        if self.owns_output.load(Ordering::Relaxed) && self.check_output_root().is_ok() {
+            let _ = std::fs::remove_file(&self.output);
+        }
     }
 }
 #[derive(Clone, Serialize)]
@@ -185,8 +283,12 @@ fn check_saved_transform(s: &ModelExportSession, transform: &GaussianTransform) 
     Ok(())
 }
 
-/// MCP may only publish new files below this real (non-redirected) directory.
+/// Desktop callers may only publish new files below this real project directory.
 fn mcp_directory(root: &std::path::Path, create: bool) -> Result<PathBuf> {
+    if let (Some(parent), Some(name)) = (root.parent(), root.file_name()) {
+        crate::pipeline::geometry_supervision::owned(parent, std::path::Path::new(name))
+            .map_err(|_| error("PATH_NOT_AUTHORIZED: Redirected export project"))?;
+    }
     let root = std::fs::canonicalize(root)?;
     let directory = root.join("exports");
     if create && !directory.exists() {
@@ -201,13 +303,40 @@ fn mcp_directory(root: &std::path::Path, create: bool) -> Result<PathBuf> {
                 redirected || metadata.file_attributes() & 0x400 != 0
             };
             if redirected || !metadata.is_dir() || std::fs::canonicalize(&directory)? != directory {
-                return Err(error("Export directory must not be redirected"));
+                return Err(error(
+                    "PATH_NOT_AUTHORIZED: Export directory must not be redirected",
+                ));
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create => {}
         Err(e) => return Err(e.into()),
     }
     Ok(directory)
+}
+
+pub(crate) fn check_saved_source(
+    root: &std::path::Path,
+    source: &std::path::Path,
+    metadata: &crate::project::ProjectMetadata,
+) -> Result<()> {
+    // Registered external PLY imports are fingerprint-checked by the catalog.
+    // A project-relative model (including an imported canonical copy) cannot
+    // redirect the reader outside the project.
+    let canonical = root.canonicalize()?;
+    let external = metadata.imported.as_ref().is_some_and(|imported| {
+        imported.canonical_model_path.is_none()
+            && imported
+                .source_model_path
+                .canonicalize()
+                .is_ok_and(|p| p == source)
+    });
+    if !external && !source.canonicalize()?.starts_with(&canonical) {
+        return Err(error(
+            "PATH_NOT_AUTHORIZED: Model is outside the registered project",
+        ));
+    }
+    mcp_directory(root, false)?;
+    Ok(())
 }
 #[cfg(test)]
 fn bands(path: &std::path::Path) -> Result<u8> {
@@ -243,19 +372,100 @@ fn bands(path: &std::path::Path) -> Result<u8> {
 }
 #[tauri::command]
 pub async fn begin_gaussian_model_export(
+    app: tauri::AppHandle,
     state: State<'_, PreviewController>,
     project_id: Uuid,
     transform: GaussianTransform,
     edit_revision: u64,
     format: ModelFormat,
-) -> Result<Uuid> {
-    reserve(&state, project_id, transform, edit_revision, format, false).await
+    control_revision: Option<u64>,
+) -> crate::tasks::Result<Uuid> {
+    if format == ModelFormat::Png {
+        return Err(crate::tasks::ServiceError::new(
+            "INVALID_ARGUMENT",
+            "A render requires a desktop camera request",
+        ));
+    }
+    let work = GuiSession::reserve(&app, "export", control_revision)?;
+    work.start_export(
+        app.state::<super::PipelineController>().operations.clone(),
+        project_id,
+        ExportKind::Model(format),
+    )
+    .await?;
+    let token = work.cancel.clone();
+    let handoff = work.permit.handoff();
+    let control = SessionControl::new(&token);
+    let reserved = reserve(
+        &state,
+        project_id,
+        transform,
+        edit_revision,
+        format,
+        Reservation {
+            target: None,
+            control: control.clone(),
+            gui: Some(work.clone()),
+        },
+    )
+    .await;
+    let id = work.reservation(reserved).await?;
+    if work.page_epoch != super::gui_page_epoch(&app) {
+        cancel_gaussian_model_export(state, id, None).await?;
+        return Err(SplatError::Cancelled.into());
+    }
+    tauri::async_runtime::spawn(async move {
+        let mut watch_handoff = format == ModelFormat::Spz;
+        loop {
+            let phase = tokio::select! {
+                _ = control.drained.cancelled() => return,
+                _ = token.cancelled() => "cancelRequested",
+                _ = handoff.cancelled(), if watch_handoff => "controlChanged",
+            };
+            let _ = app.emit(
+                "gaussian-model-export-progress",
+                ModelExportProgress {
+                    export_id: id,
+                    project_id,
+                    phase,
+                    progress: 0.,
+                },
+            );
+            if phase == "cancelRequested" {
+                return;
+            }
+            // Let approved work finish, but keep watching for a subsequent stop.
+            watch_handoff = false;
+        }
+    });
+    Ok(id)
 }
 
-pub(crate) async fn begin_saved_mcp_export(
+pub(crate) async fn cancel_unloaded_preview(state: State<'_, PreviewController>, epoch: u64) {
+    let id = state
+        .model_export
+        .lock()
+        .await
+        .as_ref()
+        .filter(|s| s.gui.as_ref().is_some_and(|work| work.page_epoch < epoch))
+        .map(|s| s.id);
+    if let Some(id) = id {
+        retire_session(state, id).await;
+    }
+}
+
+struct Reservation {
+    target: Option<SavedDelivery>,
+    control: SessionControl,
+    gui: Option<Arc<GuiSession>>,
+}
+
+pub(crate) async fn begin_saved_export(
     state: &PreviewController,
     project_id: Uuid,
     format: ModelFormat,
+    target: SavedDelivery,
+    control: SessionControl,
 ) -> Result<(Uuid, GaussianTransform, u64)> {
     if state
         .edit_save
@@ -273,7 +483,11 @@ pub(crate) async fn begin_saved_mcp_export(
         metadata.transform,
         metadata.editing.revision,
         format,
-        true,
+        Reservation {
+            target: Some(target),
+            control,
+            gui: None,
+        },
     )
     .await?;
     Ok((id, metadata.transform, metadata.editing.revision))
@@ -284,10 +498,11 @@ async fn reserve(
     transform: GaussianTransform,
     edit_revision: u64,
     format: ModelFormat,
-    mcp: bool,
+    reservation: Reservation,
 ) -> Result<Uuid> {
     let _lifecycle = state.lifecycle.lock().await;
-    if mcp
+    let saved = reservation.target.is_some();
+    if saved
         && state
             .edit_save
             .lock()
@@ -307,15 +522,20 @@ async fn reserve(
     }
     let (root, source, metadata) = catalog::registered_editable_ply_for_project(project_id).await?;
     check_revision(edit_revision, metadata.editing.revision)?;
-    if mcp && serde_json::to_value(metadata.transform)? != serde_json::to_value(transform)? {
+    if saved && serde_json::to_value(metadata.transform)? != serde_json::to_value(transform)? {
         return Err(error("编辑状态已变化，请重新保存编辑并导出"));
     }
+    if saved {
+        check_saved_source(&root, &source, &metadata)?;
+    }
     let id = Uuid::new_v4();
-    let destination = if mcp {
-        Some(mcp_directory(&root, false)?.join(format!("mcp-{id}.{}", format.extension())))
-    } else {
-        None
-    };
+    let destination = reservation
+        .target
+        .map(|target| target.destination(&root, id, format))
+        .transpose()?;
+    if reservation.control.cancel.is_cancelled() {
+        return Err(SplatError::Cancelled);
+    }
     let s = Arc::new(ModelExportSession {
         id,
         project_id,
@@ -325,12 +545,17 @@ async fn reserve(
         output: root.join(format!(".ooosplat-model-{id}.encoded.tmp")),
         format,
         destination,
+        render: reservation.target.and_then(SavedDelivery::view),
         publishing: AtomicBool::new(false),
+        owns_output: AtomicBool::new(false),
         root,
-        cancel: CancellationToken::new(),
+        cancel: reservation.control.cancel,
+        claimed: reservation.control.claimed,
         operation: Mutex::new(()),
         encoding: Mutex::new(Encoding::default()),
         _guard: guard,
+        gui: reservation.gui,
+        _drained: reservation.control.drained.drop_guard(),
     });
     let mut slot = state.model_export.lock().await;
     if slot.is_some() {
@@ -347,12 +572,21 @@ pub async fn prepare_gaussian_model_export(
 ) -> Result<PreparedModelExport> {
     let s = session(&state, export_id).await?;
     let _op = s.operation.lock().await;
+    // Native preparation can arrive before the queued JS progress message.
+    // Only a reservation that has never reached this point can be abandoned
+    // without an acknowledgement from the browser.
+    s.claimed.store(true, Ordering::SeqCst);
     running(&s)?;
     if s.encoding.lock().await.info.is_some() {
         return Err(error("模型导出已经准备完成"));
     }
     let _metadata = state.metadata_write.lock().await;
-    let (_, source, metadata) = catalog::registered_editable_ply_for_project(s.project_id).await?;
+    let (root, source, metadata) =
+        catalog::registered_editable_ply_for_project(s.project_id).await?;
+    if s.destination.is_some() {
+        check_saved_source(&root, &source, &metadata)?;
+        s.check_output_root()?;
+    }
     check_revision(s.revision, metadata.editing.revision)?;
     check_saved_transform(&s, &metadata.transform)?;
     if source != s.source {
@@ -410,6 +644,9 @@ pub async fn prepare_gaussian_model_export(
             Ok(prepared)
         }
         Err(e) => {
+            if let Some(work) = &s.gui {
+                work.finish_export(ExportOutcome::from_error(&e)).await;
+            }
             release(&state, export_id).await;
             Err(e)
         }
@@ -421,6 +658,7 @@ pub async fn start_gaussian_model_encoding(
     state: State<'_, PreviewController>,
     export_id: Uuid,
     format: ModelFormat,
+    adjustment_approved: Option<bool>,
 ) -> Result<String> {
     let s = session(&state, export_id).await?;
     let _op = s.operation.lock().await;
@@ -449,13 +687,37 @@ pub async fn start_gaussian_model_encoding(
     view.lock()
         .map_err(|_| error("导出视图不可用"))?
         .check_source()?;
+    s.check_output_root()?;
+    if adjustment_approved == Some(true) {
+        // The control event might still be queued behind a click in the GUI.
+        if let Err(error) = s.check_gui_adjustment() {
+            // Only revoked SPZ consent is a terminal handoff. A malformed
+            // request against a different format cannot end its receipt.
+            if let Some(work) = s
+                .gui
+                .as_ref()
+                .filter(|work| format == ModelFormat::Spz && work.permit.handoff().is_cancelled())
+            {
+                work.finish_export(ExportOutcome::Cancelled).await;
+            }
+            return Err(error);
+        }
+    } else if format == ModelFormat::Spz && !s.belongs_to_preview() {
+        app.state::<crate::mcp::exports::ExportController>()
+            .check_spz_encoding(export_id)
+            .await
+            .map_err(|e| error(e.to_string()))?;
+    }
+    running(&s)?;
+    let size = info.file_size;
     if format != ModelFormat::Ply {
-        std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&s.output)?;
+        s.owns_output.store(true, Ordering::Relaxed);
+        e.writer = Some(Arc::new(file));
     }
-    let size = info.file_size;
     e.format = Some(format);
     if format == ModelFormat::Ply {
         let job = s.clone();
@@ -481,7 +743,13 @@ pub async fn start_gaussian_model_encoding(
                         },
                     );
                 },
-                || running(&job),
+                || {
+                    // write_to calls this only after its exclusive create succeeds.
+                    if !job.owns_output.load(Ordering::Relaxed) {
+                        job.owns_output.store(true, Ordering::Relaxed);
+                    }
+                    running(&job)
+                },
             )
         })
         .await
@@ -599,7 +867,7 @@ async fn write_chunk(s: &ModelExportSession, position: u64, bytes: Vec<u8>) -> R
     let mut e = s.encoding.lock().await;
     if !matches!(
         e.format,
-        Some(ModelFormat::CompressedPly | ModelFormat::Spz | ModelFormat::Sog)
+        Some(ModelFormat::CompressedPly | ModelFormat::Spz | ModelFormat::Sog | ModelFormat::Png)
     ) || e.info.is_none()
     {
         return Err(error("导出格式未就绪"));
@@ -610,21 +878,27 @@ async fn write_chunk(s: &ModelExportSession, position: u64, bytes: Vec<u8>) -> R
     if position != e.written {
         return Err(error("模型导出分块顺序无效"));
     }
-    let maximum = e
-        .info
-        .as_ref()
-        .unwrap()
-        .file_size
-        .saturating_mul(4)
-        .saturating_add(64 * MIB);
+    let maximum = match s.render {
+        Some(view) => u64::from(view.width) * u64::from(view.height) * 5 + MIB,
+        None => e
+            .info
+            .as_ref()
+            .unwrap()
+            .file_size
+            .saturating_mul(4)
+            .saturating_add(64 * MIB),
+    };
     if e.written.saturating_add(bytes.len() as u64) > maximum {
         return Err(error("压缩输出超过安全大小限制"));
     }
     let length = bytes.len() as u64;
-    let path = s.output.clone();
+    // Never reopen a client-visible path for append between IPC calls.
+    let writer = e.writer.clone().ok_or_else(|| error("导出写入未就绪"))?;
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut f = std::fs::OpenOptions::new().append(true).open(path)?;
-        f.write_all(&bytes)?;
+        if writer.metadata()?.len() != position {
+            return Err(error("模型输出已发生变化"));
+        }
+        (&*writer).write_all(&bytes)?;
         Ok(())
     })
     .await
@@ -661,7 +935,6 @@ pub async fn complete_gaussian_model_export(
         }
     };
     if let Some(destination) = &s.destination {
-        use tauri::Manager;
         if let Err(e) = app
             .state::<crate::mcp::exports::ExportController>()
             .published(export_id, &result)
@@ -672,17 +945,44 @@ pub async fn complete_gaussian_model_export(
             s.publishing.store(false, Ordering::SeqCst);
             return Err(error(e.to_string()));
         }
+    } else if let Some(work) = &s.gui {
+        work.finish_export(ExportOutcome::completed(&result)).await;
     }
     release(&state, export_id).await;
     Ok(result)
 }
+fn validate_png(path: &std::path::Path, view: RenderView) -> Result<()> {
+    use std::io::BufReader;
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::End(-12))?;
+    let mut end = [0_u8; 12];
+    file.read_exact(&mut end)?;
+    if &end != b"\0\0\0\0IEND\xaeB\x60\x82" {
+        return Err(error("Incomplete PNG output"));
+    }
+    file.rewind()?;
+    let mut reader = image::ImageReader::with_format(BufReader::new(file), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(view.width);
+    limits.max_image_height = Some(view.height);
+    reader.limits(limits);
+    let decoded = reader.decode().map_err(|_| error("Invalid PNG output"))?;
+    if decoded.width() != view.width || decoded.height() != view.height {
+        return Err(error(
+            "Rendered image dimensions differ from the requested view",
+        ));
+    }
+    Ok(())
+}
+
 // Caller holds the operation lock and has revalidated the registered source/revision.
 async fn publish(
     s: &ModelExportSession,
     validation: Option<ModelValidation>,
 ) -> Result<ModelExportResult> {
     running(s)?;
-    let e = s.encoding.lock().await;
+    s.check_output_root()?;
+    let mut e = s.encoding.lock().await;
     let info = e
         .info
         .as_ref()
@@ -693,7 +993,13 @@ async fn publish(
             .map_err(|_| error("导出视图不可用"))?
             .check_source()?;
     }
-    if format != ModelFormat::Ply {
+    if format == ModelFormat::Png {
+        let view = s.render.ok_or_else(|| error("Missing requested view"))?;
+        let path = s.output.clone();
+        tokio::task::spawn_blocking(move || validate_png(&path, view))
+            .await
+            .map_err(|e| error(e.to_string()))??;
+    } else if format != ModelFormat::Ply {
         validate(
             info,
             e.sh_bands,
@@ -702,7 +1008,14 @@ async fn publish(
     } else if inspect_gaussian_ply(&s.output)? != *info {
         return Err(error("PLY 输出校验失败"));
     }
-    if e.written == 0 || std::fs::metadata(&s.output)?.len() != e.written {
+    let count = info.splat_count;
+    if let Some(writer) = e.writer.take() {
+        tokio::task::spawn_blocking(move || writer.sync_all())
+            .await
+            .map_err(|e| error(e.to_string()))??;
+    }
+    let file = std::fs::symlink_metadata(&s.output)?;
+    if e.written == 0 || !file.is_file() || file.len() != e.written {
         return Err(error("模型输出不完整"));
     }
     let temporary = s.output.clone();
@@ -711,10 +1024,14 @@ async fn publish(
         .clone()
         .unwrap_or_else(|| s.root.join(format.filename()));
     let size = std::fs::metadata(&temporary)?.len();
-    let count = info.splat_count;
     running(s)?;
     if s.destination.is_some() {
-        mcp_directory(&s.root, true)?;
+        s.check_output_root()?;
+        let directory = mcp_directory(&s.root, true)?;
+        if destination.parent() != Some(directory.as_path()) {
+            return Err(error("PATH_NOT_AUTHORIZED: Export directory changed"));
+        }
+        running(s)?;
         // Same-filesystem atomic create, unlike rename this never replaces a rival.
         tokio::fs::hard_link(&temporary, &destination).await?;
     } else {
@@ -731,6 +1048,7 @@ async fn publish(
 pub async fn cancel_gaussian_model_export(
     state: State<'_, PreviewController>,
     export_id: Uuid,
+    failed: Option<bool>,
 ) -> Result<()> {
     let s = match session(&state, export_id).await {
         Ok(s) => s,
@@ -739,10 +1057,26 @@ pub async fn cancel_gaussian_model_export(
     if s.publishing.load(Ordering::SeqCst) {
         return Err(error("模型正在发布，请等待完成"));
     }
+    stop_session(&state, &s, failed).await;
+    Ok(())
+}
+
+async fn stop_session(state: &PreviewController, s: &ModelExportSession, failed: Option<bool>) {
+    let outcome = ExportOutcome::cleanup(failed, s.cancel.is_cancelled());
     s.cancel.cancel();
     let _op = s.operation.lock().await;
-    release(&state, export_id).await;
-    Ok(())
+    if let Some(work) = &s.gui {
+        work.finish_export(outcome).await;
+    }
+    release(state, s.id).await;
+}
+
+/// No browser context remains to send a second cleanup IPC. A publication
+/// already holding the operation lock must finish or roll back before release.
+pub(crate) async fn retire_session(state: State<'_, PreviewController>, id: Uuid) {
+    if let Ok(s) = session(&state, id).await {
+        stop_session(&state, &s, None).await;
+    }
 }
 
 #[cfg(test)]
@@ -1120,9 +1454,19 @@ mod tests {
         } else {
             0
         };
+        let writer = (format != ModelFormat::Ply).then(|| {
+            Arc::new(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&output)
+                    .unwrap(),
+            )
+        });
         ModelExportSession {
             destination: None,
+            render: None,
             publishing: AtomicBool::new(false),
+            owns_output: AtomicBool::new(true),
             id,
             project_id: Uuid::new_v4(),
             source,
@@ -1132,6 +1476,7 @@ mod tests {
             revision: 3,
             transform: GaussianTransform::default(),
             cancel: CancellationToken::new(),
+            claimed: Arc::new(AtomicBool::new(true)),
             operation: Mutex::new(()),
             encoding: Mutex::new(Encoding {
                 view: Some(Arc::new(std::sync::Mutex::new(view))),
@@ -1139,8 +1484,11 @@ mod tests {
                 sh_bands: 3,
                 format: Some(format),
                 written,
+                writer,
             }),
             _guard: Arc::new(Mutex::new(())).lock_owned().await,
+            gui: None,
+            _drained: CancellationToken::new().drop_guard(),
         }
     }
     #[tokio::test]
@@ -1165,6 +1513,170 @@ mod tests {
         let output = s.output.clone();
         drop(s);
         assert!(!output.exists());
+    }
+
+    #[tokio::test]
+    async fn desktop_stop_blocks_writes_and_the_gui_permit_outlives_in_flight_io() {
+        use crate::desktop::Authority;
+        let dir = tempfile::tempdir().unwrap();
+        let service = crate::tasks::TaskService::at(dir.path().join("desktop"));
+        let gate = &service.control;
+        let permit = gate
+            .acquire("gui", "export", &Authority::default())
+            .unwrap();
+        let (id, revision) = (permit.id(), permit.revision());
+        let control = SessionControl::new(&permit.token());
+        let mut export = fixture(dir.path(), ModelFormat::Spz).await;
+        export.cancel = control.cancel.clone();
+        export._drained = control.drained.clone().drop_guard();
+        let work = GuiSession::new(permit, 0);
+        work.start_export(
+            service.operations.clone(),
+            export.project_id,
+            ExportKind::Model(export.format),
+        )
+        .await
+        .unwrap();
+        export.gui = Some(work);
+        assert!(export.belongs_to_preview());
+        let state = PreviewController::default();
+        let held = Arc::new(export);
+        *state.model_export.lock().await = Some(held.clone());
+        gate.cancel(id, revision).unwrap();
+        assert!(control.cancel.is_cancelled());
+        assert!(write_chunk(&held, 0, vec![4]).await.is_err());
+        let temp = held.output.clone();
+        // A late browser exception while stopping is still a real stop.
+        stop_session(&state, &held, Some(true)).await;
+        let rows = service.operations.views().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["status"], "cancelled");
+        assert_eq!(rows[0]["projectId"], serde_json::json!(held.project_id));
+        assert!(temp.exists());
+        assert!(!control.drained.is_cancelled());
+        let competing = gate.acquire("mcp", "export", &Authority::default());
+        assert_eq!(competing.err().unwrap().code, "TASK_BUSY");
+        drop(held);
+        assert!(!temp.exists());
+        assert!(control.drained.is_cancelled());
+        assert!(gate.acquire("mcp", "export", &Authority::default()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn gui_handoff_invalidates_pending_adjustment_even_after_switching_back() {
+        use crate::desktop::{Authority, Control};
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Control::default();
+        let permit = gate
+            .acquire("gui", "export", &Authority::default())
+            .unwrap();
+        let (id, revision) = (permit.id(), permit.revision());
+        let mut session = fixture(dir.path(), ModelFormat::Spz).await;
+        session.cancel = permit.token();
+        session.gui = Some(GuiSession::new(permit, 0));
+        session.check_gui_adjustment().unwrap();
+        gate.transfer(true, revision, false, Some(id), None)
+            .unwrap();
+        assert!(session.check_gui_adjustment().is_err());
+        running(&session).unwrap();
+        gate.transfer(false, revision + 1, false, Some(id), None)
+            .unwrap();
+        assert!(session.check_gui_adjustment().is_err());
+        assert!(gate.busy());
+        drop(session);
+        assert!(!gate.busy());
+    }
+
+    fn render_view() -> RenderView {
+        RenderView {
+            eye: [0., 0., 5.],
+            target: [0.; 3],
+            up: [0., 1., 0.],
+            fov: 60.,
+            width: 3,
+            height: 2,
+        }
+    }
+
+    #[tokio::test]
+    async fn render_checks_png_payload_and_size_before_no_clobber_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = fixture(dir.path(), ModelFormat::Png).await;
+        let view = render_view();
+        let target = SavedDelivery::Render(view);
+        let destination = target
+            .destination(dir.path(), s.id, ModelFormat::Png)
+            .unwrap();
+        assert!(target
+            .destination(dir.path(), s.id, ModelFormat::Ply)
+            .is_err());
+        assert!(SavedDelivery::Mcp
+            .destination(dir.path(), s.id, ModelFormat::Png)
+            .is_err());
+        s.destination = Some(destination.clone());
+        assert!(!s.belongs_to_preview());
+        s.render = Some(RenderView { width: 4, ..view });
+        let mut buffer = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(view.width, view.height)
+            .write_to(&mut buffer, image::ImageFormat::Png)
+            .unwrap();
+        let png = buffer.into_inner();
+        let split = png.len() - 12;
+        write_chunk(&s, 0, png[..split].to_vec()).await.unwrap();
+        assert!(publish(&s, None).await.is_err());
+        write_chunk(&s, split as u64, png[split..].to_vec())
+            .await
+            .unwrap();
+        assert!(publish(&s, None).await.is_err());
+        assert!(!destination.parent().unwrap().exists());
+        s.render = Some(view);
+        let result = publish(&s, None).await.unwrap();
+        assert_eq!(result.format, ModelFormat::Png);
+        assert_eq!(result.splat_count, 2);
+        assert_eq!(result.file_size, png.len() as u64);
+        assert_eq!(std::fs::read(&destination).unwrap(), png);
+        assert!(publish(&s, None).await.is_err());
+        drop(s);
+        assert_eq!(image::image_dimensions(&destination).unwrap(), (3, 2));
+    }
+
+    #[test]
+    fn saved_deliveries_require_a_checked_source_and_use_distinct_owned_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let root = dir.path();
+        let local = root.join("final.ply");
+        let other = outside.path().join("final.ply");
+        gaussian_fixture(&local, 2);
+        gaussian_fixture(&other, 2);
+        let metadata = crate::project::ProjectMetadata::default();
+        assert!(check_saved_source(root, &local, &metadata).is_ok());
+        assert!(check_saved_source(root, &other, &metadata).is_err());
+        let parent = root.canonicalize().unwrap().join("exports");
+        for (target, format, name) in [
+            (
+                SavedDelivery::Cli,
+                ModelFormat::Sog,
+                format!("cli-{id}.sog"),
+            ),
+            (
+                SavedDelivery::Mcp,
+                ModelFormat::Ply,
+                format!("mcp-{id}.ply"),
+            ),
+            (
+                SavedDelivery::Render(render_view()),
+                ModelFormat::Png,
+                format!("render-{id}.png"),
+            ),
+        ] {
+            assert_eq!(
+                target.destination(root, id, format).unwrap(),
+                parent.join(name)
+            );
+        }
+        assert!(!parent.exists());
     }
     #[tokio::test]
     async fn mcp_publish_is_unique_no_clobber_and_keeps_source_and_gui_exports() {
@@ -1219,6 +1731,8 @@ mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let s = fixture(dir.path(), ModelFormat::Spz).await;
+        s.encoding.lock().await.writer.take();
+        s.owns_output.store(false, Ordering::Relaxed);
         std::fs::remove_file(&s.output).unwrap();
         s.encoding.lock().await.format = None;
         std::fs::write(dir.path().join("edit.spz"), b"existing export").unwrap();
@@ -1249,6 +1763,10 @@ mod tests {
             std::fs::read(dir.path().join("edit.spz")).unwrap(),
             b"existing export"
         );
+        let unowned = s.output.clone();
+        std::fs::write(&unowned, b"another file").unwrap();
+        drop(s);
+        assert_eq!(std::fs::read(unowned).unwrap(), b"another file");
     }
 
     #[tokio::test]

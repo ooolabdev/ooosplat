@@ -1,12 +1,16 @@
 //! Application-owned task registry. Transports never own a generation future.
 mod activity;
-pub mod cli_guard;
+#[cfg(test)]
+pub(crate) mod cli_guard;
 pub mod logs;
 mod notifications;
+pub(crate) mod review;
+mod step_history;
 #[cfg(test)]
 mod tests;
 
 pub use notifications::TaskView;
+pub use step_history::RunStep;
 
 use crate::{
     engines::{gpu_selection::GpuSelection, EnginePaths},
@@ -22,7 +26,7 @@ use crate::{
     project::{
         catalog,
         manager::{atomic_write_json, read_durable_json_bytes},
-        ProjectStatus,
+        ProjectMetadata, ProjectStatus,
     },
     telemetry::{PipelineTelemetrySession, TelemetryInputType, TelemetryRunKind, TelemetryService},
 };
@@ -30,7 +34,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex as SyncMutex},
 };
@@ -49,6 +53,7 @@ pub enum TaskStatus {
     Failed,
     Cancelled,
     Interrupted,
+    Waiting,
 }
 impl TaskStatus {
     pub fn project_status(self) -> ProjectStatus {
@@ -56,7 +61,7 @@ impl TaskStatus {
             Self::Completed => ProjectStatus::Completed,
             Self::Failed => ProjectStatus::Failed,
             Self::Cancelled => ProjectStatus::Cancelled,
-            Self::Interrupted | Self::Created => ProjectStatus::Interrupted,
+            Self::Interrupted | Self::Waiting | Self::Created => ProjectStatus::Interrupted,
             _ => ProjectStatus::Running,
         }
     }
@@ -65,7 +70,10 @@ impl TaskStatus {
     }
 
     pub fn can_continue(self) -> bool {
-        matches!(self, Self::Failed | Self::Cancelled | Self::Interrupted)
+        matches!(
+            self,
+            Self::Failed | Self::Cancelled | Self::Interrupted | Self::Waiting
+        )
     }
 }
 
@@ -77,16 +85,43 @@ pub struct TaskError {
     pub engine: Option<crate::pipeline::PipelineEngine>,
     pub exit_code: Option<i32>,
     pub classification: Option<String>,
+    #[serde(default)]
     pub classification_is_heuristic: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classification_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination: Option<crate::process::ProcessTermination>,
     pub failure_id: Option<Uuid>,
+    #[serde(default)]
     pub log_sources: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Captured at admission. A continuation can have a different operator
+    /// from the creator of the work order, even over the same transport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_created: Option<bool>,
+    /// Observed lifecycle stages in first-seen order. The bounded log tail
+    /// can evict earlier stages long before a run finishes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<PipelineStage>,
+    /// Ordered starts in this run's activity journal, including repeat visits.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub step_history: VecDeque<RunStep>,
+    /// Only effective training changes introduced by this run. Kept local
+    /// so a later manual continuation cannot reattribute an inherited limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) training_changes: Option<Box<crate::pipeline::stage_control::StageOverrides>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<TaskStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_revision: Option<u64>,
+    /// Persist the receipt key together with Starting, before the caller can
+    /// observe acceptance. No client credentials are part of the registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) operation_id: Option<Uuid>,
     pub run_id: Uuid,
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,11 +146,7 @@ pub struct TaskRun {
 }
 
 impl TaskRun {
-    fn observe_brush(
-        &mut self,
-        event: &PipelineEvent,
-        configuration: Option<crate::presets::ResolvedBrushTrainingPreset>,
-    ) {
+    fn observe_brush(&mut self, event: &PipelineEvent, configuration: Option<&Value>) {
         if event.kind == crate::pipeline::EventKind::Stage
             && !matches!(
                 event.stage,
@@ -142,21 +173,30 @@ impl TaskRun {
         if runtime.phase != "starting" {
             return;
         }
-        self.brush_executions.push(
-            crate::pipeline::brush_execution::BrushExecutionSnapshot::new(
-                runtime,
-                event.operation.clone(),
-            ),
+        let mut execution = crate::pipeline::brush_execution::BrushExecutionSnapshot::new(
+            runtime,
+            event.operation.clone(),
         );
-        self.brush_executions
-            .last_mut()
-            .expect("new execution")
-            .configuration = configuration;
+        execution.configuration = configuration
+            .and_then(|v| v.pointer("/brush_training/resolved"))
+            .and_then(|v| Deserialize::deserialize(v).ok());
+        self.brush_executions.push(execution);
         self.current_brush_execution = Some(self.brush_executions.len() - 1);
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) review: Option<Box<review::ReviewState>>,
+    #[serde(default)]
+    pub agent_created: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_after: Option<String>,
+    /// Creation idempotency must survive consuming the requested stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) requested_stop: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) delegation_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ordinary_image_preparation_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -226,6 +266,47 @@ pub struct TaskRecord {
     pub recent_events: Vec<PipelineEvent>,
 }
 impl TaskRecord {
+    /// A saved path may have been deleted, reused or explicitly switched to
+    /// an independent model since this generation was recorded. Only its
+    /// original pipeline may still be repaired from a publication transaction.
+    async fn generation_metadata(&self) -> Result<Option<ProjectMetadata>> {
+        let Some((root, id)) = self.project_path.as_deref().zip(self.project_id) else {
+            return Ok(None);
+        };
+        if self.project_deleted {
+            return Ok(None);
+        }
+        let metadata = match catalog::read_project_metadata_at(root, id).await {
+            Ok(metadata) => metadata,
+            Err(crate::error::SplatError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(None);
+            }
+            Err(crate::error::SplatError::Process(_)) => {
+                // An unowned directory is not a recovery target.
+                return Ok(None);
+            }
+            Err(crate::error::SplatError::Json(error)) => return Err(error.into()),
+            Err(error) => return Err(error.into()),
+        };
+        Ok((!independent_model(&metadata)
+            && metadata
+                .workspace_task_id
+                .is_none_or(|id| id == self.task_id))
+        .then_some(metadata))
+    }
+
+    /// Older records kept the error only on the task. A later catalog
+    /// warning describes availability of a model, not a failed execution.
+    fn current_run_error(&self, run: &TaskRun) -> Option<&TaskError> {
+        self.error.as_ref().filter(|error| {
+            self.run_id == Some(run.run_id)
+                && run.status.is_none_or(|status| status == self.status)
+                && error.code != "ARTIFACT_UNAVAILABLE"
+        })
+    }
+
     fn saved_gpu(&self) -> Option<GpuSelection> {
         self.gpu_selection
             .clone()
@@ -264,7 +345,7 @@ impl StartReceipt {
         }
     }
 }
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceError {
     pub code: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -310,6 +391,9 @@ impl std::fmt::Display for ServiceError {
 impl std::error::Error for ServiceError {}
 impl From<crate::error::SplatError> for ServiceError {
     fn from(e: crate::error::SplatError) -> Self {
+        if matches!(e, crate::error::SplatError::Cancelled) {
+            return Self::new("CANCELLED", e.to_string());
+        }
         if matches!(&e, crate::error::SplatError::GeometryUnavailable { .. }) {
             return Self::new("GEOMETRY_UNAVAILABLE", e.to_string());
         }
@@ -322,7 +406,20 @@ impl From<crate::error::SplatError> for ServiceError {
             if message.starts_with("PATH_NOT_AUTHORIZED: ") {
                 return Self::path_not_authorized();
             }
-            for code in ["INPUT_CHANGED", "CONFIRMATION_REQUIRED"] {
+            for code in [
+                "INPUT_CHANGED",
+                "CONFIRMATION_REQUIRED",
+                "STALE_REVISION",
+                "STALE_EVIDENCE",
+                "INSUFFICIENT_EVIDENCE",
+                "INVALID_STAGE",
+                "INVALID_ARGUMENT",
+                "ARTIFACT_NOT_FOUND",
+                "ARTIFACT_INVALID",
+                "MASK_MODELS_UNAVAILABLE",
+                "UNSUPPORTED_INPUT",
+                "GPU_SELECTION_UNAVAILABLE",
+            ] {
                 if message.starts_with(code) {
                     return Self::new(code, message.clone());
                 }
@@ -489,12 +586,36 @@ type Emit = Arc<dyn Fn(TaskUpdate) + Send + Sync>;
 
 enum TaskPublicationReconcile {
     None,
-    Reconciled(PathBuf, Uuid),
+    Reconciled(Uuid),
     ArtifactUnavailable(crate::pipeline::publication::CommittedArtifactIssue),
+}
+
+fn independent_model(metadata: &ProjectMetadata) -> bool {
+    metadata.is_steps_project() || metadata.adopted_artifact_id().is_some()
+}
+
+fn ensure_generation_continuation(metadata: &ProjectMetadata) -> Result<()> {
+    if independent_model(metadata) {
+        return Err(ServiceError::new(
+            "TASK_NOT_RESUMABLE",
+            "分步项目或已切换模型的项目不能继续原生成任务",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
 pub struct TaskService {
+    pub(crate) control: crate::desktop::Control,
+    pub(crate) operations: crate::desktop::Operations,
+    permit: Option<crate::desktop::Permit>,
+    actor: Option<String>,
+    authority: crate::desktop::Authority,
+    stop_after: Option<String>,
+    overrides: crate::pipeline::stage_control::StageOverrides,
+    review_plan: Option<review::ReviewPlan>,
+    review_approval: Option<review::Approval>,
+    review_tickets: Arc<SyncMutex<BTreeMap<Uuid, review::Ticket>>>,
     invocation_access: Option<crate::pipeline::access::InvocationAccess>,
     registry: Arc<SyncMutex<Registry>>,
     gate: Arc<Mutex<()>>,
@@ -526,6 +647,16 @@ impl TaskService {
     }
     pub fn at(root: PathBuf) -> Self {
         Self {
+            control: Default::default(),
+            operations: crate::desktop::Operations::new(root.clone()),
+            permit: None,
+            actor: None,
+            authority: Default::default(),
+            stop_after: None,
+            overrides: Default::default(),
+            review_plan: None,
+            review_approval: None,
+            review_tickets: Default::default(),
             invocation_access: None,
             run_lock_path: root.join("generation.lock"),
             run_lock: Arc::new(SyncMutex::new(None)),
@@ -545,6 +676,43 @@ impl TaskService {
             continuation_index_path: None,
         }
     }
+    pub(crate) fn as_actor(&self, source: &str, authority: crate::desktop::Authority) -> Self {
+        Self {
+            actor: Some(source.to_owned()),
+            authority,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn listener(&self) -> Option<CancellationToken> {
+        self.authority.listener.clone()
+    }
+
+    pub(crate) fn with_permit(&self, permit: crate::desktop::Permit) -> Self {
+        Self {
+            actor: Some(permit.source().to_owned()),
+            permit: Some(permit),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn with_steps(
+        mut self,
+        stop_after: Option<String>,
+        overrides: crate::pipeline::stage_control::StageOverrides,
+    ) -> Result<Self> {
+        if stop_after
+            .as_deref()
+            .is_some_and(|s| !matches!(s, "masks" | "reconstruction" | "training"))
+        {
+            return Err(ServiceError::new("INVALID_STAGE", "Unknown stop point"));
+        }
+        overrides.validate()?;
+        self.stop_after = stop_after;
+        self.overrides = overrides;
+        Ok(self)
+    }
+
     pub(crate) fn gui_submission(&self) -> Self {
         let mut request = self.clone();
         request.gui_submission = Some(
@@ -562,7 +730,17 @@ impl TaskService {
         previous.cancel();
     }
 
+    fn admission_token(&self) -> Option<CancellationToken> {
+        self.permit
+            .as_ref()
+            .map(crate::desktop::Permit::token)
+            .or_else(|| self.gui_submission.clone())
+    }
+
     fn check_gui_submission(&self) -> Result<()> {
+        if let Some(permit) = self.permit.as_ref().filter(|p| p.token().is_cancelled()) {
+            return Err(permit.admission_cancelled());
+        }
         if self
             .gui_submission
             .as_ref()
@@ -576,8 +754,9 @@ impl TaskService {
         Ok(())
     }
 
-    /// CLI uses its own registry, but shares the desktop's OS-owned execution lock.
-    pub fn with_run_lock(mut self, path: PathBuf) -> Self {
+    /// Only the legacy-registry fixtures still exercise separate record directories.
+    #[cfg(test)]
+    pub(crate) fn with_run_lock(mut self, path: PathBuf) -> Self {
         self.run_lock_path = path;
         self
     }
@@ -600,6 +779,7 @@ impl TaskService {
     }
     pub fn attach(&self, app: tauri::AppHandle) {
         use tauri::Emitter;
+        self.control.attach(app.clone());
         *self.emitter.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(move |update| {
             let _ = app.emit("task-update", &update);
         }));
@@ -628,6 +808,7 @@ impl TaskService {
             .records()
             .tasks
             .get_mut(&task)
+            .filter(|task| !task.project_deleted)
             .and_then(|task| task.runs.iter_mut().find(|record| record.run_id == run))
         {
             logs::insert_registered(&mut record.logs, log);
@@ -637,7 +818,11 @@ impl TaskService {
     fn bind_activity_journal(&self, task: Uuid, run: Uuid, project: PathBuf) {
         let header = {
             let registry = self.records();
-            let Some(record) = registry.tasks.get(&task) else {
+            let Some(record) = registry
+                .tasks
+                .get(&task)
+                .filter(|task| !task.project_deleted)
+            else {
                 return;
             };
             let Some(execution) = record.runs.iter().find(|entry| entry.run_id == run) else {
@@ -772,18 +957,32 @@ impl TaskService {
     }
 
     async fn reconcile_task_publication(task: &mut TaskRecord) -> Result<TaskPublicationReconcile> {
-        let Some(project_root) = task.project_path.clone() else {
+        let Some(project_root) = task.project_path.as_ref().filter(|_| !task.project_deleted)
+        else {
             return Ok(TaskPublicationReconcile::None);
         };
         let transaction_path = project_root
             .join("work")
             .join(crate::pipeline::publication::TRANSACTION_FILE_NAME);
-        let publication = match crate::pipeline::publication::committed_publication_status(
-            &project_root,
+        // Check ownership before parsing or verifying an old transaction.
+        // Even a damaged generation output is unrelated to an adopted model.
+        if matches!(tokio::fs::try_exists(&transaction_path).await, Ok(false))
+            || task.generation_metadata().await?.is_none()
+        {
+            return Ok(TaskPublicationReconcile::None);
+        }
+        let status = crate::pipeline::publication::committed_publication_status(
+            project_root,
             &transaction_path,
         )
-        .await?
-        {
+        .await;
+        // Hashing a model can take a long time. Re-read under the same lock
+        // as adoption and deletion before changing any of the three views.
+        let _updates = catalog::lock_project_updates().await;
+        let Some(mut metadata) = task.generation_metadata().await? else {
+            return Ok(TaskPublicationReconcile::None);
+        };
+        let publication = match status? {
             crate::pipeline::publication::CommittedPublicationStatus::None => {
                 return Ok(TaskPublicationReconcile::None);
             }
@@ -817,8 +1016,6 @@ impl TaskService {
             return Ok(TaskPublicationReconcile::None);
         }
         let metadata_path = project_root.join("project.json");
-        let mut metadata: crate::project::ProjectMetadata =
-            serde_json::from_slice(&read_durable_json_bytes(&metadata_path).await?)?;
         let state_path = project_root.join("state.json");
         let mut state: crate::project::PipelineStateFile =
             match read_durable_json_bytes(&state_path).await {
@@ -847,37 +1044,109 @@ impl TaskService {
         atomic_write_json(&metadata_path, &metadata).await?;
         atomic_write_json(&state_path, &state).await?;
         crate::pipeline::publication::mark_project_views_reconciled(
-            &project_root,
+            project_root,
             &transaction_path,
             publication.transaction.transaction_id,
         )
         .await?;
 
         let result = crate::pipeline::runner::pipeline_result_from_publication(
-            &project_root,
+            project_root,
             &metadata,
             &state,
             &publication,
         );
         task.status = TaskStatus::Completed;
         task.stage = Some(PipelineStage::Completed);
-        task.project_id = Some(metadata.id);
-        task.project_path = Some(project_root.clone());
         task.result = Some(serde_json::to_value(result)?);
         task.error = None;
         task.progress = Some(100.0);
         task.estimated_progress = Some(100.0);
         task.eta_seconds = None;
         task.updated_at = completed_at;
-        if let Some(run) = task.runs.last_mut() {
+        if let Some(run) = task
+            .runs
+            .last_mut()
+            .filter(|r| Some(r.run_id) == task.run_id)
+        {
             run.ended_at.get_or_insert(completed_at);
-            run.error = None;
+            if run.status.is_none() {
+                run.status = Some(TaskStatus::Completed);
+                run.error = None;
+            }
         }
         task.revision += 1;
         Ok(TaskPublicationReconcile::Reconciled(
-            project_root,
             publication.transaction.transaction_id,
         ))
+    }
+
+    /// Persisting the registry leaves a window for a model switch or deletion.
+    /// The final transaction marker is a project write too.
+    async fn finalize_task_publication(task: &TaskRecord, transaction_id: Uuid) -> Result<()> {
+        let Some(root) = task.project_path.as_deref() else {
+            return Ok(());
+        };
+        let _updates = catalog::lock_project_updates().await;
+        if task.generation_metadata().await?.is_some() {
+            let path = root
+                .join("work")
+                .join(crate::pipeline::publication::TRANSACTION_FILE_NAME);
+            crate::pipeline::publication::mark_reconciled(root, &path, transaction_id).await?;
+        }
+        Ok(())
+    }
+
+    async fn recover_interrupted(task: &mut TaskRecord) -> Result<()> {
+        // A process exit stops the in-flight execution even if the project
+        // now belongs to an independent model. In that case only the registry
+        // changes. Its current model says nothing about this execution.
+        task.status = TaskStatus::Interrupted;
+        task.revision += 1;
+        task.updated_at = Utc::now();
+        task.eta_seconds = None;
+        let Some(project) = task.project_path.clone() else {
+            return Ok(());
+        };
+        let Ok(Some(metadata)) = task.generation_metadata().await else {
+            return Ok(());
+        };
+        let completed = catalog::project_is_durably_completed(&project, &metadata).await;
+        let _updates = catalog::lock_project_updates().await;
+        let Ok(Some(mut metadata)) = task.generation_metadata().await else {
+            return Ok(());
+        };
+        if completed {
+            task.status = TaskStatus::Completed;
+            if let Some(output) = &metadata.output {
+                task.result = Some(serde_json::to_value(output)?);
+            }
+            return Ok(());
+        }
+        metadata.status = ProjectStatus::Interrupted;
+        if let Some(run) = task.run_id {
+            if let Some((stage, step)) = read_durable_json_bytes(project.join("state.json"))
+                .await
+                .ok()
+                .and_then(|bytes| {
+                    serde_json::from_slice::<Box<crate::project::PipelineStateFile>>(&bytes).ok()
+                })
+                .and_then(|state| review::recover_wait(task, &state, run))
+            {
+                task.status = TaskStatus::Waiting;
+                task.stage = Some(stage);
+                task.substage = Some(step.to_owned());
+                task.stop_after = None;
+                task.error = None;
+                if let Some(last) = task.runs.last_mut().filter(|r| r.run_id == run) {
+                    last.status = Some(TaskStatus::Waiting);
+                    last.ended_at = Some(task.updated_at);
+                }
+            }
+        }
+        metadata.duration_ms = Some(task.elapsed_ms.max(metadata.duration_ms.unwrap_or(0)));
+        atomic_write_json(&project.join("project.json"), &metadata).await?;
+        Ok(())
     }
 
     async fn load_locked(&self) -> Result<()> {
@@ -896,11 +1165,11 @@ impl TaskService {
             Err(e) => return Err(e.into()),
         };
         let mut reconciled_publications = Vec::new();
-        for task in registry.tasks.values_mut() {
+        for (task_id, task) in &mut registry.tasks {
             match Self::reconcile_task_publication(task).await? {
-                TaskPublicationReconcile::Reconciled(project_root, transaction_id) => {
+                TaskPublicationReconcile::Reconciled(transaction_id) => {
                     changed = true;
-                    reconciled_publications.push((project_root, transaction_id));
+                    reconciled_publications.push((*task_id, transaction_id));
                     continue;
                 }
                 TaskPublicationReconcile::None => {}
@@ -920,31 +1189,13 @@ impl TaskService {
             }
             if task.status.active() {
                 changed = true;
-                task.status = TaskStatus::Interrupted;
-                task.revision += 1;
-                task.updated_at = Utc::now();
-                task.eta_seconds = None;
-                if let Some(run) = task.runs.last_mut() {
-                    run.ended_at = None;
-                }
-                if let Some(project) = &task.project_path {
-                    if let Ok(bytes) = read_durable_json_bytes(project.join("project.json")).await {
-                        if let Ok(mut metadata) =
-                            serde_json::from_slice::<crate::project::ProjectMetadata>(&bytes)
-                        {
-                            if catalog::project_is_durably_completed(project, &metadata).await {
-                                task.status = TaskStatus::Completed;
-                                if let Some(output) = &metadata.output {
-                                    task.result = Some(serde_json::to_value(output)?);
-                                }
-                            } else {
-                                metadata.status = ProjectStatus::Interrupted;
-                                metadata.duration_ms =
-                                    Some(task.elapsed_ms.max(metadata.duration_ms.unwrap_or(0)));
-                                atomic_write_json(&project.join("project.json"), &metadata).await?;
-                            }
-                        }
-                    }
+                Self::recover_interrupted(task).await?;
+                if let Some(run) = task
+                    .runs
+                    .last_mut()
+                    .filter(|r| Some(r.run_id) == task.run_id)
+                {
+                    run.status.get_or_insert(task.status);
                 }
             }
         }
@@ -955,18 +1206,9 @@ impl TaskService {
             self.persist_registry_snapshot(serde_json::to_value(&registry)?)
                 .await?;
         }
-        registry.loaded = true;
-        *self.records() = registry;
-        for (project_root, transaction_id) in reconciled_publications {
-            let transaction_path = project_root
-                .join("work")
-                .join(crate::pipeline::publication::TRANSACTION_FILE_NAME);
-            if let Err(error) = crate::pipeline::publication::mark_reconciled(
-                &project_root,
-                &transaction_path,
-                transaction_id,
-            )
-            .await
+        for (task_id, transaction_id) in reconciled_publications {
+            if let Err(error) =
+                Self::finalize_task_publication(&registry.tasks[&task_id], transaction_id).await
             {
                 // Project and task views are already durable. Leaving the
                 // transaction at ProjectViewsReconciled makes the final mark
@@ -974,6 +1216,8 @@ impl TaskService {
                 tracing::warn!(%error, "Could not finalize publication task view");
             }
         }
+        registry.loaded = true;
+        *self.records() = registry;
         Ok(())
     }
     pub async fn initialize(&self) -> Result<()> {
@@ -988,6 +1232,38 @@ impl TaskService {
             .get(&id)
             .cloned()
             .ok_or_else(|| ServiceError::new("TASK_NOT_FOUND", "任务不存在"))
+    }
+
+    /// Only attach transient progress to its own still active run. The
+    /// operation writer owns the terminal receipt. No gate or disk read here:
+    /// a CLI must still see cancelling while the executor drains.
+    pub(crate) fn update_live_receipt(&self, id: Uuid, run: Uuid, value: &mut Value) {
+        let records = self.records();
+        if let Some(t) = records
+            .tasks
+            .get(&id)
+            .filter(|t| t.run_id == Some(run) && t.status.active())
+        {
+            value["stage"] = serde_json::json!(t.stage);
+            value["substage"] = serde_json::json!(t.substage);
+            value["progress"] = serde_json::json!(t.estimated_progress.or(t.progress));
+            value["current"] = serde_json::json!(t.current);
+            value["total"] = serde_json::json!(t.total);
+            value["unit"] = serde_json::json!(t.unit);
+            if t.status == TaskStatus::Cancelling {
+                value["status"] = serde_json::json!("cancelling");
+            }
+        }
+    }
+
+    /// The host has loaded the registry before admitting requests. A replay
+    /// check must not queue behind a running task's cancellation gate.
+    pub(crate) fn known_request(&self, key: &str) -> Option<TaskRecord> {
+        self.records()
+            .tasks
+            .values()
+            .find(|row| row.client_request_id.as_deref() == Some(key))
+            .cloned()
     }
     /// Desktop-only lookup of locally captured visual evidence for a failed run.
     /// The caller cannot supply an arbitrary project path or read an active run.
@@ -1058,7 +1334,7 @@ impl TaskService {
         let mut tasks: Vec<_> = records
             .tasks
             .values()
-            .filter(|task| task.project_id.is_some())
+            .filter(|task| task.project_id.is_some() && !task.project_deleted)
             .collect();
         tasks.sort_by_key(|task| std::cmp::Reverse((task.created_at, task.task_id)));
         let mut statuses = BTreeMap::new();
@@ -1112,6 +1388,39 @@ impl TaskService {
             return crate::mcp::first_task_gpu(engines).await.map(Some);
         }
         Ok(None)
+    }
+
+    /// A duplicate GUI request may read the already bound run, never launch
+    /// work. In particular, do not enter start_inner if it ends while waiting.
+    pub(crate) async fn active_start_receipt(
+        &self,
+        busy: ServiceError,
+        expected: Option<Uuid>,
+        engines: &EnginePaths,
+        gpu: Option<&GpuSelection>,
+    ) -> Result<StartReceipt> {
+        let (Some(task), Some(run)) = (busy.task_id, busy.run_id) else {
+            return Err(busy);
+        };
+        if expected.is_some_and(|id| id != run) {
+            return Err(ServiceError::new(
+                "STALE_RUN_ID",
+                "The task execution has changed",
+            ));
+        }
+        let gate = self.gate.lock().await;
+        let receipt = {
+            let records = self.records();
+            let Some(record) = records
+                .tasks
+                .get(&task)
+                .filter(|t| t.run_id == Some(run) && t.status.active())
+            else {
+                return Err(busy);
+            };
+            StartReceipt::existing(record)
+        };
+        self.existing_start(gate, receipt, engines, gpu).await
     }
 
     async fn existing_start(
@@ -1238,12 +1547,11 @@ impl TaskService {
     }
 
     async fn admission_normals_only(
-        &self,
         engines: &EnginePaths,
         inputs: Option<&crate::pipeline::inputs::GenerationInputs>,
         quality: Quality,
         policy: crate::pipeline::generation_policy::GenerationPolicy,
-        source: Option<Uuid>,
+        source_root: Option<&Path>,
     ) -> Result<bool> {
         use crate::pipeline::inputs::{inspect_material, GenerationInputs};
         if let Some(GenerationInputs::Materials { items }) = inputs {
@@ -1254,25 +1562,16 @@ impl TaskService {
                 }
             }
         }
-        if let Some(source) = source {
-            let root = self
-                .records()
-                .tasks
-                .values()
-                .find(|t| t.project_id == Some(source))
-                .and_then(|t| t.project_path.clone());
-            if let Some(root) = root {
-                // Only a positive, saved Alpha fact can reduce admission.
-                // Unknown historical data still requires full capability.
-                if let Ok(bytes) = read_durable_json_bytes(root.join("state.json")).await {
-                    if let Ok(state) =
-                        serde_json::from_slice::<Box<crate::project::PipelineStateFile>>(&bytes)
-                    {
-                        return Ok(
-                            crate::pipeline::runner::reshoot_geometry_restriction(&state)
-                                == Some(true),
-                        );
-                    }
+        if let Some(root) = source_root {
+            // Only a positive Alpha fact from the checked source can reduce
+            // admission. A historical task path is not a source registration.
+            if let Ok(bytes) = read_durable_json_bytes(root.join("state.json")).await {
+                if let Ok(state) =
+                    serde_json::from_slice::<Box<crate::project::PipelineStateFile>>(&bytes)
+                {
+                    return Ok(
+                        crate::pipeline::runner::reshoot_geometry_restriction(&state) == Some(true),
+                    );
                 }
             }
         }
@@ -1314,18 +1613,19 @@ impl TaskService {
                 .cloned()
             {
                 let saved = camera_grouping_request_intent(&old.request_parameters);
-                return if &saved == parameters
-                    || saved
-                        .as_ref()
-                        .zip(parameters.as_ref())
-                        .is_some_and(|(saved, current)| {
-                            crate::pipeline::generation_policy::matches_creation_intent(
-                                saved,
-                                current,
-                                "generationPolicy",
-                                geometry_explicit,
-                            )
-                        })
+                return if old.review.as_deref().map(|review| &review.plan)
+                    == self.review_plan.as_ref()
+                    && (&saved == parameters
+                        || saved.as_ref().zip(parameters.as_ref()).is_some_and(
+                            |(saved, current)| {
+                                crate::pipeline::generation_policy::matches_creation_intent(
+                                    saved,
+                                    current,
+                                    "generationPolicy",
+                                    geometry_explicit,
+                                )
+                            },
+                        ))
                 {
                     Ok(Some(old))
                 } else {
@@ -1338,6 +1638,12 @@ impl TaskService {
         }
         if let Some(id) = id {
             if let Some(t) = self.records().tasks.get(&id).cloned() {
+                if t.review.as_deref().map(|review| &review.plan) != self.review_plan.as_ref() {
+                    return Err(ServiceError::new(
+                        "IDEMPOTENCY_CONFLICT",
+                        "Review plan changed",
+                    ));
+                }
                 return Ok(Some(t));
             }
         }
@@ -1368,6 +1674,19 @@ impl TaskService {
                 .as_ref()
                 .is_some_and(|p| p.get("inputs").is_some());
         let mut parameters = normalize_generation_parameters(parameters, new_geometry_default)?;
+        if self.review_plan.is_some()
+            && (parameters
+                .get("source_project_id")
+                .is_some_and(|id| !id.is_null())
+                || parameters
+                    .get("reshootOptions")
+                    .is_some_and(|v| !v.is_null()))
+        {
+            return Err(ServiceError::new(
+                "UNSUPPORTED_INPUT",
+                "Review requires a new materials project",
+            ));
+        }
         if let Some(value) = parameters.get_mut("inputs") {
             let inputs =
                 serde_json::from_value::<crate::pipeline::inputs::GenerationInputs>(value.clone())?
@@ -1388,6 +1707,12 @@ impl TaskService {
             self.existing_creation(id, key.as_deref(), &parameters, geometry_explicit)?
         {
             return Ok(existing);
+        }
+        // The MCP fast path for a known request is read-only. A record seen
+        // before fsync may have been rolled back while we waited for the
+        // registry gate; it cannot turn a replay into an unreserved create.
+        if self.actor.as_deref() == Some("mcp") && self.permit.is_none() {
+            return Err(ServiceError::new("TASK_BUSY", "原请求未保存，请重新提交"));
         }
         sync_saved_camera_grouping_policy(
             &mut parameters,
@@ -1415,6 +1740,17 @@ impl TaskService {
         if let Some(inputs) = &inputs {
             inputs.check_identities()?;
         }
+        if self.review_plan.is_some()
+            && !matches!(
+                &inputs,
+                Some(crate::pipeline::inputs::GenerationInputs::Materials { .. })
+            )
+        {
+            return Err(ServiceError::new(
+                "UNSUPPORTED_INPUT",
+                "Review requires material inputs",
+            ));
+        }
         let camera_policy = Some(crate::pipeline::inputs::CAMERA_GROUPING_POLICY_VERSION);
         if let Some(crate::pipeline::inputs::GenerationInputs::Materials { items }) = &inputs {
             let mut masks = items.iter().filter_map(|item| item.masks.as_deref());
@@ -1438,14 +1774,24 @@ impl TaskService {
             .unwrap_or_default();
         // Count admission must know the actual task role, not a small-image
         // consent flag. Keep the existing atomic reshoot identity admission.
-        let source_project_id = parameters
+        let requested_source = parameters
             .as_ref()
-            .filter(|p| p.get("reshootOptions").is_some())
             .and_then(|p| p.get("source_project_id"))
             .filter(|v| !v.is_null())
             .cloned()
             .map(serde_json::from_value::<Uuid>)
             .transpose()?;
+        // Legacy GUI requests set the role separately via mark_reshoot.
+        // Reject an ineligible parent before creating either kind of task.
+        let source_root = match requested_source {
+            Some(source) => Some(self.reshoot_source_root(source).await?),
+            None => None,
+        };
+        let source_project_id = requested_source.filter(|_| {
+            parameters
+                .as_ref()
+                .is_some_and(|p| p.get("reshootOptions").is_some())
+        });
         if let Some(inputs) = &inputs {
             crate::pipeline::inputs::validate_camera_grouping_inputs(
                 inputs,
@@ -1516,15 +1862,14 @@ impl TaskService {
                 .outside_gate(
                     gate,
                     Box::pin(async {
-                        let normals_only = self
-                            .admission_normals_only(
-                                &engines,
-                                inputs.as_ref(),
-                                quality,
-                                policy,
-                                source_project_id,
-                            )
-                            .await?;
+                        let normals_only = Self::admission_normals_only(
+                            &engines,
+                            inputs.as_ref(),
+                            quality,
+                            policy,
+                            source_root.as_deref(),
+                        )
+                        .await?;
                         Ok::<_, ServiceError>(
                             crate::pipeline::geometry_supervision::require_admission(
                                 Some(policy),
@@ -1533,7 +1878,7 @@ impl TaskService {
                                 requested_gpu.as_ref(),
                                 normals_only,
                                 &self.run_lock_path,
-                                self.gui_submission.as_ref(),
+                                self.admission_token().as_ref(),
                             )
                             .await?,
                         )
@@ -1554,8 +1899,18 @@ impl TaskService {
         } else {
             (gate, None)
         };
+        // Input hashing and device admission can outlive the delegation under
+        // which this request arrived. Check again while holding the create gate.
+        if self.review_plan.is_some() {
+            self.review_auth()?;
+        }
         let now = Utc::now();
         let task = TaskRecord {
+            review: self.review_plan.clone().map(review::ReviewState::new).map(Box::new),
+            agent_created: Some(self.permit.as_ref().is_some_and(|p|p.agent()) || self.authority.session.is_some()),
+            stop_after: self.stop_after.clone(),
+            requested_stop: self.stop_after.clone(),
+            delegation_revision: self.authority.session.and(self.authority.revision),
             ordinary_image_preparation_version:
                 Some(crate::pipeline::inputs::ORDINARY_IMAGE_PREPARATION_VERSION),
             camera_grouping_policy_version:
@@ -1685,7 +2040,14 @@ impl TaskService {
     pub async fn import_projects(&self) -> Result<()> {
         self.initialize().await?;
         let overview = catalog::get_overview().await?;
-        for summary in overview.projects {
+        self.import_project_summaries(overview.projects).await
+    }
+
+    async fn import_project_summaries(&self, projects: Vec<catalog::ProjectSummary>) -> Result<()> {
+        for summary in projects {
+            if summary.task_kind == "steps" || summary.adopted_artifact_id.is_some() {
+                continue;
+            }
             let _gate = self.gate.lock().await;
             if self
                 .records()
@@ -1695,7 +2057,7 @@ impl TaskService {
             {
                 continue;
             }
-            let (path, mut metadata) = match catalog::load_registered_project(summary.id).await {
+            let (path, metadata) = match self.registered_project(summary.id).await {
                 Ok(v) => v,
                 Err(e)
                     if e.io_error()
@@ -1705,6 +2067,9 @@ impl TaskService {
                 }
                 Err(_) => continue,
             };
+            if independent_model(&metadata) {
+                continue;
+            }
             let checkpoint: crate::project::PipelineStateFile =
                 match read_durable_json_bytes(path.join("state.json")).await {
                     Ok(bytes) => match serde_json::from_slice(&bytes) {
@@ -1722,10 +2087,6 @@ impl TaskService {
             };
             let (status, result) =
                 Self::imported_project_result(&path, &metadata, &checkpoint, status).await?;
-            if status == TaskStatus::Interrupted && metadata.status == ProjectStatus::Running {
-                metadata.status = ProjectStatus::Interrupted;
-                atomic_write_json(&path.join("project.json"), &metadata).await?;
-            }
             let mut registered = BTreeMap::new();
             if let Ok(mut entries) = tokio::fs::read_dir(path.join("logs")).await {
                 while let Some(entry) = entries.next_entry().await? {
@@ -1741,9 +2102,45 @@ impl TaskService {
                     }
                 }
             }
-            let id = summary.workspace_task_id.unwrap_or_else(Uuid::new_v4);
+            // A switch can finish while checking the historical model and
+            // scanning logs. Revalidate before importing or changing metadata.
+            let updates = catalog::lock_project_updates().await;
+            let mut metadata = match catalog::read_project_metadata_at(&path, summary.id).await {
+                Ok(current)
+                    if !independent_model(&current)
+                        && current.workspace_task_id == metadata.workspace_task_id =>
+                {
+                    current
+                }
+                Ok(_) => continue,
+                Err(error)
+                    if error
+                        .io_error()
+                        .is_some_and(|io| io.kind() != std::io::ErrorKind::NotFound) =>
+                {
+                    return Err(error.into())
+                }
+                Err(_) => continue,
+            };
+            let id = metadata.workspace_task_id.unwrap_or_else(Uuid::new_v4);
+            if self.records().tasks.get(&id).is_some_and(|task| {
+                task.status.active()
+                    || task.project_deleted
+                    || task.project_id.is_some_and(|id| id != metadata.id)
+            }) {
+                continue;
+            }
+            if status == TaskStatus::Interrupted && metadata.status == ProjectStatus::Running {
+                metadata.status = ProjectStatus::Interrupted;
+                atomic_write_json(&path.join("project.json"), &metadata).await?;
+            }
             let run_id = Uuid::new_v4();
             let task = TaskRecord {
+                review: None,
+                agent_created: None,
+                stop_after: None,
+                requested_stop: None,
+                delegation_revision: None,
                 ordinary_image_preparation_version: checkpoint.ordinary_image_preparation_version,
                 camera_grouping_policy_version: checkpoint.camera_grouping_policy_version,
                 ba_policy_version: checkpoint.ba_policy_version,
@@ -1758,7 +2155,7 @@ impl TaskService {
                 project_deleted: false,
                 input_path: metadata.source_path.clone(),
                 quality: metadata.quality,
-                source: summary.workspace_task_id.map(|_| "gui".into()),
+                source: metadata.workspace_task_id.map(|_| "gui".into()),
                 configuration_inferred: checkpoint.configuration.is_none(),
                 task_kind: if metadata.reshoot.is_some() {
                     "reshoot"
@@ -1818,11 +2215,19 @@ impl TaskService {
                     }),
                 result,
                 runs: vec![TaskRun {
+                    source: None,
+                    agent_created: None,
+                    stages: Vec::new(),
+                    step_history: Default::default(),
+                    training_changes: None,
+                    status: None,
+                    control_revision: None,
+                    operation_id: None,
                     run_id,
                     kind: "legacy".into(),
                     continued_from_status: None,
                     started_at: metadata.started_at.unwrap_or(metadata.created_at),
-                    ended_at: Some(metadata.completed_at.unwrap_or(Utc::now())),
+                    ended_at: metadata.completed_at,
                     logs: registered,
                     last_engine: None,
                     last_exit_code: None,
@@ -1839,9 +2244,6 @@ impl TaskService {
             let task = {
                 let mut registry = self.records();
                 if let Some(existing) = registry.tasks.get_mut(&id) {
-                    if existing.status.active() {
-                        continue;
-                    }
                     existing.project_id = task.project_id;
                     existing.project_path = task.project_path;
                     existing.status = task.status;
@@ -1868,6 +2270,7 @@ impl TaskService {
                     task
                 }
             };
+            drop(updates);
             self.persist().await?;
             self.notify(task.task_id);
         }
@@ -2003,28 +2406,48 @@ impl TaskService {
         }
     }
 
+    async fn registered_project_path(&self, project: Uuid) -> crate::error::Result<PathBuf> {
+        #[cfg(test)]
+        if let Some(index) = &self.continuation_index_path {
+            return catalog::registered_project_path_from(index, project).await;
+        }
+        catalog::registered_project_path(project).await
+    }
+
+    async fn registered_project(
+        &self,
+        project: Uuid,
+    ) -> crate::error::Result<(PathBuf, ProjectMetadata)> {
+        #[cfg(test)]
+        if let Some(index) = &self.continuation_index_path {
+            return catalog::load_registered_project_from(index, project).await;
+        }
+        catalog::load_registered_project(project).await
+    }
+
+    async fn reshoot_source_root(&self, source: Uuid) -> Result<PathBuf> {
+        let (root, metadata) = self.registered_project(source).await?;
+        if independent_model(&metadata) {
+            return Err(ServiceError::new(
+                "UNSUPPORTED_INPUT",
+                "独立训练版本不能复用原项目相机进行补拍",
+            ));
+        }
+        Ok(root)
+    }
+
     async fn preflight_catalog_continuation(
         &self,
         project: Uuid,
         expected_run: Option<Uuid>,
     ) -> Result<()> {
         let context = PreparationContext::new(Some(project), None);
-        #[cfg(test)]
-        let lookup = async {
-            if let Some(index) = &self.continuation_index_path {
-                catalog::registered_project_path_from(index, project).await
-            } else {
-                catalog::registered_project_path(project).await
-            }
-        };
-        #[cfg(not(test))]
-        let lookup = catalog::registered_project_path(project);
         let root = context
             .step(
                 RetryPreparationOperation::ReadRetryProject,
                 "project_index",
                 None,
-                lookup,
+                self.registered_project_path(project),
             )
             .await;
         let root = match root {
@@ -2063,6 +2486,7 @@ impl TaskService {
                     .await);
             }
         };
+        ensure_generation_continuation(&metadata)?;
         if let Err(error) = context
             .step(
                 RetryPreparationOperation::ReadRetryState,
@@ -2156,7 +2580,7 @@ impl TaskService {
                 ));
             }
         }
-        if continuing && !task.status.can_continue() {
+        if continuing && (task.project_deleted || !task.status.can_continue()) {
             return Err(ServiceError::new(
                 "TASK_NOT_RESUMABLE",
                 "Only failed, cancelled, or interrupted tasks may be continued",
@@ -2220,9 +2644,26 @@ impl TaskService {
                 .await;
         }
         task.configuration.ensure_executable()?;
+        let permit = match &self.permit {
+            Some(p) => p.clone(),
+            None => self.control.acquire(
+                self.actor
+                    .as_deref()
+                    .or(task.source.as_deref())
+                    .unwrap_or("gui"),
+                "generate",
+                &self.authority,
+            )?,
+        };
         task.gpu_selection = original_task.saved_gpu();
         let mut first_mcp_choice = self.invocation_access.is_some() && task.project_id.is_none();
         let mut continuation_state: Option<Box<crate::project::PipelineStateFile>> = None;
+        // Admission of a saved, unstarted request must observe any adoption
+        // since creation. An already-bound reshoot can own a frozen snapshot.
+        let source_root = match task.source_project_id.filter(|_| task.project_id.is_none()) {
+            Some(source) => Some(self.reshoot_source_root(source).await?),
+            None => None,
+        };
         if let Some(project_id) = task.project_id.filter(|_| continuing) {
             // The project state is authoritative for all continuations. Read
             // failures must not silently fall back to a stale task/default recipe.
@@ -2230,6 +2671,28 @@ impl TaskService {
                 ServiceError::new("INVALID_DATA", "The saved project location is missing")
             })?;
             let preparation = PreparationContext::new(Some(project_id), Some(root.clone()));
+            let metadata = preparation
+                .step(
+                    RetryPreparationOperation::ReadRetryProject,
+                    "project_metadata",
+                    None,
+                    catalog::read_project_metadata_at(root, project_id),
+                )
+                .await;
+            match metadata {
+                Ok(metadata) => ensure_generation_continuation(&metadata)?,
+                Err(error) => {
+                    return Err(self
+                        .preparation_service_error(
+                            error,
+                            &preparation.snapshot(),
+                            Some(task.task_id),
+                            task.run_id,
+                            std::slice::from_ref(&task.input_path),
+                        )
+                        .await);
+                }
+            }
             let saved = preparation
                 .step(
                     RetryPreparationOperation::ReadRetryState,
@@ -2261,25 +2724,16 @@ impl TaskService {
                 configuration.ensure_executable()?;
                 task.configuration = configuration.clone();
             }
-            if let Err(error) = preparation
-                .step(
-                    RetryPreparationOperation::ReadRetryProject,
-                    "project_metadata",
-                    None,
-                    catalog::read_project_metadata_at(root, project_id),
-                )
-                .await
-            {
-                return Err(self
-                    .preparation_service_error(
-                        error,
-                        &preparation.snapshot(),
-                        Some(task.task_id),
-                        task.run_id,
-                        std::slice::from_ref(&task.input_path),
-                    )
-                    .await);
+            self.check_review_resume(&task, &saved, &permit).await?;
+            if !self.overrides.is_empty() {
+                PipelineRunner::checked_stage_changes(&saved, self.overrides)?;
             }
+            Box::pin(crate::pipeline::stage_control::verify_resume_selection(
+                root,
+                &saved,
+                &permit.token(),
+            ))
+            .await?;
             task.quality = saved.preset;
             task.camera_grouping_policy_version = saved.camera_grouping_policy_version;
             task.ordinary_image_preparation_version = saved.ordinary_image_preparation_version;
@@ -2355,15 +2809,14 @@ impl TaskService {
                             return Ok(None);
                         }
                         let policy = task.generation_policy.unwrap_or_default();
-                        let normals_only = self
-                            .admission_normals_only(
-                                &engines,
-                                inputs.as_ref(),
-                                task.quality,
-                                policy,
-                                task.source_project_id,
-                            )
-                            .await?;
+                        let normals_only = Self::admission_normals_only(
+                            &engines,
+                            inputs.as_ref(),
+                            task.quality,
+                            policy,
+                            source_root.as_deref(),
+                        )
+                        .await?;
                         Ok::<_, ServiceError>(
                             crate::pipeline::geometry_supervision::require_admission(
                                 task.generation_policy,
@@ -2372,7 +2825,7 @@ impl TaskService {
                                 task.gpu_selection.as_ref(),
                                 normals_only,
                                 &self.run_lock_path,
-                                self.gui_submission.as_ref(),
+                                self.admission_token().as_ref(),
                             )
                             .await?,
                         )
@@ -2492,9 +2945,13 @@ impl TaskService {
                 task.creation_intent = Some(reserved);
             }
         }
-        let service = self.clone();
-        let lifecycle = self.clone();
-        let ready_service = self.clone();
+        // Observers must not keep an execution lease alive after terminal persistence.
+        let service = Self {
+            permit: None,
+            ..self.clone()
+        };
+        let lifecycle = service.clone();
+        let ready_service = service.clone();
         // Observe the authoritative saved request on continuation. Statistics
         // must not reopen originals or re-run material inspection.
         let telemetry_inputs = continuation_state
@@ -2560,6 +3017,15 @@ impl TaskService {
                 service.on_event(id, run_id, event);
             })
             .with_effectiveness_tracker(effectiveness)
+            .with_stage_control(
+                self.stop_after.clone().or_else(|| task.stop_after.clone()),
+                permit.handoff(),
+            )
+            .with_stage_overrides(self.overrides)
+            .with_agent_review(
+                task.review.is_some(),
+                self.review_approval.as_ref().map(|a| a.stage.clone()),
+            )
             .with_invocation_access(self.invocation_access.clone())
             .with_camera_grouping_policy_version(task.camera_grouping_policy_version)
             .with_ordinary_image_preparation_version(task.ordinary_image_preparation_version)
@@ -2610,9 +3076,12 @@ impl TaskService {
             )
             .with_lifecycle_observer(move |update| lifecycle.on_runner_update(id, run_id, update)),
         );
+        self.check_review_admission(&mut task, &permit, run_id)?;
+        permit.bind(id, run_id)?;
         let starting = {
             let mut registry = self.records();
             let t = registry.tasks.get_mut(&id).expect("task");
+            t.review = task.review.clone();
             t.quality = task.quality;
             t.camera_grouping_policy_version = task.camera_grouping_policy_version;
             t.ordinary_image_preparation_version = task.ordinary_image_preparation_version;
@@ -2629,6 +3098,14 @@ impl TaskService {
             } else {
                 t.automatically_retried = task.automatically_retried;
             }
+            if let Some(previous) = t.runs.last().filter(|r| Some(r.run_id) == t.run_id) {
+                let error = t.current_run_error(previous).cloned();
+                let previous = t.runs.last_mut().expect("current run");
+                previous.status.get_or_insert(t.status);
+                if previous.error.is_none() {
+                    previous.error = error;
+                }
+            }
             t.run_id = Some(run_id);
             t.status = TaskStatus::Starting;
             t.elapsed_offset_ms = t.elapsed_ms;
@@ -2638,12 +3115,6 @@ impl TaskService {
             t.unit = None;
             t.eta_seconds = None;
             t.runtime = None;
-            let previous_error = t.error.clone();
-            if let Some(run) = t.runs.last_mut() {
-                if run.error.is_none() {
-                    run.error = previous_error;
-                }
-            }
             t.error = None;
             t.stage = None;
             t.substage = None;
@@ -2654,6 +3125,14 @@ impl TaskService {
             t.revision += 1;
             t.updated_at = Utc::now();
             t.runs.push(TaskRun {
+                source: Some(permit.source().to_owned()),
+                agent_created: Some(permit.agent()),
+                stages: Vec::new(),
+                step_history: Default::default(),
+                training_changes: None,
+                control_revision: Some(permit.revision()),
+                operation_id: (permit.source() == "cli").then(|| permit.id()),
+                status: None,
                 run_id,
                 kind: if continuing {
                     "continue"
@@ -2741,7 +3220,18 @@ impl TaskService {
             #[cfg(feature = "e2e")]
             let execute = crate::testing::lifecycle::with_run(run_id, execute);
             let worker = tokio::spawn(Box::pin(execute));
-            let result = worker.await.unwrap_or_else(|e| {
+            let mut worker = worker;
+            let cancel = permit.token();
+            let joined = tokio::select! {
+                result=&mut worker => result,
+                _=cancel.cancelled()=>{
+                    #[cfg(feature="e2e")]
+                    crate::testing::lifecycle::cancel(run_id);
+                    runner.cancel();
+                    worker.await
+                }
+            };
+            let result = joined.unwrap_or_else(|e| {
                 runner.cancel();
                 Err(crate::error::SplatError::Process(format!(
                     "任务执行异常：{e}"
@@ -2768,10 +3258,12 @@ impl TaskService {
                             .then_some(r.source_duration_seconds)
                             .flatten(),
                     ),
+                    Err(crate::error::SplatError::StageStopped(_)) => {}
                     Err(e) => s.generation_failed(e),
                 }
             }
             service.finish(id, run_id, runner, result).await;
+            drop(permit);
         });
         let mut receipt = StartReceipt::existing(&starting);
         receipt.accepted = true;
@@ -2797,7 +3289,9 @@ impl TaskService {
                     "The task execution has changed",
                 ));
             }
-            if metadata.workspace_task_id != Some(id)
+            if task.project_deleted
+                || independent_model(&metadata)
+                || metadata.workspace_task_id != Some(id)
                 || task.creation_intent.as_ref().is_some_and(|intent| {
                     intent.project_id != metadata.id || intent.project_path != metadata.project_path
                 })
@@ -2826,10 +3320,13 @@ impl TaskService {
             let Some(t) = registry.tasks.get_mut(&id) else {
                 return;
             };
-            if t.run_id != Some(run) || !t.status.active() {
+            if t.project_deleted || t.run_id != Some(run) || !t.status.active() {
                 return;
             }
-            if event.sequence > 0 && event.sequence <= t.sequence {
+            if event.task_id.is_some_and(|owner| owner != id)
+                || event.run_id.is_some_and(|owner| owner != run)
+                || (event.sequence > 0 && event.sequence <= t.sequence)
+            {
                 return;
             }
             // The supervisor, after durable result/error capture, owns terminal transitions.
@@ -2874,13 +3371,26 @@ impl TaskService {
                 t.eta_seconds = None;
                 t.runtime = None;
             }
-            let configuration = t
-                .actual_configuration
-                .as_ref()
-                .and_then(|v| v.pointer("/brush_training/resolved"))
-                .and_then(|v| serde_json::from_value(v.clone()).ok());
-            if let Some(execution) = t.runs.last_mut() {
-                execution.observe_brush(&event, configuration);
+            let parameters = if lifecycle {
+                t.step_parameters(&event)
+            } else {
+                None
+            };
+            if let Some(execution) = t.runs.last_mut().filter(|r| r.run_id == run) {
+                // A standalone 100% endpoint can be a reused checkpoint on
+                // resume. Match the telemetry observer's criterion for work.
+                // Save only with the normal task checkpoints and terminal write.
+                if lifecycle
+                    && !event
+                        .stage_progress
+                        .is_some_and(|progress| progress >= 99.999)
+                {
+                    if !execution.stages.contains(&event.stage) {
+                        execution.stages.push(event.stage);
+                    }
+                    execution.observe_step(&event, parameters);
+                }
+                execution.observe_brush(&event, t.actual_configuration.as_ref());
             }
             t.revision += 1;
             t.sequence = t.sequence.max(event.sequence);
@@ -2927,7 +3437,17 @@ impl TaskService {
                     .stage_progress
                     .filter(|value| !event.indeterminate && value.is_finite())
                 {
-                    t.progress = Some(progress.clamp(0.0, 100.0));
+                    let percent = progress.clamp(0.0, 100.0);
+                    t.progress = Some(percent);
+                    if let Some(step) = t
+                        .runs
+                        .last_mut()
+                        .filter(|r| r.run_id == run)
+                        .and_then(|r| r.step_history.back_mut())
+                        .filter(|s| s.includes_progress(&event))
+                    {
+                        step.stage_progress = Some(percent);
+                    }
                 } else if !same_measurement {
                     t.progress = None;
                 }
@@ -2996,7 +3516,7 @@ impl TaskService {
             let Some(t) = registry.tasks.get_mut(&id) else {
                 return;
             };
-            if t.run_id != Some(run) || !t.status.active() {
+            if t.project_deleted || t.run_id != Some(run) || !t.status.active() {
                 return;
             }
             match update {
@@ -3022,9 +3542,12 @@ impl TaskService {
                         .filter(|p| !p.is_null())
                         .cloned()
                         .and_then(|v| serde_json::from_value(v).ok());
-                    t.actual_configuration = Some(configuration);
+                    t.observe_configuration(configuration);
                 }
                 RunnerUpdate::Project(metadata) => {
+                    if independent_model(&metadata) {
+                        return;
+                    }
                     t.project_id = Some(metadata.id);
                     t.project_path = Some(metadata.project_path);
                 }
@@ -3109,16 +3632,16 @@ impl TaskService {
                 })
                 .unwrap_or_default()
         };
-        let input = self
+        let (input, project_deleted) = self
             .records()
             .tasks
             .get(&id)
-            .map(|t| t.input_path.clone())
+            .map(|t| (t.input_path.clone(), t.project_deleted))
             .unwrap_or_default();
         let error = match &result {
-            Ok(_) => None,
+            Ok(_) | Err(crate::error::SplatError::StageStopped(_)) => None,
             Err(e) => {
-                if let Some(project) = context.project_path.as_ref() {
+                if let Some(project) = context.project_path.as_ref().filter(|_| !project_deleted) {
                     crate::pipeline::mapper_connection::store_terminal_hint(e, project, id, run)
                         .await;
                 }
@@ -3149,6 +3672,26 @@ impl TaskService {
             .and_then(|e| e.failure_id.as_deref())
             .copied();
         let actual = None::<Value>;
+        let review_wait = if result.is_err() && !project_deleted {
+            let info = self
+                .records()
+                .tasks
+                .get(&id)
+                .filter(|t| t.review.is_some())
+                .and_then(|t| {
+                    context
+                        .project_path
+                        .clone()
+                        .or_else(|| t.project_path.clone())
+                });
+            if let Some(project) = info {
+                review::pending_from_disk(&project).await
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let task = {
             let mut registry = self.records();
             let Some(t) = registry.tasks.get_mut(&id) else {
@@ -3159,26 +3702,56 @@ impl TaskService {
             }
             t.status = match &result {
                 Ok(_) => TaskStatus::Completed,
+                Err(crate::error::SplatError::StageStopped(_)) => TaskStatus::Waiting,
                 Err(crate::error::SplatError::Cancelled) => TaskStatus::Cancelled,
                 Err(_) => TaskStatus::Failed,
             };
-            t.stage = Some(match t.status {
-                TaskStatus::Completed => PipelineStage::Completed,
-                TaskStatus::Cancelled => PipelineStage::Cancelled,
-                _ => PipelineStage::Failed,
-            });
+            // A stop or failure can race either side of the durable wait:
+            // before an approval is consumed, or after a new wait is saved.
+            // Reopen only the verified checkpoint belonging to this run (or
+            // its recorded transition), retaining any previous deadline.
+            let stopped_status = t.status;
+            let restored = review_wait
+                .as_deref()
+                .and_then(|saved| review::recover_wait(t, saved, run));
+            if let Some((stage, step)) = restored {
+                t.status = TaskStatus::Waiting;
+                t.stage = Some(stage);
+                t.substage = Some(step.to_owned());
+                t.stop_after = None;
+            } else if let Err(crate::error::SplatError::StageStopped(step)) = &result {
+                if let Some(review) = &mut t.review {
+                    review.wait(
+                        review_wait
+                            .as_deref()
+                            .and_then(crate::pipeline::stage_control::review_waiting),
+                        Utc::now(),
+                    );
+                }
+                t.substage = Some(step.clone());
+                t.stop_after = None;
+            } else {
+                t.stage = Some(match t.status {
+                    TaskStatus::Completed => PipelineStage::Completed,
+                    TaskStatus::Cancelled => PipelineStage::Cancelled,
+                    _ => PipelineStage::Failed,
+                });
+            }
             if let Some(r) = t.runs.last_mut() {
+                r.status = Some(stopped_status);
                 r.ended_at = Some(Utc::now());
                 r.resolved_hardware = resolved_hardware.clone();
                 for log in r.logs.values_mut() {
                     log.end = std::fs::metadata(&log.path).ok().map(|m| m.len());
                 }
             }
-            t.project_id = context.project_id.or(t.project_id);
-            t.project_path = context.project_path.or(t.project_path.clone());
+            if !t.project_deleted {
+                t.project_id = context.project_id.or(t.project_id);
+                t.project_path = context.project_path.or(t.project_path.clone());
+            }
             t.resolved_hardware = resolved_hardware;
             if let Some(actual) = actual {
-                t.actual_configuration = Some(actual_snapshot(actual));
+                t.observe_configuration(actual_snapshot(actual));
                 if let Some(actual) = &t.actual_configuration {
                     t.generation_policy = actual
                         .get("generation_policy")
@@ -3194,6 +3767,7 @@ impl TaskService {
             t.result = result
                 .as_ref()
                 .ok()
+                .filter(|_| !t.project_deleted)
                 .and_then(|r| serde_json::to_value(r).ok());
             if let Some(e) = error {
                 t.error = Some(TaskError {
@@ -3216,6 +3790,9 @@ impl TaskService {
             }
             if let Some(run) = t.runs.last_mut() {
                 run.error = t.error.clone();
+            }
+            if restored.is_some() {
+                t.error = None;
             }
             t.updated_at = Utc::now();
             t.elapsed_ms = runner
@@ -3258,9 +3835,8 @@ impl TaskService {
                 .await
                 {
                     Ok(Some(publication)) => {
-                        if let Err(error) = crate::pipeline::publication::mark_reconciled(
-                            project_root,
-                            &transaction_path,
+                        if let Err(error) = Self::finalize_task_publication(
+                            &task,
                             publication.transaction.transaction_id,
                         )
                         .await
@@ -3275,6 +3851,7 @@ impl TaskService {
                 }
             }
         }
+        self.operations.finish_task(&task).await;
         *self.active.lock().await = None;
         let mut lock = self.run_lock.lock().unwrap_or_else(|p| p.into_inner());
         if lock.as_ref().is_some_and(|(id, _)| *id == run) {
@@ -3288,6 +3865,14 @@ impl TaskService {
         tokio::spawn(async move {
             let _gate = service.gate.lock().await;
             service.load_locked().await?;
+            if let Some(actor) = &service.actor {
+                if actor == "gui" {
+                    // Users retain the emergency stop in Agent mode.
+                    service.control.check_gui_stop(service.authority.revision)?;
+                } else {
+                    service.control.check(actor, &service.authority)?;
+                }
+            }
             let old = service
                 .records()
                 .tasks
@@ -3313,6 +3898,8 @@ impl TaskService {
                 return Err(e);
             }
             service.notify(id);
+            #[cfg(feature = "e2e")]
+            crate::testing::lifecycle::run(Some(run), "cancelling", "entered").await?;
             #[cfg(feature = "e2e")]
             crate::testing::lifecycle::cancel(run);
             if let Some(runner) = service.active.lock().await.as_ref() {
@@ -3409,12 +3996,23 @@ impl TaskService {
 
     pub async fn mark_reshoot(&self, id: Uuid, source: Uuid) -> Result<()> {
         let _gate = self.gate.lock().await;
+        self.load_locked().await?;
+        self.reshoot_source_root(source).await?;
         {
             let mut r = self.records();
             let t = r
                 .tasks
                 .get_mut(&id)
                 .ok_or_else(|| ServiceError::new("TASK_NOT_FOUND", "任务不存在"))?;
+            if t.task_kind == "reshoot" && t.source_project_id == Some(source) {
+                return Ok(());
+            }
+            if t.project_deleted || t.project_id.is_some() || t.status != TaskStatus::Created {
+                return Err(ServiceError::new(
+                    "INVALID_ARGUMENT",
+                    "已执行的任务不能更换补拍来源",
+                ));
+            }
             t.task_kind = "reshoot".into();
             t.source_project_id = Some(source);
         }
@@ -3435,55 +4033,88 @@ impl TaskService {
     ) -> Result<()> {
         let _gate = self.gate.lock().await;
         self.load_locked().await?;
-        let mut changes = vec![];
-        {
-            let mut registry = self.records();
-            for project in projects {
-                if project.status != ProjectStatus::Interrupted {
-                    continue;
-                }
-                if let Some(task) = registry.tasks.values_mut().find(|task| {
+        let mut changes = Vec::new();
+        for project in projects {
+            if project.status != ProjectStatus::Interrupted
+                || project.task_kind == "steps"
+                || project.adopted_artifact_id.is_some()
+            {
+                continue;
+            }
+            let candidate = self
+                .records()
+                .tasks
+                .values()
+                .find(|task| {
                     task.project_id == Some(project.id)
+                        && task.project_path.as_ref() == Some(&project.project_path)
+                        && project
+                            .workspace_task_id
+                            .is_none_or(|owner| owner == task.task_id)
                         && task.status == TaskStatus::Completed
                         && !task.project_deleted
-                }) {
-                    task.status = TaskStatus::Interrupted;
-                    task.result = None;
-                    task.revision += 1;
-                    task.updated_at = Utc::now();
-                    task.error = Some(artifact_unavailable(task, project.failure_message.clone()));
-                    changes.push(task.clone());
-                }
+                })
+                .map(|task| task.task_id);
+            let Some(id) = candidate else { continue };
+            // The overview is a snapshot taken before acquiring the task
+            // gate. An intervening adoption invalidates its warning.
+            let _updates = catalog::lock_project_updates().await;
+            let Ok(metadata) =
+                catalog::read_project_metadata_at(&project.project_path, project.id).await
+            else {
+                continue;
+            };
+            if independent_model(&metadata)
+                || metadata.workspace_task_id.is_some_and(|owner| owner != id)
+            {
+                continue;
             }
+            let mut registry = self.records();
+            let Some(task) = registry.tasks.get_mut(&id) else {
+                continue;
+            };
+            task.status = TaskStatus::Interrupted;
+            task.result = None;
+            task.revision += 1;
+            task.updated_at = Utc::now();
+            task.error = Some(artifact_unavailable(task, project.failure_message.clone()));
+            changes.push(id);
         }
         if !changes.is_empty() {
             self.persist().await?;
-            for task in changes {
-                self.notify(task.task_id);
+            for id in changes {
+                self.notify(id);
             }
         }
         Ok(())
     }
     pub async fn mark_project_deleted(&self, project: Uuid) -> Result<()> {
         let _gate = self.gate.lock().await;
-        let task = {
+        self.load_locked().await?;
+        // Every historical binding must stop pointing at the deleted path.
+        // Preserve each execution's status, attribution, errors and timings.
+        let mut changes = Vec::new();
+        {
             let mut registry = self.records();
-            let Some(task) = registry
+            for task in registry
                 .tasks
                 .values_mut()
-                .find(|task| task.project_id == Some(project))
-            else {
-                return Ok(());
-            };
-            task.project_deleted = true;
-            task.project_path = None;
-            task.result = None;
-            task.revision += 1;
-            task.updated_at = Utc::now();
-            task.clone()
-        };
-        self.persist().await?;
-        self.notify(task.task_id);
+                .filter(|task| task.project_id == Some(project) && !task.project_deleted)
+            {
+                task.project_deleted = true;
+                task.project_path = None;
+                task.result = None;
+                task.revision += 1;
+                task.updated_at = Utc::now();
+                changes.push(task.task_id);
+            }
+        }
+        if !changes.is_empty() {
+            self.persist().await?;
+            for id in changes {
+                self.notify(id);
+            }
+        }
         Ok(())
     }
     pub fn spawn_checkpoint_writer(&self) -> tauri::async_runtime::JoinHandle<()> {

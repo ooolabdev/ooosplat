@@ -25,6 +25,22 @@ beforeEach(() => {
 });
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); vi.useRealTimers(); });
 describe('shared task synchronization', () => {
+  it.each([8, 9])('fills missing runs after a live notification beats the initial rev %s snapshot', async revision => {
+    let deliver!: (value: SharedTask[]) => void;
+    mocks.get.mockImplementation(() => new Promise<SharedTask[]>(resolve => { deliver = resolve; }));
+    await act(async () => root.render(<Harness />));
+    const old = { run_id: 'run-0', kind: 'generation', status: 'waiting', source: 'mcp' } as const;
+    const current = { run_id: 'run-1', kind: 'continue', status: 'running', source: 'cli' } as const;
+    await act(async () => handler({ task: { ...task(9), runs: [current] }, events: [event(9)], dropped_event_count: 0 }));
+    await act(async () => deliver([{ ...task(revision), runs: [old, current] }]));
+    expect(latest.tasks['task-1'].runs).toEqual([old, current]);
+    const stopped = { ...current, status: 'waiting' as const };
+    await act(async () => handler({ task: { ...task(10, 'waiting'), runs: [stopped] }, events: [], dropped_event_count: 0 }));
+    expect(latest.tasks['task-1'].runs).toEqual([old, stopped]);
+    expect(latest.tasks['task-1'].recent_events.map(item => item.sequence)).toEqual([9]);
+    expect(useAppStore.getState().phase).toBe('idle');
+    expect(mocks.get).toHaveBeenCalledOnce();
+  });
   it('subscribes before snapshot and preserves newer events when an older snapshot arrives', async () => {
     let snapshot!: (tasks: SharedTask[]) => void;
     mocks.get.mockImplementation(() => new Promise<SharedTask[]>(resolve => { snapshot = resolve; }));

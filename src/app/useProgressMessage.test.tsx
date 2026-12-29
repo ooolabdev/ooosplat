@@ -28,6 +28,8 @@ it.each([
   ['reconstructing', 'panoramaReconstruction', 40, 173, 'registeredImages', '当前模型已注册 40/173 张原始画面。此步骤可能耗时较长，请耐心等待'],
   ['reconstructing', 'panoramaImagesReconstruction', 40, 94, 'registeredImages', '当前模型已注册 40/94 张原始图片。此步骤可能耗时较长，请耐心等待'],
   ['extractingFrames', 'panoramaImagesPreparation', 12, 94, 'images', '正在准备全景图片 12/94'],
+  ['extractingFrames', 'panoramaImagesPreparation', 48, 48, 'maskedFramePairs', 'AI 消除：全景帧 48/48'],
+  ['extractingFrames', 'panoramaImagesPreparation', 1, 48, 'files', '正在准备全景图片 1/48'],
   ['trainingSplats', 'panoramaTrainingPreparation', 72, 228, 'panoramaImageFaces', '正在准备训练图片：全景图片 12/38，六面图片 72/228'],
   ['trainingSplats', null, 1200, 8000, 'steps', '正在生成高斯泼溅（1,200/8,000）。此步骤可能耗时较长，请耐心等待'],
   ['trainingSplats', 'training', 1200, 8000, 'iterations', '正在生成高斯泼溅（1,200/8,000）。此步骤可能耗时较长，请耐心等待'],
@@ -75,7 +77,7 @@ it.each(['zh-CN', 'en'] as const)('does not present repeated Mapper submodel ini
       expect(container.querySelector('.current-message')?.textContent).toBe(locale === 'en'
         ? 'Rebuilding the captured scene. This step may take a while. Please wait.'
         : '正在还原拍摄场景。此步骤可能耗时较长，请耐心等待');
-      expect(container.querySelector('.stage-timeline li.active small')?.textContent).toBe(`${stageProgress.toFixed(1)}%`);
+      expect(container.querySelector('.execution-row.active .stage-percentage')?.textContent).toBe(`${stageProgress.toFixed(1)}%`);
       expect(event).toEqual(saved);
       expect(events.at(-1)?.current).toBe(current);
     }

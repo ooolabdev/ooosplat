@@ -127,8 +127,8 @@ export function EngineStatusPopover({ engines, model, onManage }: { engines: Eng
         : issueCount ? <TriangleAlert size={16} className="engine-warning" aria-hidden="true" />
         : <CircleCheck size={16} aria-hidden="true" />}
       <span className="visually-hidden">{summary}</span>
-      {onManage && <span id={`${id}-shortcut`} className="visually-hidden">{t("parts.title")}</span>}
     </button>
+    {onManage && <span id={`${id}-shortcut`} className="visually-hidden">{t("parts.title")}</span>}
     {open ? <div ref={panel} id={id} className="engine-diagnostics-panel" role="region" aria-labelledby={`${id}-trigger`} tabIndex={0} style={layout}>
       <p className="engine-status-label">{summary}</p>
       {!checking && <>{engines.map(engine => <section key={engine.kind} className="engine-diagnostics-item" aria-label={ENGINE_LABELS[engine.kind]}>

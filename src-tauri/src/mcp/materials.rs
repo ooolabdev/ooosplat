@@ -178,16 +178,11 @@ async fn preflight(tools: &McpTools, mut r: Request) -> Result<Preflight> {
     r.inputs = r.inputs.canonicalized()?;
     let policy = normalized_new_policy(r.generation_policy)?;
     let source = if let Some(id) = r.source_project_id {
-        Some(
-            crate::pipeline::runner::PipelineRunner::new(tools.engines.clone(), |_| {})
-                .with_invocation_access(Some(
-                    crate::pipeline::access::InvocationAccess::restricted(
-                        tools.settings.input_roots.clone(),
-                    ),
-                ))
-                .inspect_reshoot_source_v2(id)
-                .await?,
-        )
+        let runner = crate::pipeline::runner::PipelineRunner::new(tools.engines.clone(), |_| {})
+            .with_invocation_access(Some(crate::pipeline::access::InvocationAccess::restricted(
+                tools.settings.input_roots.clone(),
+            )));
+        Some(Box::pin(runner.inspect_reshoot_source_v2(id)).await?)
     } else {
         None
     };

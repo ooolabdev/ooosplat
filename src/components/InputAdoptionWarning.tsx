@@ -2,10 +2,22 @@ import { CircleAlert } from 'lucide-react';
 import { localizePipelineMessage, useI18n } from '../i18n';
 import { taskBasename } from '../app/taskPresentation';
 import type { SavedInputs } from '../types/inputs';
+import type { ProjectSummary } from '../types/pipeline';
 
 interface Props {
   inputs?: SavedInputs | null;
   warning?: string | null;
+}
+
+export function GenerationNotices({ project, ...props }: Props & { project?: ProjectSummary | null }) {
+  const { t } = useI18n();
+  const ratio = project?.taskKind === 'import' ? null : project?.registeredRatio;
+  return <>
+    {ratio != null && ratio < 0.8 && <p className="project-quality-warning" role="status">
+      <CircleAlert size={13} />{t('result.lowRegistration', { value: (ratio * 100).toFixed(1) })}
+    </p>}
+    <InputAdoptionWarning {...props} />
+  </>;
 }
 
 const isResultWarning = (value: string) => value.startsWith('部分素材未能参与生成：')

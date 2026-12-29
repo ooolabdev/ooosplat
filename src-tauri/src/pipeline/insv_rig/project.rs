@@ -149,6 +149,8 @@ pub(super) struct Manifest {
     pub(super) frames: BTreeMap<String, u64>,
     #[serde(default)]
     pub(super) usable: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) review: BTreeMap<String, super::masks::ReviewArea>,
     // Optional stereo evidence was measured in the stabilised preview axes.
     // Freeze this rotation at decode time so scale recovery never has to
     // reopen the recording. Use fixed point for exact bridge round trips.
@@ -230,6 +232,16 @@ impl Manifest {
         Ok(file)
     }
 
+    pub(super) fn verify_lenses(&self, dir: &Path, cancel: &CancellationToken) -> Result<()> {
+        for name in self.frames.keys() {
+            for eye in EYES {
+                self.verify(dir, &format!("images/{eye}/{name}"), cancel)?;
+                self.verify(dir, &format!("masks/{eye}/{name}.png"), cancel)?;
+            }
+        }
+        check(cancel)
+    }
+
     pub(super) fn training_side(&self) -> u32 {
         if self.pinhole {
             self.side / 2
@@ -252,7 +264,7 @@ impl Manifest {
         }
     }
 
-    fn save(
+    pub(super) fn save(
         &mut self,
         root: &Path,
         key: String,
@@ -366,6 +378,30 @@ impl Projector {
                 cancel,
             )?;
             let id = format!("{}/{name}", EYES[eye]);
+            if self
+                .original
+                .mask_preparation
+                .as_ref()
+                .and_then(|set| set.views.get(&name))
+                .is_some_and(|v| v.review.is_some())
+            {
+                let (area, optical) = super::masks::ReviewArea::capture(
+                    &self.renderer,
+                    frame,
+                    eye,
+                    &spherical,
+                    alpha,
+                    foreground,
+                    cancel,
+                )?;
+                self.manifest.review.insert(id.clone(), area);
+                self.manifest.save(
+                    &self.root,
+                    format!("review_optical/{id}.png"),
+                    DynamicImage::ImageLuma8(optical),
+                    cancel,
+                )?;
+            }
             let mut validity = spherical.mask;
             let image = if alpha.is_some() {
                 let mut rgba = DynamicImage::ImageRgb8(spherical.rgb).into_rgba8();
@@ -535,6 +571,7 @@ fn projector(
             frames: Default::default(),
             attitudes: Default::default(),
             usable: Default::default(),
+            review: Default::default(),
         },
     })
 }
@@ -559,13 +596,7 @@ impl PipelineRunner {
                 let cancel = self.process_manager.child_token();
                 let dir = root(paths, rig)?;
                 crate::presets::spawn_pipeline_blocking(move || {
-                    for name in frozen.frames.keys() {
-                        for eye in EYES {
-                            frozen.verify(&dir, &format!("images/{eye}/{name}"), &cancel)?;
-                            frozen.verify(&dir, &format!("masks/{eye}/{name}.png"), &cancel)?;
-                        }
-                    }
-                    check(&cancel)
+                    frozen.verify_lenses(&dir, &cancel)
                 })
                 .await
                 .map_err(|e| SplatError::Process(e.to_string()))??;
@@ -689,6 +720,10 @@ fn compare_existing(old: &Manifest, new: &Manifest) -> Result<()> {
             .usable
             .iter()
             .any(|(id, count)| new.usable.get(id) != Some(count))
+        || old
+            .review
+            .iter()
+            .any(|(id, area)| new.review.get(id) != Some(area))
         || old
             .files
             .iter()

@@ -101,6 +101,7 @@ jobs:
           npm run verify:telemetry:release
           npm test
           npm run test:engine-scripts
+          node --test scripts/playwright-e2e-evidence.test.mjs scripts/smoke-desktop-cli.test.mjs
           npm run test:inference-bundle
           npm run verify:colmap-lock
           npm run build
@@ -161,6 +162,8 @@ jobs:
         if: github.event_name != 'pull_request'
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $runtime = 'engines/colmap'
           foreach ($relative in @(
             'bin/colmap.exe',
@@ -178,6 +181,9 @@ jobs:
           $process = Start-Process -FilePath $installer.FullName -ArgumentList @('/S', "/D=$installDir") -Wait -PassThru -WindowStyle Hidden
           if ($process.ExitCode -ne 0) { throw "NSIS silent install failed with $($process.ExitCode)" }
           foreach ($relative in @(
+            'ooo-splat.exe',
+            'ooosplat.exe',
+            'splatstudio.exe',
             'engines/colmap/bin/colmap.exe',
             'engines/colmap/lib/colmap/vocab_tree_faiss_flickr100K_words256K.bin',
             'engines/colmap/BUILD-INFO.json',
@@ -186,9 +192,16 @@ jobs:
             $target = Join-Path $installDir $relative
             if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw "Installed NSIS package is missing $relative" }
           }
-          python scripts/inference-bundle.py smoke --pack "$installDir/engines/inference/bundle" --cli "$installDir/splatstudio.exe"
+          python scripts/inference-bundle.py smoke --pack "$installDir/engines/inference/bundle"
 
-      - name: Record packaged inference smoke evidence
+      - name: Verify both installed CLIs with the installed Windows desktop
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        run: |
+          $installDir = Join-Path $env:RUNNER_TEMP 'ooosplat-package-inspection'
+          node scripts/smoke-desktop-cli.mjs package "$installDir" "$installDir/engines"
+
+      - name: Record inference and desktop CLI smoke evidence
         if: github.event_name != 'pull_request' && always()
         uses: actions/upload-artifact@v7
         with:
@@ -196,6 +209,7 @@ jobs:
           path: |
             .cache/inference-bundle/smoke-*/report.json
             .cache/inference-bundle/smoke-*/*.log
+            .cache/desktop-cli/smoke-*/report.json
           if-no-files-found: ignore
           include-hidden-files: true
           retention-days: 14

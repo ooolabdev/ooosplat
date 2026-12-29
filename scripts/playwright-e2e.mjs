@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import net from 'node:net';
-import { runAndFinish, withBuildEvidence } from './playwright-e2e-evidence.mjs';
+import { cargoBinArgs, e2eBinaries } from './desktop-binaries.mjs';
+import { newReportRunId, runAndFinish, withBuildEvidence } from './playwright-e2e-evidence.mjs';
 
 const root = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const mode = process.argv[2] ?? 'run';
@@ -27,7 +27,9 @@ if (mode === 'report') {
   if (!['run', 'debug'].includes(mode)) throw new Error(`Unknown E2E command: ${mode}`);
   if (process.platform !== 'win32') throw new Error('Native recipe E2E currently requires Windows/WebView2; this is not a browser-only substitute.');
   await mkdir(path.join(root, '.cache/e2e/runs'), { recursive: true });
-  const runId = `${new Date().toISOString().replace(/[^0-9]/g, '')}-${randomUUID()}`;
+  // Lifecycle validation reserves a distinct ID for its own round. The
+  // evidence writer refuses invalid IDs and previously used directories.
+  const runId = env.OOOSPLAT_E2E_REPORT_RUN ?? newReportRunId();
   env.OOOSPLAT_E2E_REPORT_RUN = runId;
   if (process.argv.slice(3).some(arg => /moge-fallback\.spec(?:\.ts)?/i.test(arg))) {
     env.OOOSPLAT_E2E_REQUIRE_BUNDLE = '1';
@@ -36,7 +38,7 @@ if (mode === 'report') {
     env.OOOSPLAT_E2E_REQUIRE_PREVIEW = '1';
   }
   const config = await readFile(path.join(root, 'src-tauri/tauri.e2e.conf.json'), 'utf8');
-  await run('cargo', ['build', '--locked', '--manifest-path', 'src-tauri/Cargo.toml', '--features', 'e2e', '--bin', 'ooo-splat-e2e', '--bin', 'splatstudio-e2e'], { TAURI_CONFIG: config });
+  await run('cargo', ['build', '--locked', '--manifest-path', 'src-tauri/Cargo.toml', '--features', 'e2e', ...cargoBinArgs(e2eBinaries)], { TAURI_CONFIG: config });
   await withBuildEvidence(root, runId, env, () => runPlaywright(runId));
 }
 

@@ -552,7 +552,7 @@ test.describe('0.9.1 admitted route before the geometry checkpoint', () => {
     if (compareQuantized) await test.step('a fresh task in the same 1.3.0 process uses quant16-m8 and 32 MiB tiles', async () => {
       expect(resumedPid).toBeDefined();
       expect(app.process?.pid).toBe(resumedPid);
-      await app.page.locator('.new-task-group .group-add-action').click();
+      await app.page.locator('.projects-pane .new-task-group .group-add-action').click();
       await start(app);
       const fresh = await app.reference(ref.taskId);
       expect(fresh.taskId).not.toBe(ref.taskId);

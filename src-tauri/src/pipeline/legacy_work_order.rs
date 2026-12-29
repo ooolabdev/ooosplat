@@ -684,6 +684,14 @@ impl PipelineRunner {
         state.brush_training.legacy_dataset_identity = Some(identity);
         // Freeze the verified replay evidence before spawning Brush.
         manager.write_state(&paths.state, &state).await?;
+        self.stage_boundary(
+            manager,
+            paths,
+            metadata,
+            &mut state,
+            CompletedStep::TrainingDataset,
+        )
+        .await?;
         super::training_initialization::prepare_saved(
             paths,
             &state,
@@ -772,10 +780,20 @@ impl PipelineRunner {
         manager: &ProjectManager,
         paths: &ProjectPaths,
         metadata: &mut ProjectMetadata,
-        state: PipelineStateFile,
+        mut state: PipelineStateFile,
         model_path: &Path,
         acceleration: &crate::engines::ColmapAccelerationStatus,
     ) -> Result<Option<PipelineResult>> {
+        // Both the scalar and old incremental adapter arrive with a selected,
+        // validated final model. No training-image work has started yet.
+        self.stage_boundary(
+            manager,
+            paths,
+            metadata,
+            &mut state,
+            CompletedStep::Reconstruction,
+        )
+        .await?;
         if state.brush_training.resolved.is_some()
             && state.inputs.is_none()
             && !state.brush_complete

@@ -61,7 +61,7 @@ it('always displays a scoped monotonic percentage without remounting the monitor
       expect(container.querySelector('.runtime-panel')).toBe(panel);
     }
     await render(99.99); expect(heading()).toBe('99.9%');
-    expect(container.querySelector('.stage-timeline li.active small')?.textContent).toBe('处理中');
+    expect(container.querySelector('.execution-row.active .stage-percentage')).toBeNull();
     await render(null, 'task-a:run-1', 'failed'); expect(heading()).toBe('99.9%');
     await render(null, 'task-b:run-1'); expect(heading()).toBe('0.0%');
     await render(42, 'task-b:run-1'); expect(heading()).toBe('42.0%');
@@ -96,13 +96,13 @@ it('marks ordinary Bridge Mapper percentages as estimates, but not its exact fea
   </LanguageProvider>));
   try {
     await render('registeredImages', 36);
-    const slot = () => container.querySelector('.stage-timeline li.active small');
+    const slot = () => container.querySelector('.execution-row.active .stage-percentage');
     expect(slot()?.textContent).toBe('36.0%');
     expect(slot()?.getAttribute('aria-label')).toBe('Estimated 36.0%');
     await render('images', 36);
     expect(slot()?.getAttribute('aria-label')).toBeNull();
     await render('registeredImages', null);
-    expect(slot()?.textContent).toBe('Processing');
-    expect(slot()?.getAttribute('aria-label')).toBeNull();
+    expect(slot()).toBeNull();
+    expect(container.querySelector('.current-phase .stage-percentage')).toBeNull();
   } finally { await act(async () => root.unmount()); localStorage.clear(); }
 });

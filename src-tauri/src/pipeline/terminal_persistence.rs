@@ -148,11 +148,39 @@ impl PipelineRunner {
     ) {
         // The context-aware writer preserves the precise I/O substep. This is
         // still failure finalization, never a synthetic pipeline/preparation stage.
+        let saved = manager.read_state(&paths.state).await;
+        // A cancelled writer may have just sealed a review gate, or may have
+        // failed before consuming the preceding approval. Do not destroy
+        // that durable proof with a terminal stage. TaskService separately
+        // checks the run/transition binding before making it actionable.
+        if self.stage_control.agent_review
+            && saved.as_ref().is_ok_and(|state| {
+                use crate::pipeline::stage_control;
+                let waiting_run = state
+                    .inputs
+                    .as_ref()
+                    .and_then(|inputs| inputs.stage_control.as_ref()?.waiting_run);
+                stage_control::review_waiting(state).is_some()
+                    && waiting_run
+                        .and_then(|id| stage_control::recovered_waiting(state, id))
+                        .is_some()
+            })
+        {
+            let mut waiting = metadata.clone();
+            waiting.status = crate::project::ProjectStatus::Interrupted;
+            waiting.completed_at = None;
+            waiting.failure_message = None;
+            if let Err(error) = atomic_write_json_for_preparation(&paths.metadata, &waiting).await {
+                self.terminal_save_diagnostics
+                    .record(Operation::WriteMetadata, &error);
+            }
+            return;
+        }
         if let Err(error) = atomic_write_json_for_preparation(&paths.metadata, metadata).await {
             self.terminal_save_diagnostics
                 .record(Operation::WriteMetadata, &error);
         }
-        match manager.read_state(&paths.state).await {
+        match saved {
             Ok(state) => {
                 let state = mark_state_terminal(state, cancelled);
                 if let Err(error) = manager

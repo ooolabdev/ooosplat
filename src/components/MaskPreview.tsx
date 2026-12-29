@@ -22,7 +22,7 @@ export async function fetchSelection(material: PreviewSource, session: string, i
     id, frame, session, source: material.source, identity: material.identity,
     gpu: material.gpu ?? null, rigSide: material.rigSide, foreground: polarity,
     recipe: raw ? { ...target, version:1, inverted:false, strokes:[], overrides:[] } : target,
-  } });
+  }, ...(material.controlRevision == null ? {} : { controlRevision: material.controlRevision }) });
   const bitmap = await createImageBitmap(new Blob([bytes], { type:'image/png' }));
   try { return readMask(bitmap, raw && polarity, material.rigSide !== undefined); }
   finally { bitmap.close(); }

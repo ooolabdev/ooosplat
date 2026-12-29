@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { test, expect, type NativeApp } from '../fixtures/native';
+import { expandStep, expectCollapsedSteps, expectLogScope, expectPhotoTimeline, operationRow, stepTimeline } from './desktop-projects';
 import type { GaussianPreviewDescriptor } from '../../../src/types/pipeline';
 import type { ViewerCameraState } from '../../../src/components/GaussianViewer/ViewerControls';
 import { PROJECTION_ORTHOGRAPHIC, PROJECTION_PERSPECTIVE } from 'playcanvas';
@@ -112,6 +113,39 @@ test.describe('native model export', () => {
       expect(decoded.x[0]).toBeCloseTo(edited.x[0], 2);
     }
     expect(digest(await readFile(path.join(project.path, 'final.ply')))).toBe(original);
+    const reply = await app.runCli(['--json', 'project', 'inspect', task.project_id!], 'ooosplat-e2e');
+    expect(reply.code, reply.stderr).toBe(0);
+    const { operations } = JSON.parse(reply.stdout) as {operations: {
+      operationId: string; projectId: string; source: string; kind: string; status: string; output: string; format: string;
+    }[]};
+    expect(operations).toHaveLength(5);
+    expect(new Set(operations.map(op => op.operationId)).size).toBe(5);
+    expect(operations.map(op => op.format).sort()).toEqual(['compressedPly', 'ply', 'sog', 'sog', 'spz']);
+    for (const op of operations) {
+      expect(op).toMatchObject({projectId: task.project_id, kind: 'export', source: 'gui', status: 'completed'});
+      expect(path.dirname(op.output)).toBe(project.path);
+    }
+    await app.page.getByRole('button', {name:'返回任务', exact:true}).click();
+    const timeline = stepTimeline(app);
+    await expectPhotoTimeline(app, { taskId: task.task_id, runId: task.run_id }, 'completed', 'gui', operations.length);
+    const exports = timeline.locator('li.execution-row[data-stage="export"][data-operation-id]');
+    await expect(exports.locator('.execution-title')).toHaveText([
+      '导出 SOG', '导出 SOG', '导出 PLY', '导出 压缩 PLY', '导出 SPZ',
+    ]);
+    for (const op of operations) {
+      const row = operationRow(app, op.operationId);
+      await expect(row).toHaveAttribute('data-source', 'gui');
+      await expect(row).toHaveAttribute('data-status', 'completed');
+    }
+    await expectCollapsedSteps(app);
+    await expect(timeline.locator('.by-agent')).toHaveCount(0);
+    for (const index of [0, 1]) {
+      const details = await expandStep(exports.nth(index));
+      await expect(details).toContainText('edit.sog');
+      const log = await expectLogScope(app, '步骤日志 · 导出 SOG');
+      await expect(log.locator('.log-line')).toHaveCount(2);
+      await expect(log).not.toContainText(/导出 SPZ|导出 压缩 PLY|\[BrushGpu\]/);
+    }
   });
 });
 

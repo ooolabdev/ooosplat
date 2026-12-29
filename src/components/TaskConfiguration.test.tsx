@@ -52,7 +52,7 @@ it('shows the independent saved assistance choice in read-only details without i
 
 it.each([{ completed: true, active: false }, { completed: false, active: false }, { completed: false, active: true }])(
   'keeps old single-source Alpha in its gray input detail without standalone metrics (%j)', async state => {
-    await act(async () => root.render(<LanguageProvider><TaskConfiguration {...props} {...state}/></LanguageProvider>));
+    await act(async () => root.render(<LanguageProvider><TaskConfiguration {...props} agentInvolved {...state}/></LanguageProvider>));
     expect(host.querySelector('.source-metrics')).toBeNull();
     expect(host.querySelectorAll('.source-input-card .material-inspector .alpha-source-status.readonly')).toHaveLength(1);
     expect(host.querySelector('.alpha-source-status')?.textContent).toBe('透明通道');
@@ -134,9 +134,10 @@ it.each([false, true])('shows the actual frozen roles in historical materials an
 it('shows the saved device in one hardware section and hides capability states on completed tasks', async () => {
   const resolved = { selection: { localDeviceId: 'saved', deviceKind: 'discreteGpu' as const, selectionConfidence: 'pciIdentity' as const }, deviceName: 'Saved GPU', colmapBackend: 'gpu' as const, brushTotalMemoryMb: 8192 };
   const observation = { geometryMode: 'normals_only' as const, inference: { backend: 'webgpu' as const } };
-  const render = async (completed: boolean) => act(async () => root.render(<LanguageProvider><TaskConfiguration {...props} completed={completed} resolvedHardware={resolved} geometryObservation={observation}/></LanguageProvider>));
+  const render = async (completed: boolean) => act(async () => root.render(<LanguageProvider><TaskConfiguration {...props} agentInvolved completed={completed} resolvedHardware={resolved} geometryObservation={observation}/></LanguageProvider>));
   await render(true);
   expect(host.querySelectorAll('.generation-hardware-section')).toHaveLength(1);
+  expect(host.querySelector('.quality-list, .planner-switch')).toBeNull();
   expect(host.querySelector('.generation-gpu-icon')).not.toBeNull();
   expect(host.querySelector('.generation-gpu-value')?.textContent).toBe('Saved GPU');
   expect(host.querySelector('.generation-hardware-states')).toBeNull();

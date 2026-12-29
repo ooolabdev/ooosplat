@@ -100,7 +100,7 @@ fn missing() -> SplatError {
 }
 
 impl Recipe {
-    pub(super) fn needs_detector(&self) -> bool {
+    pub(crate) fn needs_detector(&self) -> bool {
         self.target.is_some() || self.overrides.iter().any(|v| v.target.is_some())
     }
     pub(super) fn revisions(&self) -> Vec<&'static crate::mask_models::Model> {
@@ -146,7 +146,7 @@ impl Recipe {
         }
     }
 
-    pub(in crate::pipeline) fn for_frame(&self, frame: u64) -> Self {
+    pub(crate) fn for_frame(&self, frame: u64) -> Self {
         let mut recipe = match self.overrides.binary_search_by_key(&frame, |v| v.frame) {
             Ok(i) => self.view_target(&self.overrides[i]),
             Err(_) => Self {
@@ -546,6 +546,10 @@ fn infer(
 ) -> Result<GrayImage> {
     check(cancel)?;
     recipe.validate_prompt()?;
+    #[cfg(feature = "e2e")]
+    if crate::testing::enabled() {
+        return crate::testing::mask_selection(image.width(), image.height());
+    }
     let resource_manifest = geometry_supervision::local_manifest(brush).ok_or_else(missing)?;
     let resource_sha256 = inference::sha256(&resource_manifest).map_err(|_| missing())?;
     let pack =
@@ -731,6 +735,30 @@ pub async fn export_view_on_device(
     foreground: bool,
     gpu: Option<&str>,
 ) -> Result<serde_json::Value> {
+    export_view_controlled(
+        engines,
+        input,
+        output,
+        frame,
+        recipe,
+        foreground,
+        gpu,
+        crate::process::ProcessManager::new(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn export_view_controlled(
+    engines: &crate::engines::EnginePaths,
+    input: &Path,
+    output: &Path,
+    frame: u64,
+    recipe: Recipe,
+    foreground: bool,
+    gpu: Option<&str>,
+    process: crate::process::ProcessManager,
+) -> Result<serde_json::Value> {
     use super::inputs::InputSource;
     recipe.validate()?;
     let prompt = recipe.for_frame(frame);
@@ -754,7 +782,6 @@ pub async fn export_view_on_device(
     let stage = tempfile::Builder::new()
         .prefix(".ooo-mask-")
         .tempdir_in(parent)?;
-    let process = crate::process::ProcessManager::new();
     let (path, count) =
         super::mask_preview::decode_view(engines, &source, frame, stage.path(), &process).await?;
     recipe.check_frames(count)?;

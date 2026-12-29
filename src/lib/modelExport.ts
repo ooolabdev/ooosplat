@@ -6,34 +6,66 @@ import { ownedBinaryChunk } from "./binaryChunk";
 const cancelled = () => new DOMException("Export cancelled", "AbortError");
 
 /** Owns one reservation/worker, including reservations arriving after cancel. */
-export function createModelExport(projectId: string, transform: GaussianTransform, revision: number, format: ModelFormat, onProgress: (event: ModelProgress) => void, reservation?: string) {
-  let id: string | null = null;
+export function createModelExport(projectId: string, transform: GaussianTransform, revision: number, format: ModelFormat, onProgress: (event: ModelProgress) => void, reservation?: string, controlRevision?: number) {
+  let id: string | null = reservation ?? null;
   let aborted = false, ended = false, executing = false, ready = false, publishing = false;
   let unlisten: (() => void) | undefined;
   let worker: Worker | undefined;
   let rejectWorker: ((error: Error) => void) | undefined;
   let confirmation: { exportId: string; requestId: number; accept: () => void } | undefined;
   let nativeEncodingStarted = false;
+  let cancelling: Promise<void> | undefined;
+  // A desktop event can overtake the response to beginModelExport. Remember
+  // its native ID and apply it only if that very reservation comes back.
+  let stoppedId: string | undefined, handedOffId: string | undefined;
   const ensure = () => { if (aborted) throw cancelled(); };
   const cleanup = async () => {
     unlisten?.(); unlisten = undefined;
     worker?.terminate(); worker = undefined;
     confirmation = undefined;
-    if (id && !ended) { await backend.cancelModelExport(id); ended = true; }
+    if (id && !ended) {
+      // Adopted sessions report their own terminal state through the desktop
+      // executor. Only a GUI failure needs a marker on the cleanup IPC.
+      const failure: [] | [true] = aborted || reservation ? [] : [true];
+      cancelling ??= backend.cancelModelExport(id, ...failure).finally(() => { cancelling = undefined; });
+      await cancelling;
+      ended = true;
+    }
+  };
+  const cancel = async () => {
+    if (ended) return;
+    aborted = true;
+    worker?.terminate(); worker = undefined;
+    rejectWorker?.(cancelled()); rejectWorker = undefined;
+    await cleanup();
   };
   const prepared = (async () => {
     try {
       unlisten = await backend.onModelExportProgress(event => {
-        if (event.exportId === id && !aborted && !ended && !publishing && !confirmation && (!ready || (nativeEncodingStarted && event.phase === "encoding"))) onProgress({ exportId: event.exportId, phase: event.phase, progress: event.progress });
+        if (event.projectId !== projectId || aborted || ended || (id && event.exportId !== id)) return;
+        if (event.phase === "cancelRequested") {
+          stoppedId = event.exportId;
+          if (id) void cancel().catch(() => undefined);
+          return;
+        }
+        if (event.phase === "controlChanged") {
+          handedOffId = event.exportId;
+          if (confirmation) void cancel().catch(() => undefined);
+          return;
+        }
+        if (event.exportId !== id) return;
+        if (!publishing && !confirmation && (!ready || (nativeEncodingStarted && event.phase === "encoding"))) onProgress({ exportId: event.exportId, phase: event.phase, progress: event.progress });
       });
       ensure();
-      id = reservation ?? await backend.beginModelExport(projectId, transform, revision, format);
+      const control: [] | [number] = controlRevision == null ? [] : [controlRevision];
+      id = reservation ?? await backend.beginModelExport(projectId, transform, revision, format, ...control);
+      if (stoppedId === id) aborted = true;
       ensure();
       const result = await backend.prepareModelExport(id);
       ensure();
       ready = true;
       return result;
-    } catch (error) { await cleanup(); throw error; }
+    } catch (error) { await cleanup(); throw aborted ? cancelled() : error; }
   })();
 
   const convert = (format: Exclude<ModelFormat, "ply">, info: PreparedModelExport) => new Promise<{ validation: ModelValidation; adjustment?: SpzAdjustment }>((resolve, reject) => {
@@ -53,6 +85,10 @@ export function createModelExport(projectId: string, transform: GaussianTransfor
       const message = event.data;
       if (message.exportId !== id) return;
       if (message.type === "confirm") {
+        if (handedOffId === id) {
+          void cancel().catch(() => undefined);
+          return;
+        }
         const adjustment = message.adjustment as SpzAdjustment | undefined;
         if (format !== "spz" || confirmationRequested || encodingRequested || !Number.isSafeInteger(message.requestId) || !adjustment ||
           !Array.isArray(adjustment.center) || adjustment.center.length !== 3 || !adjustment.center.every(Number.isFinite) ||
@@ -71,7 +107,8 @@ export function createModelExport(projectId: string, transform: GaussianTransfor
           fail(new Error("Encoder started before confirmation or started twice")); return;
         }
         encodingRequested = true;
-        void backend.startModelEncoding(id!, format).then(filename => {
+        const consent: [] | [true] = approvedAdjustment && !reservation ? [true] : [];
+        void backend.startModelEncoding(id!, format, ...consent).then(filename => {
           if (ended || worker !== current) return;
           ensure();
           encodingStarted = true; nativeEncodingStarted = true;
@@ -99,13 +136,14 @@ export function createModelExport(projectId: string, transform: GaussianTransfor
       } else if (message.type === "error") fail(new Error(message.message));
     };
     current.onerror = event => fail(new Error(event.message || "Model encoder worker failed"));
+    current.onmessageerror = () => fail(new Error("Invalid model encoder message"));
     current.postMessage({ type: "start", exportId: id!, format, sourceSize: info.fileSize, splatCount: info.splatCount, shBands: info.shBands });
   });
 
   return {
     prepared,
     confirmAdjustment(exportId: string, requestId: number) {
-      if (aborted || ended || !confirmation || confirmation.exportId !== exportId || confirmation.requestId !== requestId) return false;
+      if (aborted || ended || handedOffId === exportId || !confirmation || confirmation.exportId !== exportId || confirmation.requestId !== requestId) return false;
       const accepted = confirmation; confirmation = undefined;
       accepted.accept();
       return true;
@@ -133,15 +171,9 @@ export function createModelExport(projectId: string, transform: GaussianTransfor
         ended = true;
         unlisten?.(); unlisten = undefined;
         return { ...result, ...(encoded?.adjustment ? { coordinateAdjustment: encoded.adjustment } : {}) };
-      } catch (error) { await cleanup(); throw error; }
+      } catch (error) { await cleanup(); throw aborted ? cancelled() : error; }
     },
-    async cancel() {
-      if (ended) return;
-      aborted = true;
-      worker?.terminate(); worker = undefined;
-      rejectWorker?.(cancelled()); rejectWorker = undefined;
-      await cleanup();
-    },
+    cancel,
   };
 }
 export type ModelExportOperation = ReturnType<typeof createModelExport>;

@@ -23,13 +23,15 @@ npm run verify:engines
 npm run verify:licenses
 
 needs_build=false
-if [[ ! -x "$binary" || ! -x "$bundled_brush" || ! -x "$bundled_colmap" ]]; then
+if [[ ! -x "$binary" || ! -x "${binary%/*}/ooosplat" || ! -x "${binary%/*}/splatstudio" \
+    || ! -x "$bundled_brush" || ! -x "$bundled_colmap" ]]; then
   needs_build=true
 else
   build_inputs=(
     "$workspace/src"
     "$workspace/assets"
     "$workspace/src-tauri/src"
+    "$workspace/src-tauri/build.rs"
     "$workspace/src-tauri/icons"
     "$workspace/src-tauri/Cargo.toml"
     "$workspace/src-tauri/Cargo.lock"

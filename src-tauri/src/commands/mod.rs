@@ -7,8 +7,11 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+pub(crate) mod export_operation;
 pub mod html_export;
 pub mod model_export;
+
+use export_operation::{ExportKind, ExportOperation, ExportOutcome};
 
 use crate::{
     engines::{
@@ -45,7 +48,7 @@ use crate::{
             remove_edit_files, write_mask_atomic,
         },
         ply::inspect_gaussian_ply,
-        splat_transform::{export_transformed_ply_with_edits, GaussianExportEdits},
+        splat_transform::{export_transformed_ply_to, GaussianExportEdits},
     },
     telemetry::{TelemetryPreferences, TelemetryService},
     video::{
@@ -332,16 +335,16 @@ struct GaussianEditSaveSession {
     crop: Option<GaussianCrop>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct GaussianVideoExportSession {
     export_id: Uuid,
+    work: std::sync::Arc<GuiSession>,
     project_id: Uuid,
     destination: PathBuf,
     temporary: PathBuf,
     orientation: VideoOrientation,
     edit_revision: u64,
     transform: GaussianTransform,
-    cancel: tokio_util::sync::CancellationToken,
     running: bool,
 }
 
@@ -627,7 +630,10 @@ pub async fn start_gui_inputs(
     source_project_id: Option<Uuid>,
     reshoot_options: Option<crate::pipeline::reshoot::ReshootOptions>,
     gpu_selection: Option<crate::engines::gpu_selection::GpuSelection>,
+    control_revision: Option<u64>,
 ) -> std::result::Result<crate::tasks::StartReceipt, crate::tasks::ServiceError> {
+    let permit = crate::desktop::reserve_at(&app, "gui", "generate", control_revision)?;
+    let state = state.with_permit(permit);
     crate::pipeline::input_admission::ensure_new_inputs_supported(&inputs)?;
     let state = state.gui_submission();
     let _admission = imports.admission().await;
@@ -1376,6 +1382,9 @@ pub async fn get_project_overview(
         .await
         .map_err(|e| SplatError::Process(e.to_string()))?;
     for project in &mut overview.projects {
+        if project.task_kind == "steps" || project.adopted_artifact_id.is_some() {
+            continue;
+        }
         if let Some(status) = statuses.get(&project.id) {
             project.status = status.project_status();
         }
@@ -1551,7 +1560,10 @@ pub async fn get_project_task_detail(
         .map_err(|e| SplatError::Process(e.to_string()))?
         .into_iter()
         .find(|t| t.project_id == Some(id));
-    if let Some(task) = &linked_task {
+    if let Some(task) = linked_task
+        .as_ref()
+        .filter(|_| project.task_kind != "steps" && project.adopted_artifact_id.is_none())
+    {
         project.status = task.status.project_status();
     }
     let imported_detail = metadata
@@ -1588,8 +1600,8 @@ pub async fn get_project_task_detail(
                 .as_ref()
                 .and_then(|value| value.reshoot_reason.clone()),
         });
-    let is_imported = imported_detail.is_some();
-    let state = if is_imported {
+    let without_pipeline = imported_detail.is_some() || metadata.is_steps_project();
+    let state = if without_pipeline {
         None
     } else {
         let state_bytes = read_durable_json_bytes(project_root.join("state.json")).await?;
@@ -1606,7 +1618,7 @@ pub async fn get_project_task_detail(
         .as_ref()
         .map(|state| persisted_task_stage(state, project.status));
     let mut logs_unavailable = false;
-    let activity = if is_imported {
+    let activity = if without_pipeline {
         None
     } else {
         let root = project_root.clone();
@@ -1633,7 +1645,7 @@ pub async fn get_project_task_detail(
             }
         }
     };
-    let logs = if is_imported || activity.is_some() || logs_unavailable {
+    let logs = if without_pipeline || activity.is_some() || logs_unavailable {
         Vec::new()
     } else {
         match read_project_log_tail(&project_root.join("logs")).await {
@@ -1666,9 +1678,9 @@ pub async fn get_project_task_detail(
             .and_then(|s| s.reshoot.as_ref())
             .and_then(|r| r.recipe.clone()),
         project,
-        input_type: (!is_imported).then_some(metadata.input_type),
+        input_type: (!without_pipeline).then_some(metadata.input_type),
         video_projection: project_video_projection(state.as_ref(), metadata.input_type),
-        input_projection: if is_imported {
+        input_projection: if without_pipeline {
             None
         } else if metadata.input_type == ProjectInputType::Images {
             Some(if state.as_ref().is_some_and(|s| s.panorama.is_some()) {
@@ -2021,7 +2033,10 @@ pub async fn create_gui_task(
     image_matching_strategy: Option<crate::project::ImageMatchingStrategy>,
     generation_policy: Option<crate::pipeline::generation_policy::GenerationPolicy>,
     gpu_selection: Option<crate::engines::gpu_selection::GpuSelection>,
+    control_revision: Option<u64>,
 ) -> std::result::Result<crate::tasks::TaskRecord, crate::tasks::ServiceError> {
+    let permit = crate::desktop::reserve_at(&app, "gui", "generate", control_revision)?;
+    let state = state.with_permit(permit);
     let video_projection = input_projection.or(video_projection);
     let video_source_identity = input_source_identity.or(video_source_identity);
     if let Some(expected) = &video_source_identity {
@@ -2092,6 +2107,7 @@ fn legacy_gui_materials(
     })
 }
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Tauri injects the shared controllers.
 pub async fn start_gui_task(
     app: tauri::AppHandle,
     state: State<'_, PipelineController>,
@@ -2100,7 +2116,23 @@ pub async fn start_gui_task(
     task_id: Uuid,
     retry_failed_run_id: Option<Uuid>,
     gpu_selection: Option<crate::engines::gpu_selection::GpuSelection>,
+    control_revision: Option<u64>,
 ) -> std::result::Result<crate::tasks::StartReceipt, crate::tasks::ServiceError> {
+    let permit = match crate::desktop::reserve_at(&app, "gui", "generate", control_revision) {
+        Ok(permit) => permit,
+        Err(busy) if busy.code == "TASK_BUSY" && busy.task_id == Some(task_id) => {
+            return state
+                .active_start_receipt(
+                    busy,
+                    retry_failed_run_id,
+                    &paths_for_app(&app),
+                    gpu_selection.as_ref(),
+                )
+                .await;
+        }
+        Err(error) => return Err(error),
+    };
+    let state = state.with_permit(permit);
     let _admission = imports.admission().await;
     if imports.is_active().await {
         return Err(crate::tasks::ServiceError::new(
@@ -2157,10 +2189,16 @@ pub async fn cancel_shared_task(
     state: State<'_, PipelineController>,
     task_id: Uuid,
     run_id: Uuid,
+    control_revision: Option<u64>,
 ) -> std::result::Result<crate::tasks::TaskRecord, crate::tasks::ServiceError> {
-    state.cancel(task_id, run_id).await
+    let revision = state.control.check_gui_stop(control_revision)?;
+    state
+        .as_actor("gui", crate::desktop::Authority::manual(Some(revision)))
+        .cancel(task_id, run_id)
+        .await
 }
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Keep the existing named IPC parameters.
 pub async fn resume_gui_task(
     app: tauri::AppHandle,
     state: State<'_, PipelineController>,
@@ -2169,7 +2207,10 @@ pub async fn resume_gui_task(
     project_id: Uuid,
     expected_run_id: Option<Uuid>,
     gpu_selection: Option<crate::engines::gpu_selection::GpuSelection>,
+    control_revision: Option<u64>,
 ) -> std::result::Result<crate::tasks::StartReceipt, crate::tasks::ServiceError> {
+    let permit = crate::desktop::reserve_at(&app, "gui", "generate", control_revision)?;
+    let state = state.with_permit(permit);
     let _admission = imports.admission().await;
     if imports.is_active().await {
         return Err(crate::tasks::ServiceError::new(
@@ -2202,7 +2243,11 @@ pub async fn start_pipeline(
     projects_root: String,
     planner_enabled: Option<bool>,
     workspace_task_id: Option<String>,
+    control_revision: Option<u64>,
 ) -> std::result::Result<PipelineResult, PipelineCommandError> {
+    let permit = crate::desktop::reserve_at(&app, "gui", "generate", control_revision)
+        .map_err(service_command_error)?;
+    let state = state.with_permit(permit);
     let _admission = imports.admission().await;
     if imports.is_active().await {
         return Err(PipelineCommandError::from(SplatError::Process(
@@ -2237,7 +2282,7 @@ pub async fn start_pipeline(
         )
         .await
         .map_err(service_command_error)?;
-    wait_task_result(state.inner(), task.task_id).await
+    wait_task_result(&state, task.task_id).await
 }
 #[tauri::command]
 pub async fn resume_pipeline(
@@ -2245,30 +2290,38 @@ pub async fn resume_pipeline(
     state: State<'_, PipelineController>,
     telemetry: State<'_, TelemetryService>,
     project_id: String,
+    control_revision: Option<u64>,
 ) -> std::result::Result<PipelineResult, PipelineCommandError> {
+    let permit = crate::desktop::reserve_at(&app, "gui", "generate", control_revision)
+        .map_err(service_command_error)?;
+    let state = state.with_permit(permit);
     let id = parse_project_id(&project_id)?;
     let receipt = state
         .resume(id, paths_for_app(&app), Some(telemetry.inner().clone()))
         .await
         .map_err(service_command_error)?;
-    wait_task_result(state.inner(), receipt.task_id).await
+    wait_task_result(&state, receipt.task_id).await
 }
 #[tauri::command]
-pub async fn cancel_pipeline(state: State<'_, PipelineController>) -> Result<()> {
-    // Cover the interval before TaskService has published a running task.
-    // If it committed concurrently the existing run-specific path takes over.
-    state.cancel_gui_submission();
-    if let Some(task) = state
-        .running()
-        .await
-        .map_err(|e| SplatError::Process(e.to_string()))?
-    {
-        if let Some(run) = task.run_id {
-            state
-                .cancel(task.task_id, run)
-                .await
-                .map_err(|e| SplatError::Process(e.to_string()))?;
-        }
+pub async fn cancel_pipeline(
+    state: State<'_, PipelineController>,
+    control_revision: Option<u64>,
+) -> Result<()> {
+    let err = |e: crate::tasks::ServiceError| SplatError::Process(e.to_string());
+    let revision = state
+        .control
+        .check_gui_stop(control_revision)
+        .map_err(err)?;
+    let target = state
+        .control
+        .gui_stop_target(revision, || state.cancel_gui_submission())
+        .map_err(err)?;
+    if let Some((id, run)) = target {
+        state
+            .as_actor("gui", crate::desktop::Authority::manual(Some(revision)))
+            .cancel(id, run)
+            .await
+            .map_err(err)?;
     }
     Ok(())
 }
@@ -2353,13 +2406,68 @@ pub async fn open_project_location(
         .map_err(|error| SplatError::Process(format!("无法打开文件夹：{error}")))
 }
 
+impl PreviewController {
+    /// Model selection is a metadata write. A live preview or edit session
+    /// must never be allowed to save its old transform on the new version.
+    pub(crate) async fn model_change_guard(
+        &self,
+        id: Uuid,
+    ) -> crate::tasks::Result<(
+        tokio::sync::MutexGuard<'_, ()>,
+        tokio::sync::MutexGuard<'_, ()>,
+    )> {
+        let lifecycle = self.lifecycle.lock().await;
+        if self
+            .active
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|s| s.project_id == id)
+            || self
+                .edit_save
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|s| s.project_id == id)
+            || self
+                .model_export
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|s| s.project_id == id)
+            || self
+                .video_export
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|s| s.project_id == id)
+            || self
+                .html_export
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|s| s.project_id == id)
+        {
+            return Err(crate::tasks::ServiceError::new(
+                "PROJECT_IN_USE",
+                "请先关闭项目预览或完成导出",
+            ));
+        }
+        let write = self.metadata_write.lock().await;
+        Ok((lifecycle, write))
+    }
+}
+
 #[tauri::command]
 pub async fn delete_project(
     app: tauri::AppHandle,
     state: State<'_, PipelineController>,
     preview: State<'_, PreviewController>,
     project_id: String,
+    control_revision: Option<u64>,
 ) -> Result<()> {
+    let _permit = crate::desktop::reserve_at(&app, "gui", "delete", control_revision)
+        .map_err(|e| SplatError::Process(e.to_string()))?;
     if state.active.lock().await.is_some() {
         return Err(SplatError::Process("任务运行期间不能删除项目".into()));
     }
@@ -2734,18 +2842,17 @@ pub async fn release_gaussian_preview(
         .lock()
         .await
         .as_ref()
-        .filter(|session| session.project_id == id)
+        .filter(|session| session.project_id == id && session.belongs_to_preview())
         .map(|session| session.id);
     if let Some(export_id) = model_id {
-        model_export::cancel_gaussian_model_export(state.clone(), export_id).await?;
+        model_export::cancel_gaussian_model_export(state.clone(), export_id, None).await?;
     }
     let mut html_export = state.html_export.lock().await;
     if let Some(session) = html_export
         .as_ref()
         .filter(|session| session.project_id == id)
     {
-        session.cancel.cancel();
-        if !session.running {
+        if session.work.stop_export(session.running, None).await {
             *html_export = None;
         }
     }
@@ -2779,8 +2886,7 @@ pub async fn release_gaussian_preview(
         .as_ref()
         .filter(|session| session.project_id == id)
     {
-        session.cancel.cancel();
-        if !session.running {
+        if session.work.stop_export(session.running, None).await {
             *video_export = None;
         }
     }
@@ -2959,7 +3065,9 @@ pub async fn save_gaussian_transform(
     let _write_guard = state.metadata_write.lock().await;
     let (root, _, mut metadata) = catalog::registered_final_ply_for_project(id).await?;
     metadata.schema_version = crate::project::metadata::schema_version();
-    metadata.model = "final.ply".into();
+    if metadata.adopted_artifact_id().is_none() {
+        metadata.model = "final.ply".into();
+    }
     metadata.transform = transform;
     atomic_write_json(&root.join("project.json"), &metadata).await?;
     Ok(transform)
@@ -2972,11 +3080,40 @@ pub async fn export_transformed_gaussian(
     project_id: String,
     transform: GaussianTransform,
     edit_revision: Option<u64>,
+    control_revision: Option<u64>,
+) -> std::result::Result<GaussianExportResult, tauri::ipc::InvokeError> {
+    let permit = crate::desktop::reserve_at(&app, "gui", "export", control_revision)?;
+    let project_id = parse_project_id(&project_id)?;
+    let operation = ExportOperation::start(
+        app.state::<PipelineController>().operations.clone(),
+        &permit,
+        project_id,
+        ExportKind::Model(model_export::ModelFormat::Ply),
+    )
+    .await?;
+    let result =
+        export_transformed(&app, &state, project_id, transform, edit_revision, permit).await;
+    operation.finish(ExportOutcome::from_result(&result)).await;
+    result.map_err(Into::into)
+}
+
+async fn export_transformed(
+    app: &tauri::AppHandle,
+    state: &PreviewController,
+    id: Uuid,
+    transform: GaussianTransform,
+    edit_revision: Option<u64>,
+    permit: crate::desktop::Permit,
 ) -> Result<GaussianExportResult> {
-    let id = parse_project_id(&project_id)?;
     let transform = transform.validate()?;
-    let _export_guard = state.export.lock().await;
+    let export_guard = state
+        .export
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| SplatError::Process("已有导出正在进行".into()))?;
+    let cancel = permit.token();
     let (root, source, metadata) = catalog::registered_editable_ply_for_project(id).await?;
+    html_export::cancelled(&cancel)?;
     let source_info = inspect_gaussian_ply(&source)?;
     let editing = metadata.editing.validate(source_info.splat_count)?;
     if edit_revision.is_some_and(|revision| revision != editing.revision) {
@@ -2987,10 +3124,14 @@ pub async fn export_transformed_gaussian(
     }
     let emitter = app.clone();
     let (path, info) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _guard = export_guard;
+        html_export::cancelled(&cancel)?;
         let mask = catalog::effective_edit_mask(&root, editing)?;
-        export_transformed_ply_with_edits(
+        let output = root.join("edit.ply");
+        let info = export_transformed_ply_to(
             &source,
-            &root,
+            &output,
             transform,
             GaussianExportEdits {
                 crop: editing.crop,
@@ -3011,7 +3152,9 @@ pub async fn export_transformed_gaussian(
                     },
                 );
             },
-        )
+            || html_export::cancelled(&cancel),
+        )?;
+        Ok::<_, SplatError>((output, info))
     })
     .await
     .map_err(|error| SplatError::Process(format!("Gaussian 导出线程失败：{error}")))??;
@@ -3025,6 +3168,142 @@ pub async fn export_transformed_gaussian(
 const GAUSSIAN_VIDEO_FPS: u32 = 30;
 const GAUSSIAN_VIDEO_DURATION_MS: u64 = 23_000;
 const MAX_GAUSSIAN_VIDEO_BYTES: usize = 1024 * 1024 * 1024;
+
+pub(crate) fn gui_page_epoch(app: &tauri::AppHandle) -> u64 {
+    app.state::<crate::mcp::exports::ExportController>()
+        .page_epoch()
+}
+
+/// One reservation spans begin, browser-side work and final native writes.
+/// A cancellation listener must never hold another reference to the permit.
+pub(crate) struct GuiSession {
+    permit: crate::desktop::Permit,
+    export: tokio::sync::OnceCell<ExportOperation>,
+    pub(crate) page_epoch: u64,
+    pub(crate) cancel: tokio_util::sync::CancellationToken,
+    finished: tokio_util::sync::CancellationToken,
+}
+
+impl GuiSession {
+    pub(crate) fn reserve(
+        app: &tauri::AppHandle,
+        kind: &str,
+        revision: Option<u64>,
+    ) -> crate::tasks::Result<std::sync::Arc<Self>> {
+        let epoch = gui_page_epoch(app);
+        let permit = crate::desktop::reserve_at(app, "gui", kind, revision)?;
+        Ok(Self::new(permit, epoch))
+    }
+
+    pub(crate) fn new(permit: crate::desktop::Permit, page_epoch: u64) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            cancel: permit.token(),
+            permit,
+            export: Default::default(),
+            page_epoch,
+            finished: tokio_util::sync::CancellationToken::new(),
+        })
+    }
+
+    async fn start_export(
+        &self,
+        operations: crate::desktop::Operations,
+        project_id: Uuid,
+        kind: ExportKind,
+    ) -> crate::tasks::Result<()> {
+        self.export
+            .get_or_try_init(|| ExportOperation::start(operations, &self.permit, project_id, kind))
+            .await?;
+        Ok(())
+    }
+
+    async fn reservation<T>(&self, result: Result<T>) -> Result<T> {
+        if let Err(error) = &result {
+            self.finish_export(ExportOutcome::from_error(error)).await;
+        }
+        result
+    }
+
+    async fn finish_export(&self, outcome: ExportOutcome) {
+        if let Some(export) = self.export.get() {
+            export.finish(outcome).await;
+        }
+    }
+
+    // A claimed HTML/video writer owns its final outcome. A late stop may
+    // race a successful atomic publish and must not replace that result.
+    async fn stop_export(&self, running: bool, failed: Option<bool>) -> bool {
+        let outcome = ExportOutcome::cleanup(failed, self.cancel.is_cancelled());
+        self.cancel.cancel();
+        if running {
+            return false;
+        }
+        self.finish_export(outcome).await;
+        true
+    }
+
+    pub(crate) fn check(&self, app: &tauri::AppHandle) -> Result<()> {
+        if self.page_epoch != gui_page_epoch(app) {
+            return Err(SplatError::Cancelled);
+        }
+        html_export::cancelled(&self.cancel)
+    }
+
+    pub(crate) fn on_stop(
+        &self,
+        stop_work: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let stop = self.permit.token();
+        let done = self.finished.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = done.cancelled() => {},
+                _ = stop.cancelled() => stop_work.await,
+            }
+        });
+    }
+}
+
+impl Drop for GuiSession {
+    fn drop(&mut self) {
+        self.finished.cancel();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_gui_session(kind: &str) -> std::sync::Arc<GuiSession> {
+    let control = crate::desktop::Control::default();
+    GuiSession::new(
+        control.acquire("gui", kind, &Default::default()).unwrap(),
+        0,
+    )
+}
+
+/// Only the old page's own reservations can be retired here. Saved model
+/// deliveries use a different controller and can outlive this preview.
+pub(crate) async fn cancel_unloaded_gui_exports(state: State<'_, PreviewController>, epoch: u64) {
+    let html = state
+        .html_export
+        .lock()
+        .await
+        .as_ref()
+        .filter(|s| s.work.page_epoch < epoch)
+        .map(|s| s.export_id);
+    if let Some(id) = html {
+        let _ = html_export::cancel_gaussian_html_export(state.clone(), id.to_string()).await;
+    }
+    let video = state
+        .video_export
+        .lock()
+        .await
+        .as_ref()
+        .filter(|s| s.work.page_epoch < epoch)
+        .map(|s| s.export_id);
+    if let Some(id) = video {
+        let _ = cancel_gaussian_video_export(state, id.to_string(), None).await;
+    }
+}
 
 #[cfg(test)]
 fn next_gaussian_video_path(root: &Path) -> PathBuf {
@@ -3058,13 +3337,44 @@ fn contains_mp4_ftyp(bytes: &[u8]) -> bool {
 
 #[tauri::command]
 pub async fn begin_gaussian_video_export(
+    app: tauri::AppHandle,
     state: State<'_, PreviewController>,
     project_id: String,
     orientation: Option<VideoOrientation>,
     edit_revision: Option<u64>,
+    control_revision: Option<u64>,
+) -> std::result::Result<GaussianVideoExportReservation, tauri::ipc::InvokeError> {
+    let work = GuiSession::reserve(&app, "export", control_revision)?;
+    let project_id = parse_project_id(&project_id)?;
+    work.start_export(
+        app.state::<PipelineController>().operations.clone(),
+        project_id,
+        ExportKind::Video,
+    )
+    .await?;
+    let reserved = reserve_video(
+        &app,
+        &state,
+        project_id,
+        orientation,
+        edit_revision,
+        work.clone(),
+        control_revision.is_some(),
+    )
+    .await;
+    work.reservation(reserved).await.map_err(Into::into)
+}
+
+async fn reserve_video(
+    app: &tauri::AppHandle,
+    state: &PreviewController,
+    project_id: Uuid,
+    orientation: Option<VideoOrientation>,
+    edit_revision: Option<u64>,
+    work: std::sync::Arc<GuiSession>,
+    browser_ack: bool,
 ) -> Result<GaussianVideoExportReservation> {
     let _lifecycle = state.lifecycle.lock().await;
-    let project_id = parse_project_id(&project_id)?;
     let (root, _, metadata) = catalog::registered_final_ply_for_project(project_id).await?;
     if edit_revision.is_some_and(|revision| revision != metadata.editing.revision) {
         return Err(SplatError::Process(
@@ -3100,15 +3410,32 @@ pub async fn begin_gaussian_video_export(
     let orientation = orientation.unwrap_or_default();
     let destination = next_gaussian_video_path_for_orientation(&root, orientation);
     let temporary = root.join(format!(".ooosplat-preview-{export_id}.mp4.tmp"));
+    work.check(app)?;
+    let emitter = app.clone();
+    work.on_stop(async move {
+        // The versioned page subscribes before begin and acknowledges after
+        // aborting the encoder. A legacy caller has no cancellation listener.
+        if !browser_ack
+            || emitter
+                .emit(
+                    "gaussian-video-export-cancel-requested",
+                    serde_json::json!({"exportId":export_id}),
+                )
+                .is_err()
+        {
+            let _ =
+                cancel_gaussian_video_export(emitter.state(), export_id.to_string(), None).await;
+        }
+    });
     *video_export = Some(GaussianVideoExportSession {
         export_id,
+        work,
         project_id,
         destination: destination.clone(),
         temporary,
         orientation,
         edit_revision: metadata.editing.revision,
         transform: metadata.transform,
-        cancel: tokio_util::sync::CancellationToken::new(),
         running: false,
     });
 
@@ -3122,7 +3449,7 @@ async fn write_gaussian_video(
     session: &GaussianVideoExportSession,
     bytes: &[u8],
 ) -> Result<GaussianVideoExportResult> {
-    if session.cancel.is_cancelled() {
+    if session.work.cancel.is_cancelled() {
         return Err(SplatError::Cancelled);
     }
     if bytes.is_empty() {
@@ -3150,7 +3477,7 @@ async fn write_gaussian_video(
             .open(&session.temporary)
             .await?;
         for chunk in bytes.chunks(1024 * 1024) {
-            if session.cancel.is_cancelled() {
+            if session.work.cancel.is_cancelled() {
                 return Err(SplatError::Cancelled);
             }
             file.write_all(chunk).await?;
@@ -3158,12 +3485,14 @@ async fn write_gaussian_video(
         file.flush().await?;
         file.sync_all().await?;
         drop(file);
-        if session.cancel.is_cancelled() {
+        if session.work.cancel.is_cancelled() {
             return Err(SplatError::Cancelled);
         }
         let temporary = session.temporary.clone();
         let destination = session.destination.clone();
+        let work = session.work.clone();
         tokio::task::spawn_blocking(move || {
+            html_export::cancelled(&work.cancel)?;
             html_export::publish_html_file(&temporary, &destination)
         })
         .await
@@ -3216,8 +3545,9 @@ pub async fn commit_gaussian_video_export(
     session.running = true;
     let session = session.clone();
     drop(video_export);
-    let _metadata_guard = state.metadata_write.lock().await;
     let result = async {
+        let _metadata_guard = state.metadata_write.lock().await;
+        html_export::cancelled(&session.work.cancel)?;
         let (_, _, metadata) =
             catalog::registered_final_ply_for_project(session.project_id).await?;
         if metadata.editing.revision != session.edit_revision
@@ -3230,6 +3560,10 @@ pub async fn commit_gaussian_video_export(
         write_gaussian_video(&session, bytes).await
     }
     .await;
+    session
+        .work
+        .finish_export(ExportOutcome::from_result(&result))
+        .await;
     let mut video_export = state.video_export.lock().await;
     if video_export
         .as_ref()
@@ -3244,6 +3578,7 @@ pub async fn commit_gaussian_video_export(
 pub async fn cancel_gaussian_video_export(
     state: State<'_, PreviewController>,
     export_id: String,
+    failed: Option<bool>,
 ) -> Result<()> {
     let export_id = Uuid::parse_str(&export_id)
         .map_err(|_| SplatError::Process("视频导出令牌无效。".into()))?;
@@ -3252,8 +3587,7 @@ pub async fn cancel_gaussian_video_export(
         .as_ref()
         .filter(|session| session.export_id == export_id)
     {
-        session.cancel.cancel();
-        if !session.running {
+        if session.work.stop_export(session.running, failed).await {
             *video_export = None;
         }
     }
@@ -3261,20 +3595,107 @@ pub async fn cancel_gaussian_video_export(
 }
 
 #[tauri::command]
-pub async fn export_ply(source_path: String, destination_path: String) -> Result<u64> {
-    let source = catalog::validate_registered_final_ply(Path::new(&source_path)).await?;
+pub async fn export_ply(
+    app: tauri::AppHandle,
+    source_path: String,
+    destination_path: String,
+    control_revision: Option<u64>,
+) -> std::result::Result<u64, tauri::ipc::InvokeError> {
+    let permit = crate::desktop::reserve_at(&app, "gui", "export", control_revision)?;
+    let (project, source) = catalog::registered_export_source(Path::new(&source_path)).await?;
     let destination = PathBuf::from(destination_path);
-    if destination
-        .extension()
-        .is_none_or(|extension| !extension.eq_ignore_ascii_case("ply"))
+    if !destination.is_absolute()
+        || destination
+            .extension()
+            .is_none_or(|extension| !extension.eq_ignore_ascii_case("ply"))
     {
-        return Err(SplatError::InvalidPath(destination));
+        return Err(SplatError::InvalidPath(destination).into());
     }
-    Ok(tokio::fs::copy(source, destination).await?)
+    let operation = ExportOperation::start(
+        app.state::<PipelineController>().operations.clone(),
+        &permit,
+        project,
+        ExportKind::Model(model_export::ModelFormat::Ply),
+    )
+    .await?;
+    let target = destination.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        // The copy may outlive the invoking window. Keep the desktop slot
+        // until the private temporary file has been installed or discarded.
+        let _permit = permit;
+        copy_export_ply(&source, &target, &_permit.token())
+    })
+    .await
+    .map_err(|e| SplatError::Process(e.to_string()))
+    .and_then(|v| v);
+    operation
+        .finish(match &result {
+            Ok(size) => {
+                ExportOutcome::Completed(serde_json::json!({"path":destination,"fileSize":size}))
+            }
+            Err(error) => ExportOutcome::from_error(error),
+        })
+        .await;
+    result.map_err(Into::into)
+}
+
+fn copy_export_ply(
+    source: &Path,
+    destination: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<u64> {
+    use std::io::{Read, Write};
+    html_export::cancelled(cancel)?;
+    let parent = destination
+        .parent()
+        .ok_or_else(|| SplatError::InvalidPath(destination.to_owned()))?;
+    let mut source = std::fs::File::open(source)?;
+    let expected = source.metadata()?.len();
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    let mut buf = vec![0_u8; 1024 * 1024];
+    let mut copied = 0;
+    loop {
+        html_export::cancelled(cancel)?;
+        let size = source.read(&mut buf)?;
+        if size == 0 {
+            break;
+        }
+        staged.write_all(&buf[..size])?;
+        copied += size as u64;
+    }
+    if copied != expected {
+        return Err(SplatError::Process("导出期间模型文件已变化".into()));
+    }
+    staged.as_file().sync_all()?;
+    html_export::cancelled(cancel)?;
+    staged
+        .persist_noclobber(destination)
+        .map_err(|err| err.error)?;
+    Ok(copied)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compatibility_export_never_replaces_a_model_or_leaves_a_partial_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("final.ply");
+        let target = dir.path().join("output.ply");
+        std::fs::write(&source, b"published").unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        assert!(super::copy_export_ply(&source, &source, &cancel).is_err());
+        assert_eq!(
+            super::copy_export_ply(&source, &target, &cancel).unwrap(),
+            9
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"published");
+        cancel.cancel();
+        assert!(matches!(
+            super::copy_export_ply(&source, &dir.path().join("late.ply"), &cancel),
+            Err(crate::error::SplatError::Cancelled)
+        ));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
     #[test]
     fn unified_memory_is_separate_from_the_inventory_and_keeps_unknown_as_null() {
         use super::*;
@@ -3998,19 +4419,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gui_export_handoff_preserves_work_and_exit_waits_for_the_last_writer() {
+        let control = crate::desktop::Control::default();
+        let permit = control
+            .acquire("gui", "export", &Default::default())
+            .unwrap();
+        let (id, revision) = (permit.id(), permit.revision());
+        let session = super::GuiSession::new(permit, 1);
+        let writer = session.clone();
+        let finished = session.finished.clone();
+        let (signal, stopped) = tokio::sync::oneshot::channel();
+        session.on_stop(async move {
+            let _ = signal.send(());
+        });
+        assert_eq!(
+            control
+                .acquire("cli", "export", &Default::default())
+                .err()
+                .unwrap()
+                .code,
+            "TASK_BUSY"
+        );
+        control
+            .transfer(true, revision, false, Some(id), None)
+            .unwrap();
+        assert!(!session.cancel.is_cancelled());
+        assert!(session.permit.handoff().is_cancelled());
+        control.stop_and_exit(revision + 1, Some(id), None).unwrap();
+        assert!(session.cancel.is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_secs(5), stopped)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(session);
+        assert!(control.busy());
+        assert!(!control.allow_exit());
+        assert!(!finished.is_cancelled());
+        drop(writer);
+        assert!(finished.is_cancelled());
+        assert!(control.allow_exit());
+    }
+
+    #[tokio::test]
+    async fn finishing_normally_drops_the_stop_listener_without_cancelling_the_next_owner() {
+        let control = crate::desktop::Control::default();
+        let permit = control
+            .acquire("gui", "export", &Default::default())
+            .unwrap();
+        let (id, revision) = (permit.id(), permit.revision());
+        let session = super::GuiSession::new(permit, 1);
+        let (signal, stopped) = tokio::sync::oneshot::channel();
+        session.on_stop(async move {
+            let _ = signal.send(());
+        });
+        drop(session);
+        let next = control
+            .acquire("mcp", "export", &Default::default())
+            .unwrap();
+        assert!(control.cancel(id, revision).is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), stopped)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(!next.token().is_cancelled());
+    }
+
+    #[tokio::test]
     async fn video_publish_is_atomic_and_never_overwrites_an_existing_export() {
         let root = tempdir().expect("temporary project");
         let destination = root.path().join("preview.mp4");
         let temporary = root.path().join(".preview.tmp");
         let session = GaussianVideoExportSession {
             export_id: Uuid::new_v4(),
+            work: super::test_gui_session("export"),
             project_id: Uuid::new_v4(),
             destination: destination.clone(),
             temporary: temporary.clone(),
             orientation: VideoOrientation::Portrait,
             edit_revision: 0,
             transform: crate::project::GaussianTransform::default(),
-            cancel: tokio_util::sync::CancellationToken::new(),
             running: false,
         };
         let bytes = b"\0\0\0\x18ftypisom\0\0\0\0payload";
@@ -4039,13 +4528,13 @@ mod tests {
         assert_eq!(first.file_name().unwrap(), "preview-landscape.mp4");
         let session = GaussianVideoExportSession {
             export_id: Uuid::new_v4(),
+            work: super::test_gui_session("export"),
             project_id: Uuid::new_v4(),
             destination: first.clone(),
             temporary: root.path().join(".landscape.tmp"),
             orientation: VideoOrientation::Landscape,
             edit_revision: 0,
             transform: crate::project::GaussianTransform::default(),
-            cancel: tokio_util::sync::CancellationToken::new(),
             running: false,
         };
         let result = write_gaussian_video(&session, b"\0\0\0\x18ftypisom\0\0\0\0payload")
@@ -4075,13 +4564,13 @@ mod tests {
         let root = tempdir().expect("temporary project");
         let session = GaussianVideoExportSession {
             export_id: Uuid::new_v4(),
+            work: super::test_gui_session("export"),
             project_id: Uuid::new_v4(),
             destination: root.path().join("preview.mp4"),
             temporary: root.path().join(".preview.tmp"),
             orientation: VideoOrientation::Portrait,
             edit_revision: 0,
             transform: crate::project::GaussianTransform::default(),
-            cancel: tokio_util::sync::CancellationToken::new(),
             running: false,
         };
 
@@ -4090,7 +4579,7 @@ mod tests {
             .expect_err("invalid MP4 must be rejected");
         assert!(!session.destination.exists());
         assert!(!session.temporary.exists());
-        session.cancel.cancel();
+        session.work.cancel.cancel();
         assert!(matches!(
             write_gaussian_video(&session, b"\0\0\0\x18ftypisom\0\0\0\0payload").await,
             Err(SplatError::Cancelled)
@@ -4179,7 +4668,10 @@ pub async fn start_gui_reshoot(
     telemetry: State<'_, TelemetryService>,
     imports: State<'_, crate::imports::ImportController>,
     request: IncrementalReshootRequest,
+    control_revision: Option<u64>,
 ) -> std::result::Result<crate::tasks::StartReceipt, crate::tasks::ServiceError> {
+    let permit = crate::desktop::reserve_at(&app, "gui", "reshoot", control_revision)?;
+    let state = state.with_permit(permit);
     let _admission = imports.admission().await;
     if imports.is_active().await {
         return Err(crate::tasks::ServiceError::new(
@@ -4279,7 +4771,7 @@ pub async fn start_incremental_reshoot_pipeline(
     imports: State<'_, crate::imports::ImportController>,
     request: IncrementalReshootRequest,
 ) -> std::result::Result<PipelineResult, PipelineCommandError> {
-    let receipt = start_gui_reshoot(app, state.clone(), telemetry, imports, request)
+    let receipt = start_gui_reshoot(app, state.clone(), telemetry, imports, request, None)
         .await
         .map_err(service_command_error)?;
     wait_task_result(state.inner(), receipt.task_id).await

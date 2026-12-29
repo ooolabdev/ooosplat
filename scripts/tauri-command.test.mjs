@@ -6,6 +6,15 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { localDevConfig, localDevOverrides } from "./tauri-command.mjs";
+import { prepareDesktopCommands } from "./prepare-dev.mjs";
+
+test("ordinary development builds both matching clients alongside the desktop without starting either", () => {
+  const root = path.resolve("checkout with spaces");
+  const calls = [];
+  prepareDesktopCommands(root, (...args) => calls.push(args));
+  assert.deepEqual(calls, [["cargo", ["build", "--locked", "--bin", "ooosplat", "--bin", "splatstudio"],
+    { cwd: path.join(root, "src-tauri"), stdio: "inherit", windowsHide: true }]]);
+});
 
 const root = path.resolve("example-checkout");
 const missing = () => { throw Object.assign(new Error("not found"), { code: "ENOENT" }); };

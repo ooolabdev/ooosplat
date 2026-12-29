@@ -5,8 +5,13 @@ import { mergeActivityEvents } from '../lib/taskActivity';
 import { eventLogLines, legacyDisplayLines } from '../lib/taskLogDisplay';
 import type { ProjectSummary, ProjectTaskDetail } from '../types/pipeline';
 import { TaskProgress } from './TaskProgress';
+import type { ProjectHistoryProps } from './TaskHistory';
+import type { TaskConfigurationProps } from './TaskConfiguration';
+import { StepFacts } from './StepFacts';
 
-export function HistoricalTaskProgress({ project, detail }: { project: ProjectSummary; detail: ProjectTaskDetail }) {
+export function HistoricalTaskProgress({ project, detail, history, config }: {
+  project: ProjectSummary; detail: ProjectTaskDetail; history?: ProjectHistoryProps; config?: TaskConfigurationProps;
+}) {
   const { locale } = useI18n();
   type LogFields = Pick<ProjectTaskDetail, 'activityEvents' | 'activityJournalPersisted' | 'logsUnavailable' | 'logs'>;
   // Configuration/status updates are not log reads. A genuinely new log read
@@ -45,6 +50,9 @@ export function HistoricalTaskProgress({ project, detail }: { project: ProjectSu
     key: `legacy:${line.source}:${index}`, source: line.source, text: line.message,
   })), logs), [logDetail.activityEvents, logDetail.logs, logs]);
   return <TaskProgress importedReconstruction={detail.inputs?.importedReconstruction} progressKey={`project:${project.id}`}
+    history={history} events={logDetail.activityEvents ?? undefined} elapsedMs={project.durationMs}
+    video={detail.inputType === 'video'} renderStep={step => config && !step.record?.operationId
+      ? <StepFacts step={step} project={project} detail={detail} config={config} /> : null}
     historical status={project.status} stage={detail.stage} progress={detail.progress} logs={logs} rawLogs={rawLogs}
     logsUnavailable={logDetail.logsUnavailable === true}
     logsTruncated={logDetail.activityJournalPersisted === true && logs.length >= 500} />;

@@ -32,6 +32,9 @@ vi.mock("../lib/backend", () => ({
   estimateProjectRuntime: vi.fn(),
   exportPly: vi.fn(),
   getSharedTasks: mocks.getSharedTasks,
+  readSharedTaskLogs: vi.fn().mockResolvedValue({
+    entries: [], next_cursor: null, has_more: false, cursor_reset: false, reset_reason: null,
+  }),
   onTaskUpdate: mocks.onTaskUpdate,
   getAppRuntimeStatus: mocks.getAppRuntimeStatus,
   getProjectOverview: mocks.getProjectOverview,
@@ -148,7 +151,7 @@ describe("App live log", () => {
   };
 
   it("shows only the current stage and total elapsed metrics", () => {
-    const labels = Array.from(container.querySelectorAll(".process-metrics small"), (node) => node.textContent);
+    const labels = Array.from(container.querySelectorAll(".process-metrics > span > small:first-child"), (node) => node.textContent);
     expect(labels).toEqual(["当前阶段", "总耗时"]);
   });
 
@@ -169,8 +172,11 @@ describe("App live log", () => {
       current: null,
       total: null,
     }));
-    expect(container.querySelector(".live-heading > .mono")?.textContent).toBe("63.8%");
-    expect(container.querySelector(".stage-timeline li.active small")?.textContent).toBe("47.8%");
+    expect(container.querySelector(".live-heading .mono")?.textContent).toBe("63.8%");
+    expect(container.querySelector(".current-phase b")?.textContent).toBe("相机重建");
+    expect(container.querySelector(".execution-row.active .stage-percentage")?.textContent).toBe("47.8%");
+    expect(container.querySelector(".stage-timeline li.active .execution-title")?.textContent).toBe("相机重建");
+    expect(container.querySelector(".current-phase .stage-percentage")).toBeNull();
   });
 
   it("does not substitute overall progress when the current stage percentage is unavailable", async () => {
@@ -184,7 +190,7 @@ describe("App live log", () => {
       current: null,
       total: null,
     }));
-    expect(container.querySelector(".stage-timeline li.active small")?.textContent).toBe('处理中');
+    expect(container.querySelector(".execution-row.active .stage-percentage")).toBeNull();
   });
 
   it("shows the live training estimate below the process message without enabling the runtime panel", async () => {
@@ -361,7 +367,27 @@ describe("App live log", () => {
     expect(container.querySelector('.current-message')?.textContent).toBe('正在分析画面（1/18）');
     expect(container.textContent).not.toContain('本阶段第');
     await send(10, { ...bridge, id: 5, attempt: 2 }, 0, 18, 'stage');
-    expect(container.textContent).toContain('本阶段第 2 次执行');
+    const timeline = container.querySelector('ol.stage-timeline.project-executions')!;
+    const steps = [...timeline.querySelectorAll<HTMLLIElement>(':scope > li.execution-row')];
+    expect(steps.map(row => [row.dataset.stage, row.dataset.status])).toEqual([
+      ['extractingFeatures', 'completed'], ['reconstructing', 'completed'],
+      ['extractingFeatures', 'completed'], ['extractingFeatures', 'running'],
+    ]);
+    expect(timeline.textContent).not.toMatch(/第\s*\d+\s*次执行|续跑|编号/);
+    const bridgeSteps = steps.slice(2).map(row => row.querySelector<HTMLButtonElement>(':scope > button.step-toggle')!);
+    expect(bridgeSteps.map(button => button.querySelector('b')?.textContent)).toEqual(['特征提取', '特征提取']);
+    const lines = () => [...container.querySelectorAll('.live-log .log-line p')].map(line => line.textContent);
+    await act(async () => bridgeSteps[0].click());
+    expect(container.querySelector('.log-toolbar > span')?.textContent).toBe('步骤日志 · 特征提取');
+    expect(lines()).toEqual(['step 8', 'step 9']);
+    await act(async () => bridgeSteps[1].click());
+    expect(bridgeSteps.map(button => button.getAttribute('aria-expanded'))).toEqual(['false', 'true']);
+    expect(timeline.querySelectorAll(':scope > li > .one-step')).toHaveLength(1);
+    expect(lines()).toEqual(['step 10']);
+    await act(async () => bridgeSteps[1].click());
+    expect(timeline.querySelector('.one-step')).toBeNull();
+    expect(container.querySelector('.log-toolbar > span')?.textContent).toBe('任务日志');
+    expect(lines()).toEqual(['step 1', 'step 2', 'step 3', 'step 4', 'step 6', 'step 7', 'step 8', 'step 9', 'step 10']);
   });
 
   it('keeps a measured feature percentage through empty updates and non-progress logs without borrowing a prior PID', async () => {
@@ -372,23 +398,23 @@ describe("App live log", () => {
     await act(async () => useAppStore.getState().receiveEvent(known));
     await act(async () => useAppStore.getState().receiveEvent({ ...known, sequence: 2, kind: 'progress',
       progress: 99, stageProgress: null, indeterminate: true, current: null, total: null, unit: null }));
-    expect(container.querySelector('.stage-timeline li.active small')?.textContent).toBe('20.0%');
+    expect(container.querySelector('.execution-row.active .stage-percentage')?.textContent).toBe('20.0%');
     expect(container.querySelector('.current-message')?.textContent).toBe('正在分析画面（18/90）');
     expect(container.querySelector('.live-heading .mono')?.textContent).toBe('25.0%');
     for (const [index, kind] of (['log', 'heartbeat'] as const).entries()) {
       await act(async () => useAppStore.getState().receiveEvent({ ...known, sequence: index + 3, kind,
         stage: 'completed', progress: 100, current: null, total: null, stageProgress: null }));
-      expect(container.querySelector('.stage-timeline li.active small')?.textContent).toBe('20.0%');
+      expect(container.querySelector('.execution-row.active .stage-percentage')?.textContent).toBe('20.0%');
       expect(container.querySelector('.current-message')?.textContent).toBe('正在分析画面（18/90）');
       expect(container.querySelector('.live-heading .mono')?.textContent).toBe('25.0%');
     }
     await act(async () => useAppStore.getState().receiveEvent({ ...known, sequence: 5,
       operation: { id: 1, attempt: 1, sourceId: 'wrong-reused-id' }, current: 0, stageProgress: 0 }));
-    expect(container.querySelector('.stage-timeline li.active small')?.textContent).toBe('20.0%');
+    expect(container.querySelector('.execution-row.active .stage-percentage')?.textContent).toBe('20.0%');
     expect(container.querySelector('.current-message')?.textContent).toBe('正在分析画面（18/90）');
     await act(async () => useAppStore.getState().receiveEvent({ ...known, sequence: 6,
       operation: { id: 2, attempt: 1, sourceId: 'next-video' } }));
-    expect(container.querySelector('.stage-timeline li.active small')?.textContent).toBe('20.0%');
+    expect(container.querySelector('.execution-row.active .stage-percentage')?.textContent).toBe('20.0%');
     expect(container.querySelector('.current-message')?.textContent).toBe('正在分析画面（18/90）');
   });
 
@@ -400,7 +426,7 @@ describe("App live log", () => {
       useAppStore.getState().receiveEvent({ ...event(sequence), stage: 'reconstructing', engine: 'colmap', operation,
         current, total: 100, unit: 'registeredImages', stageProgress, indeterminate: stageProgress == null, progress }));
     await update(2, 40, 36, 48.6);
-    const slot = () => container.querySelector('.stage-timeline li.active small');
+    const slot = () => container.querySelector('.execution-row.active .stage-percentage');
     expect(slot()?.textContent).toBe('36.0%');
     expect(slot()?.getAttribute('aria-label')).toBe('估算 36.0%');
     expect(container.querySelector('.live-heading .mono')?.textContent).toBe('48.6%');
@@ -416,8 +442,8 @@ describe("App live log", () => {
     await act(async () => useAppStore.getState().receiveEvent({ ...event(5), kind: 'stage', stage: 'reconstructing',
       operation: { id: 2, attempt: 2 }, current: 100, total: 100, unit: 'registeredImages', stageProgress: null,
       indeterminate: true, progress: 54 }));
-    expect(slot()?.textContent).toBe('处理中');
-    expect(slot()?.getAttribute('aria-label')).toBeNull();
+    expect(slot()).toBeNull();
+    expect(container.querySelector('.current-phase .stage-percentage')).toBeNull();
   });
 
   it.each(['zh-CN', 'en'] as const)('localizes Brush progress and legacy stage events without changing raw logs or the current caption (%s)', async locale => {
@@ -554,30 +580,48 @@ describe("App live log", () => {
     await flush();
 
     expect(container.querySelector(".live-heading .mono")?.textContent).toBe("50.0%");
-    const timeline = container.querySelectorAll(".stage-timeline li");
-    expect(timeline[5].classList.contains("failed")).toBe(true);
-    expect(timeline[6].className).toBe("");
+    const timeline = container.querySelector("ol.stage-timeline.project-executions")!;
+    expect(timeline.querySelectorAll(":scope > li.done")).toHaveLength(5);
+    expect(timeline.querySelectorAll(":scope > li.failed")).toHaveLength(1);
+    expect(timeline.querySelector(':scope > li.failed[data-status="failed"]')?.getAttribute('data-stage')).toBe('trainingSplats');
+    expect(timeline.querySelector(':scope > li.pending[data-stage="exporting"] > button:disabled')).not.toBeNull();
+    expect(timeline.querySelector(':scope > li.execution-row[data-stage="exporting"]')).toBeNull();
   });
   it("shows Agent tasks without switching selection and synchronizes failure independently of a generation promise", async () => {
     const { onTaskUpdate } = await import("../lib/backend");
     const callback = vi.mocked(onTaskUpdate).mock.calls.at(-1)![0];
     const task = {
       task_id: "agent-task", run_id: null, project_id: null, project_path: null,
-      input_path: "E:\\Agent\\orbit.mp4", quality: "balanced", source: "mcp", task_kind: "generation",
+      input_path: "E:\\Agent\\orbit.mp4", quality: "balanced", source: "mcp", agent_created: true, task_kind: "generation",
       planner_enabled: false, projects_root: "E:\\Projects", status: "created", stage: null,
       revision: 1, sequence: 0, created_at: "2026-10-06T00:00:00Z", updated_at: "2026-10-06T00:00:00Z",
       elapsed_ms: 0, progress: null, estimated_progress: null, current: null, total: null, eta_seconds: null,
       error: null, result: null, recent_events: [],
     } as import("../types/tasks").SharedTask;
     await act(async () => callback({ task, events: [], dropped_event_count: 0 }));
-    expect(container.textContent).toContain("由 AI Agent 创建");
+    const row = container.querySelector<HTMLElement>('.new-task-group .project-row[data-task-id="agent-task"]')!;
+    expect(row.querySelector('.task-origin')?.textContent).toBe("Agent");
+    expect(row.getAttribute('aria-pressed')).toBe('false');
     expect(container.querySelector(".shared-task-detail")).toBeNull();
-    await act(async () => container.querySelector<HTMLElement>('[data-task-id="agent-task"]')!.click());
+    await act(async () => row.click());
     expect(container.querySelector(".shared-task-detail")?.textContent).toContain("orbit.mp4");
     await act(async () => callback({ task: { ...task, run_id: "agent-run", revision: 2, status: "running" }, events: [], dropped_event_count: 0 }));
     await act(async () => callback({ task: { ...task, run_id: "agent-run", revision: 3, status: "failed", stage: "failed", error: { code: "pipeline_failed", message: "模型校验失败", failed_stage: "trainingSplats", engine: "brush", exit_code: 2, failure_id: null, classification: "brush_gpu", classification_is_heuristic: true } }, events: [], dropped_event_count: 0 }));
     expect(container.querySelector(".shared-task-detail")?.textContent).toContain("失败");
     expect(container.querySelector(".shared-task-detail")?.textContent).toContain("模型校验失败");
+    const failed = container.querySelector<HTMLElement>('.shared-task-detail li.failed[data-task-id="agent-task"][data-run-id="agent-run"][data-stage="trainingSplats"]')!;
+    const toggle = failed.querySelector<HTMLButtonElement>(':scope > button.step-toggle')!;
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(toggle.querySelector('.by-agent')?.textContent).toBe('Agent');
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(toggle.querySelector('.by-agent')).not.toBeNull();
+    expect(failed.querySelector('.one-step .step-head')?.textContent).toContain('Agent 触发');
+    expect(failed.querySelector('.one-step .execution-error')?.textContent).toBe('模型校验失败');
+    expect(failed.textContent).not.toMatch(/MCP|CLI|执行记录|来源|编号/);
+    await act(async () => toggle.click());
+    expect(failed.querySelector('.one-step')).toBeNull();
+    expect(toggle.querySelector('.by-agent')?.textContent).toBe('Agent');
     expect(container.querySelector('.unfinished [data-task-id="agent-task"]')?.textContent).toContain("失败");
     expect(useAppStore.getState().phase).toBe("failed");
   });

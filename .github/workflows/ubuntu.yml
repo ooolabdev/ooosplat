@@ -88,7 +88,8 @@ jobs:
           sudo apt-get install --no-install-recommends -y \
             build-essential curl ffmpeg file libvulkan1 mesa-vulkan-drivers \
             libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
-            libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev
+            libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev \
+            dbus-daemon xvfb xauth
 
       - name: Set up Rust
         run: |
@@ -111,6 +112,7 @@ jobs:
           npm run verify:telemetry:release
           npm test
           npm run test:engine-scripts
+          node --test scripts/playwright-e2e-evidence.test.mjs scripts/smoke-desktop-cli.test.mjs
           npm run test:inference-bundle
           npm run verify:colmap-lock
           npm run build
@@ -168,16 +170,12 @@ jobs:
           path: .cache/inference-bundle/downloads
           key: inference-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('engines/inference-runtime.json') }}
 
-      - name: FFmpeg CLI integration
+      - name: FFmpeg probe and extract through both CLIs and the desktop
         run: |
-          ffmpeg -y -hide_banner -loglevel error \
-            -f lavfi -i testsrc=size=320x240:rate=10 -t 2 \
-            -c:v mpeg4 /tmp/ooosplat-ci.mp4
-          cargo run --manifest-path src-tauri/Cargo.toml --bin splatstudio -- \
-            probe /tmp/ooosplat-ci.mp4
-          cargo run --manifest-path src-tauri/Cargo.toml --bin splatstudio -- \
-            extract /tmp/ooosplat-ci.mp4 /tmp/ooosplat-ci-frames --quality fast
-          test "$(find /tmp/ooosplat-ci-frames -maxdepth 1 -name '*.jpg' | wc -l)" -gt 0
+          # Embed the built frontend without a dev server or a release inference download on PRs.
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol \
+            --bin ooo-splat --bin ooosplat --bin splatstudio
+          xvfb-run -a dbus-run-session -- node scripts/smoke-desktop-cli.mjs source src-tauri/target/debug
 
       - name: Build Ubuntu DEB package
         if: github.event_name != 'pull_request'
@@ -199,7 +197,9 @@ jobs:
           extracted="$(mktemp -d)"
           trap 'rm -rf -- "$extracted"' EXIT
           dpkg-deb --extract "$package" "$extracted"
-          test -n "$(find "$extracted" -type f -name ooo-splat -perm -111 -print -quit)"
+          for binary in ooo-splat ooosplat splatstudio; do
+            test -n "$(find "$extracted/usr/bin/$binary" -type f -perm -111 -print -quit)"
+          done
           test -n "$(find "$extracted" -type f -path '*/engines/linux/brush/brush_app' -perm -111 -print -quit)"
           test -n "$(find "$extracted" -type f -path '*/engines/linux/colmap/bin/colmap' -perm -111 -print -quit)"
           test -n "$(find "$extracted" -type f -path '*/engines/manifest.linux.json' -print -quit)"
@@ -207,20 +207,21 @@ jobs:
           test -n "$(find "$extracted" -type f -path '*/engines/linux/colmap/BUILD-INFO.json' -print -quit)"
           test -n "$(find "$extracted" -type f -path '*/engines/linux/colmap/BUNDLED-COMPONENTS.json' -print -quit)"
           inference_manifest="$(find "$extracted" -type f -path '*/engines/inference/bundle/resources.json' -print -quit)"
-          cli="$(find "$extracted" -type f -name splatstudio -perm -111 -print -quit)"
           test -n "$inference_manifest"
-          test -n "$cli"
-          python scripts/inference-bundle.py smoke --pack "$(dirname "$inference_manifest")" --cli "$cli"
+          python scripts/inference-bundle.py smoke --pack "$(dirname "$inference_manifest")"
           dpkg-deb --info "$package"
+          xvfb-run -a dbus-run-session -- node scripts/smoke-desktop-cli.mjs package \
+            "$extracted/usr/bin" "${inference_manifest%/inference/bundle/resources.json}"
 
-      - name: Record packaged inference smoke evidence
-        if: github.event_name != 'pull_request' && always()
+      - name: Record inference and desktop CLI smoke evidence
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: inference-smoke-${{ runner.os }}
           path: |
             .cache/inference-bundle/smoke-*/report.json
             .cache/inference-bundle/smoke-*/*.log
+            .cache/desktop-cli/smoke-*/report.json
           if-no-files-found: ignore
           include-hidden-files: true
           retention-days: 14

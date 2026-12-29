@@ -1,5 +1,7 @@
 use super::*;
 
+mod history;
+
 #[tokio::test]
 async fn cancellation_only_invalidates_gui_requests_from_the_current_submission_epoch() {
     let (_root, service, _) = fixture().await;
@@ -17,6 +19,37 @@ async fn cancellation_only_invalidates_gui_requests_from_the_current_submission_
     service.check_gui_submission().unwrap();
     mcp.check_gui_submission().unwrap();
     service.gui_submission().check_gui_submission().unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_pending_admission_stops_the_probe_and_preserves_entrypoint_codes() {
+    let (_root, service, _) = fixture().await;
+    for (source, code) in [
+        ("gui", "cancelled"),
+        ("cli", "CANCELLED"),
+        ("mcp", "CANCELLED"),
+    ] {
+        let permit = service
+            .control
+            .acquire(source, "generate", &crate::desktop::Authority::default())
+            .unwrap();
+        let request = service.with_permit(permit.clone());
+        let pending = request.admission_token().unwrap();
+        assert!(!pending.is_cancelled());
+        service
+            .control
+            .cancel(permit.id(), permit.revision())
+            .unwrap();
+        assert!(pending.is_cancelled());
+        assert_eq!(request.check_gui_submission().unwrap_err().code, code);
+        assert_eq!(
+            permit
+                .bind(Uuid::new_v4(), Uuid::new_v4())
+                .unwrap_err()
+                .code,
+            code
+        );
+    }
 }
 
 #[tokio::test]
@@ -2321,6 +2354,14 @@ fn notification_run(service: &TaskService, id: Uuid) -> Uuid {
     task.run_id = Some(run);
     task.sequence = 0;
     task.runs.push(TaskRun {
+        source: None,
+        agent_created: None,
+        stages: Vec::new(),
+        step_history: Default::default(),
+        training_changes: None,
+        status: None,
+        control_revision: None,
+        operation_id: None,
         run_id: run,
         kind: "generation".into(),
         continued_from_status: None,
@@ -2535,6 +2576,11 @@ async fn brush_executions_survive_runtime_clear_and_are_isolated_per_attempt_and
     event.runtime = Some(runtime.snapshot.clone());
     service.on_event(task.task_id, run, event.clone());
     runtime.line("GPU initialization completed: backend=Vulkan device=NVIDIA GPU type=DiscreteGpu driver=NVIDIA driver_info=616.92", std::time::Instant::now(), true);
+    runtime.line(
+        "Training config: train_iters=27183 total_iters=30000 max_splats=1234567 max_resolution=private.file refine_every=0 extra=private-token",
+        std::time::Instant::now(),
+        true,
+    );
     event.sequence = 3;
     event.runtime = Some(runtime.snapshot.clone());
     service.on_event(task.task_id, run, event.clone());
@@ -2632,6 +2678,23 @@ async fn brush_executions_survive_runtime_clear_and_are_isolated_per_attempt_and
         .await
         .unwrap();
     assert_eq!(restored.runs[0].brush_executions.len(), 2);
+    let view = TaskView::snapshot(&restored);
+    let steps = serde_json::to_value(&view.runs[0].step_history).unwrap();
+    assert_eq!(
+        steps[0]["parameters"],
+        serde_json::json!({
+            "training_steps":27183, "max_splats":1234567,
+            "max_resolution":initial.preset.max_resolution, "refine_every":initial.preset.refine_every
+        })
+    );
+    assert_eq!(steps[1]["parameters"]["max_splats"], 800_000);
+    assert_eq!(
+        steps[1]["parameters"]["training_steps"],
+        retry.preset.total_steps
+    );
+    assert!(steps[2].get("parameters").is_none());
+    assert!(!steps.to_string().contains("private"));
+    assert!(!view.custom_training);
     let mut old = serde_json::to_value(&saved.runs[0]).unwrap();
     old.as_object_mut().unwrap().remove("brush_executions");
     old.as_object_mut()
@@ -3493,6 +3556,22 @@ async fn persist_bound_project_metadata(service: &TaskService, id: Uuid) {
         .unwrap();
 }
 
+async fn register_fixture_project(service: &mut TaskService, metadata: &ProjectMetadata) {
+    let index = service.root.join("project-index.json");
+    std::fs::create_dir_all(&service.root).unwrap();
+    std::fs::create_dir_all(&metadata.project_path).unwrap();
+    atomic_write_json(&metadata.project_path.join("project.json"), metadata)
+        .await
+        .unwrap();
+    atomic_write_json(
+        &index,
+        &serde_json::json!({"schemaVersion":1,"projects":[{"id":metadata.id,"path":metadata.project_path}]}),
+    )
+    .await
+    .unwrap();
+    service.continuation_index_path = Some(index);
+}
+
 fn assert_preparation_diagnostic(
     service: &TaskService,
     error: &ServiceError,
@@ -4082,6 +4161,16 @@ async fn gui_mcp_admission_duplicate_start_and_disconnect_are_independent() {
         service.get(second.task_id).await.unwrap().status,
         TaskStatus::Created
     );
+    let engines = default_engine_paths(None);
+    let read_receipt =
+        |expected| service.active_start_receipt(busy.clone(), expected, &engines, None);
+    let replay = read_receipt(None).await.unwrap();
+    assert_eq!(replay.run_id, receipt.run_id);
+    assert!(!replay.accepted);
+    assert_eq!(
+        read_receipt(Some(Uuid::new_v4())).await.unwrap_err().code,
+        "STALE_RUN_ID"
+    );
     // Dropping the request/receipt leaves the execution registered and alive.
     let _receipt = receipt;
     assert!(service.get(first.task_id).await.unwrap().status.active());
@@ -4286,6 +4375,14 @@ async fn logs_are_bounded_incremental_and_detect_rewrite_and_wrong_execution() {
     task.status = TaskStatus::Running;
     task.run_id = Some(run);
     task.runs.push(TaskRun {
+        source: None,
+        agent_created: None,
+        stages: Vec::new(),
+        step_history: Default::default(),
+        training_changes: None,
+        status: None,
+        control_revision: None,
+        operation_id: None,
         run_id: run,
         kind: "new".into(),
         continued_from_status: None,
@@ -4373,6 +4470,14 @@ async fn cursors_do_not_leak_redacted_text_and_reject_cross_task_access() {
     task.status = TaskStatus::Running;
     task.run_id = Some(run);
     task.runs.push(TaskRun {
+        source: None,
+        agent_created: None,
+        stages: Vec::new(),
+        step_history: Default::default(),
+        training_changes: None,
+        status: None,
+        control_revision: None,
+        operation_id: None,
         run_id: run,
         kind: "new".into(),
         continued_from_status: None,
@@ -4635,7 +4740,15 @@ async fn task_start_reports_runner_metrics_for_generation_resume_and_reshoot() {
     for name in ["a.png", "b.png"] {
         image::RgbImage::new(4, 3).save(images.join(name)).unwrap();
     }
-    let service = TaskService::at(root.path().join("registry"));
+    let mut service = TaskService::at(root.path().join("registry"));
+    let source = ProjectMetadata {
+        id: Uuid::new_v4(),
+        app_id: crate::project::PROJECT_APP_ID.into(),
+        project_path: root.path().join("reshoot-source"),
+        status: ProjectStatus::Completed,
+        ..Default::default()
+    };
+    register_fixture_project(&mut service, &source).await;
     let (telemetry, captured) = TelemetryService::recording(root.path().join("telemetry.json"));
     telemetry.enable_for_test().await;
     let mut run_ids = std::collections::BTreeSet::new();
@@ -4672,10 +4785,7 @@ async fn task_start_reports_runner_metrics_for_generation_resume_and_reshoot() {
             .await
             .unwrap();
         if reshoot {
-            service
-                .mark_reshoot(task.task_id, Uuid::new_v4())
-                .await
-                .unwrap();
+            service.mark_reshoot(task.task_id, source.id).await.unwrap();
         }
         if resume {
             let project = root.path().join(format!("saved-project-{index}"));
@@ -5208,6 +5318,14 @@ async fn log_cursor_authentication_rotation_and_global_line_limit_are_enforced()
     task.status = TaskStatus::Running;
     task.run_id = Some(run);
     task.runs.push(TaskRun {
+        source: None,
+        agent_created: None,
+        stages: Vec::new(),
+        step_history: Default::default(),
+        training_changes: None,
+        status: None,
+        control_revision: None,
+        operation_id: None,
         run_id: run,
         kind: "generation".into(),
         continued_from_status: None,

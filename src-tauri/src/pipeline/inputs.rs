@@ -65,6 +65,9 @@ pub(crate) struct InsvRig {
 #[serde(rename_all = "camelCase")]
 pub struct InputCheckpoint {
     pub version: u32,
+    /// Present only for a controlled run. Old recipes and their hashes stay intact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stage_control: Option<Box<super::stage_control::StageState>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_grouping_policy_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,6 +136,7 @@ impl InputCheckpoint {
     pub fn new(request: GenerationInputs) -> Self {
         Self {
             version: 1,
+            stage_control: None,
             camera_grouping_policy_version: None,
             ordinary_image_preparation_version: None,
             request,

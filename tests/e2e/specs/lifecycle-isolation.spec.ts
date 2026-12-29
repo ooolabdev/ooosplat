@@ -67,7 +67,7 @@ test.describe('native automatic queue',()=>{
   test.use({scenario:{name:'queue-order',inputs:[{name:'a',kind:'images'},{name:'b',kind:'images',width:120,height:80},{name:'c',kind:'images',portrait:true}],barriers:[{id:'first',operation:'brush:train',boundary:'entered',task:1},{id:'next',operation:'brush:train',boundary:'entered',task:2}]}});
   test('reordered queued tasks keep their own sources and start only after the predecessor',async({app})=>{
     const ids:Record<string,string>={};
-    for(const [name,index] of [['a',0],['b',1],['c',2]] as const){if(index)await app.page.locator('.new-task-group .group-add-action').click();await app.chooseInputs([index]);await app.quality('fast');ids[name]=(await app.page.locator('.project-row[data-draft-id][aria-pressed=true]').getAttribute('data-draft-id'))!;}
+    for(const [name,index] of [['a',0],['b',1],['c',2]] as const){if(index)await app.page.locator('.projects-pane .new-task-group .group-add-action').click();await app.chooseInputs([index]);await app.quality('fast');ids[name]=(await app.page.locator('.project-row[data-draft-id][aria-pressed=true]').getAttribute('data-draft-id'))!;}
     const c=app.page.locator(`[data-draft-id="${ids.c}"]`);await c.focus();await c.press('Alt+ArrowUp');
     expect(await app.page.locator('.new-task-group .project-row[data-draft-id]').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('data-draft-id')))).toEqual([ids.a,ids.c,ids.b]);
     await app.page.getByRole('switch',{name:'自动执行下一个任务',exact:true}).click();await app.selectTask(ids.a);await app.generate();const first=await app.waitHit('first');expect(first.scope.taskId).toBe(ids.a);expect((await app.snapshot()).tasks).toHaveLength(1);await app.releaseHit(first);
@@ -77,7 +77,7 @@ test.describe('native automatic queue',()=>{
   });
   test('cancellation disables the queue and continuing cannot start a waiting task',async({app})=>{
     await app.chooseInputs();await app.quality('fast');const a=(await app.page.locator('.project-row[data-draft-id][aria-pressed=true]').getAttribute('data-draft-id'))!;
-    await app.page.locator('.new-task-group .group-add-action').click();await app.chooseInputs([1]);await app.quality('fast');const b=(await app.page.locator('.project-row[data-draft-id][aria-pressed=true]').getAttribute('data-draft-id'))!;
+    await app.page.locator('.projects-pane .new-task-group .group-add-action').click();await app.chooseInputs([1]);await app.quality('fast');const b=(await app.page.locator('.project-row[data-draft-id][aria-pressed=true]').getAttribute('data-draft-id'))!;
     await app.page.getByRole('switch',{name:'自动执行下一个任务',exact:true}).click();await app.selectTask(a);await app.generate();await app.waitHit('first');await app.cancelTask(a);await app.waitTerminal('cancelled',a);await expect(app.page.getByRole('switch',{name:'自动执行下一个任务',exact:true})).toHaveAttribute('aria-checked','false');await app.continueTask(a);await completed(app,a);expect((await app.snapshot()).tasks.some(t=>t.task_id===b)).toBe(false);
   });
 });

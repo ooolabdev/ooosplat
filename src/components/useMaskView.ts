@@ -44,7 +44,7 @@ export function useMaskView(material: PreviewSource, frame: number, expanded = f
         id = crypto.randomUUID();
         const bytes = await invoke<ArrayBuffer>('mask_preview', { preview: {
           source, identity, frame, session, id, lenses, foreground: false, recipe: null, gpu: null,
-        } });
+        }, ...(material.controlRevision == null ? {} : { controlRevision: material.controlRevision }) });
         id = undefined;
         if (!live) return;
         const photo = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));

@@ -182,10 +182,21 @@ fn owned_database_family(root: &Path, path: &Path, must_exist: bool) -> Result<b
     Ok(exists)
 }
 
+/// Only for a private, mutable engine output, never an input artifact.
+/// Let SQLite handle any rollback journal or WAL left by the engine.
+pub(crate) fn settle_owned(
+    root: &Path,
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<Connection> {
+    owned_database_family(root, path, true)?;
+    settle(path, cancel)
+}
+
 /// Copy only private, mutable work databases using SQLite's backup transaction.
 /// Existing destination journals are recovered by SQLite, never overwritten by
 /// copying a database.db alone. Immutable snapshots must use read-only copying.
-pub(super) fn copy_owned_database(
+pub(crate) fn copy_owned_database(
     root: &Path,
     source: &Path,
     target: &Path,

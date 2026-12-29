@@ -156,6 +156,7 @@ fn seed_fixture(paths: &ProjectPaths, separate: bool) -> PipelineStateFile {
     let rig = c.insv_rig.as_mut().unwrap();
     let dir = root(paths, rig).unwrap();
     let mut manifest = project::Manifest {
+        review: Default::default(),
         version: 1,
         recording: "recording".into(),
         pinhole: false,

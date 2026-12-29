@@ -24,6 +24,9 @@ it('mutes the entire saved material card like the readonly project and quality f
   expect(declarations('.material-input-summary strong')).toContain('color: var(--ink)');
   expect(declarations('.material-row-copy > strong')).toContain('color: var(--ink)');
   expect(declarations('.material-row-main > svg')).toContain('color: var(--blue)');
+  expect(declarations('.path-picker.readonly')).toContain('border-color: var(--line)');
+  expect(declarations('.path-picker:enabled:hover')).toContain('border-color: var(--blue)');
+  expect(declarations('.path-picker:hover:not(:disabled)')).toBe('');
   expect(declarations('button:focus-visible')).toContain('outline: 2px solid');
 });
 

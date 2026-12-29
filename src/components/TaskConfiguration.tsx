@@ -12,7 +12,8 @@ import { HistoricalHardwarePanel } from './GenerationHardwarePanel';
 import { useState, type ReactNode } from 'react';
 import type { ColmapAccelerationStatus, DeviceGeometryCapability, FramePlan, GeometryRunObservation, GpuSelection, ImageSequenceInfo, InputType, Quality, ResolvedHardwareSummary, RuntimeEstimate, VideoInfo } from '../types/pipeline';
 
-interface Props {
+export interface TaskConfigurationProps {
+  agentInvolved?: boolean;
   inputs?:import('../types/inputs').SavedInputs|null;
   gpsAssistance?: import('../types/inputs').GpsAssistanceSummary | null;
   generationPolicy?: import('../types/pipeline').GenerationPolicy | null;
@@ -43,12 +44,12 @@ interface Props {
   reshootRecipe?: import('../types/pipeline').ReshootRecipeSummary | null;
 }
 
-export function savedNormalsOnly(inputs: Props['inputs'], observation: Props['geometryObservation'], video: Props['video'], imageSequence: Props['imageSequence']) {
+export function savedNormalsOnly(inputs: TaskConfigurationProps['inputs'], observation: TaskConfigurationProps['geometryObservation'], video: TaskConfigurationProps['video'], imageSequence: TaskConfigurationProps['imageSequence']) {
   if (observation?.geometryMode === 'normals_only') return true;
   if (observation?.geometryMode === 'full') return false;
   if (inputs?.request.mode === 'materials') {
     const items = inputs.request.items;
-    const alpha = (source: NonNullable<Props['inputs']>['sources'][number]) =>
+    const alpha = (source: NonNullable<TaskConfigurationProps['inputs']>['sources'][number]) =>
       Boolean(source.video?.hasAlpha || source.imageSequence?.hasAlpha);
     return items.some(item => item.masks
       ? Boolean(item.masks.background || (!inputs.maskAwareGeometry && item.masks.foreground))
@@ -77,11 +78,12 @@ function savedFramePlan(frames: import('../types/inputs').SavedInputs['sources']
   };
 }
 
-export function TaskConfiguration({ inputs,gpsAssistance = inputs?.gpsAssistance,generationPolicy, geometryAssistanceEffective, automaticallyRetried, sourcePath, projectsRoot, inputType, quality, plannerEnabled, completed, active = false, acceleration, resolvedHardware, savedSelection, geometryObservation, geometryCapability, onGeometryRefresh, hardwareSelector, selectionAcceleration, video, imageSequence, inheritedFrom, videoProjection, inputProjection, reshootRecipe }: Props) {
+export function TaskConfiguration({ agentInvolved, inputs,gpsAssistance = inputs?.gpsAssistance,generationPolicy, geometryAssistanceEffective, automaticallyRetried, sourcePath, projectsRoot, inputType, quality, plannerEnabled, completed, active = false, acceleration, resolvedHardware, savedSelection, geometryObservation, geometryCapability, onGeometryRefresh, hardwareSelector, selectionAcceleration, video, imageSequence, inheritedFrom, videoProjection, inputProjection, reshootRecipe }: TaskConfigurationProps) {
   const { t } = useI18n();
   const [samplingOpen,setSamplingOpen]=useState(false);
   const geometryEnabled = geometryAssistanceEffective ?? generationPolicy?.geometryAssistanceEnabled;
   const onlyNormals = savedNormalsOnly(inputs, geometryObservation, video, imageSequence);
+  const showDevice = agentInvolved || hardwareSelector || (!completed && !active && (resolvedHardware || savedSelection));
   const visibleSourcePath = displayPath(sourcePath);
   const visibleProjectsRoot = displayPath(projectsRoot);
   const savedAnalyses = Object.fromEntries((inputs?.sources ?? []).map(source => [source.id, {
@@ -113,7 +115,7 @@ export function TaskConfiguration({ inputs,gpsAssistance = inputs?.gpsAssistance
     <div className="form-section"><label className="field-label">{t('project.root')}</label>
       <div className="path-picker compact readonly" title={visibleProjectsRoot}><FolderOpen size={18} /><span><strong>{taskBasename(visibleProjectsRoot)}</strong><small>{visibleProjectsRoot}</small></span></div>
     </div>
-    <div className="form-section">
+    {!agentInvolved && <div className="form-section">
       <div className="field-label-row"><label className="field-label">{t('quality.label')}</label><span className="quality-header-actions">{savedVideoMaterials.length>0&&<button className="more-settings-button" type="button" aria-expanded={samplingOpen} onClick={()=>setSamplingOpen(open=>!open)}>{t(samplingOpen?'sampling.less':'sampling.more')}</button>}{!active && !completed && inheritedFrom && <span className="locked-setting"><Lock size={12} />{t(inheritedFrom === 'reshoot' ? 'reshoot.inheritedReadonly' : 'project.inheritedReadonly')}</span>}</span></div>
       <div className="quality-settings locked-quality-settings">
         {samplingOpen && (inputs
@@ -126,9 +128,9 @@ export function TaskConfiguration({ inputs,gpsAssistance = inputs?.gpsAssistance
         {typeof geometryEnabled === 'boolean' && <GeometryAssistanceSwitch enabled={geometryEnabled} disabled />}
         {completed && automaticallyRetried && <p className="field-note">{t('retry.used')}</p>}
       </div>
-    </div>
-    <HistoricalHardwarePanel completed={completed} resolved={resolvedHardware} savedSelection={savedSelection} status={acceleration}
+    </div>}
+    {showDevice && <HistoricalHardwarePanel completed={completed} resolved={resolvedHardware} savedSelection={savedSelection} status={acceleration}
       observation={geometryObservation} selector={hardwareSelector} selectionAcceleration={selectionAcceleration}
-      geometryCapability={geometryCapability} normalsOnly={onlyNormals} onGeometryRefresh={onGeometryRefresh} active={active} />
+      geometryCapability={geometryCapability} normalsOnly={onlyNormals} onGeometryRefresh={onGeometryRefresh} active={active} />}
   </div>;
 }

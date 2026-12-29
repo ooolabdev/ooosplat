@@ -3,12 +3,16 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { beginGaussianImport, cancelGaussianImport, completeGaussianImport, probeGaussianImport } from "../lib/backend";
 import { formatFileSize } from "../lib/fileSize";
 import { convertGaussianImport } from "../lib/gaussianImport";
+import { watchGaussianCancellation } from "../lib/desktopControl";
+import { pipelineErrorMessage } from "../lib/pipelineError";
 import type { GaussianImportProbe, ProjectSummary } from "../types/pipeline";
 import { localizePipelineMessage, useI18n } from "../i18n";
 import { inputAdmissionReason, type InputAdmissionReason } from "../lib/inputAdmission";
 
 interface Props {
   selectionId: string;
+  controlRevision?: number;
+  disabled?: boolean;
   onClose: () => void;
   onImported: (project: ProjectSummary) => void;
   onUnsupportedInput: (reason: InputAdmissionReason) => void;
@@ -16,9 +20,9 @@ interface Props {
 
 const formatImportSize = (bytes: number, locale: string) => bytes > 0 ? formatFileSize(bytes, locale) : "—";
 
-const messageOf = (error: unknown) => error instanceof Error ? error.message : String(error);
+const messageOf = (error: unknown) => pipelineErrorMessage(error) ?? String(error);
 
-export function GaussianImportDialog({ selectionId, onClose, onImported, onUnsupportedInput }: Props) {
+export function GaussianImportDialog({ selectionId, controlRevision, disabled, onClose, onImported, onUnsupportedInput }: Props) {
   const { locale, t } = useI18n();
   const [probe, setProbe] = useState<GaussianImportProbe | null>(null);
   const [modelId, setModelId] = useState("");
@@ -76,7 +80,7 @@ export function GaussianImportDialog({ selectionId, onClose, onImported, onUnsup
 
   const model = probe?.models.find(candidate => candidate.id === modelId) ?? null;
   const start = async () => {
-    if (!probe || !model || busy || !mounted.current) return;
+    if (disabled || !probe || !model || busy || !mounted.current) return;
     const revision = operationRevision.current;
     if (startingRevision.current === revision) return;
     startingRevision.current = revision;
@@ -85,14 +89,22 @@ export function GaussianImportDialog({ selectionId, onClose, onImported, onUnsup
     setPhase("analysis");
     setProgress(0.02);
     let activeImportId: string | null = null;
+    let cancellation: Awaited<ReturnType<typeof watchGaussianCancellation>> | undefined;
     try {
-      const session = await beginGaussianImport({ probeId: probe.probeId, modelId, colmapId: null, projectName: name });
+      if (controlRevision != null) cancellation = await watchGaussianCancellation("import", () => {
+        if (isCurrent()) void close();
+      });
+      if (!isCurrent()) return;
+      const request = { probeId: probe.probeId, modelId, colmapId: null, projectName: name };
+      const session = await (controlRevision == null ? beginGaussianImport(request) : beginGaussianImport(request, controlRevision));
       if (!isCurrent()) {
         await cancelGaussianImport(session.importId).catch(() => undefined);
         return;
       }
       activeImportId = session.importId;
       importId.current = session.importId;
+      cancellation?.bind(session.importId);
+      if (!isCurrent()) return;
       const conversion = convertGaussianImport(session, update => {
         if (!isCurrent()) return;
         setPhase(update.phase);
@@ -140,6 +152,7 @@ export function GaussianImportDialog({ selectionId, onClose, onImported, onUnsup
       }
       setPhase("review");
     } finally {
+      cancellation?.release();
       if (startingRevision.current === revision) startingRevision.current = null;
     }
   };
@@ -148,8 +161,10 @@ export function GaussianImportDialog({ selectionId, onClose, onImported, onUnsup
     mounted.current = false;
     operationRevision.current += 1;
     cancelConversion.current?.();
-    if (importId.current) await cancelGaussianImport(importId.current).catch(() => undefined);
+    cancelConversion.current = null;
+    const activeId = importId.current;
     importId.current = null;
+    if (activeId) await cancelGaussianImport(activeId).catch(() => undefined);
     onClose();
   };
   const phaseLabel = useMemo(() => ({
@@ -172,7 +187,7 @@ export function GaussianImportDialog({ selectionId, onClose, onImported, onUnsup
         {model && !model.directPly && <p className="import-storage-note">{t("import.conversionEstimate", { size: formatImportSize(Math.ceil(model.fileSize * 1.5), locale) })}</p>}
         {busy && <div className="import-progress" aria-live="polite"><div><span>{phaseLabel}</span><b>{Math.round(progress * 100)}%</b></div><progress max={1} value={progress} /></div>}
       </div>}
-      <footer><button type="button" onClick={() => void close()}>{t("common.cancel")}</button><button className="primary-action" type="button" disabled={!probe || !model || !name.trim() || busy} onClick={() => void start()}>{busy ? <LoaderCircle className="spin" size={15} /> : null}{t("import.confirm")}</button></footer>
+      <footer><button type="button" onClick={() => void close()}>{t("common.cancel")}</button><button className="primary-action" type="button" disabled={disabled || !probe || !model || !name.trim() || busy} onClick={() => void start()}>{busy ? <LoaderCircle className="spin" size={15} /> : null}{t("import.confirm")}</button></footer>
     </section>
   </div>;
 }

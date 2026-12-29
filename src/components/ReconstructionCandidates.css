@@ -1,0 +1,66 @@
+.reconstruction-candidates {
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  padding: 14px 0 20px;
+  border-top: 1px solid var(--line);
+}
+.reconstruction-candidates header, .candidate-row, .candidate-stats, .candidate-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.reconstruction-candidates header { justify-content: space-between; margin-bottom: 8px; font-size: 13px; }
+.reconstruction-candidates header .refresh-action { margin-right: -6px; }
+.candidate-row { padding: 13px 14px; background: var(--inset-surface); }
+.candidate-row + .candidate-row { border-top: 1px solid var(--line); }
+.candidate-overview { flex: 1 1 190px; min-width: 0; }
+.candidate-overview strong { font-size: 13px; font-weight: 600; margin-right: 10px; }
+.candidate-overview > span { color: var(--muted); }
+.candidate-row[data-status="active"] {
+  background: color-mix(in srgb, var(--blue) 6%, transparent);
+  box-shadow: inset 2px 0 var(--blue);
+}
+.candidate-row[data-status="active"] .candidate-overview > span { color: var(--blue-dark); font-weight: 600; }
+.candidate-stats { margin-top: 3px; gap: 2px 14px; font-size: 12px; color: var(--text-secondary, #515b6d); }
+.candidate-stats b { font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
+.candidate-row button {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary, #515b6d);
+  font-size: inherit;
+  padding: 5px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.candidate-row [data-candidate-action="adopt"] { background: var(--paper); border-color: var(--line-dark); color: var(--blue-dark); }
+.candidate-row [data-candidate-action="reject"]:enabled:hover { color: var(--red); }
+.candidate-row button:enabled:hover { background: var(--input-surface); border-color: currentColor; }
+.reconstruction-candidates [role="alert"] { color: var(--danger-text, var(--red)); }
+.candidate-row details { flex-basis: 100%; min-width: 0; }
+.candidate-row summary {
+  width: fit-content;
+  color: var(--text-secondary, #515b6d);
+  font-size: 12px;
+  padding: 2px 0;
+  cursor: pointer;
+}
+.candidate-row summary::marker { font-size: 10px; }
+.candidate-row summary:hover { color: var(--blue-dark); }
+.candidate-row small { display: block; margin-top: 8px; font: 600 12px/1.5 var(--font-sans); }
+.candidate-row ul {
+  list-style: none;
+  margin: 4px 0 10px;
+  padding: 6px 10px;
+  max-height: 136px;
+  overflow-y: auto;
+  font-size: 11px;
+  line-height: 1.8;
+  color: var(--text-secondary, #515b6d);
+  background: var(--control-surface);
+  font-variant-numeric: tabular-nums;
+  user-select: text;
+}
+.camera-positions { display: block; width: 100%; height: 112px; margin: 6px 0; background: var(--control-surface); fill: var(--blue); }
+.candidate-decision .candidate-stats { margin-top: 12px; }

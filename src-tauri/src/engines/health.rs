@@ -1712,7 +1712,9 @@ fn acceleration_diagnostic_path() -> Option<PathBuf> {
     if let Some(root) = crate::project::catalog::INSV_TEST_APP_DATA.get() {
         return Some(root.join("engine-health.log"));
     }
-    #[cfg(windows)]
+    #[cfg(ooosplat_native_qa)]
+    let root = Some(crate::native_qa::data());
+    #[cfg(all(windows, not(ooosplat_native_qa)))]
     let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(target_os = "macos")]
     let root = std::env::var_os("HOME")

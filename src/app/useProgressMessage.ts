@@ -10,7 +10,7 @@ const labels: Record<string, TranslationKey> = {
   reconstructing: 'progress.activeReconstruction', trainingSplats: 'progress.activeTraining',
 };
 const terminalLabels: Record<string, TranslationKey> = {
-  completed: 'stage.completed', failed: 'stage.failed', cancelled: 'stage.cancelled', interrupted: 'status.interrupted',
+  completed: 'stage.completed', failed: 'stage.failed', cancelled: 'stage.cancelled', interrupted: 'status.interrupted', waiting: 'status.waiting',
 };
 
 function validCount(current: number | null | undefined, total: number | null | undefined) {
@@ -32,6 +32,7 @@ export function useProgressMessage(status: string, stage: string | null, events:
   const substage = source?.substage;
   const count = validCount(source?.current, source?.total);
   if (substage === 'panoramaTimestamps' || substage === 'videoTimestamps') return t('progress.panoramaTimestamps');
+  if (source?.unit === 'maskedFramePairs' && count) return t('progress.maskedFramePairs', { current: formatNumber(count.current), total: formatNumber(count.total) });
   if (substage === 'panoramaImagesPreparation' && count) return t('progress.panoramaImagesPreparing', { current: formatNumber(count.current), total: formatNumber(count.total) });
   if (substage === 'panoramaImagesReconstruction' && count) return t('progress.panoramaImagesRegistered', { current: formatNumber(count.current), total: formatNumber(count.total) });
   if (stage === 'reconstructing') {

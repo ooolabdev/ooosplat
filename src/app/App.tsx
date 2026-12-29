@@ -1,9 +1,9 @@
-import { taskStatusLabel, taskProjectSummary } from "./taskPresentation";
+import { taskAwaitingAgent, taskStatusLabel, taskProjectSummary } from "./taskPresentation";
 import { NewTaskRow } from "../components/NewTaskRow";
 import { ProjectRow } from "../components/ProjectRow";
 import { ProjectResultStats } from "../components/ProjectResultStats";
-import { InputAdoptionWarning } from "../components/InputAdoptionWarning";
-import { savedNormalsOnly, TaskConfiguration } from "../components/TaskConfiguration";
+import { GenerationNotices, InputAdoptionWarning } from "../components/InputAdoptionWarning";
+import { savedNormalsOnly, TaskConfiguration, type TaskConfigurationProps } from "../components/TaskConfiguration";
 import { savedTaskInputs, useTaskProjectDetail } from "./useTaskProjectDetail";
 import { GeometryAssistanceSwitch } from "../components/GeometryAssistanceSwitch";
 import { FrameSamplingControl } from '../components/FrameSamplingControl';
@@ -15,12 +15,16 @@ import { maskSelectionIssue } from '../lib/materialMasks';
 import { analysesForDraft, inputsForDraft, maskSelectionForDraft, retainedMaterialGroups, sameMaterialGroup } from './materialMaskDraft';
 import { EngineStatusPopover } from '../components/EngineStatusPopover';
 import { isProgressEvent, stagePercent } from '../lib/progressState';
-import { TaskProgress } from "../components/TaskProgress";
+import { StandaloneProgress, TaskProgress } from "../components/TaskProgress";
 import { MapperConnectionHintContent, prepareMapperConnectionHint, type PreparedMapperConnectionHint } from "../components/MapperConnectionHint";
 import { HistoricalTaskProgress } from '../components/HistoricalTaskProgress';
 import { taskIsActive } from "../types/tasks";
 import { SharedTaskDetail } from "../components/SharedTaskDetail";
 import { useSharedTasks } from "./useSharedTasks";
+import { useDesktopControl } from "./useDesktopControl";
+import { activeExecution, agentParticipated, executionRecords, latestProjectOperations, projectExecutions, projectTasks } from "./executionHistory";
+import { DesktopControlIssue, DesktopControlToggle, DesktopExitDialog, useExecutionLabels } from "../components/DesktopControl";
+import { FrameStats, type ProjectHistoryProps } from "../components/TaskHistory";
 import { useProgressMessage } from "./useProgressMessage";
 import { useTaskActivityLog } from './useTaskActivityLog';
 import { useGpsDetection } from './useGpsDetection';
@@ -34,7 +38,7 @@ import {
 import packageMetadata from "../../package.json";
 import { WindowControls, currentWindowChrome, windowChromeClass } from "../components/WindowControls";
 import { TelemetryPreferences } from "../components/TelemetryPreferences";
-import { SettingsDialog } from "../components/SettingsDialog";
+import { SettingsDialog, type SettingsStart } from "../components/SettingsDialog";
 import { UpdateNoticeDialog, UpdateSettingsRow } from "../components/UpdateNotice";
 import { useUpdateNotice } from "./useUpdateNotice";
 import { ErrorReportDialog } from "../components/ErrorReportDialog";
@@ -44,7 +48,7 @@ import { taskFailureContext, type FailureContext } from "../lib/pipelineError";
 import { GaussianImportDialog } from "../components/GaussianImportDialog";
 import { UnsupportedInputDialog } from "../components/UnsupportedInputDialog";
 import { inputAdmissionMessageKey, inputAdmissionReason, type InputAdmissionReason } from "../lib/inputAdmission";
-import { isTaskAdmissionConflict } from '../lib/taskAdmission';
+import { isTaskAdmissionConflict, isTaskWaiting } from '../lib/taskAdmission';
 import { ImportedProjectDetails } from "../components/ImportedProjectDetails";
 import {
   cancelPipeline, checkColmapAcceleration, classifyDroppedInput, confirmAndDeleteProject,
@@ -113,6 +117,12 @@ const timestampOf = (value: string | null | undefined): number => {
   const parsed = value ? Date.parse(value) : Number.NaN;
   return Number.isFinite(parsed) ? parsed : 0;
 };
+
+function groupTaskRows<T>(rows: T[], groupFor: (row: T) => TaskGroupKey) {
+  const groups: Record<TaskGroupKey, T[]> = { new: [], completed: [], unfinished: [] };
+  for (const row of rows) groups[groupFor(row)].push(row);
+  return groups;
+}
 
 const loadTaskGroupVisibility = (): TaskGroupVisibility => {
   try {
@@ -275,7 +285,7 @@ const resumedProjectSummary = (result: PipelineResult, project: ProjectSummary):
 });
 const parentPath = (path: string) => path.replace(/[\\/][^\\/]+[\\/]?$/, "") || path;
 const qualityKey: Record<Quality, TranslationKey> = { fast: "quality.fast", balanced: "quality.balanced", high: "quality.high" };
-const statusKey: Record<ProjectStatus, TranslationKey> = { running: "status.running", completed: "status.completed", failed: "status.failed", cancelled: "status.cancelled", interrupted: "status.interrupted" };
+const statusKey: Record<ProjectStatus, TranslationKey> = { running: "status.running", completed: "status.completed", failed: "status.failed", cancelled: "status.cancelled", interrupted: "status.interrupted", waiting: "status.waiting" };
 const readSavedNumber = (key: string, fallback: number) => {
   try {
     const value = Number(window.localStorage.getItem(key));
@@ -313,6 +323,11 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   const appearance = useAppearance(initialAppearance);
   const { locale, t, toggleLocale } = useI18n();
   const store = useAppStore();
+  const desktop = useDesktopControl();
+  const labels = useExecutionLabels();
+  const controlRevision = desktop.snapshot?.revision;
+  const controlArgs: [] | [number] = controlRevision == null ? [] : [controlRevision];
+  const desktopBusy = Boolean(desktop.snapshot?.active || desktop.snapshot?.settling);
   const { tasks: sharedTasks, syncError: taskSyncError, refreshTasks, initialSnapshotReady } = useSharedTasks();
   const loadGaussian = useGaussianTransformStore((state) => state.load);
   const closeGaussian = useGaussianTransformStore((state) => state.close);
@@ -384,13 +399,13 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   const [failureDialogAction, setFailureDialogAction] = useState<"logs" | null>(null);
   const [showZoomControls, setShowZoomControls] = useState(false);
   const [telemetryPreferences, setTelemetryPreferences] = useState<TelemetryPreferencesState | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsStart, setSettingsStart] = useState<"interface" | "components">("interface");
-  const closeSettings = useCallback(() => setSettingsOpen(false), []);
+  const [settingsStart, setSettingsStart] = useState<SettingsStart | null>(null);
+  const settingsOpen = settingsStart !== null;
+  const closeSettings = useCallback(() => setSettingsStart(null), []);
   const updates = useUpdateNotice();
   const checkUpdatesManually = async () => {
     const result = await updates.check(true);
-    if (result?.status === "updateAvailable") setSettingsOpen(false);
+    if (result?.status === "updateAvailable") closeSettings();
   };
   const [uiPreferences, setUiPreferences] = useState(loadUiPreferences);
   const aliases = useProjectAliases();
@@ -447,14 +462,25 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   const gaussianImportSelectionRef = useRef(gaussianImportSelectionId);
   gaussianImportSelectionRef.current = gaussianImportSelectionId;
   const inputModalOpen = useRef(false);
-  inputModalOpen.current = Boolean(unsupportedInput || gaussianImportSelectionId || preflight || settingsOpen || failurePresentation || showCancellationOverlay || (telemetryPreferences && !telemetryPreferences.consentDecided));
+  inputModalOpen.current = Boolean(!desktop.writable || unsupportedInput || gaussianImportSelectionId || preflight || settingsOpen || failurePresentation || showCancellationOverlay || (telemetryPreferences && !telemetryPreferences.consentDecided));
   const drafts = taskWorkspace.drafts;
   const catalog = useMemo(() => new Map(store.projects.map(project => [project.id, project])), [store.projects]);
   const selectedTask = taskWorkspace.selected;
-  const selectedSharedTask = selectedTask.kind === "task" ? sharedTasks[selectedTask.id] : selectedTask.kind === "project" ? Object.values(sharedTasks).find(task => task.project_id === selectedTask.id && !task.project_deleted) : null;
-  const submittedTasks=Object.values(sharedTasks).filter(task=>!task.project_deleted).sort((a,b)=>b.created_at.localeCompare(a.created_at));
-  const submittedNew=submittedTasks.filter(task=>task.status==="created"||taskIsActive(task));
-  const activeProjectIds = new Set(submittedNew.filter(taskIsActive).map(task => task.project_id));
+  const submittedTasks = useMemo(() => projectTasks(sharedTasks), [sharedTasks]);
+  const selectedSharedTask = selectedTask.kind === "task" ? sharedTasks[selectedTask.id] : selectedTask.kind === "project" ? submittedTasks.find(task => task.project_id === selectedTask.id) : null;
+  const submittedGroup = (task: import("../types/tasks").SharedTask): TaskGroupKey => {
+    const project = task.project_id && catalog.get(task.project_id);
+    // Once a model has been adopted, the catalog owns its availability independently of the original run.
+    if (project && project.adoptedArtifactId) {
+      return project.status === "completed" && project.finalPly ? "completed" : "unfinished";
+    }
+    if (task.status === "created" || taskIsActive(task)) return "new";
+    return task.status === "completed" ? "completed" : "unfinished";
+  };
+  const { new: submittedNew, completed: submittedCompleted, unfinished: submittedUnfinished } = groupTaskRows(submittedTasks, submittedGroup);
+  const liveOperation = desktop.snapshot?.operations.find(item => item.operationId === desktop.snapshot?.active);
+  const activeProjectIds = new Set(submittedTasks.filter(taskIsActive).map(task => task.project_id));
+  if (liveOperation?.projectId) activeProjectIds.add(liveOperation.projectId);
   if (activeProjectId) activeProjectIds.add(activeProjectId);
   const editingUnavailable = Boolean(editingRecord && (activeProjectIds.has(editingRecord.projectId)
     || (editingRecord.taskId ? sharedTasks[editingRecord.taskId]?.project_id !== editingRecord.projectId
@@ -474,12 +500,14 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     window.addEventListener("keydown", renameSelection);
     return () => window.removeEventListener("keydown", renameSelection);
   }, []);
-  const submittedCompleted=submittedTasks.filter(task=>task.status==="completed");
-  const submittedUnfinished=submittedTasks.filter(task=>!["created","completed"].includes(task.status)&&!taskIsActive(task));
-  const visibleDrafts=drafts.filter(draft=>!sharedTasks[draft.id]);
+  const externalTaskIds = useRef(new Set<string>());
+  externalTaskIds.current = new Set(Object.values(sharedTasks)
+    .filter(task => task.source === 'cli' || task.source === 'mcp' || task.agent_created).map(task => task.task_id));
   const submittedIdsRef = useRef(new Set<string>());
-  submittedIdsRef.current = new Set(Object.keys(sharedTasks));
-  const submittedIdsKey = Object.keys(sharedTasks).sort().join('|');
+  submittedIdsRef.current = new Set(Object.values(sharedTasks)
+    .filter(task => !externalTaskIds.current.has(task.task_id)).map(task => task.task_id));
+  const submittedIdsKey = [...submittedIdsRef.current].sort().join('|');
+  const visibleDrafts = drafts.filter(draft => !submittedIdsRef.current.has(draft.id));
   const selectedDraft = selectedTask.kind === "draft" ? drafts.find((draft) => draft.id === selectedTask.id) ?? null : null;
   const selectedHasVideoInput = selectedDraft?.inputs
     ? selectedDraft.inputs.mode === 'materials' && selectedDraft.inputs.items.some(item => item.source.kind === 'video' && !!item.source.path)
@@ -492,14 +520,14 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   const detailContextKey = selectedSharedTask ? `task:${selectedSharedTask.task_id}` : selectedDraft ? `draft:${selectedDraft.id}` : selectedProject ? `project:${selectedProject.id}` : "global";
   const missingEngines = store.engines.filter((engine) => !engineReady(engine));
   const generationReady = engineCheckComplete && initialSnapshotReady && overviewReady && missingEngines.length === 0;
-  const sharedProjectIds = new Set(Object.values(sharedTasks).filter(task => !task.project_deleted).map(task => task.project_id));
-  const completed = store.projects.filter(project => project.status === "completed" && !sharedProjectIds.has(project.id));
-  const completedRows = [
-    ...submittedCompleted.map(task => ({ kind: "task" as const, id: task.task_id, time: timestampOf(task.result?.completedAt ?? task.updated_at), task })),
-    ...completed.map(project => ({ kind: "project" as const, id: project.id, time: timestampOf(project.completedAt ?? project.createdAt), project })),
-  ].sort((left, right) => right.time - left.time || right.id.localeCompare(left.id));
-  const unfinished = useMemo(() => store.projects.filter((project) => project.status !== "completed" && !sharedProjectIds.has(project.id) && !drafts.some((draft) => draft.running && (draft.linkedProjectId === project.id || draft.id === project.workspaceTaskId))), [drafts, store.projects, sharedTasks]);
-  const projectSyncKey = Object.values(sharedTasks).filter(task => task.project_id && !task.project_deleted)
+  const catalogProjects = useMemo(() => {
+    const sharedProjectIds = new Set(submittedTasks.map(task => task.project_id));
+    return store.projects.filter(project => !sharedProjectIds.has(project.id) && (project.status === "completed" ||
+      !drafts.some(draft => draft.running && (draft.linkedProjectId === project.id || draft.id === project.workspaceTaskId))));
+  }, [drafts, store.projects, submittedTasks]);
+  const activitySyncKey = desktop.snapshot?.operations.filter(item => item.projectId)
+    .map(item => [item.projectId, item.operationId, item.status].join(":")).join("|") ?? "";
+  const projectSyncKey = (desktop.snapshot?.catalogRevision ? desktop.snapshot.catalogRevision + ':' : '') + activitySyncKey + ";" + Object.values(sharedTasks).filter(task => task.project_id && !task.project_deleted)
     .map(task => `${task.project_id}:${task.run_id}:${task.status}`).sort().join("|");
   const lastProjectSyncKey = useRef<string | null>(null);
   useEffect(() => {
@@ -509,13 +537,13 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     if (lastProjectSyncKey.current === null) { lastProjectSyncKey.current = projectSyncKey; return; }
     if (!overviewReady || lastProjectSyncKey.current === projectSyncKey) return;
     lastProjectSyncKey.current = projectSyncKey;
-    if (!projectSyncKey) return;
+    if (projectSyncKey === ";" && !desktop.enabled) return;
     let disposed = false;
     void getProjectOverview().then(overview => {
       if (!disposed) useAppStore.getState().setProjects(overview.projects);
     }).catch(() => { /* Shared snapshots still supply status and results; manual refresh retries metadata. */ });
     return () => { disposed = true; };
-  }, [projectSyncKey, initialSnapshotReady, overviewReady]);
+  }, [projectSyncKey, initialSnapshotReady, overviewReady, desktop.enabled]);
   const progressEvent = useMemo(() => {
     if (!store.latestEvent || !["failed", "cancelled"].includes(store.latestEvent.stage)) return store.latestEvent;
     return [...store.events].reverse().find((event) => isProgressEvent(event) && !["failed", "cancelled"].includes(event.stage)) ?? null;
@@ -528,11 +556,11 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     () => queuedDraftIds(drafts, activeDraftId, autoRunNext, Boolean(store.projectsRoot) && generationReady),
     [activeDraftId, autoRunNext, drafts, generationReady, store.projectsRoot],
   );
-  const runBusy = isRunning || runGateBusy;
+  const runBusy = isRunning || runGateBusy || desktopBusy || !desktop.writable;
   const [continuationSelections, setContinuationSelections] = useState<Record<string, GpuSelection>>({});
   const resumeContext = selectedSharedTask && !taskIsActive(selectedSharedTask) && selectedSharedTask.status !== "completed"
     ? { key: `task:${selectedSharedTask.task_id}`, saved: selectedSharedTask.gpu_selection, resolved: selectedSharedTask.resolved_hardware, frozen: Boolean(selectedSharedTask.resolved_hardware) }
-    : !selectedSharedTask && selectedProject && selectedProject.status !== "completed" && selectedProject.status !== "running"
+    : !selectedSharedTask && selectedProject && selectedProject.taskKind !== "steps" && selectedProject.status !== "completed" && selectedProject.status !== "running"
       && projectDetail?.project.id === selectedProject.id
       ? { key: `project:${selectedProject.id}`, saved: projectDetail.gpuSelection, resolved: projectDetail.resolvedHardware, frozen: Boolean(projectDetail.resolvedHardware) }
       : null;
@@ -550,7 +578,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     // Reuse the core check's Brush CLI verification. Model and inventory reads
     // run in parallel with it, and qualification does not need historical files.
     engineCheckComplete && (runtimeReady || initialSnapshotReady) && viewMode === "tasks" && !runBusy && !settingsOpen
-      && !openingPreviewProjectId && !closingPreviewProjectId && !selectedDraft?.running && !sharedTasks[selectedDraft?.id ?? ""],
+      && !openingPreviewProjectId && !closingPreviewProjectId && !selectedDraft?.running && !submittedIdsRef.current.has(selectedDraft?.id ?? ""),
     settingsOpen, resumeContext
       ? [resumeContext.resolved?.selection ?? resumeContext.saved, resumeContext.frozen ? undefined : continuationSelections[resumeContext.key]]
       : [], continuationNormalsOnly);
@@ -565,9 +593,8 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       setTaskWorkspace(workspace => {
         // Match the visible new-task list: submitted new/active tasks first,
         // then the editable drafts in their saved order.
-        const firstTask = Object.values(sharedTasks).filter(task => !task.project_deleted && (task.status === "created" || taskIsActive(task)))
-          .sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
-        const firstDraft = workspace.drafts.find(draft => !sharedTasks[draft.id]);
+        const firstTask = submittedNew[0];
+        const firstDraft = workspace.drafts.find(draft => !submittedIdsRef.current.has(draft.id));
         const selected: TaskSelection | null = firstTask ? { kind: "task", id: firstTask.task_id }
           : firstDraft ? { kind: "draft", id: firstDraft.id } : null;
         if (selected) return workspace.selected.kind === selected.kind && workspace.selected.id === selected.id
@@ -578,10 +605,10 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       });
       return;
     }
-    setTaskWorkspace(workspace => workspace.selected.kind === "draft" && sharedTasks[workspace.selected.id]
+    setTaskWorkspace(workspace => workspace.selected.kind === "draft" && submittedIdsRef.current.has(workspace.selected.id)
       ? { ...workspace, selected: { kind: "task", id: workspace.selected.id } }
       : workspace);
-  }, [initialSnapshotReady, overviewReady, sharedTasks]);
+  }, [initialSnapshotReady, overviewReady, submittedTasks, catalog]);
 
   const mutateTaskWorkspace = useCallback((updater: (workspace: typeof taskWorkspace) => typeof taskWorkspace) => {
     const previous = taskWorkspaceRef.current;
@@ -703,7 +730,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   }, []);
 
   const claimRunGate = useCallback(() => {
-    if (pipelineCommandPending.current || useAppStore.getState().phase === "running") return false;
+    if (!desktop.canStart(controlRevision) || pipelineCommandPending.current || useAppStore.getState().phase === "running") return false;
     // A new operation supersedes a failure that has not yet been presented.
     invalidateFailurePreparation();
     pipelineCommandPending.current = true;
@@ -711,7 +738,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     hardware.interrupt();
     setRunGateBusy(true);
     return true;
-  }, [hardware.interrupt, invalidateFailurePreparation]);
+  }, [controlRevision, desktop.canStart, hardware.interrupt, invalidateFailurePreparation]);
 
   const releaseRunGate = useCallback(() => {
     pipelineCommandPending.current = false;
@@ -724,12 +751,28 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     setAutoRunNext(enabled);
   }, []);
 
-  async function refreshAfterTaskConflict() {
+  const queueControlRevision = useRef(controlRevision);
+  useEffect(() => {
+    const switched = queueControlRevision.current != null && queueControlRevision.current !== controlRevision;
+    queueControlRevision.current = controlRevision;
+    if (switched || desktop.snapshot?.agent || desktop.snapshot?.settling || desktop.syncFailed || desktop.closeRequested) {
+      setAutoQueueEnabled(false);
+      queueIssueDraftIdRef.current = null;
+      setQueueInputNotice(null);
+    }
+  }, [controlRevision, desktop.snapshot?.agent, desktop.snapshot?.settling, desktop.syncFailed, desktop.closeRequested, setAutoQueueEnabled]);
+
+  const stopDesktopExecution = () => {
+    if (activeDraftId && desktop.snapshot?.active === activeDraftId && autoRunNextRef.current) setAutoQueueEnabled(false);
+    return desktop.stop();
+  };
+
+  async function refreshStoppedCommand() {
     const command = pipelineCommandRevision.current;
     setAutoQueueEnabled(false);
     queueIssueDraftIdRef.current = null;
     setQueueInputNotice(null);
-    const refreshed = await refreshTasks().catch(() => null);
+    const [refreshed] = await Promise.all([refreshTasks().catch(() => null), desktop.refresh()]);
     const current = useAppStore.getState();
     // Only retire this command's optimistic start after a successful snapshot
     // proves no task is active. New live events and failed refreshes win.
@@ -860,7 +903,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   }
 
   async function checkQueueInputs(enable: boolean) {
-    if (queueCheckingRef.current || preflightRef.current) return;
+    if (!desktop.writable || queueCheckingRef.current || preflightRef.current) return;
     queueCheckingRef.current = true;
     setQueueChecking(true);
     setQueueInputNotice(null);
@@ -975,15 +1018,15 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   const relinkImportedSource = useCallback(async (projectId: string) => {
     try {
       const selection = await selectGaussianImportSource("file");
-      if (!selection) return;
-      const updated = await relinkImportedProject(projectId, selection.selectionId);
+      if (!selection || !desktop.canStart(controlRevision)) return;
+      const updated = await relinkImportedProject(projectId, selection.selectionId, controlRevision);
       const projects = useAppStore.getState().projects;
       useAppStore.getState().setProjects(projects.map(item => item.id === updated.id ? updated : item));
       setProjectDetail(null);
     } catch (error) {
       setProjectActionError({ projectId, message: messageOf(error), occurredAt: Date.now() });
     }
-  }, [messageOf]);
+  }, [messageOf, desktop.canStart, controlRevision]);
 
   const removeDraft = useCallback((id: string) => {
     queueRevisionRef.current += 1;
@@ -1159,7 +1202,11 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     const runtime = await getAppRuntimeStatus();
     const appState = useAppStore.getState();
     appState.setTaskColmapAcceleration(runtime.taskAcceleration ?? null);
-    if (runtime.pipelineRunning) {
+    // Legacy browser callers may lack a workspace id. An external desktop
+    // operation must never claim whichever editable draft happens to be open.
+    const localRun = !desktop.enabled || taskWorkspaceRef.current.drafts.some(draft =>
+      draft.id === runtime.pipelineWorkspaceTaskId && !externalTaskIds.current.has(draft.id));
+    if (runtime.pipelineRunning && localRun) {
       runElapsedOffset.current = runtime.pipelineElapsedOffsetMs ?? 0;
       const runElapsed = runtime.pipelineRunElapsedMs ?? 0;
       runStartedAt.current = Date.now() - runElapsed;
@@ -1180,14 +1227,14 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
             : { ...draft, running: false }),
         };
       });
-    } else {
+    } else if (!runtime.pipelineRunning && !pipelineCommandPending.current) {
       setTaskWorkspace((workspace) => ({
         ...workspace,
         drafts: workspace.drafts.map((draft) => draft.running ? { ...draft, running: false } : draft),
       }));
     }
-    setActiveProjectId(runtime.pipelineProjectId ?? null);
-    if (!runtime.pipelineRunning && !pipelineCommandPending.current) {
+    if (localRun) setActiveProjectId(runtime.pipelineProjectId ?? null);
+    if (!runtime.pipelineRunning && !pipelineCommandPending.current && !(appState.liveTask && taskIsActive(appState.liveTask))) {
       runStartedAt.current = null;
       if (appState.phase === "running") appState.setPhase("idle");
       clearCancellationFeedback();
@@ -1206,7 +1253,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     }
     setRuntimeReady(true);
     return runtime;
-  }, [clearCancellationFeedback, closeGaussian, viewMode]);
+  }, [clearCancellationFeedback, closeGaussian, viewMode, desktop.enabled]);
 
   const refreshSystemAcceleration = useCallback(async (isCurrent: () => boolean) => {
     if (!isCurrent() || pipelineRunningRef.current || pipelineCommandPending.current) return;
@@ -1226,7 +1273,8 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
         store.setPlannerEnabled(plannerDefault);
         store.setProjects(overview.projects);
         setTaskWorkspace((workspace) => {
-          const linked = new Set(overview.projects.map((project) => project.workspaceTaskId).filter(Boolean));
+          const linked = new Set(overview.projects.map((project) => project.workspaceTaskId)
+            .filter(id => id && !externalTaskIds.current.has(id)));
           let drafts = workspace.drafts
             .filter((draft) => !linked.has(draft.id))
             .map((draft) => draft.plannerDefaultPending
@@ -1244,7 +1292,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
             const first = drafts.find(draft => !draft.running && !draft.linkedProjectId) ?? drafts[0];
             return { ...workspace, drafts, selected: { kind: "draft", id: first.id }, nextOrdinal };
           }
-          const promotedProject = workspace.selected.kind === "draft"
+          const promotedProject = workspace.selected.kind === "draft" && linked.has(workspace.selected.id)
             ? overview.projects.find((project) => project.workspaceTaskId === workspace.selected.id)
             : null;
           const selectedExists = workspace.selected.kind === "draft"
@@ -1382,13 +1430,13 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       })
       .finally(() => { if (!cancelled) setProjectDetailLoading(false); });
     const selected = useAppStore.getState().projects.find((project) => project.id === selectedTask.id);
-    if (selected?.status !== "completed") {
+    if (selected && selected.status !== "completed" && selected.taskKind !== "steps") {
       void estimateProjectRuntime(selectedTask.id)
         .then((value) => { if (!cancelled) setProjectEstimate({ projectId: selectedTask.id, value }); })
         .catch(() => undefined);
     }
     return () => { cancelled = true; };
-  }, [selectedTask.kind, selectedTask.id, activeProjectId, isRunning, messageOf, selectedSharedTask?.task_id]);
+  }, [selectedTask.kind, selectedTask.id, activeProjectId, isRunning, messageOf, selectedSharedTask?.task_id, selectedProject?.adoptedArtifactId]);
 
   useEffect(() => {
     if (viewMode !== "tasks") return;
@@ -1757,8 +1805,9 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     return <div ref={inputDropZoneRef} className={`material-drop-zone${inputDropActive ? ' material-drop-active' : ''}`}>
       <MaterialInputs key={draft.id} inputs={inputsForDraft(draft)} discovery={draft.colmapDiscovery} analyses={analysesForDraft(draft)}
         colmapBlocked={draft.inputRejection === 'colmap_disabled'}
-        errors={draft.inputErrors} checking={draft.inputChecking || draft.needsValidation} disabled={draft.running} dragActive={inputDropActive}
+        errors={draft.inputErrors} checking={draft.inputChecking || draft.needsValidation} disabled={draft.running || !desktop.editable} dragActive={inputDropActive}
         maskControls={{
+          controlRevision,
           gpu: hardware.selectionFor(draft),
           colmapHasAlpha: draft.colmapInspection?.sourceHasAlpha,
           onChange: (id, masks) => changeDraftMasks(draft.id, id, masks),
@@ -2073,6 +2122,12 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
 
   const requestCancellation = async () => {
     if (!isRunning || isCancellationRequested) return;
+    if (desktop.enabled) {
+      if (store.liveTask && desktop.snapshot?.active === store.liveTask.task_id
+        && desktop.snapshot.activeRunId === store.liveTask.run_id) await stopDesktopExecution();
+      else await desktop.refresh();
+      return;
+    }
     if (activeDraftId && autoRunNextRef.current) setAutoQueueEnabled(false);
     setIsCancellationRequested(true);
     cancellationOverlayTimer.current = window.setTimeout(() => {
@@ -2109,7 +2164,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       updateDraft(draft.id, { error: messageOf(error) });
       preflightAnswers = null;
     }
-    if (!preflightAnswers) {
+    if (!preflightAnswers || !desktop.canStart(controlRevision)) {
       releaseRunGate();
       if (autoRunNextRef.current) setAutoQueueEnabled(false);
       return;
@@ -2153,7 +2208,12 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     let nextIndex = 0;
     try {
       const options=draft.kind==='reshoot'?{condition:preflightAnswers[`${draft.id}:reshootCondition`] as import('../types/pipeline').ReshootCondition,allowFallback:draft.autoRetryEnabled,sourceIdentity:draft.reshootSource!.sourceIdentity!,inputIdentity:JSON.stringify(Object.values(draft.inputAnalyses??{}).map(a=>a.identity)),projection:'perspective' as const,imageMatchingStrategy:'exhaustive' as const}:undefined;
-      const result = draft.inputs?await startInputsPipeline(confirmedInputs(draft,preflightAnswers),draft.quality,store.projectsRoot,draft.id,executionPolicy,draft.sourceProjectId,options,gpuSelection):await startPipeline(draft.inputPath, draft.quality, store.projectsRoot, true, draft.id, resolvedProjection(taskWorkspaceRef.current.drafts.find(item => item.id === draft.id) ?? draft), draft.projectionDetection?.sourceIdentity, imageMatchingStrategy(draft, preflightAnswers), executionPolicy,gpuSelection);
+      const result = draft.inputs
+        ? await startInputsPipeline(confirmedInputs(draft, preflightAnswers), draft.quality, store.projectsRoot, draft.id,
+          executionPolicy, draft.sourceProjectId, options, gpuSelection, ...controlArgs)
+        : await startPipeline(draft.inputPath, draft.quality, store.projectsRoot, true, draft.id,
+          resolvedProjection(taskWorkspaceRef.current.drafts.find(item => item.id === draft.id) ?? draft),
+          draft.projectionDetection?.sourceIdentity, imageMatchingStrategy(draft, preflightAnswers), executionPolicy, gpuSelection, ...controlArgs);
       setLiveElapsedMs((current) => Math.max(current, result.durationMs));
       store.setResult(result);
       store.setPhase("completed");
@@ -2166,9 +2226,9 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       if (queueIssueDraftId && taskWorkspaceRef.current.drafts.some(item => item.id === queueIssueDraftId)) selectDraft(queueIssueDraftId);
     } catch (error) {
       if (handleGeometryAdmission(error, latestDraft, gpuSelection)) return;
-      if (isTaskAdmissionConflict(error)) {
-        store.setError(messageOf(error));
-        await refreshAfterTaskConflict();
+      if (isTaskWaiting(error) || isTaskAdmissionConflict(error)) {
+        if (!isTaskWaiting(error)) store.setError(messageOf(error));
+        await refreshStoppedCommand();
         return;
       }
       if (runStartedAt.current != null) {
@@ -2225,8 +2285,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     setAutoQueueEnabled(false);
     queueIssueDraftIdRef.current = null;
     setQueueInputNotice(null);
-    const savedTask = Object.values(sharedTasks)
-      .find(task => task.project_id === project.id && !task.project_deleted);
+    const savedTask = submittedTasks.find(task => task.project_id === project.id);
     let detail = projectDetail?.project.id === project.id ? projectDetail : null;
     if (!savedTask && !detail) {
       // A row's Continue action can precede the async detail render. Read
@@ -2243,8 +2302,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     const gpuSelection = choice.selection;
     // Bind the displayed execution before any asynchronous refresh. Only old
     // catalog-only projects without a task record use the project-ID adapter.
-    const boundRunId = expectedRunId ?? Object.values(sharedTasks)
-      .find(task => task.project_id === project.id && !task.project_deleted)?.run_id ?? undefined;
+    const boundRunId = expectedRunId ?? savedTask?.run_id ?? undefined;
     selectProject(project);
     setProjectActionError(null);
     setActiveProjectId(project.id);
@@ -2257,13 +2315,16 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     } catch {
       store.setEstimate(null);
     }
+    if (!desktop.canStart(controlRevision)) {
+      setActiveProjectId(null);
+      releaseRunGate();
+      return;
+    }
     setFailureDialog(null);
     store.beginRun();
     let completedProject: ProjectSummary | null = null;
     try {
-      const result = boundRunId
-        ? await resumePipeline(project.id, boundRunId, gpuSelection)
-        : await resumePipeline(project.id, undefined, gpuSelection);
+      const result = await resumePipeline(project.id, boundRunId, gpuSelection, ...controlArgs);
       setLiveElapsedMs((current) => Math.max(current, result.durationMs));
       store.setResult(result);
       store.setPhase("completed");
@@ -2272,9 +2333,9 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       await refreshCompletedProject(completedProject);
       await refreshTasks();
     } catch (error) {
-      if (isTaskAdmissionConflict(error)) {
-        setProjectActionError({ projectId: project.id, message: messageOf(error), occurredAt: Date.now() });
-        await refreshAfterTaskConflict();
+      if (isTaskWaiting(error) || isTaskAdmissionConflict(error)) {
+        if (!isTaskWaiting(error)) setProjectActionError({ projectId: project.id, message: messageOf(error), occurredAt: Date.now() });
+        await refreshStoppedCommand();
         return;
       }
       const backendElapsed = useAppStore.getState().latestEvent?.elapsedMs ?? 0;
@@ -2307,7 +2368,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     setDeletingProjectId(project.id);
     try {
       await reconcileRuntimeState();
-      if (await confirmAndDeleteProject(project, undefined, aliases.get(project.id) ?? project.name)) {
+      if (await confirmAndDeleteProject(project, undefined, aliases.get(project.id) ?? project.name, controlRevision)) {
         aliases.save(project.id, null);
         await refreshProjects();
         await refreshTasks();
@@ -2387,7 +2448,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     try {
       closeGaussian();
       if (previous) await withTimeout(releasePreviewSession(previous), PREVIEW_CLOSE_TIMEOUT_MS, t("error.previewCleanupTimeout"));
-      const descriptor = await prepareGaussianPreview(project.id);
+      const descriptor = desktop.writable ? await prepareGaussianPreview(project.id) : await prepareGaussianPreview(project.id, true);
       releasedPreviewProjects.current.delete(project.id);
       loadGaussian(descriptor);
       const sessionId = ++previewSessionSequence.current;
@@ -2456,7 +2517,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       if (!current || current.inputChecking || current.maskSelectionPending || preflightSnapshot(current) !== preflightSnapshot(confirmedDraft) || useAppStore.getState().projectsRoot !== store.projectsRoot) throw new Error(t('preflight.changed'));
       gpuSelection = hardware.selectionFor(current) ?? null;
       if (!gpuSelection) { if (autoRunNextRef.current) setAutoQueueEnabled(false); return; }
-      if (!canStartWithAssistance(current, gpuSelection)) return;
+      if (!canStartWithAssistance(current, gpuSelection) || !desktop.canStart(controlRevision)) return;
       confirmedDraft = current;
       updateDraft(draft.id, { gpuSelection });
       preflightPassed = true;
@@ -2499,7 +2560,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
           imageMatchingStrategy: imageMatchingStrategy(confirmedDraft,reshootAnswers!),
         },
         gpuSelection,
-      });
+      }, ...controlArgs);
       store.setResult(result);
       store.setPhase("completed");
       succeeded = true;
@@ -2509,9 +2570,9 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       await refreshCompletedProject(promotion.project);
     } catch (error) {
       if (handleGeometryAdmission(error, confirmedDraft, gpuSelection)) return;
-      if (isTaskAdmissionConflict(error)) {
-        store.setError(messageOf(error));
-        await refreshAfterTaskConflict();
+      if (isTaskWaiting(error) || isTaskAdmissionConflict(error)) {
+        if (!isTaskWaiting(error)) store.setError(messageOf(error));
+        await refreshStoppedCommand();
         return;
       }
       const admission = inputAdmissionReason(error);
@@ -2553,10 +2614,13 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
 
   async function continueAutoQueue(nextIndex: number): Promise<void> {
     if (queueCompletionRef.current) await queueCompletionRef.current;
+    if (autoRunNextRef.current && desktop.enabled) await desktop.refresh();
     while (autoRunNextRef.current) {
       if (queueCompletionRef.current) { await queueCompletionRef.current; if (!autoRunNextRef.current) return; }
+      if (!desktop.canStart(controlRevision)) { setAutoQueueEnabled(false); return; }
       await checkQueueInputs(false);
       if (!autoRunNextRef.current) return;
+      if (!desktop.canStart(controlRevision)) { setAutoQueueEnabled(false); return; }
       const revision = queueRevisionRef.current;
       let candidate = taskWorkspaceRef.current.drafts[nextIndex];
       if (!candidate || !candidate.inputPath || !store.projectsRoot) {
@@ -2571,6 +2635,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
         else if (candidate.sourceProjectId) await analyzeReshoot(candidate.id, candidate.sourceProjectId, candidate.inputPath, candidate.inputType);
       }
       if (!autoRunNextRef.current) return;
+      if (!desktop.canStart(controlRevision)) { setAutoQueueEnabled(false); return; }
       if (revision !== queueRevisionRef.current) continue;
       candidate = taskWorkspaceRef.current.drafts[nextIndex];
       const enginesReady = useAppStore.getState().engines.every(engineReady);
@@ -2586,7 +2651,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
 
   useEffect(() => {
     const draft = selectedDraft;
-    if (!initialSnapshotReady || !overviewReady || !draft?.needsValidation || draft.running || sharedTasks[draft.id]) return;
+    if (!initialSnapshotReady || !overviewReady || !draft?.needsValidation || draft.running || submittedIdsRef.current.has(draft.id)) return;
     if (draft.kind === "generation") {
       if (draft.inputPath) void analyze(draft.id, draft.inputPath, draft.quality, draft.plannerEnabled);
       return;
@@ -2651,8 +2716,8 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   }, [releasePreviewSession]);
 
   const selectedShowsLiveRun = (isRunning || store.events.length > 0) && (
-    (selectedTask.kind === "draft" && selectedTask.id === activeDraftId)
-    || (selectedTask.kind === "project" && selectedTask.id === activeProjectId)
+    (selectedTask.kind === "draft" && selectedTask.id === activeDraftId && (!store.liveTask || store.liveTask.task_id === activeDraftId))
+    || (selectedTask.kind === "project" && selectedTask.id === activeProjectId && (!store.liveTask || store.liveTask.project_id === activeProjectId))
   );
   const trainingRemainingSeconds = selectedShowsLiveRun
     ? liveTrainingRemainingSeconds(store.latestRuntime, isRunning, Date.now())
@@ -2664,23 +2729,30 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   const detailErrorBanner = visibleDetailError
     ? <div className="inline-error detail-error" role="alert"><CircleAlert size={16} /><CompactError message={visibleDetailError.message} context={visibleDetailError.errorContext} />{detailErrorDismissible && <button type="button" onClick={closeVisibleDetailError}>{t("common.close")}</button>}</div>
     : null;
-  const projectConfigurationDetails = selectedProject && projectDetail
-    ? projectDetail.imported
-      ? <ImportedProjectDetails detail={projectDetail} onRevealSource={() => void revealImportedSource(selectedProject.id).catch(error => setProjectActionError({ projectId: selectedProject.id, message: messageOf(error), occurredAt: Date.now() }))} onRelink={() => void relinkImportedSource(selectedProject.id)} />
-      : <TaskConfiguration inputs={projectDetail.inputs} generationPolicy={projectDetail.generationPolicy} geometryAssistanceEffective={projectDetail.geometryAssistanceEffective} automaticallyRetried={projectDetail.automaticallyRetried} active={selectedProject.status === "running"} reshootRecipe={projectDetail.reshootRecipe} sourcePath={projectDetail.sourcePath ?? selectedProject.sourceName} projectsRoot={projectDetail.projectsRoot ?? parentPath(selectedProject.projectPath)} inputType={projectDetail.inputType!} quality={selectedProject.quality!} plannerEnabled={projectDetail.plannerEnabled!} completed={selectedProject.status === "completed"} inheritedFrom={selectedProject.status === "completed" ? null : projectDetail.sourceProjectId ? "reshoot" : "resume"} acceleration={[...(projectDetail.activityEvents ?? [])].reverse().find(event=>event.acceleration)?.acceleration ?? null} resolvedHardware={projectDetail.resolvedHardware}
-        savedSelection={projectDetail.gpuSelection} hardwareSelector={resumeHardwareSelector} geometryCapability={resumeGeometryCapability} onGeometryRefresh={runBusy ? undefined : hardware.refresh} selectionAcceleration={resumeSelectionAcceleration} videoProjection={projectDetail.videoProjection} inputProjection={projectDetail.inputProjection} video={projectDetail.video} imageSequence={projectDetail.imageSequence} estimatedFrames={projectDetail.estimatedFrames} estimate={projectEstimate?.projectId === selectedProject.id ? projectEstimate.value : null} />
-    : null;
-  const historicalTaskProgress = selectedProject && projectDetail
-    ? projectDetail.imported || projectDetail.stage == null || projectDetail.progress == null
-      ? null
-      : <HistoricalTaskProgress project={selectedProject} detail={projectDetail} />
-    : null;
+  const projectConfig: TaskConfigurationProps | undefined = selectedProject && projectDetail &&
+    selectedProject.taskKind !== "steps" && !projectDetail.imported ? {
+      inputs: projectDetail.inputs, generationPolicy: projectDetail.generationPolicy,
+      geometryAssistanceEffective: projectDetail.geometryAssistanceEffective,
+      automaticallyRetried: projectDetail.automaticallyRetried, active: selectedProject.status === "running",
+      reshootRecipe: projectDetail.reshootRecipe, sourcePath: projectDetail.sourcePath ?? selectedProject.sourceName,
+      projectsRoot: projectDetail.projectsRoot ?? parentPath(selectedProject.projectPath),
+      inputType: projectDetail.inputType!, quality: selectedProject.quality!, plannerEnabled: projectDetail.plannerEnabled!,
+      completed: selectedProject.status === "completed",
+      inheritedFrom: selectedProject.status === "completed" ? null : projectDetail.sourceProjectId ? "reshoot" : "resume",
+      acceleration: [...(projectDetail.activityEvents ?? [])].reverse().find(event => event.acceleration)?.acceleration ?? null,
+      resolvedHardware: projectDetail.resolvedHardware, savedSelection: projectDetail.gpuSelection,
+      hardwareSelector: resumeHardwareSelector, geometryCapability: resumeGeometryCapability,
+      onGeometryRefresh: runBusy ? undefined : hardware.refresh, selectionAcceleration: resumeSelectionAcceleration,
+      videoProjection: projectDetail.videoProjection, inputProjection: projectDetail.inputProjection,
+      video: projectDetail.video, imageSequence: projectDetail.imageSequence, estimatedFrames: projectDetail.estimatedFrames,
+      estimate: projectEstimate?.projectId === selectedProject.id ? projectEstimate.value : null,
+    } : undefined;
 
   const recordProps = (project: ProjectSummary | null, taskId?: string) => {
     if (!project) return {};
     const projectId = project.id;
     const alias = aliases.get(projectId);
-    if (project.status === "running" || activeProjectIds.has(projectId)) return { alias };
+    if (!desktop.writable || project.status === "running" || activeProjectIds.has(projectId)) return { alias, readOnly: !desktop.writable };
     return {
       alias,
       rename: {
@@ -2696,7 +2768,9 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
   const sharedTitle = (task: import("../types/tasks").SharedTask) => {
     const own = aliases.get(task.project_id);
     if (own) return own;
-    if (!taskIsActive(task) && task.status !== "created") {
+    // A checkpoint is still the same task. Keep the input title while waiting
+    // rather than switching to the timestamped output directory mid-run.
+    if (!taskIsActive(task) && task.status !== "created" && task.status !== "waiting") {
       return taskProjectSummary(task, task.project_id ? catalog.get(task.project_id) : null)?.name ?? basename(task.input_path);
     }
     if (task.task_kind === "reshoot") {
@@ -2709,18 +2783,20 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
     : selectedProject ? aliases.get(selectedProject.id) ?? selectedProject.name
     : selectedDraft?.kind === "reshoot" ? draftTitle(selectedDraft) : t("task.create");
 
+  const projectCountLabel = (count: number) => count === 1 ? t('history.singleProject') : t('history.projects', { count });
   const renderSharedNewRows = () => submittedNew.map(task => {
     const title = sharedTitle(task);
     return <NewTaskRow key={task.task_id} taskId={task.task_id} title={title} path={task.input_path}
-      status={taskIsActive(task) ? "running" : task.status} statusLabel={taskStatusLabel(locale, task.status)}
+      activity={latest.get(task.project_id ?? "")}
+      status={taskIsActive(task) ? "running" : task.status} statusLabel={taskStatusLabel(locale, task.status, taskAwaitingAgent(task))}
       selected={(selectedTask.kind === "task" && selectedTask.id === task.task_id) || (selectedTask.kind === "project" && selectedTask.id === task.project_id)}
-      canReorder={false} agentCreated={task.source === "mcp"} error={task.error?.message} errorContext={taskFailureContext(task.error)}
+      canReorder={false} task={task} error={task.error?.message} errorContext={taskFailureContext(task.error)}
       onSelect={() => mutateTaskWorkspace(workspace => ({ ...workspace, selected: { kind: "task", id: task.task_id } }))} />;
   });
 
   const renderSharedRow = (task: import("../types/tasks").SharedTask) => {
     const project = taskProjectSummary(task, task.project_id ? catalog.get(task.project_id) : null);
-    return <ProjectRow key={`task:${task.task_id}`} task={task} project={project} {...recordProps(project, task.task_id)}
+    return <ProjectRow key={`task:${task.task_id}`} task={task} project={project} activity={latest.get(task.project_id ?? "")} {...recordProps(project, task.task_id)}
       selected={(selectedTask.kind === "task" && selectedTask.id === task.task_id) || (selectedTask.kind === "project" && selectedTask.id === task.project_id)}
       busy={runBusy} previewing={openingPreviewProjectId === task.project_id}
       previewDisabled={openingPreviewProjectId !== null || closingPreviewProjectId === task.project_id}
@@ -2729,38 +2805,97 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       onPreview={item => void previewProject(item)} onReshoot={item => void openReshoot(item)}
       onResume={(item, expectedRunId) => void resume(item, expectedRunId)} onReveal={item => void showProject(item)} onDelete={item => void removeProject(item)} />;
   };
-  const renderSharedRows = (items: import("../types/tasks").SharedTask[]) => items.map(renderSharedRow);
-  const renderCompletedProjectRow = (project: ProjectSummary) => <ProjectRow key={`project:${project.id}`} project={project} {...recordProps(project)} selected={selectedTask.kind === "project" && selectedTask.id === project.id} busy={runBusy} previewing={openingPreviewProjectId === project.id} previewDisabled={openingPreviewProjectId !== null || closingPreviewProjectId === project.id} deleting={deletingProjectId === project.id} revealing={revealingProjectId === project.id} onSelect={selectProject} onPreview={(item) => void previewProject(item)} onReshoot={(item) => void openReshoot(item)} onResume={() => undefined} onReveal={(item) => void showProject(item)} onDelete={(item) => void removeProject(item)} />;
+  const renderProjectRow = (project: ProjectSummary) => <ProjectRow key={`project:${project.id}`}
+    project={project} activity={latest.get(project.id)} {...recordProps(project)}
+    selected={selectedTask.kind === "project" && selectedTask.id === project.id}
+    busy={runBusy} previewing={openingPreviewProjectId === project.id}
+    previewDisabled={openingPreviewProjectId !== null || closingPreviewProjectId === project.id}
+    deleting={deletingProjectId === project.id} revealing={revealingProjectId === project.id}
+    onSelect={selectProject} onPreview={item => void previewProject(item)} onReshoot={item => void openReshoot(item)}
+    onResume={item => void resume(item)} onReveal={item => void showProject(item)} onDelete={item => void removeProject(item)} />;
 
+  const running = activeExecution(desktop.snapshot, sharedTasks, sharedTitle);
+  const active = running?.operationId && running.projectId
+    ? { ...running, summary: aliases.get(running.projectId) ?? catalog.get(running.projectId)?.name ?? running.summary }
+    : running;
+  // The takeover prompt needs the project name; the timeline needs the original
+  // operation summary (for example "SPZ" while an export is pending).
+  const records = executionRecords(desktop.snapshot, sharedTasks, sharedTitle, running);
+  const latest = latestProjectOperations(records);
+  const projectGroup = (project: ProjectSummary): TaskGroupKey => {
+    if (project.status === "completed" && (!project.adoptedArtifactId || project.finalPly)) return "completed";
+    if (project.id === liveOperation?.projectId || project.status === "running") return "new";
+    // A standalone extraction can finish without publishing a Gaussian model.
+    const step = latest.get(project.id);
+    if (project.taskKind === "steps" && project.status === "interrupted" && !project.adoptedArtifactId &&
+      step?.operationId && step.kind === "extract" && step.status === "completed") {
+      return "completed";
+    }
+    return "unfinished";
+  };
+  const { new: runningProjects, completed, unfinished } = groupTaskRows(catalogProjects, projectGroup);
+  const completedRows = [
+    ...submittedCompleted.map(task => ({ kind: "task" as const, id: task.task_id, time: timestampOf((task.project_id ? catalog.get(task.project_id)?.completedAt : null) ?? task.result?.completedAt ?? task.updated_at), task })),
+    ...completed.map(project => ({ kind: "project" as const, id: project.id, project,
+      time: timestampOf(project.completedAt ?? (project.taskKind === "steps" ? latest.get(project.id)?.endedAt : null) ?? project.createdAt) })),
+  ].sort((left, right) => right.time - left.time || right.id.localeCompare(left.id));
+  const newTaskCount = submittedNew.length + runningProjects.length + visibleDrafts.length;
+  const unfinishedCount = submittedUnfinished.length + unfinished.length;
+  const selectedId = selectedSharedTask?.project_id ?? selectedProject?.id;
+  const selectedResult = selectedSharedTask
+    ? taskProjectSummary(selectedSharedTask, selectedId ? catalog.get(selectedId) : null) : selectedProject;
+  const stepProject = selectedProject?.taskKind === "steps";
+  const refreshHistory = () => {
+    desktop.clearFailure();
+    void desktop.refresh();
+    void refreshTasks();
+    void refreshProjects().catch(error => store.setError(messageOf(error)));
+  };
+  const history: ProjectHistoryProps = {
+    projectId: selectedId, records: projectExecutions(records, selectedId, selectedSharedTask?.task_id),
+    active,
+    currentRun: selectedSharedTask?.run_id, revision: controlRevision,
+    onCancel: active?.operationId && !desktop.syncFailed && !desktop.pending && !desktop.snapshot?.settling
+      ? () => void stopDesktopExecution() : undefined,
+    canDecide: !runBusy && controlRevision != null, onRefresh: refreshHistory,
+    hasModel: !!selectedResult?.finalPly,
+  };
+  const closeDialog = desktop.closeRequested && <DesktopExitDialog control={desktop} active={active} />;
   const chrome = currentWindowChrome();
   if (viewMode === "preview") {
     const preview = activePreviewSession.current;
     return <main className="app-shell preview-mode">
+      {closeDialog}
       <Suspense fallback={<section className="preview-pane active preview-workspace">
         {chrome !== "browser" && <header className={`preview-loading-header${windowChromeClass(chrome)}`} data-tauri-drag-region=""><div className="titlebar-drag-space" data-tauri-drag-region="" /><WindowControls chrome={chrome} /></header>}
         <div className="preview-empty"><LoaderCircle className="spin" size={24} /><strong>{t("preview.preparingModule")}</strong></div>
       </section>}>
-        <GaussianViewer previewSessionId={previewSessionId} displayName={aliases.get(preview?.projectId) ?? preview?.name} onExit={exitPreview} onDisposed={previewRendererDisposed} pipelineRunning={isRunning} />
+        <GaussianViewer previewSessionId={previewSessionId} displayName={aliases.get(preview?.projectId) ?? preview?.name}
+          onExit={exitPreview} onDisposed={previewRendererDisposed} pipelineRunning={isRunning || desktopBusy}
+          readOnly={!desktop.editable} controlRevision={controlRevision} />
       </Suspense>
     </main>;
   }
 
   return <main className={isResizing ? "app-shell resizing" : "app-shell"}>
+    {closeDialog}
     <div className="interface-frame" style={{ "--ui-scale": uiScale / 100, "--ui-size": `${10000 / uiScale}%` } as CSSProperties}>
     <header className={`topbar${windowChromeClass(chrome)}`} data-tauri-drag-region="">
       <div className="brand-lockup" data-tauri-drag-region="deep"><span className="brand-name">OOO<span>Splat</span></span><span className="version-tag">{packageMetadata.version}</span></div>
       <div className="titlebar-drag-space" data-tauri-drag-region="" aria-hidden="true" />
       <div className="topbar-actions" data-tauri-drag-region="false">
+        <DesktopControlToggle control={desktop} active={active} settingsOpen={settingsOpen}
+          onAgentSetup={agentOnboarding => setSettingsStart({ initialSection: "mcp", agentOnboarding })} />
         {updates.release && <button className="settings-action update-notice-action" type="button" aria-label={t("update.found")} onClick={updates.open}>
           <BellDot size={16} aria-hidden="true" /><span className="visually-hidden">{t("update.found")}</span>
         </button>}
         <button className="settings-action language-action" type="button" title={t("language.switchTo")} aria-label={t("language.switchTo")} onClick={toggleLocale}>
           <Languages size={16} aria-hidden="true" /><span className="visually-hidden">{t("language.target")}</span>
         </button>
-        <button className="settings-action" type="button" aria-label={t("top.settings")} onClick={() => { setSettingsStart("interface"); setSettingsOpen(true); }}>
+        <button className="settings-action" type="button" aria-label={t("top.settings")} onClick={() => setSettingsStart({ initialSection: "interface" })}>
           <Settings2 size={16} aria-hidden="true" /><span className="visually-hidden">{t("top.settings")}</span>
         </button>
-        <EngineStatusPopover engines={store.engines} model={hardware.model} onManage={() => { setSettingsStart("components"); setSettingsOpen(true); }} />
+        <EngineStatusPopover engines={store.engines} model={hardware.model} onManage={() => setSettingsStart({ initialSection: "components" })} />
       </div>
       <WindowControls chrome={chrome} />
     </header>
@@ -2770,9 +2905,30 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       onClickCapture={() => { startupSelectionPending.current = false; }}
       onKeyDownCapture={() => { startupSelectionPending.current = false; }}>
       <section className="control-pane" ref={controlPaneRef} aria-label={t("task.console")}>
-        <div className="pane-header"><h1>{detailTitle}</h1><span className={(selectedSharedTask ? taskIsActive(selectedSharedTask) : selectedShowsLiveRun) ? "run-state active" : "run-state"}>{selectedSharedTask ? taskStatusLabel(locale,selectedSharedTask.status) : selectedProject ? t(statusKey[selectedProject.status]) : selectedShowsLiveRun ? t("task.running") : t("task.idle")}</span></div>
+        <div className="pane-header">
+          <h1>{detailTitle}</h1>
+          <span className={(selectedSharedTask ? taskIsActive(selectedSharedTask) : selectedShowsLiveRun) ? "run-state active" : "run-state"}>
+            {stepProject && selectedProject.status !== "completed" ? labels.stepStatus(latest.get(selectedProject.id))
+              : selectedSharedTask ? taskStatusLabel(locale, selectedSharedTask.status, taskAwaitingAgent(selectedSharedTask))
+              : selectedProject ? t(statusKey[selectedProject.status]) : selectedShowsLiveRun ? t("task.running") : t("task.idle")}
+          </span>
+        </div>
 
-        {selectedSharedTask && <SharedTaskDetail key={`${selectedSharedTask.task_id}:${selectedSharedTask.run_id}`} task={selectedSharedTask} externalError={projectActionError?.projectId === selectedSharedTask.project_id ? projectActionError.message : null} project={store.projects.find(item => item.id === selectedSharedTask.project_id)} acceleration={resumeSelectionAcceleration} showRuntimePanel={uiPreferences.showRuntimePanel} canStart={!isRunning && !runGateBusy && generationReady && resumeChoice.ready} canContinue={!isRunning && !runGateBusy && resumeChoice.ready} gpuSelection={resumeChoice.selection} hardwareSelector={resumeHardwareSelector} geometryCapability={resumeGeometryCapability} onGeometryRefresh={runBusy ? undefined : hardware.refresh} projectDetail={sharedDetail} onBeforeStart={claimRunGate} onAfterStart={releaseRunGate} onBeforeContinue={() => { invalidateFailurePreparation(); setAutoQueueEnabled(false); queueIssueDraftIdRef.current = null; setQueueInputNotice(null); }} onResume={resume} />}
+        {selectedSharedTask && <SharedTaskDetail key={`${selectedSharedTask.task_id}:${selectedSharedTask.run_id}`} task={selectedSharedTask} history={history}
+          externalError={projectActionError?.projectId === selectedSharedTask.project_id ? projectActionError.message : null}
+          project={store.projects.find(item => item.id === selectedSharedTask.project_id)} acceleration={resumeSelectionAcceleration}
+          showRuntimePanel={uiPreferences.showRuntimePanel} canStart={!runBusy && generationReady && resumeChoice.ready}
+          canContinue={!runBusy && resumeChoice.ready} controlRevision={controlRevision}
+          canDecide={!runBusy} onCandidatesChanged={() => {
+            void desktop.refresh();
+            void refreshTasks();
+            void refreshProjects().catch(error => store.setError(messageOf(error)));
+          }}
+          onStop={!desktop.enabled ? undefined : !desktop.syncFailed && active?.taskId === selectedSharedTask.task_id
+            && !active.operationId && active.runId === selectedSharedTask.run_id ? stopDesktopExecution : null}
+          gpuSelection={resumeChoice.selection} hardwareSelector={resumeHardwareSelector} geometryCapability={resumeGeometryCapability}
+          onGeometryRefresh={runBusy ? undefined : hardware.refresh} projectDetail={sharedDetail}
+          onBeforeStart={claimRunGate} onAfterStart={releaseRunGate} onBeforeContinue={() => { invalidateFailurePreparation(); setAutoQueueEnabled(false); queueIssueDraftIdRef.current = null; setQueueInputNotice(null); }} onResume={resume} />}
 
         {selectedDraft?.kind === "generation" && <><div className="form-section">
           <div className="field-label-row input-label-row"><label className="field-label">{t("input.label")}</label><CaptureAdviceHelp /></div>
@@ -2781,7 +2937,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
 
         <div className="form-section">
           <label className="field-label">{t("project.root")}</label>
-          <button className="path-picker compact" type="button" disabled={selectedDraft.running} onClick={() => void chooseRoot()}>
+          <button className="path-picker compact" type="button" disabled={selectedDraft.running || !desktop.writable} onClick={() => void chooseRoot()}>
             <FolderOpen size={18} /><span><strong>{store.projectsRoot ? basename(store.projectsRoot) : t("project.readingRoot")}</strong><small>{store.projectsRoot ? displayPath(store.projectsRoot) : "Documents / SplatStudio / Projects"}</small></span><ChevronRight size={16} />
           </button>
           <p className="field-note">{t("project.rootHint")}</p>
@@ -2820,7 +2976,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
 
           <div className="form-section">
             <label className="field-label">{t("project.root")}</label>
-            <button className="path-picker compact" type="button" disabled={selectedDraft.running} onClick={() => void chooseRoot()}>
+            <button className="path-picker compact" type="button" disabled={selectedDraft.running || !desktop.writable} onClick={() => void chooseRoot()}>
               <FolderOpen size={18} /><span><strong>{store.projectsRoot ? basename(store.projectsRoot) : t("project.readingRoot")}</strong><small>{store.projectsRoot ? displayPath(store.projectsRoot) : "Documents / SplatStudio / Projects"}</small></span><ChevronRight size={16} />
             </button>
             <p className="field-note">{t("project.rootHint")}</p>
@@ -2850,24 +3006,34 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
           {detailErrorBanner}
         </section>}
 
-        {selectedProject && !selectedSharedTask && <section className="project-detail-page">
-          {projectDetailLoading && !projectDetail ? <div className="task-detail-loading"><LoaderCircle className="spin" size={20} />{t("workspace.loadingTask")}</div> : selectedProject.status === "completed" ? <>
-            <ProjectResultStats project={selectedProject} detail={projectDetail} />
-            {projectConfigurationDetails}
-            <InputAdoptionWarning inputs={projectDetail?.inputs} />
-            {selectedProject.taskKind !== "import" && selectedProject.registeredRatio != null && selectedProject.registeredRatio < 0.8 && <p className="project-quality-warning" role="status"><CircleAlert size={13} />{t("result.lowRegistration", { value: (selectedProject.registeredRatio * 100).toFixed(1) })}</p>}
+        {selectedProject && !selectedSharedTask && <section key={selectedProject.id} className="project-detail-page">
+          {stepProject ? <>
+            {selectedProject.finalPly
+              ? <ProjectResultStats project={selectedProject} detail={projectDetail} />
+              : history.records[0]?.kind === "extract" && history.records[0].status === "completed" &&
+                <FrameStats item={history.records[0]} />}
             {detailErrorBanner}
-            {historicalTaskProgress}
-          </> : projectDetail ? <div className="unfinished-task-detail">
+            <StandaloneProgress history={history} />
+          </> : projectDetailLoading && !projectDetail ? <div className="task-detail-loading"><LoaderCircle className="spin" size={20} />{t("workspace.loadingTask")}</div> : <>
+            {selectedProject.status === "completed" && <ProjectResultStats project={selectedProject} detail={projectDetail} />}
+            {projectDetail?.imported && <ImportedProjectDetails detail={projectDetail}
+              onRevealSource={() => void revealImportedSource(selectedProject.id).catch(error => setProjectActionError({ projectId: selectedProject.id, message: messageOf(error), occurredAt: Date.now() }))}
+              onRelink={runBusy ? undefined : () => void relinkImportedSource(selectedProject.id)} />}
+            {projectConfig && <TaskConfiguration {...projectConfig} agentInvolved={agentParticipated(history.records)} />}
             {detailErrorBanner}
-            {projectConfigurationDetails}
-            <InputAdoptionWarning inputs={projectDetail?.inputs} />
-            <button className="primary-action" type="button" disabled={runBusy || !resumeChoice.ready || selectedProject.status === "running"} onClick={() => void resume(selectedProject)}><Play size={16} fill="currentColor" />{t("project.continue")}</button>
-            {historicalTaskProgress}
-          </div> : detailErrorBanner}
+            {selectedProject.status === "completed"
+              ? !selectedProject.adoptedArtifactId && <GenerationNotices project={selectedProject} inputs={projectDetail?.inputs} />
+              : projectConfig && !selectedShowsLiveRun && <div className="unfinished-task-detail">
+                <InputAdoptionWarning inputs={projectDetail?.inputs} />
+                <button className="primary-action" type="button" disabled={runBusy || !resumeChoice.ready || selectedProject.status === "running"} onClick={() => void resume(selectedProject)}><Play size={16} fill="currentColor" />{t("project.continue")}</button>
+              </div>}
+            {!selectedShowsLiveRun && (projectConfig && projectDetail
+              ? <HistoricalTaskProgress project={selectedProject} detail={projectDetail} config={projectConfig} history={history} />
+              : history.records.length > 0 && <StandaloneProgress history={history} />)}
+          </>}
         </section>}
 
-        {!selectedSharedTask && selectedShowsLiveRun && <TaskProgress importedReconstruction={store.liveTask?.imported_reconstruction||selectedDraft?.inputs?.mode==='colmap'||projectDetail?.inputs?.importedReconstruction} progressKey={store.liveTask ? `${store.liveTask.task_id}:${store.liveTask.run_id ?? 'pending'}` : progressEvent?.runId ? `${progressEvent.taskId}:${progressEvent.runId}` : `local:${runStartedAt.current}`} operationAttempt={progressEvent?.operation?.attempt} substage={progressEvent?.substage} progressUnit={progressEvent?.unit} status={store.phase} stage={progressEvent?.stage ?? null} progress={store.progress} stageProgress={activeStageProgress} message={currentMessage} elapsedMs={liveElapsedMs} remainingSeconds={trainingRemainingSeconds} runtime={store.latestRuntime} showRuntimePanel={uiPreferences.showRuntimePanel} logs={liveActivity.logs} rawLogs={liveActivity.rawLogs} logsUnavailable={liveActivity.unavailable} logsTruncated={liveActivity.journalPersisted && liveActivity.truncated} cancelling={isCancellationRequested} onCancel={() => void requestCancellation()} logRef={liveLogRef} onLogScroll={updateLiveLogFollow} />}
+        {!selectedSharedTask && !stepProject && selectedShowsLiveRun && <TaskProgress importedReconstruction={store.liveTask?.imported_reconstruction||selectedDraft?.inputs?.mode==='colmap'||projectDetail?.inputs?.importedReconstruction} progressKey={store.liveTask ? `${store.liveTask.task_id}:${store.liveTask.run_id ?? 'pending'}` : progressEvent?.runId ? `${progressEvent.taskId}:${progressEvent.runId}` : `local:${runStartedAt.current}`} events={liveActivity.events} history={history} video={selectedDraft?.inputType === 'video' || projectDetail?.inputType === 'video'} substage={progressEvent?.substage} progressUnit={progressEvent?.unit} status={store.phase} stage={progressEvent?.stage ?? null} progress={store.progress} stageProgress={activeStageProgress} message={currentMessage} elapsedMs={liveElapsedMs} remainingSeconds={trainingRemainingSeconds} runtime={store.latestRuntime} showRuntimePanel={uiPreferences.showRuntimePanel} logs={liveActivity.logs} rawLogs={liveActivity.rawLogs} logsUnavailable={liveActivity.unavailable} logsTruncated={liveActivity.journalPersisted && liveActivity.truncated} cancelling={isCancellationRequested} onCancel={() => void requestCancellation()} logRef={liveLogRef} onLogScroll={updateLiveLogFollow} />}
 
 
       </section>
@@ -2900,30 +3066,46 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       ><span /></div>
 
       <section className="projects-pane" ref={projectsPaneRef} aria-label={t("history.aria")}>
-        <div className="pane-header"><h2>{t("history.title")}</h2><button className="refresh-action" type="button" onClick={() => { void refreshTasks(); void refreshProjects().catch(error => store.setError(messageOf(error))); }}><RotateCcw size={14} />{t("history.refresh")}</button></div>
-        <div className="archive-summary task-summary"><span><b>{visibleDrafts.length + submittedNew.length}</b><small>{t("workspace.newTasks")}</small></span><span><b>{completed.length + submittedCompleted.length}</b><small>{t("history.completed")}</small></span><span><b>{unfinished.length + submittedUnfinished.length}</b><small>{t("history.unfinished")}</small></span></div>
-
+        <DesktopControlIssue control={desktop} />
+        <div className="pane-header">
+          <h2>{t("history.title")}</h2>
+          <button className="refresh-action" type="button" onClick={refreshHistory}><RotateCcw size={14} aria-hidden="true" />{t("history.refresh")}</button>
+        </div>
+        <div className="archive-summary task-summary">
+          <span><b>{newTaskCount}</b><small>{t("workspace.newTasks")}</small></span>
+          <span><b>{completedRows.length}</b><small>{t("history.completed")}</small></span>
+          <span><b>{unfinishedCount}</b><small>{t("history.unfinished")}</small></span>
+        </div>
         <div className="project-group new-task-group">
           <div className="group-heading">
             <button className="group-toggle" type="button" aria-expanded={expandedGroups.new} aria-controls="new-task-group-content" aria-label={t(expandedGroups.new ? "workspace.collapseGroup" : "workspace.expandGroup", { group: t("workspace.newTasks") })} onClick={() => toggleTaskGroup("new")}><ChevronDown size={14} aria-hidden="true" /><span>{t("workspace.newTasks")}</span></button>
-            <button className="group-add-action" type="button" onClick={addGenerationDraft}><Plus size={13} />{t("workspace.addTask")}</button>
-            <button className="queue-toggle" type="button" role="switch" aria-checked={autoRunNext} disabled={queueChecking || !!preflight} onClick={() => autoRunNext ? setAutoQueueEnabled(false) : void checkQueueInputs(true)}><i aria-hidden="true"><span /></i><span>{t("workspace.autoRunNext")}</span></button>
-            <small className="group-count">{t("history.projects", { count: visibleDrafts.length + submittedNew.length })}</small>
+            <button className="group-add-action" type="button" onClick={addGenerationDraft}><Plus size={13} aria-hidden="true" />{t("workspace.addTask")}</button>
+            <button className="queue-toggle" type="button" role="switch" aria-checked={autoRunNext} disabled={!desktop.writable || queueChecking || !!preflight} onClick={() => autoRunNext ? setAutoQueueEnabled(false) : void checkQueueInputs(true)}><i aria-hidden="true"><span /></i><span>{t("workspace.autoRunNext")}</span></button>
+            <small className="group-count">{projectCountLabel(newTaskCount)}</small>
           </div>
           {queueInputNotice && <p className="queue-input-notice" role="status">{queueInputNotice}</p>}
           {taskSyncError && <p role="status">{taskSyncError}</p>}
-          <div id="new-task-group-content" className="project-group-content" hidden={!expandedGroups.new}>{renderSharedNewRows()}{visibleDrafts.map((draft, index) => <DraftRow key={draft.id} draft={draft} title={draftTitle(draft)} status={displayStatusForDraft(draft, queuedDrafts)} insertion={draftDrag?.insertionIndex === drafts.findIndex(item => item.id === draft.id) ? "before" : draftDrag?.insertionIndex === drafts.findIndex(item => item.id === draft.id) + 1 && index === visibleDrafts.length - 1 ? "after" : null} dragging={draftDrag?.id === draft.id} selected={selectedTask.kind === "draft" && selectedTask.id === draft.id} onSelect={() => {
-            if (suppressDraftSelectionRef.current !== draft.id) selectDraft(draft.id);
-          }} onDelete={() => removeDraft(draft.id)} onPointerDown={(event) => beginDraftDrag(event, draft.id)} onPointerMove={updateDraftDrag} onPointerEnd={endDraftDrag} onKeyboardMove={(offset) => moveDraftWithKeyboard(draft.id, offset)} />)}</div>
+          <div id="new-task-group-content" className="project-group-content" hidden={!expandedGroups.new}>
+            {renderSharedNewRows()}
+            {runningProjects.map(renderProjectRow)}
+            {visibleDrafts.map((draft, index) => <DraftRow key={draft.id} draft={draft} title={draftTitle(draft)} status={displayStatusForDraft(draft, queuedDrafts)} insertion={draftDrag?.insertionIndex === drafts.findIndex(item => item.id === draft.id) ? "before" : draftDrag?.insertionIndex === drafts.findIndex(item => item.id === draft.id) + 1 && index === visibleDrafts.length - 1 ? "after" : null} dragging={draftDrag?.id === draft.id} selected={selectedTask.kind === "draft" && selectedTask.id === draft.id} onSelect={() => {
+              if (suppressDraftSelectionRef.current !== draft.id) selectDraft(draft.id);
+            }} onDelete={() => removeDraft(draft.id)} onPointerDown={(event) => beginDraftDrag(event, draft.id)} onPointerMove={updateDraftDrag} onPointerEnd={endDraftDrag} onKeyboardMove={(offset) => moveDraftWithKeyboard(draft.id, offset)} />)}
+          </div>
           <span className="visually-hidden" aria-live="polite">{reorderAnnouncement}</span>
         </div>
         <div className="project-group completed-task-group">
-          <div className="group-heading"><button className="group-toggle" type="button" aria-expanded={expandedGroups.completed} aria-controls="completed-task-group-content" aria-label={t(expandedGroups.completed ? "workspace.collapseGroup" : "workspace.expandGroup", { group: t("history.completed") })} onClick={() => toggleTaskGroup("completed")}><ChevronDown size={14} aria-hidden="true" /><span>{t("history.completed")}</span></button><div className="completed-import-actions"><button className="group-add-action" type="button" disabled={runBusy} aria-haspopup="menu" aria-expanded={!runBusy && importMenuOpen} onClick={() => setImportMenuOpen(open => !open)}><Plus size={13} />{t("import.add")}</button>{!runBusy && importMenuOpen && <div className="completed-import-menu" role="menu"><button type="button" role="menuitem" onClick={() => void chooseGaussianImport("file")}><Upload size={14} />{t("import.file")}</button><button type="button" role="menuitem" onClick={() => void chooseGaussianImport("folder")}><FolderOpen size={14} />{t("import.folder")}</button></div>}</div><small className="group-count">{t("history.projects", { count: completed.length + submittedCompleted.length })}</small></div>
-          <div id="completed-task-group-content" className="project-group-content" hidden={!expandedGroups.completed}>{completedRows.map(item => item.kind === "task" ? renderSharedRow(item.task) : renderCompletedProjectRow(item.project))}</div>
+          <div className="group-heading"><button className="group-toggle" type="button" aria-expanded={expandedGroups.completed} aria-controls="completed-task-group-content" aria-label={t(expandedGroups.completed ? "workspace.collapseGroup" : "workspace.expandGroup", { group: t("history.completed") })} onClick={() => toggleTaskGroup("completed")}><ChevronDown size={14} aria-hidden="true" /><span>{t("history.completed")}</span></button><div className="completed-import-actions"><button className="group-add-action" type="button" disabled={runBusy} aria-haspopup="menu" aria-expanded={!runBusy && importMenuOpen} onClick={() => setImportMenuOpen(open => !open)}><Plus size={13} />{t("import.add")}</button>{!runBusy && importMenuOpen && <div className="completed-import-menu" role="menu"><button type="button" role="menuitem" onClick={() => void chooseGaussianImport("file")}><Upload size={14} />{t("import.file")}</button><button type="button" role="menuitem" onClick={() => void chooseGaussianImport("folder")}><FolderOpen size={14} />{t("import.folder")}</button></div>}</div><small className="group-count">{projectCountLabel(completedRows.length)}</small></div>
+          <div id="completed-task-group-content" className="project-group-content" hidden={!expandedGroups.completed}>
+            {completedRows.map(item => item.kind === "task" ? renderSharedRow(item.task) : renderProjectRow(item.project))}
+          </div>
         </div>
         <div className="project-group unfinished">
-          <div className="group-heading"><button className="group-toggle" type="button" aria-expanded={expandedGroups.unfinished} aria-controls="unfinished-task-group-content" aria-label={t(expandedGroups.unfinished ? "workspace.collapseGroup" : "workspace.expandGroup", { group: t("history.unfinished") })} onClick={() => toggleTaskGroup("unfinished")}><ChevronDown size={14} aria-hidden="true" /><span>{t("history.unfinished")}</span><small>{t("history.projects", { count: unfinished.length + submittedUnfinished.length })}</small></button></div>
-          <div id="unfinished-task-group-content" className="project-group-content" hidden={!expandedGroups.unfinished}>{renderSharedRows(submittedUnfinished)}{unfinished.map((project) => <ProjectRow key={project.id} project={project} {...recordProps(project)} selected={selectedTask.kind === "project" && selectedTask.id === project.id} busy={runBusy} previewing={false} previewDisabled deleting={deletingProjectId === project.id} revealing={revealingProjectId === project.id} onSelect={selectProject} onPreview={() => undefined} onReshoot={() => undefined} onResume={(item) => void resume(item)} onReveal={(item) => void showProject(item)} onDelete={(item) => void removeProject(item)} />)}</div>
+          <div className="group-heading"><button className="group-toggle" type="button" aria-expanded={expandedGroups.unfinished} aria-controls="unfinished-task-group-content" aria-label={t(expandedGroups.unfinished ? "workspace.collapseGroup" : "workspace.expandGroup", { group: t("history.unfinished") })} onClick={() => toggleTaskGroup("unfinished")}><ChevronDown size={14} aria-hidden="true" /><span>{t("history.unfinished")}</span><small>{projectCountLabel(unfinishedCount)}</small></button></div>
+          <div id="unfinished-task-group-content" className="project-group-content" hidden={!expandedGroups.unfinished}>
+            {submittedUnfinished.map(renderSharedRow)}
+            {unfinished.map(renderProjectRow)}
+          </div>
         </div>
       </section>
     </section>
@@ -2950,11 +3132,13 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE }: { initialAppeara
       ? <FailureGuidanceDialog failure={failureDialog} action={failureDialogAction} onClose={closeFailureDialog} onOpenLogs={() => void openFailureLogs()} />
       : <FailureGuidanceLoading />)}
     {telemetryPreferences && !telemetryPreferences.consentDecided && <TelemetryPreferences mode="consent" preferences={telemetryPreferences} busy={telemetryBusy} onChange={(enabled) => void changeTelemetryConsent(enabled)} />}
-    {settingsOpen && <SettingsDialog initialSection={settingsStart} engines={store.engines} model={hardware.model}
+    {settingsStart && <SettingsDialog {...settingsStart} agentRemovalLocked={!desktop.writable} engines={store.engines} model={hardware.model}
+      agentMode={desktop.syncFailed || !desktop.snapshot ? 'unknown' : !desktop.snapshot.agent ? 'manual'
+        : desktop.snapshot.connected ? 'connected' : desktop.snapshot.offline ? 'offline' : 'waiting'}
       appearance={appearance} preferences={telemetryPreferences} telemetryBusy={telemetryBusy} showRuntimePanel={uiPreferences.showRuntimePanel} onTelemetryChange={(enabled) => void changeTelemetryConsent(enabled)} onRuntimePanelChange={changeRuntimePanelPreference} onClose={closeSettings} updatePanel={<UpdateSettingsRow result={updates.result} busy={updates.busy} failed={updates.failed} cooldownSeconds={updates.cooldownSeconds} onCheck={() => void checkUpdatesManually()} />} onHardwareSaved={hardware.adoptHardware} />}
     {unsupportedInput && !settingsOpen && !failurePresentation && !showCancellationOverlay && !gaussianImportSelectionId && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <UnsupportedInputDialog reason={unsupportedInput} onClose={() => setUnsupportedInput(null)} />}
     {preflight && !unsupportedInput && !settingsOpen && !failurePresentation && !showCancellationOverlay && !gaussianImportSelectionId && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <GenerationPreflightDialog key={preflight.questions.map(item => item.snapshot).join('|')} session={preflight} onFinish={finishPreflight} />}
     {updates.dialogRequested && updates.release && !unsupportedInput && !gaussianImportSelectionId && !preflight && !queueChecking && !settingsOpen && !failurePresentation && !showCancellationOverlay && !(telemetryPreferences && !telemetryPreferences.consentDecided) && <UpdateNoticeDialog currentVersion={updates.result!.currentVersion} release={updates.release} onClose={updates.dismiss} />}
-    {gaussianImportSelectionId && <GaussianImportDialog selectionId={gaussianImportSelectionId} onClose={() => { gaussianSelectionRevision.current += 1; setGaussianImportSelectionId(null); }} onImported={finishGaussianImport} onUnsupportedInput={reason => { if (gaussianImportSelectionRef.current !== gaussianImportSelectionId) return; gaussianSelectionRevision.current += 1; setGaussianImportSelectionId(null); showUnsupportedInput(reason); }} />}
+    {gaussianImportSelectionId && <GaussianImportDialog selectionId={gaussianImportSelectionId} controlRevision={controlRevision} disabled={runBusy} onClose={() => { gaussianSelectionRevision.current += 1; setGaussianImportSelectionId(null); }} onImported={finishGaussianImport} onUnsupportedInput={reason => { if (gaussianImportSelectionRef.current !== gaussianImportSelectionId) return; gaussianSelectionRevision.current += 1; setGaussianImportSelectionId(null); showUnsupportedInput(reason); }} />}
   </main>;
 }

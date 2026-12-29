@@ -35,6 +35,91 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("token-scoped model exports", () => {
+  it("binds GUI admission to the supplied control revision and stops the correct waiting Worker", async () => {
+    const op = createModelExport("p", transform, 7, "spz", vi.fn(), undefined, 41);
+    await op.prepared;
+    expect(backend.beginModelExport).toHaveBeenCalledExactlyOnceWith("p", transform, 7, "spz", 41);
+    expect(backend.onModelExportProgress).toHaveBeenCalledOnce();
+    const done = expect(op.export()).rejects.toMatchObject({ name: "AbortError" });
+    await tick();
+    const worker = Encoder.instances[0];
+    worker.emit({ type: "confirm", requestId: 71, adjustment: { center: [9000, 0, 0], scale: 0.5 } });
+    const stop = { exportId: "export-1", projectId: "p", phase: "cancelRequested" as const, progress: 0 };
+    progress({ ...stop, exportId: "old" });
+    progress({ ...stop, projectId: "other" });
+    expect(worker.terminate).not.toHaveBeenCalled();
+    progress(stop);
+    await done;
+    expect(op.confirmAdjustment("export-1", 71)).toBe(false);
+    expect(backend.cancelModelExport).toHaveBeenCalledExactlyOnceWith("export-1");
+    expect(worker.terminate.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(backend.cancelModelExport).mock.invocationCallOrder[0]);
+    expect(backend.startModelEncoding).not.toHaveBeenCalled();
+    expect(backend.completeModelExport).not.toHaveBeenCalled();
+  });
+  it.each(["before", "during"])("discards GUI consent if control changed %s the prompt", async timing => {
+    const reservation = deferred<string>();
+    vi.mocked(backend.beginModelExport).mockReturnValue(reservation.promise);
+    const updates = vi.fn();
+    const op = createModelExport("p", transform, 7, "spz", updates, undefined, 41);
+    const done = expect(op.export()).rejects.toMatchObject({ name: "AbortError" });
+    await tick();
+    const handoff = { exportId: "export-1", projectId: "p", phase: "controlChanged" as const, progress: 0 };
+    if (timing === "before") progress(handoff);
+    reservation.resolve("export-1");
+    await tick();
+    const worker = Encoder.instances[0];
+    worker.emit({ type: "confirm", requestId: 7, adjustment: { center: [8192, 0, 0], scale: 1 } });
+    if (timing === "during") progress(handoff);
+    expect(op.confirmAdjustment("export-1", 7)).toBe(false);
+    worker.emit({ type: "encode", requestId: 8 });
+    await done;
+    expect(worker.terminate).toHaveBeenCalledOnce();
+    expect(backend.cancelModelExport).toHaveBeenCalledExactlyOnceWith("export-1");
+    expect(backend.startModelEncoding).not.toHaveBeenCalled();
+    expect(backend.writeModelExportChunk).not.toHaveBeenCalled();
+    expect(backend.completeModelExport).not.toHaveBeenCalled();
+    expect(backend.onModelExportProgress).toHaveBeenCalledOnce();
+  });
+  it("continues accepted encoding on handoff and still honors a subsequent stop", async () => {
+    const op = createModelExport("p", transform, 7, "spz", vi.fn());
+    const done = expect(op.export()).rejects.toMatchObject({ name: "AbortError" });
+    await tick();
+    const worker = Encoder.instances[0];
+    await beginEncoding(worker);
+    const event = { exportId: "export-1", projectId: "p", progress: 0 };
+    progress({ ...event, phase: "controlChanged" });
+    expect(worker.terminate).not.toHaveBeenCalled();
+    progress({ ...event, phase: "cancelRequested" });
+    await done;
+    expect(worker.terminate).toHaveBeenCalledOnce();
+    expect(backend.completeModelExport).not.toHaveBeenCalled();
+  });
+  it("remembers a desktop stop that overtakes the native reservation reply", async () => {
+    const reservation = deferred<string>();
+    vi.mocked(backend.beginModelExport).mockReturnValue(reservation.promise);
+    const op = createModelExport("p", transform, 7, "spz", vi.fn());
+    const done = expect(op.export()).rejects.toMatchObject({ name: "AbortError" });
+    await tick();
+    progress({ exportId: "export-1", projectId: "p", phase: "cancelRequested", progress: 0 });
+    reservation.resolve("export-1");
+    await done;
+    expect(backend.cancelModelExport).toHaveBeenCalledExactlyOnceWith("export-1");
+    expect(backend.prepareModelExport).not.toHaveBeenCalled();
+    expect(Encoder.instances).toHaveLength(0);
+  });
+  it("releases an adopted reservation when cancellation races listener installation", async () => {
+    const listener = deferred<() => void>();
+    vi.mocked(backend.onModelExportProgress).mockReturnValue(listener.promise);
+    const op = createModelExport("p", transform, 7, "sog", vi.fn(), "reserved");
+    const rejected = expect(op.prepared).rejects.toMatchObject({ name: "AbortError" });
+    await op.cancel();
+    expect(backend.cancelModelExport).toHaveBeenCalledExactlyOnceWith("reserved");
+    listener.resolve(unlisten);
+    await rejected;
+    expect(unlisten).toHaveBeenCalledOnce();
+    expect(backend.prepareModelExport).not.toHaveBeenCalled();
+    expect(Encoder.instances).toHaveLength(0);
+  });
   it("adopts an application reservation without starting a second export", async () => {
     const op = createModelExport("p", transform, 7, "ply", vi.fn(), "export-1");
     await op.prepared; await op.export();
@@ -132,7 +217,7 @@ describe("token-scoped model exports", () => {
     await expect(op.export()).rejects.toThrow("already started");
     expect(backend.cancelModelExport).not.toHaveBeenCalled();
     Encoder.instances[0].emit({ type: "error", message: "disk full" }); await expect(first).rejects.toThrow("disk full");
-    expect(backend.cancelModelExport).toHaveBeenCalledWith("export-1");
+    expect(backend.cancelModelExport).toHaveBeenCalledExactlyOnceWith("export-1", true);
     const retry = createModelExport("p", transform, 7, "ply", vi.fn()); await retry.prepared; await retry.export();
     expect(backend.completeModelExport).toHaveBeenCalledOnce();
   });
@@ -152,8 +237,23 @@ describe("token-scoped model exports", () => {
     await expect(result).rejects.toThrow("Model encoder worker failed");
     worker.emit({ type: "done", validation: { splatCount: 3, shBands: 3 } });
     expect(backend.completeModelExport).not.toHaveBeenCalled();
-    expect(backend.cancelModelExport).toHaveBeenCalledExactlyOnceWith("export-1");
+    expect(backend.cancelModelExport).toHaveBeenCalledExactlyOnceWith("export-1", true);
     expect(worker.terminate).toHaveBeenCalledOnce();
+  });
+  it.each(["prepare", "publish"])("marks a GUI %s failure once and keeps the original error local", async phase => {
+    const error = new Error("Could not write E:/private-project/model.ply");
+    if (phase === "prepare") vi.mocked(backend.prepareModelExport).mockRejectedValueOnce(error);
+    else vi.mocked(backend.completeModelExport).mockRejectedValueOnce(error);
+    const op = createModelExport("p", transform, 7, "ply", vi.fn());
+    await expect(op.export()).rejects.toBe(error);
+    await op.cancel();
+    expect(backend.cancelModelExport).toHaveBeenCalledExactlyOnceWith("export-1", true);
+  });
+  it("leaves failure reporting for adopted reservations to their executor", async () => {
+    vi.mocked(backend.startModelEncoding).mockRejectedValueOnce(new Error("encoder failed"));
+    const op = createModelExport("p", transform, 7, "ply", vi.fn(), "export-1");
+    await expect(op.export()).rejects.toThrow("encoder failed");
+    expect(backend.cancelModelExport).toHaveBeenCalledExactlyOnceWith("export-1");
   });
   it("waits for session-bound consent, ignores stale progress and reports only the approved adjustment", async () => {
     const updates = vi.fn(), adjustment = { center: [10000, 2, 3], scale: 1 };
@@ -171,7 +271,7 @@ describe("token-scoped model exports", () => {
     expect(worker.postMessage).toHaveBeenLastCalledWith({ type: "confirmReply", exportId: "export-1", requestId: 70, accepted: true }, []);
     expect(backend.startModelEncoding).not.toHaveBeenCalled();
     await beginEncoding(worker);
-    expect(backend.startModelEncoding).toHaveBeenCalledExactlyOnceWith("export-1", "spz");
+    expect(backend.startModelEncoding).toHaveBeenCalledExactlyOnceWith("export-1", "spz", true);
     worker.emit({ type: "done", validation: { splatCount: 3, shBands: 3 }, adjustment });
     await expect(result).resolves.toMatchObject({ coordinateAdjustment: adjustment });
     expect(backend.completeModelExport).toHaveBeenCalledWith("export-1", { splatCount: 3, shBands: 3 });

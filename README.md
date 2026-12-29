@@ -44,7 +44,7 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 
 ### 创建与管理任务
 
-![OOOSplat 创建新任务与任务列表界面](assets/screenshots/task-workspace.png)
+![OOOSplat 创建新任务与项目列表界面](assets/screenshots/task-workspace.png)
 
 ### 高斯泼溅预览与调整
 
@@ -156,11 +156,11 @@ sudo apt install ./OOOSplat-0.9.2-x64-linux.deb
 
 1. 0.9.2 安装包发布后：Windows 运行 `OOOSplat-0.9.2-x64-windows.exe`；Apple Silicon Mac 打开 `OOOSplat-0.9.2-arm64-macos.dmg` 并将 OOOSplat 拖入“应用程序”；Ubuntu 24.04 使用 `sudo apt install ./OOOSplat-0.9.2-x64-linux.deb`。
 2. 启动 OOOSplat，确认顶栏中的内置引擎状态正常；可使用右上角的 `EN / 中文` 按钮即时切换界面语言。
-3. 在右侧“任务列表 → 新任务”中选择草稿或点击“新增”，通过“添加文件”“添加文件夹”或拖放加入素材。等待逐项检测完成；无法确定时，在对应素材内选择普通或全景类型。 如需遮罩，选中素材后在详情中指定背景或前景遮罩。
+3. 在右侧“项目列表 → 草稿”下选择草稿，或点击“新建项目”。通过“添加文件”“添加文件夹”或拖放加入素材。等待逐项检测完成；无法确定时，在对应素材内选择普通或全景类型。如需遮罩，选中素材后在详情中指定背景或前景遮罩。
 4. 选择项目根目录；程序会记住上次使用的位置。
 5. 选择“快速”“均衡”或“精细”档位。视频默认保留6／8／12 FPS；展开“更多设置”可分别调整每段视频的保留帧率。
 6. 在“硬件”中确认或更换使用显卡，查看 COLMAP 加速和辅助计算状态；需要时开启默认关闭的深度与法线辅助，再点击“开始生成”。每个超过100张的图片集需先在素材框内确认拍摄顺序，未选择不能启动。微距合成图片请选择“未按顺序排列”。
-7. 在左侧查看所选任务的阶段、进度和日志；点击右侧任意任务可切换详情。生成出的项目按状态进入“已完成”或“未完成”，已完成项目可点击“预览”。
+7. 点击顶栏的“定位当前执行”找到正在处理的项目，或在右侧选择项目，展开左侧“执行记录”查看执行人、进度和日志。Agent 在已有项目上分步重训时，当前模型仍可预览。确认新结果后，在对应的训练记录中点击“采用这个版本”并确认。
 8. 在“预览”的“调整”模式中修改模型，变换、裁切和删除记录会自动保存到项目中，视角按项目保存在本机。点击“保存编辑”可确认当前编辑与视角已保存；需要模型文件时，在“导出”菜单直接选择标准 PLY、压缩 PLY、SPZ 或 SOG，无需再次确认格式。调整和动画模式均可使用。
 9. 切换到“动画”，在命令栏中间选择“竖屏 / 横屏”，通过“导出 → 导出视频”生成 30 FPS、23 秒 MP4，分辨率分别为 1080×1920 和 1920×1080；调整或动画模式均可导出离线 HTML。导出使用当前编辑结果，可取消，完成后可打开所在文件夹。
 10. 如需补充细节，在已完成项目中点击“补拍”，选择新素材并检查类型，按需调整质量和自动重试。点击“开始生成”后回答原模型情况，普通素材还需确认拍摄设置是否相同，无需再次确认方案；开启自动重试时允许失败后改用更耗时的方案。新旧素材须属于同一场景并有足够重叠。
@@ -394,39 +394,53 @@ dist-artifacts\OOOSplat-0.9.2-x64-windows.exe
 
 ## CLI
 
-仓库同时提供 `splatstudio` 诊断 CLI：
+先打开 OOOSplat 桌面客户端，再运行 `ooosplat`（兼容旧名 `splatstudio`）。GUI、CLI 和 MCP 共用一个执行位，客户端未运行时返回 `CLIENT_NOT_RUNNING`。本机 CLI 不依赖 MCP 开关。
 
-CLI 的 `generate` 每次创建新任务，暂不提供独立的查询、取消或继续命令；已有任务的“继续生成”通过桌面或 MCP 操作。
+用 `generate` 完整生成时，系统会自动创建项目。分步执行 `extract`（别名 `process`）、`mask`、`sfm`、`geometry` 或 `train` 时，用 `--project-id UUID` 指定项目。也可用 `project create --name NAME` 先建项目，或在处理原始素材的第一步用 `--new-project NAME`。两个项目参数互斥。
+
+`sfm`、`geometry` 和 `train` 可用 `--from-artifact UUID` 继承上游产物的项目，显式指定的项目必须一致。`--dry-run` 同样校验归属，不建项目。分步训练结果须通过 `artifact adopt` 明确采用才会成为当前模型。
+
+用 `--no-wait --json` 提交后立即取得操作 ID。退出终端不会取消已接收的工作。可展开项目历史或用 `ooosplat task list` 找回。参见[分步执行、恢复与全局接管](docs/desktop-cli.md)。
 
 多显卡设备可先使用 `generate ... --inspect` 查看本机设备 ID，再通过 `--gpu <device-id>` 选择具体显卡。多显卡且没有已保存默认值时，CLI 会列出可选设备并停止，不会自动选择。
 
 ```powershell
 # 检查所有内置引擎
-cargo run --manifest-path src-tauri\Cargo.toml --bin splatstudio -- health
+ooosplat health
 
 # 读取视频信息
-cargo run --manifest-path src-tauri\Cargo.toml --bin splatstudio -- probe "D:\Videos\orbit.mp4"
+ooosplat probe "D:\Videos\orbit.mp4"
 
 # 查看抽帧计划但不写出画面
-cargo run --manifest-path src-tauri\Cargo.toml --bin splatstudio -- plan "D:\Videos\orbit.mp4" --quality balanced
+ooosplat plan "D:\Videos\orbit.mp4" --quality balanced
 
-# 单独抽帧
-cargo run --manifest-path src-tauri\Cargo.toml --bin splatstudio -- extract "D:\Videos\orbit.mp4" "D:\Frames" --quality fast
+# 在新项目中单独抽帧，查看项目和产物
+$frames = ooosplat --json extract "D:\Videos\orbit.mp4" "D:\Frames" --new-project "环拍" --quality fast | ConvertFrom-Json
+ooosplat --json project list
+ooosplat --json project inspect $frames.projectId
+ooosplat --json artifact list --project-id $frames.projectId
 
 # 运行完整流水线（自动检测并选择 COLMAP GPU 或 CPU）
-cargo run --manifest-path src-tauri\Cargo.toml --bin splatstudio -- generate "D:\Videos\orbit.mp4" --projects-root "D:\Splat Projects" --quality balanced
+ooosplat generate "D:\Videos\orbit.mp4" --projects-root "D:\Splat Projects" --quality balanced
 
 # 图片序列使用同一命令，传入文件夹即可
-cargo run --manifest-path src-tauri\Cargo.toml --bin splatstudio -- generate "D:\Photos\object" --projects-root "D:\Splat Projects" --quality balanced
+ooosplat generate "D:\Photos\object" --projects-root "D:\Splat Projects" --quality balanced
+
+ooosplat --json control status
+ooosplat --json task list
 ```
 
-开发或诊断时可以通过全局参数 `--engine-dir <路径>`，或环境变量 `OOOSPLAT_ENGINE_DIR`，覆盖默认引擎目录。
+开发时请在启动桌面客户端前设置 `OOOSPLAT_ENGINE_DIR`。CLI 的 `--engine-dir` 只检查是否指向桌面正在使用的 Brush，不会更换引擎。
 
 Linux 的 FFmpeg/FFprobe 保留各自的环境变量与 PATH 发现方式；Brush 默认只使用托管目录 `linux/brush/brush_app`，显式 `OOOSPLAT_BRUSH` 诊断覆盖也必须支持新 CLI，不再自动回退 PATH。COLMAP 只使用托管目录 `linux/colmap/bin/colmap`，不接受单独的 `OOOSPLAT_COLMAP` 或 PATH 回退。
 
+## Agent 接入
+
+保持桌面客户端开启，在「设置 → Agent 接入」中选择 Codex、Claude Code、WorkBuddy 或 dsh，点击「一键接入」。在所选 Agent 中新建会话。接入只配置本机指引，不会自动交权；需要执行时，再从顶栏切换到「Agent 接管」。默认使用随应用提供的 CLI，无需开启 MCP。详见[操作与审核说明](docs/desktop-cli.md)。
+
 ## MCP（可选）
 
-在“设置 → MCP”中开启后，Codex 等本机 AI Agent 可以预检普通／全景素材、收集生成及补拍答案、启动／恢复任务、查询状态和日志。还可将已保存的编辑导出为标准 PLY、压缩 PLY、SPZ、SOG，无需打开预览；文件保存在项目的 `exports/` 中，SPZ 越界调整需先询问用户。服务默认关闭，仅监听 `127.0.0.1`，无需 token。
+在“设置 → Agent 接入 → 高级设置”中开启后，Codex 等本机 AI Agent 可以预检普通／全景素材、收集生成及补拍答案、启动／恢复任务、查询状态和日志。还可将已保存的编辑导出为标准 PLY、压缩 PLY、SPZ、SOG，无需打开预览；文件保存在项目的 `exports/` 中，SPZ 越界调整需先询问用户。服务默认关闭，仅监听 `127.0.0.1`，无需 token。
 
 MCP 支持查询内置辅助资源状态、实际加速及自动重试记录，并读取和导出已保存的剔除设置。新任务的 `generation_policy.geometryAssistanceEnabled` 默认为 `false`；资源校验通过不代表 GPU 已验证，明确开启而不可用时仍需用户确认是否关闭辅助。
 
@@ -467,11 +481,11 @@ M 系列芯片的 CPU 与 GPU 共享统一内存；新策略不会因此将精�
 
 ### 为什么项目占用空间很大？
 
-每个项目会保留源素材副本、输入画面、COLMAP 数据和 Brush 中间文件，便于诊断和续跑。图片序列在项目内部优先使用硬链接，减少重复物理复制；确认结果后，可通过任务列表中的“删除”将整个项目移入回收站。
+每个项目会保留源素材副本、输入画面、COLMAP 数据和 Brush 中间文件，便于诊断和续跑。图片序列在项目内部优先使用硬链接，减少重复物理复制；确认结果后，可通过项目列表中的“删除”将整个项目移入回收站。
 
 ### 可以直接在应用中查看 final.ply 吗？
 
-可以。在任务列表中选择已完成项目并点击“预览”，即可在独立预览工作区浏览 `.ply`。“调整”模式支持整体 Transform，以及矩形、球形和盒形 Gaussian 选择；可以非破坏式删除、裁切、反选、撤销和重做。编辑记录会自动保存在项目中；“保存编辑”确认当前编辑与视角已保存，不生成模型文件。在“导出”菜单直接选择模型格式即可生成或安全替换编辑结果，原始 `final.ply` 始终不变。重新打开时恢复编辑；具有可信训练相机时优先进入首帧训练视角，其他项目沿用原有兼容取景。黄色选区和撤销历史不跨次恢复。“动画”模式提供 5 秒显现、8 秒冲击波、持续环绕，以及带水印的横竖屏 MP4 和离线 HTML 导出。外部标准/压缩 PLY、SOG、SPZ、SPLAT 和 KSPLAT 可从“已完成 → 导入”导入；不支持 LCC/LCC2、Streamed SOG、2DGS 或普通点云 PLY。
+可以。在项目列表中选择已完成项目并点击“预览”，即可在独立预览工作区浏览 `.ply`。“调整”模式支持整体 Transform，以及矩形、球形和盒形 Gaussian 选择；可以非破坏式删除、裁切、反选、撤销和重做。编辑记录会自动保存在项目中；“保存编辑”确认当前编辑与视角已保存，不生成模型文件。在“导出”菜单直接选择模型格式即可生成或安全替换编辑结果，原始 `final.ply` 始终不变。重新打开时恢复编辑；具有可信训练相机时优先进入首帧训练视角，其他项目沿用原有兼容取景。黄色选区和撤销历史不跨次恢复。“动画”模式提供 5 秒显现、8 秒冲击波、持续环绕，以及带水印的横竖屏 MP4 和离线 HTML 导出。外部标准/压缩 PLY、SOG、SPZ、SPLAT 和 KSPLAT 可从“已完成 → 导入”导入；不支持 LCC/LCC2、Streamed SOG、2DGS 或普通点云 PLY。
 
 `W/S` 沿当前视线前后移动，`S` 与 `W` 方向相反；`A/D` 按相机水平朝向左右侧移，不受俯仰和侧倾影响。默认速度为每秒当前可见画面高度的15%，右下角可调至0.1×–5.0×，`Shift` 三倍加速。“自动定位视角”从任意视图返回首帧训练相机，全景使用最早已注册画面的 front 面；无可靠训练相机时禁用。具有可信训练相机的项目每次打开预览时默认从该视角进入；缺少参考相机时沿用原有兼容取景，详见[导航说明](docs/PREVIEW_NAVIGATION.md)。
 

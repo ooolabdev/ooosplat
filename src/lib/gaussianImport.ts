@@ -9,7 +9,9 @@ const inputFormat = (format: ImportedGaussianFormat): "ply" | "sog" | "spz" | "s
 
 export function convertGaussianImport(session: GaussianImportSession, onProgress: (progress: GaussianConversionProgress) => void) {
   const worker = new Worker(new URL("../workers/gaussianImport.worker.ts", import.meta.url), { type: "module" });
+  let abort!: () => void;
   const result = new Promise<GaussianConversionResult>((resolve, reject) => {
+    abort = () => reject(new DOMException("Import cancelled", "AbortError"));
     worker.onmessage = event => {
       const message = event.data as { type: string; requestId?: number; filename?: string; offset?: number; length?: number; bytes?: ArrayBuffer; progress?: number; phase?: GaussianConversionProgress["phase"]; written?: number; info?: GaussianConversionResult; message?: string };
       if (message.type === "read") {
@@ -35,5 +37,5 @@ export function convertGaussianImport(session: GaussianImportSession, onProgress
     worker.onerror = error => { worker.terminate(); reject(error); };
     worker.postMessage({ type: "start", importId: session.importId, filename: session.sourceName, format: inputFormat(session.sourceFormat), size: session.sourceSize, convert: session.needsConversion });
   });
-  return { result, cancel: () => { worker.postMessage({ type: "cancel" }); worker.terminate(); } };
+  return { result, cancel: () => { worker.terminate(); abort(); } };
 }

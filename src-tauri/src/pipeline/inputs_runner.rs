@@ -1149,6 +1149,12 @@ impl PipelineRunner {
     ) -> Result<PipelineResult> {
         self.authorize_external_inputs(&inputs)?;
         inputs = inputs.canonicalized()?;
+        if self.stage_control.agent_review
+            && matches!(&inputs, GenerationInputs::Colmap { input }
+                if input.masks.as_deref().is_some_and(|m| m.uses_ai()))
+        {
+            return Err(SplatError::Process("UNSUPPORTED_INPUT".into()));
+        }
         if source_id.is_some() && matches!(&inputs, GenerationInputs::Colmap { .. }) {
             return Err(SplatError::Process(
                 "补拍暂不支持导入 COLMAP 重建结果，请添加视频或图片。".into(),
@@ -1197,6 +1203,11 @@ impl PipelineRunner {
                 input.identity = Some(a.identity);
             }
         }
+        self.stage_control.overrides.check_request(
+            &inputs,
+            self.policy().unwrap_or_default(),
+            source_id.is_some(),
+        )?;
         let acceleration = self.verify_pipeline_engines().await?;
         self.events.acceleration(acceleration.clone());
         let (paths, mut metadata) = manager.create_collection(quality, inputs).await?;
@@ -1208,6 +1219,23 @@ impl PipelineRunner {
         state.camera_grouping_policy_version = self.camera_grouping_policy_version();
         state.ordinary_image_preparation_version = self.ordinary_image_preparation_version();
         if let Some(checkpoint) = state.inputs.as_mut() {
+            let hash_prepared = (self.stage_control.stop_after.is_some()
+                || self.stage_control.agent_review)
+                && source_id.is_none()
+                && stage_control::candidates::photo_request(&checkpoint.request);
+            if hash_prepared
+                || self.stage_control.agent_review
+                || !self.stage_control.overrides.is_empty()
+            {
+                let control = checkpoint
+                    .stage_control
+                    .get_or_insert_with(Default::default);
+                control.hash_prepared = hash_prepared;
+                control.overrides = self.stage_control.overrides;
+                if self.stage_control.agent_review {
+                    control.review = Some(Default::default());
+                }
+            }
             checkpoint.mask_aware_geometry = true;
             if source_id.is_none() {
                 // Brush 1.3 sorts by camera Z, not ray distance. Near the
@@ -1314,6 +1342,7 @@ impl PipelineRunner {
             acceleration,
             None,
             None,
+            false,
         ))
         .await
     }
@@ -1341,6 +1370,7 @@ impl PipelineRunner {
             acceleration,
             Some((model, report, warning)),
             None,
+            false,
         ))
         .await
     }
@@ -1355,6 +1385,7 @@ impl PipelineRunner {
         acceleration: &crate::engines::ColmapAccelerationStatus,
         mut reconstruction: Option<(PathBuf, ReconstructionReport, Option<String>)>,
         mut training_dataset: Option<super::input_dataset::Dataset>,
+        reconstruction_only: bool,
     ) -> Result<PipelineResult> {
         let mut checkpoint = state
             .inputs
@@ -1412,7 +1443,11 @@ impl PipelineRunner {
         // The final model is immutable across prepare/train in this call.
         // New invocations and new reconstructions always validate afresh.
         let mut connection_validated = false;
+        // A reviewed Bridge adopts a private, complete mask generation.
+        // Keep that path choice local to this work order.
+        let mut active_paths = paths.clone();
         'work_order: loop {
+            let paths = &active_paths;
             if self.process_manager.child_token().is_cancelled() {
                 return Err(SplatError::Cancelled);
             }
@@ -1450,6 +1485,55 @@ impl PipelineRunner {
                 Ordering::Relaxed,
             );
             let action = next_action(&state, ready);
+            if reconstruction_only {
+                match action {
+                    GenerationAction::PrepareTraining => {
+                        // Reconciliation already saved the final model and its
+                        // adoption evidence in this candidate's private state.
+                        return Err(SplatError::StageStopped(
+                            CompletedStep::Reconstruction.name().into(),
+                        ));
+                    }
+                    GenerationAction::ExtractFeatures
+                    | GenerationAction::MatchImages
+                    | GenerationAction::Reconstruct
+                    | GenerationAction::ReconcileReconstruction => {}
+                    _ => return Err(stage_control::invalid_artifact()),
+                }
+            }
+            // All predecessors here have passed artifact validation and an
+            // atomic state write, or were just verified during continuation.
+            if let Some(step) = action.previous_checkpoint() {
+                if self.stage_control.reached(step)
+                    && matches!(
+                        step,
+                        CompletedStep::Reconstruction | CompletedStep::TrainingDataset
+                    )
+                    && state.reshoot.is_none()
+                {
+                    if let (Some(inputs), Some((_, report, _))) =
+                        (state.inputs.as_mut(), reconstruction.as_ref())
+                    {
+                        inputs
+                            .stage_control
+                            .get_or_insert_with(Default::default)
+                            .waiting_sparse_points = Some(report.points_3d);
+                    }
+                }
+                self.stage_boundary(manager, paths, metadata, &mut state, step)
+                    .await?;
+                // The scheduler keeps a working input clone across actions.
+                // Retain the decision for this exact reconciled model.
+                if self.stage_control.agent_review {
+                    checkpoint.stage_control.clone_from(
+                        &state
+                            .inputs
+                            .as_ref()
+                            .ok_or_else(stage_control::invalid_artifact)?
+                            .stage_control,
+                    );
+                }
+            }
             #[cfg(windows)]
             if metadata.reshoot.is_none()
                 && !ready.reconstruction
@@ -2199,11 +2283,21 @@ impl PipelineRunner {
                                             None,
                                         ))
                                         .await?;
+                                        let agent_review = self.stage_control.agent_review;
                                         let (names, receipt) =
                                             crate::presets::spawn_pipeline_blocking(move || {
                                                 super::masked_preparation::prepare_stills(
-                                                    &brush, batch, &item, &prefix, &work, erp,
-                                                    quality, &binding, &cancel, &progress,
+                                                    &brush,
+                                                    batch,
+                                                    &item,
+                                                    &prefix,
+                                                    &work,
+                                                    erp,
+                                                    quality,
+                                                    &binding,
+                                                    &cancel,
+                                                    &progress,
+                                                    agent_review,
                                                 )
                                             })
                                             .await
@@ -2414,6 +2508,16 @@ impl PipelineRunner {
                     state.inputs = Some(checkpoint.clone());
                     self.record_collection_artifacts(paths, &mut state).await?;
                     manager.write_state(&paths.state, &state).await?;
+                    if checkpoint.imported_reconstruction {
+                        self.stage_boundary(
+                            manager,
+                            paths,
+                            metadata,
+                            &mut state,
+                            CompletedStep::Masks,
+                        )
+                        .await?;
+                    }
                 }
                 GenerationAction::ExtractFeatures => {
                     // A lens' blind sector is always ignored, even when the
@@ -2604,23 +2708,29 @@ impl PipelineRunner {
                         .execution_plan
                         .as_ref()
                         .is_none_or(|plan| plan.bridge.enabled && plan.bridge.max_joint_rounds > 0);
-                    if bridge_enabled && !checkpoint.imported_reconstruction {
+                    let alternative = stage_control::has_reconstruction_choice(&state);
+                    if bridge_enabled && !checkpoint.imported_reconstruction && !alternative {
                         Box::pin(self.collection_bridge(
                             manager,
                             paths,
                             &mut state,
                             &mut checkpoint,
-                            metadata.quality,
+                            metadata,
                             acceleration,
                         ))
                         .await?;
+                        stage_control::review::bind_mask_paths(&mut active_paths, &state)?;
                         names = checkpoint
                             .sources
                             .iter()
                             .flat_map(|s| s.names.clone())
                             .collect();
                     }
-                    if !checkpoint.imported_reconstruction && checkpoint.insv_rig.is_none() {
+                    let paths = &active_paths;
+                    if !checkpoint.imported_reconstruction
+                        && checkpoint.insv_rig.is_none()
+                        && !alternative
+                    {
                         Box::pin(self.collection_reconcile_after_bridge(
                             manager,
                             paths,
@@ -2631,8 +2741,18 @@ impl PipelineRunner {
                         ))
                         .await?;
                     }
-                    let effective_model = self
-                        .collection_gps(
+                    let effective_model = if alternative {
+                        // Alternatives are scoped to ordinary stills with no
+                        // GPS adjustment. Never probe external originals or
+                        // re-expand the matching graph selected by the user.
+                        if !stage_control::candidates::ordinary_photos(&checkpoint)
+                            || state.gps.as_ref().is_some_and(|g| g.status != "absent")
+                        {
+                            return Err(stage_control::invalid_artifact());
+                        }
+                        authority.clone()
+                    } else {
+                        self.collection_gps(
                             manager,
                             paths,
                             metadata,
@@ -2640,7 +2760,8 @@ impl PipelineRunner {
                             &mut checkpoint,
                             &authority,
                         )
-                        .await?;
+                        .await?
+                    };
                     let mut effective_model = effective_model;
                     if effective_model == authority
                         && state.reshoot.is_none()
@@ -2934,6 +3055,11 @@ impl PipelineRunner {
                         &resolution,
                         dataset.registered_dimensions,
                     )?;
+                    let planned_max_resolution = planned_max_resolution.min(
+                        stage_control::overrides(&state)
+                            .max_resolution
+                            .unwrap_or(u32::MAX),
+                    );
                     let saved_max_resolution = state
                         .brush_training
                         .resolved
@@ -3339,7 +3465,7 @@ impl PipelineRunner {
                             .map_or(0, |r| r.training_fallbacks);
                         attempt.brush = paths
                             .brush
-                            .join(format!("collection-training-{training_attempt}"));
+                            .join(stage_control::training_dir_name(&state, training_attempt));
                         let runtime_samples = catalog::runtime_samples().await;
                         let estimate_plan = FramePlan {
                             estimated_frames: report.input_images,
@@ -3374,6 +3500,20 @@ impl PipelineRunner {
                                 dataset.max_edge,
                             )
                         };
+                        if self.stage_control.handoff.is_cancelled() && !state.brush_complete {
+                            let step = if state
+                                .brush_training
+                                .geometry
+                                .as_ref()
+                                .is_some_and(|g| g.prepared.is_some())
+                            {
+                                CompletedStep::Geometry
+                            } else {
+                                CompletedStep::TrainingDataset
+                            };
+                            self.stage_boundary(manager, paths, metadata, &mut state, step)
+                                .await?;
+                        }
                         let outcome = if state.brush_complete {
                             Ok(reusable_brush_candidate(&attempt.brush).ok_or_else(|| {
                                 SplatError::Process("Missing completed Brush output".into())
@@ -3539,15 +3679,10 @@ impl PipelineRunner {
                         .as_ref()
                         .and_then(|r| r.recipe.as_ref())
                         .map_or(0, |r| r.training_fallbacks);
+                    let attempt = stage_control::training_dir_name(&state, training_attempt);
                     return self
                         .publish_work_order(
-                            manager,
-                            paths,
-                            metadata,
-                            &mut state,
-                            &candidate,
-                            output,
-                            format!("collection-training-{training_attempt}"),
+                            manager, paths, metadata, &mut state, &candidate, output, attempt,
                             warning,
                         )
                         .await;
@@ -3700,7 +3835,7 @@ impl PipelineRunner {
     /// The compatibility route is a one-way change before any reconstruction
     /// or training recipe is adopted. Normal database recovery supplies its
     /// durable barrier; never reuse the two-camera database for a panorama.
-    async fn fallback_recording(
+    pub(super) async fn fallback_recording(
         &self,
         manager: &ProjectManager,
         paths: &ProjectPaths,
@@ -3718,12 +3853,16 @@ impl PipelineRunner {
         {
             return Err(SplatError::Process(NO_COLLECTION_MODEL.into()));
         }
-        c.insv_rig = None;
-        for source in &mut c.sources {
-            source.camera_ids.clear();
-            source.camera_assignment = None;
-        }
-        state.inputs = Some(c.clone());
+        // The recovery barrier persists the prepared manifest before moving
+        // the database. It must already describe the panorama at that point.
+        *state = *Box::pin(review_masks::panorama_fallback(
+            paths,
+            state,
+            c,
+            self.execution_run_id,
+            &self.process_manager.child_token(),
+        ))
+        .await?;
         self.begin_database_rebuild(manager, paths, state, "recording_rig_no_model")
             .await?;
         *c = state
@@ -3783,6 +3922,7 @@ impl PipelineRunner {
             return manager.write_state(&paths.state, state).await;
         }
         let quality = state.preset;
+        let configured_features = stage_control::overrides(state).max_features;
         let reshoot_plan = execution_plan_is_reshoot(c);
         let groupings = c
             .sources
@@ -3882,7 +4022,7 @@ impl PipelineRunner {
                         existing_camera_id: reused,
                         camera_params: None,
                         max_size,
-                        max_features,
+                        max_features: configured_features.unwrap_or(max_features),
                     },
                     paths.logs.join("colmap.log"),
                     &self.process_manager,
@@ -3975,7 +4115,10 @@ impl PipelineRunner {
         Some(if source.video.is_some() {
             crate::project::ImageMatchingStrategy::Sequential
         } else {
-            item.image_matching_strategy
+            c.stage_control
+                .as_deref()
+                .and_then(|control| control.overrides.matching)
+                .unwrap_or(item.image_matching_strategy)
         })
     }
 
@@ -4175,7 +4318,10 @@ impl PipelineRunner {
                     .iter()
                     .find(|item| item.id == a.id)
                     .is_some_and(|item| {
-                        item.image_matching_strategy
+                        c.stage_control
+                            .as_deref()
+                            .and_then(|control| control.overrides.matching)
+                            .unwrap_or(item.image_matching_strategy)
                             == crate::project::ImageMatchingStrategy::Sequential
                     });
             let ordered_names = Self::collection_source_matching_names(&db, a)?;
@@ -4789,7 +4935,11 @@ fn collection_candidate(paths: &ProjectPaths, state: &PipelineStateFile) -> Opti
         .as_ref()
         .and_then(|value| value.recipe.as_ref())
         .map_or(0, |recipe| recipe.training_fallbacks);
-    reusable_brush_candidate(&paths.brush.join(format!("collection-training-{attempt}")))
+    reusable_brush_candidate(
+        &paths
+            .brush
+            .join(stage_control::training_dir_name(state, attempt)),
+    )
 }
 
 fn execution_plan_is_incremental(checkpoint: &InputCheckpoint) -> bool {

@@ -2,6 +2,15 @@
 import { execFileSync } from "node:child_process";
 import { lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
+import { desktopBinaries } from "./desktop-binaries.mjs";
+
+// Tauri dev runs only the default binary. The integration self-check must
+// use the CLI next to that binary, not an unrelated installation on PATH.
+export function prepareDesktopCommands(root, run = execFileSync) {
+  run("cargo", ["build", "--locked", "--bin", desktopBinaries.cli, "--bin", desktopBinaries.legacyCli], {
+    cwd: path.join(root, "src-tauri"), stdio: "inherit", windowsHide: true,
+  });
+}
 
 function npm(root, ...args) {
   const cli = process.env.npm_execpath;

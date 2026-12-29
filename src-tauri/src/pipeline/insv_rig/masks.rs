@@ -17,6 +17,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "review.rs"]
+mod review;
+pub(super) use review::ReviewArea;
+pub(in crate::pipeline::runner) use review::ReviewRig;
+
 /// A separate external role still needs a native-size compatibility raster.
 /// For combined roles each custom mask is decoded at native resolution by
 /// the lens path itself, so the stitched preview can stay at working size.
@@ -99,6 +104,25 @@ pub(in crate::pipeline::runner) struct Selection {
 }
 
 impl Selection {
+    #[cfg(test)]
+    pub(in crate::pipeline::runner) fn test_pair(
+        paths: &ProjectPaths,
+        background: [GrayImage; 2],
+        foreground: [GrayImage; 2],
+        axis: [f64; 3],
+    ) -> Self {
+        let side = foreground[0].height();
+        let save = |image| freeze(paths, image, &CancellationToken::new()).unwrap();
+        Self {
+            masks: LensMasks {
+                background: Some(background.map(save)),
+                foreground: Some(foreground.map(save)),
+            },
+            axis,
+            side,
+        }
+    }
+
     /// Editing and the one-way compatibility fallback need one ERP. Keep
     /// the principal sensor at each direction; this composite is never a
     /// mask input for either paired virtual camera.
@@ -119,43 +143,55 @@ impl Selection {
                 return Err(changed());
             }
             let Some(keys) = keys else { continue };
-            let mut raster = read(paths, &keys[0], self.side, cancel)?;
-            let back = read(paths, &keys[1], self.side, cancel)?;
-            let [u, v, w] = self.axis;
-            let horizontal = (0..raster.width())
-                .map(|x| {
-                    let theta = ((x as f64 + 0.5) / self.side as f64 - 1.) * std::f64::consts::PI;
-                    u * theta.sin() + w * theta.cos()
-                })
-                .collect::<Vec<_>>();
-            for (y, (dst, src)) in raster.rows_mut().zip(back.rows()).enumerate() {
-                check(cancel)?;
-                let (s, c) =
-                    (((y as f64 + 0.5) / self.side as f64 - 0.5) * std::f64::consts::PI).sin_cos();
-                for ((to, from), value) in dst.zip(src).zip(&horizontal) {
-                    if c * value + s * v < 0. {
-                        *to = *from
-                    }
-                }
-            }
-            if raster.dimensions() != size {
-                raster = image::imageops::resize(
-                    &raster,
-                    size.0,
-                    size.1,
-                    image::imageops::FilterType::Nearest,
-                );
-            }
             // Each recorded sensor already includes the custom restriction.
-            *role = Some(ViewMask::Generated(raster));
+            *role = Some(ViewMask::Generated(
+                self.composite(paths, keys, size, cancel)?,
+            ));
         }
         Ok(())
+    }
+
+    fn composite(
+        &self,
+        paths: &ProjectPaths,
+        keys: &[String; 2],
+        size: (u32, u32),
+        cancel: &CancellationToken,
+    ) -> Result<GrayImage> {
+        let mut raster = read(paths, &keys[0], self.side, cancel)?;
+        let back = read(paths, &keys[1], self.side, cancel)?;
+        let [u, v, w] = self.axis;
+        let horizontal = (0..raster.width())
+            .map(|x| {
+                let theta = ((x as f64 + 0.5) / self.side as f64 - 1.) * std::f64::consts::PI;
+                u * theta.sin() + w * theta.cos()
+            })
+            .collect::<Vec<_>>();
+        for (y, (dst, src)) in raster.rows_mut().zip(back.rows()).enumerate() {
+            check(cancel)?;
+            let (s, c) =
+                (((y as f64 + 0.5) / self.side as f64 - 0.5) * std::f64::consts::PI).sin_cos();
+            for ((to, from), value) in dst.zip(src).zip(&horizontal) {
+                if c * value + s * v < 0. {
+                    *to = *from
+                }
+            }
+        }
+        if raster.dimensions() != size {
+            raster = image::imageops::resize(
+                &raster,
+                size.0,
+                size.1,
+                image::imageops::FilterType::Nearest,
+            );
+        }
+        Ok(raster)
     }
 }
 
 /// Both prompt views share the editor's stabilized angular coordinates.
 /// Resample only the independent external plane, never a stitched AI result.
-fn custom_plane(
+pub(in crate::pipeline::runner) fn custom_plane(
     role: &ViewMask,
     native: (u32, u32),
     size: (u32, u32),
@@ -331,11 +367,18 @@ impl PipelineRunner {
             selections: BTreeMap::new(),
         };
         let _lease = item.masks.as_deref().ok_or_else(changed)?.lock_models()?;
-        let progress = Arc::new(self.application_activity(
-            super::super::PipelineStage::ExtractingFrames,
-            "正在准备训练图片",
-            Some(selected.len() as u64),
-        ));
+        // Each count represents both lenses of one frame, not the subsequent
+        // training-image pass, whose counter starts again at zero.
+        let progress = Arc::new(
+            super::super::application_activity::ApplicationActivity::begin_counted(
+                &self.events,
+                super::super::PipelineStage::ExtractingFrames,
+                &self.process_manager.child_token(),
+                "正在进行 AI 消除",
+                Some(selected.len() as u64),
+                "maskedFramePairs",
+            ),
+        );
         let segment =
             if let Some(read_pair) = self.rig_spool.reader(paths, input, side, selected)? {
                 let frames = selected.to_vec();

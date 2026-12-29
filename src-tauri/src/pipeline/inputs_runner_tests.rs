@@ -850,6 +850,7 @@ fn foreground_only_geometry_uses_the_same_frozen_policy_for_preflight_and_traini
         feature_sha256: None,
         foreground_sha256: Some("c".repeat(64)),
         lens_masks: None,
+        review: None,
     };
     let check = |last: PreparedMaskView, aware, expected, reshoot| {
         let mut source = preparation_source("clip", &["first.png", "last.png"], None);

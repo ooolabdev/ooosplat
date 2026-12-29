@@ -1,11 +1,12 @@
-import { Cable, Cpu, Monitor, Package, RefreshCw, Search, ShieldCheck, X } from "lucide-react";
+import { Bot, Cpu, Monitor, Package, RefreshCw, Search, ShieldCheck, X } from "lucide-react";
 import { ComponentsPanel, findComponent, type ComponentHealth, type ComponentKind } from "./ComponentsPanel";
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useI18n } from "../i18n";
 import type { TelemetryPreferences } from "../types/telemetry";
 import { PrivacySettingsPanel } from "./TelemetryPreferences";
 
-import { McpSettingsPanel } from "./McpSettingsPanel";
+import { AgentConnectionStatus, AgentConnections } from "./AgentConnections";
+import { agentNames, type AgentIntegrations, type AgentMode } from "../lib/agentConnections";
 import { AppleSiliconDevice, deviceSelection, usesAppleSiliconPanel } from "./GenerationHardwarePanel";
 import { getGpuSettings, setGpuSettings } from "../lib/backend";
 import type { HardwareSettingsView } from "../types/pipeline";
@@ -13,10 +14,17 @@ import { THEME_MODES, type AppearanceControl } from "../app/appearance";
 
 const sections = ["interface", "hardware", "components", "updates", "privacy", "mcp"] as const;
 type SettingsSection = typeof sections[number];
-const icons = { interface: Monitor, hardware: Cpu, components: Package, updates: RefreshCw, privacy: ShieldCheck, mcp: Cable };
+const icons = { interface: Monitor, hardware: Cpu, components: Package, updates: RefreshCw, privacy: ShieldCheck, mcp: Bot };
 
-export function SettingsDialog({ initialSection = "interface", engines, model, appearance, preferences, telemetryBusy, showRuntimePanel, onTelemetryChange, onRuntimePanelChange, onClose, updatePanel, onHardwareSaved }: ComponentHealth & {
+export interface SettingsStart {
   initialSection?: SettingsSection;
+  /** Set only when the topbar opened setup. Null indicates a failed status read. */
+  agentOnboarding?: AgentIntegrations | null;
+}
+
+export function SettingsDialog({ initialSection = "interface", agentOnboarding, agentRemovalLocked, agentMode = "manual", engines, model, appearance, preferences, telemetryBusy, showRuntimePanel, onTelemetryChange, onRuntimePanelChange, onClose, updatePanel, onHardwareSaved }: ComponentHealth & SettingsStart & {
+  agentRemovalLocked?: boolean;
+  agentMode?: AgentMode;
   appearance: AppearanceControl;
   updatePanel?: ReactNode;
   preferences: TelemetryPreferences | null;
@@ -27,13 +35,15 @@ export function SettingsDialog({ initialSection = "interface", engines, model, a
   onClose: () => void;
   onHardwareSaved?: (hardware: HardwareSettingsView) => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [section, setSection] = useState<SettingsSection>(initialSection);
+  const [initialAgents, setInitialAgents] = useState(agentOnboarding);
+  const [agentSearch, setAgentSearch] = useState<{ query: string }>();
   const [query, setQuery] = useState("");
   const search = useRef<HTMLInputElement>(null);
   const [component, setComponent] = useState<ComponentKind>("sam");
   const labels = { interface: t("settings.interface"), hardware: t("settings.hardware"), components: t("parts.title"),
-    updates: t("update.settingsTitle"), privacy: t("settings.privacy"), mcp: "MCP" };
+    updates: t("update.settingsTitle"), privacy: t("settings.privacy"), mcp: locale === "zh-CN" ? "Agent 接入" : "Agent connections" };
   const [hardware, setHardware] = useState<HardwareSettingsView | null>(null);
   const [hardwareBusy, setHardwareBusy] = useState(false);
   const [hardwareError, setHardwareError] = useState<string | null>(null);
@@ -43,12 +53,17 @@ export function SettingsDialog({ initialSection = "interface", engines, model, a
   const hit = needle ? findComponent(needle, t) : undefined;
   const matches = sections.filter(item => labels[item].toLowerCase().includes(needle)
     || (item === "components" && hit)
+    || (item === "mcp" && ["MCP", "dsh", ...Object.values(agentNames)].some(name => name.toLowerCase().includes(needle)))
     || (item === "interface" && [t("settings.appearance"), t("settings.runtimePanel")].some(v => v.toLowerCase().includes(needle)))
     || (item === "hardware" && t("settings.defaultGpu").toLowerCase().includes(needle)));
 
   useEffect(() => {
+    const previous = document.activeElement;
     tabs.current[sections.indexOf(initialSection)]?.focus();
-  }, [initialSection]);
+    return () => {
+      if (agentOnboarding !== undefined && previous instanceof HTMLElement) previous.focus({ preventScroll: true });
+    };
+  }, [initialSection, agentOnboarding]);
 
   useEffect(() => {
     const closeOnEscape = (event: globalThis.KeyboardEvent) => {
@@ -87,6 +102,8 @@ export function SettingsDialog({ initialSection = "interface", engines, model, a
 
   const select = (item: SettingsSection) => {
     if (item === "components" && hit) setComponent(hit);
+    if (item !== "mcp") setInitialAgents(undefined);
+    setAgentSearch(item === "mcp" && needle ? { query: needle } : undefined);
     setQuery("");
     setSection(item);
     tabs.current[sections.indexOf(item)]?.focus();
@@ -134,6 +151,7 @@ export function SettingsDialog({ initialSection = "interface", engines, model, a
         </aside>
         <header className="settings-heading">
           <h2><span>{t("top.settings")}</span><span aria-hidden="true">/</span>{labels[section]}</h2>
+          {section === "mcp" && <AgentConnectionStatus mode={agentMode} />}
           <button type="button" aria-label={t("settings.closeAria")} onClick={onClose}><X size={16} /></button>
         </header>
         <div key={section} className={section === "components" ? "settings-content settings-components" : "settings-content"}>
@@ -177,7 +195,10 @@ export function SettingsDialog({ initialSection = "interface", engines, model, a
               {!hardware && <button type="button" disabled={hardwareBusy} className="hardware-check-again" onClick={() => setHardwareError(null)}>{t("geometry.checkAgain")}</button>}
             </p>}
           </section>}
-          {section === "mcp" && <section id="settings-panel-mcp" role="tabpanel" aria-labelledby="settings-tab-mcp"><McpSettingsPanel /></section>}
+          {section === "mcp" && <section id="settings-panel-mcp" role="tabpanel" aria-labelledby="settings-tab-mcp">
+            <AgentConnections initial={initialAgents} removalLocked={agentRemovalLocked} mode={agentMode} search={agentSearch}
+              onDismissOnboarding={agentOnboarding === undefined ? undefined : onClose} />
+          </section>}
           {section === "privacy" && <section id="settings-panel-privacy" role="tabpanel" aria-labelledby="settings-tab-privacy">
             <div className="settings-section-heading"><h3>{t("settings.privacy")}</h3><p>{t("settings.privacyHint")}</p></div>
             {preferences

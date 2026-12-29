@@ -187,6 +187,28 @@ describe("GaussianVideoExport", () => {
     expect(bytes.byteLength).toBeGreaterThan(0);
   });
 
+  it("waits for the encoder to finish cancelling before releasing the desktop operation", async () => {
+    const { canvas } = createCanvas();
+    const controller = new AbortController();
+    let release!: () => void;
+    const closing = new Promise<void>(resolve => { release = resolve; });
+    const encode = encodeGaussianVideo({
+      canvas, logo: canvas, signal: controller.signal,
+      renderFrameAt: async () => {
+        const output = mediabunny.state.output!;
+        output.cancel.mockImplementation(() => { output.state = "canceled"; return closing; });
+        controller.abort();
+      },
+    });
+    let stopped = false;
+    const result = encode.catch(error => { stopped = true; return error; });
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    expect(mediabunny.state.output?.cancel).toHaveBeenCalledOnce();
+    expect(stopped).toBe(false);
+    release();
+    await expect(result).resolves.toMatchObject({ name: "AbortError" });
+  });
+
   it("cancels the muxer and rejects without producing a result", async () => {
     const { canvas } = createCanvas();
     const controller = new AbortController();

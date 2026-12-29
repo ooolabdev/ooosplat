@@ -13,7 +13,8 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ confirm: mocks.confirm, open: vi.f
 vi.mock("@tauri-apps/plugin-opener", () => ({ revealItemInDir: vi.fn() }));
 
 import { probeAndPlan, prepareErrorReport,sendErrorReport,beginGaussianVideoExport,beginGaussianHtmlExport,commitGaussianHtmlExport,cancelGaussianHtmlExport,checkColmapAcceleration, classifyDroppedInput, confirmSmallImageSequence, getAppRuntimeStatus, revealProject, revealProjectLogs } from "./backend";
-import { checkGeometryModel, resumePipeline, startPipeline } from './backend';
+import { cancelGaussianVideoExport, checkGeometryModel, resumePipeline, startPipeline } from './backend';
+import { cancelModelExport } from './modelExportBackend';
 
 describe("backend browser guards", () => {
   it('continues an identified task before project creation and preserves terminal task/run identity', async () => {
@@ -77,6 +78,18 @@ describe("backend browser guards", () => {
   it("submits only opaque diagnostic tokens, never frontend paths or report payloads", async () => {
     await prepareErrorReport("failure-token"); expect(mocks.invoke).toHaveBeenLastCalledWith("prepare_error_report", {failureId:"failure-token"});
     await sendErrorReport("draft-token"); expect(mocks.invoke).toHaveBeenLastCalledWith("send_error_report", {draftId:"draft-token"});
+  });
+  it("distinguishes failed exports from plain cancellations without forwarding error text", async () => {
+    await cancelGaussianVideoExport("video", false);
+    await cancelGaussianVideoExport("video", true);
+    await cancelModelExport("model");
+    await cancelModelExport("model", true);
+    expect(mocks.invoke.mock.calls).toEqual([
+      ["cancel_gaussian_video_export", { exportId: "video" }],
+      ["cancel_gaussian_video_export", { exportId: "video", failed: true }],
+      ["cancel_gaussian_model_export", { exportId: "model" }],
+      ["cancel_gaussian_model_export", { exportId: "model", failed: true }],
+    ]);
   });
   it("sends validated export intentions instead of arbitrary paths or video dimensions",async()=>{
     await beginGaussianVideoExport("id");expect(mocks.invoke).toHaveBeenLastCalledWith("begin_gaussian_video_export",{projectId:"id",orientation:"portrait"});

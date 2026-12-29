@@ -331,7 +331,7 @@ fn sample_rgb(src: &RgbImage, [x, y]: [f32; 2]) -> [u8; 3] {
     [channel(0), channel(1), channel(2)]
 }
 
-struct Taps {
+pub(crate) struct Taps {
     indices: [usize; 4],
     weights: [f64; 4],
 }
@@ -353,7 +353,14 @@ impl Taps {
         }
     }
 
-    fn alpha(&self, plane: &GrayImage) -> u8 {
+    pub(crate) fn contributing_pixels(&self) -> impl Iterator<Item = usize> + '_ {
+        self.indices
+            .iter()
+            .zip(self.weights)
+            .filter_map(|(&i, weight)| (weight > 0.).then_some(i))
+    }
+
+    pub(crate) fn alpha(&self, plane: &GrayImage) -> u8 {
         let data = plane.as_raw();
         self.indices
             .iter()
@@ -363,19 +370,22 @@ impl Taps {
             .round() as u8
     }
 
-    fn keep(&self, plane: &GrayImage) -> u8 {
+    pub(crate) fn keep(&self, plane: &GrayImage) -> u8 {
         // A potentially ignored person must not reappear through a small
         // positive interpolation weight. Keep soft background alpha separate.
-        self.indices
-            .iter()
-            .zip(self.weights)
-            .filter_map(|(&i, w)| (w > 0.).then_some(plane.as_raw()[i]))
+        self.contributing_pixels()
+            .map(|i| plane.as_raw()[i])
             .min()
             .unwrap_or(0)
     }
 }
 
 impl Stitcher {
+    #[cfg(test)]
+    pub(crate) fn review_test_recording(root: &std::path::Path) -> [std::path::PathBuf; 2] {
+        super::tests::split_fixture(root)
+    }
+
     /// Rotation from a stabilized ERP bearing to the common rig exposure.
     pub(crate) fn erp_to_rig(&self, frame: usize) -> Result<Mat3> {
         if frame >= self.frame_count {
@@ -450,6 +460,53 @@ impl Stitcher {
             )?;
         }
         Ok(images)
+    }
+
+    /// Visit exactly the visible samples used by rig_view, without a second
+    /// RGB decode. A review brush can only reach taps of the selected eye.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn visit_rig_mask(
+        &self,
+        frame: usize,
+        lens: usize,
+        view: RigView,
+        side: u32,
+        plane: &GrayImage,
+        cancel: &CancellationToken,
+        mut visit: impl FnMut(usize, &Taps),
+    ) -> Result<()> {
+        check_cancel(cancel)?;
+        let to_rig = view.to_rig(lens)?;
+        let intrinsics = view.intrinsics(side)?;
+        if frame >= self.frame_count
+            || self.rig.centers.is_none()
+            || plane.dimensions() != (2 * self.side, self.side)
+        {
+            return Err(InsvError::Mismatch);
+        }
+        let rotation = Rotation::new(self.timeline.as_ref(), frame);
+        let projection = Projection {
+            lens,
+            view,
+            intrinsics,
+            to_rig,
+            inverse: transpose(&rotation.centre),
+            rotation: &rotation,
+            eye: &self.rig.eyes[lens],
+            field: self.field(lens, cancel)?,
+            last: f64::from(self.side - 1),
+        };
+        let width = if view == RigView::Spherical {
+            2 * side
+        } else {
+            side
+        };
+        projection.render::<true>(
+            width as usize,
+            side as usize,
+            |i, node| visit(i, &Taps::new(plane, node.erp)),
+            cancel,
+        )
     }
 
     /// raw is this calibrated eye's decoded square, in Clip::tracks order.
@@ -546,6 +603,52 @@ impl Stitcher {
 mod tests {
     use super::*;
     use crate::video::insv;
+
+    #[test]
+    fn review_taps_match_spherical_fisheye_and_pinhole_output_in_both_eyes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = Stitcher::review_test_recording(tmp.path());
+        let s = insv::open(&a, Some(&b))
+            .unwrap()
+            .prepare(4, 30., 64)
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let raw = RgbImage::from_pixel(64, 64, image::Rgb([42; 3]));
+        let bg = GrayImage::from_fn(128, 64, |x, y| image::Luma([((x + 13 * y) % 256) as u8]));
+        let fg = GrayImage::from_fn(128, 64, |x, y| {
+            image::Luma([if (3 * x + y) % 7 == 0 { 0 } else { 255 }])
+        });
+        for eye in 0..2 {
+            for view in [
+                RigView::Spherical,
+                RigView::Fisheye,
+                RigView::Pinhole(0),
+                RigView::Pinhole(4),
+            ] {
+                let projected = s
+                    .rig_view(3, eye, &raw, view, 64, Some(&bg), Some(&fg), &cancel)
+                    .unwrap();
+                let size = projected.mask.dimensions();
+                let mut alpha = GrayImage::new(size.0, size.1);
+                let mut keep = GrayImage::new(size.0, size.1);
+                s.visit_rig_mask(3, eye, view, 64, &bg, &cancel, |i, taps| {
+                    alpha.as_mut()[i] = taps.alpha(&bg);
+                    keep.as_mut()[i] = taps.keep(&fg);
+                    assert_eq!(
+                        taps.contributing_pixels().map(|p| fg.as_raw()[p]).min(),
+                        Some(taps.keep(&fg))
+                    );
+                })
+                .unwrap();
+                assert_eq!(projected.mask, alpha);
+                assert_eq!(projected.foreground.unwrap(), keep);
+            }
+        }
+        cancel.cancel();
+        assert!(s
+            .visit_rig_mask(3, 0, RigView::Spherical, 64, &bg, &cancel, |_, _| panic!())
+            .is_err());
+    }
 
     #[test]
     fn prompt_context_stays_black_where_both_fields_are_clipped() {

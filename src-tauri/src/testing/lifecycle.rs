@@ -516,7 +516,10 @@ fn boundary_in(
         persist(h, &state.ledger)?;
         h.lifecycle.changed.notify_all();
         loop {
-            let cancelled = scope.run_id.is_some_and(|r| state.cancelled.contains(&r));
+            // This barrier belongs to desktop shutdown, not to the run that
+            // just ended. Only a release of its own hit should let it exit.
+            let cancelled = operation != "desktopExit"
+                && scope.run_id.is_some_and(|r| state.cancelled.contains(&r));
             if state.released.contains(&id) || cancelled {
                 state
                     .ledger

@@ -246,7 +246,11 @@ fn cache_is_fresh(cache: &CachedManifest, now: DateTime<Utc>) -> bool {
 impl UpdateService {
     pub async fn check(&self, force: bool) -> Result<UpdateCheckResult, UpdateCheckError> {
         #[cfg(feature = "e2e")]
-        if crate::testing::enabled() {
+        let offline = crate::testing::enabled();
+        #[cfg(ooosplat_native_qa)]
+        let offline = true;
+        #[cfg(any(feature = "e2e", ooosplat_native_qa))]
+        if offline {
             return Ok(UpdateCheckResult {
                 current_version: CURRENT_VERSION.into(),
                 status: UpdateStatus::UpToDate,

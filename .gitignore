@@ -20,9 +20,11 @@ src-tauri/gen/
 # Machine-local development settings are not shared or disposable build output.
 /.ooosplat-dev.local.json
 
-# Keep local reports private; the mask guide is linked from the MCP manual.
+# Keep local reports private; published guides are linked from the manuals.
 /docs/*
 !/docs/AI_MASKS.md
+!/docs/desktop-cli.md
+!/docs/agent-acceptance.md
 
 # Native engines are restored from engines/manifest.json by npm run setup:engines.
 engines/ffmpeg/**

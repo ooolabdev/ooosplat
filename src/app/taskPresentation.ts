@@ -1,10 +1,15 @@
 import type { Locale, TranslationKey } from '../i18n';
 import type { SharedTask, TaskStatus } from '../types/tasks';
 import type { ProjectSummary } from '../types/pipeline';
-export function taskStatusLabel(locale: Locale, status: TaskStatus): string {
+export function taskAwaitingAgent(task?: Pick<SharedTask, 'review' | 'status'>): boolean {
+  return task?.status === 'waiting' && !!task.review?.pending && !task.review.closed;
+}
+
+export function taskStatusLabel(locale: Locale, status: TaskStatus, awaitingAgent = false): string {
+  if (status === 'waiting' && awaitingAgent) return locale === 'zh-CN' ? '等待 Agent 审核' : 'Awaiting agent review';
   const labels: Record<TaskStatus, string> = locale === 'zh-CN'
-    ? { created: '待启动', starting: '正在启动', running: '运行中', cancelling: '正在取消', completed: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' }
-    : { created: 'Ready', starting: 'Starting', running: 'Running', cancelling: 'Cancelling', completed: 'Completed', failed: 'Failed', cancelled: 'Cancelled', interrupted: 'Interrupted' };
+    ? { created: '待启动', starting: '正在启动', running: '运行中', cancelling: '正在取消', completed: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断', waiting: '等待确认' }
+    : { created: 'Ready', starting: 'Starting', running: 'Running', cancelling: 'Cancelling', completed: 'Completed', failed: 'Failed', cancelled: 'Cancelled', interrupted: 'Interrupted', waiting: 'Awaiting confirmation' };
   return labels[status];
 }
 export const taskStageLabels: Record<string, TranslationKey> = {
@@ -38,9 +43,10 @@ export function taskFormatBytes(bytes: number | null, locale: string) {
   return `${new Intl.NumberFormat(locale, { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(value)} ${unit}`;
 }
 
-/** Project metadata enriches a task; it never overrides the service's lifecycle. */
+/** The model selected in the catalog is independent of its original run. */
 export function taskProjectSummary(task: SharedTask, project?: ProjectSummary | null): ProjectSummary | null {
   if (!task.project_id || task.project_deleted) return null;
+  if (project?.id === task.project_id && (project.adoptedArtifactId || project.taskKind === 'steps')) return project;
   const result = task.result;
   const path = task.project_path ?? project?.projectPath ?? result?.projectPath;
   if (!path) return null;

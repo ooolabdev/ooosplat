@@ -5,6 +5,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LanguageProvider } from "../i18n";
 import type { GaussianImportProbe } from "../types/pipeline";
 import { GaussianImportDialog } from "./GaussianImportDialog";
+import * as events from "@tauri-apps/api/event";
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 
 const mocks = vi.hoisted(() => ({
   probe: vi.fn(), begin: vi.fn(), complete: vi.fn(), cancel: vi.fn(), convert: vi.fn(),
@@ -45,6 +47,31 @@ beforeEach(() => {
   container = document.createElement("div"); document.body.append(container); root = createRoot(container);
 });
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); });
+
+it("only terminates the matching import worker, then acknowledges desktop cancellation", async () => {
+  const pending = deferred<unknown>(), terminate = vi.fn(() => pending.reject(new DOMException("cancel", "AbortError")));
+  mocks.convert.mockReturnValue({ cancel: terminate, result: pending.promise });
+  const unlisten = vi.fn();
+  const listen = vi.mocked(events.listen).mockResolvedValue(unlisten);
+  try {
+    await act(async () => root.render(<LanguageProvider><GaussianImportDialog selectionId="selection" controlRevision={7}
+      onClose={closed} onImported={imported} onUnsupportedInput={rejected} /></LanguageProvider>));
+    await act(async () => container.querySelector<HTMLButtonElement>(".primary-action")!.click());
+    expect(mocks.begin).toHaveBeenCalledWith(expect.any(Object), 7);
+    const [name, handler] = listen.mock.calls[0];
+    expect(name).toBe("gaussian-import-cancel-requested");
+    const send = (importId: string) => handler({ id: 1, event: name, payload: { importId } });
+    await act(async () => send("old"));
+    expect(terminate).not.toHaveBeenCalled();
+    await act(async () => { send("import"); send("import"); });
+    expect(terminate).toHaveBeenCalledOnce();
+    expect(mocks.cancel).toHaveBeenCalledExactlyOnceWith("import");
+    expect(terminate.mock.invocationCallOrder[0]).toBeLessThan(mocks.cancel.mock.invocationCallOrder[0]);
+    expect(mocks.complete).not.toHaveBeenCalled();
+    expect(closed).toHaveBeenCalledOnce();
+    expect(unlisten).toHaveBeenCalledOnce();
+  } finally { listen.mockReset(); }
+});
 
 it("keeps the Gaussian model fields but removes new COLMAP association", async () => {
   await render();

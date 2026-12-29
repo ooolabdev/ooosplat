@@ -6,17 +6,21 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores/appStore";
 import { useGaussianTransformStore } from "../stores/gaussianTransformStore";
 import { LanguageProvider } from "../i18n";
-import type { EngineStatus, GeometryModelHealth, ProjectSummary } from "../types/pipeline";
+import type { EngineStatus, GeometryModelHealth, PipelineEvent, ProjectSummary } from "../types/pipeline";
+import type { TaskLogPage } from "../lib/backend";
 import packageMetadata from '../../package.json';
 import { createGenerationDraft, loadTaskWorkspace, saveTaskWorkspace, TASK_WORKSPACE_STORAGE_KEY } from './taskWorkspace';
 import type { GenerationInputs, InputSource, InputsInspection, MaskRole, MaskSource, MaterialInput, MaterialMasks } from '../types/inputs';
 import { sourcePath } from '../types/inputs';
 import { maskSourceKey } from '../lib/materialMasks';
 import * as maskModels from "../lib/maskModels";
+import * as desktopApi from "../lib/desktopControl";
+import * as agentApi from "../lib/agentConnections";
 
 const mocks = vi.hoisted(() => ({
   selectMaterialPaths:vi.fn(),selectColmapDatabase:vi.fn(),classifyMaterialPaths:vi.fn(),classifyGenerationPaths:vi.fn(),inspectMaterialInputs:vi.fn(),estimateMaterialInputs:vi.fn(),startInputsPipeline:vi.fn(),detectMaterialGps:vi.fn(),
   cancelPipeline: vi.fn(),
+  cancelSharedTask: vi.fn(),
   checkAppUpdate: vi.fn(),
   estimateProjectRuntime: vi.fn(),
   exportPly: vi.fn(),
@@ -27,6 +31,7 @@ const mocks = vi.hoisted(() => ({
   continueTaskPipeline: vi.fn(),
   getSharedTasks: vi.fn(),
   getSharedTask: vi.fn(),
+  readSharedTaskLogs: vi.fn<typeof import("../lib/backend").readSharedTaskLogs>(),
   getMapperConnectionHint: vi.fn(),
   onTaskUpdate: vi.fn(),
   getAppRuntimeStatus: vi.fn(),
@@ -66,6 +71,7 @@ vi.mock("../lib/backend", () => ({
   selectColmapFolder:()=>mocks.selectImageSequence(),
   selectMaterialPaths:mocks.selectMaterialPaths,selectColmapDatabase:mocks.selectColmapDatabase,classifyMaterialPaths:mocks.classifyMaterialPaths,classifyGenerationPaths:mocks.classifyGenerationPaths,inspectMaterialInputs:mocks.inspectMaterialInputs,estimateMaterialInputs:mocks.estimateMaterialInputs,startInputsPipeline:mocks.startInputsPipeline,detectMaterialGps:mocks.detectMaterialGps,
   cancelPipeline: mocks.cancelPipeline,
+  cancelSharedTask: mocks.cancelSharedTask,
   prepareErrorReport: mocks.prepareErrorReport,
   sendErrorReport: mocks.sendErrorReport,
   checkEngines: vi.fn().mockResolvedValue([]),
@@ -78,6 +84,7 @@ vi.mock("../lib/backend", () => ({
   exportPly: mocks.exportPly,
   getSharedTasks: mocks.getSharedTasks,
   getSharedTask: mocks.getSharedTask,
+  readSharedTaskLogs: mocks.readSharedTaskLogs,
   getMapperConnectionHint: mocks.getMapperConnectionHint,
   onTaskUpdate: mocks.onTaskUpdate,
   getAppRuntimeStatus: mocks.getAppRuntimeStatus,
@@ -142,6 +149,9 @@ const project: ProjectSummary = {
 const brush: EngineStatus = {
   kind: "brush", path: "E:/engines/brush.exe", exists: true, canStart: true, version: null, cpuOnly: null, acceleration: null, detail: "",
 };
+const emptyLogPage: TaskLogPage = {
+  entries: [], next_cursor: null, has_more: false, cursor_reset: false, reset_reason: null,
+};
 
 const flush = async () => {
   await act(async () => {
@@ -186,6 +196,27 @@ function maskInspection(inputs: GenerationInputs, options: { alphaIds?: string[]
 describe("App preview workspace", () => {
   let container: HTMLDivElement;
   let root: Root;
+
+  const timeline = "ol.stage-timeline.project-executions";
+  const stepRows = () => [...container.querySelectorAll<HTMLLIElement>(`${timeline} > li.execution-row`)];
+  const stepToggle = (row: HTMLElement) => row.querySelector<HTMLButtonElement>(":scope > button.step-toggle")!;
+  const expandedStep = (row: HTMLElement) => {
+    expect(stepToggle(row).getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelectorAll(`${timeline} > li > button.step-toggle[aria-expanded=true]`)).toHaveLength(1);
+    expect(container.querySelectorAll(`${timeline} > li > .one-step`)).toHaveLength(1);
+    const detail = row.querySelector<HTMLElement>(":scope > .one-step[role=region]")!;
+    expect(detail).not.toBeNull();
+    return detail;
+  };
+  const openStep = async (stage: string, runId?: string) => {
+    const matches = stepRows().filter(row => row.dataset.stage === stage && (!runId || row.dataset.runId === runId));
+    expect(matches, `Expected one ${stage} step`).toHaveLength(1);
+    const toggle = stepToggle(matches[0]);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => toggle.click());
+    await flush();
+    return expandedStep(matches[0]);
+  };
 
   const maskEditor = () => document.body.querySelector<HTMLDialogElement>('dialog.custom-mask-editor');
   const openMaskEditor = async () => {
@@ -303,6 +334,7 @@ describe("App preview workspace", () => {
     mocks.checkAppUpdate.mockReset().mockResolvedValue(null);
     mocks.getSharedTasks.mockReset().mockResolvedValue([]);
     mocks.getSharedTask.mockReset().mockResolvedValue(null);
+    mocks.readSharedTaskLogs.mockReset().mockResolvedValue(emptyLogPage);
     mocks.getMapperConnectionHint.mockReset().mockResolvedValue(null);
     mocks.onTaskUpdate.mockReset().mockResolvedValue(() => undefined);
     useAppStore.setState({
@@ -1252,13 +1284,16 @@ describe("App preview workspace", () => {
 
   it.each(['completed', 'failed'] as const)('shows saved panorama processing in the %s project media box', async status => {
     await act(async () => useAppStore.getState().setProjects([{ ...project, status }]));
-    mocks.getProjectTaskDetail.mockResolvedValueOnce({ project: { ...project, status }, inputType: 'video', videoProjection: 'equirectangular', sourcePath: 'E:/old.mp4', projectsRoot: 'E:/Projects', plannerEnabled: true, stage: 'trainingSplats', progress: 60, logs: [] });
+    mocks.getProjectTaskDetail.mockResolvedValueOnce({ project: { ...project, status }, inputType: 'video', videoProjection: 'equirectangular', sourcePath: 'E:/old.mp4', projectsRoot: 'E:/Projects', plannerEnabled: true, stage: status === 'completed' ? 'completed' : 'trainingSplats', progress: status === 'completed' ? 100 : 60, logs: [] });
     const group = status === 'completed' ? '#completed-task-group-content' : '#unfinished-task-group-content';
     await act(async () => container.querySelector<HTMLElement>(`${group} .project-row`)!.click()); await flush();
-    expect(container.querySelector('.source-input-card.readonly .media-source-type-line > strong')?.textContent).toBe('全景视频');
-    expect(container.querySelector('.source-input-card.readonly .media-source-status')?.textContent).not.toContain('本任务按');
-    expect(container.querySelector('.source-input-card .video-type-select')).toBeNull();
-    const masks = [...container.querySelectorAll<HTMLButtonElement>('.source-input-card .material-mask-trigger')];
+    expect(container.querySelector('.source-input-card')).not.toBeNull();
+    const media = container.querySelector('.project-detail-page > .project-configuration-detail')!;
+    expect((await openStep('probingVideo')).querySelector('.source-input-card')).toBeNull();
+    expect(media.querySelector('.source-input-card.readonly .media-source-type-line > strong')?.textContent).toBe('全景视频');
+    expect(media.querySelector('.source-input-card.readonly .media-source-status')?.textContent).not.toContain('本任务按');
+    expect(media.querySelector('.source-input-card .video-type-select')).toBeNull();
+    const masks = [...media.querySelectorAll<HTMLButtonElement>('.source-input-card .material-mask-trigger')];
     expect(masks.map(select => [select.value, select.disabled])).toEqual([['unknown', true], ['unknown', true]]);
     expect(container.querySelector('.mask-ai-entry, .mask-custom-entry')).toBeNull();
     expect(document.body.querySelector('.material-mask-menu')).toBeNull();
@@ -1275,12 +1310,16 @@ describe("App preview workspace", () => {
     await act(async () => useAppStore.getState().setProjects([previous]));
     mocks.getProjectTaskDetail.mockResolvedValueOnce({
       project: previous, inputType: 'images', sourcePath: 'E:/photos', projectsRoot: 'E:/Projects', plannerEnabled: true, logs: [],
+      stage: status === 'completed' ? 'completed' : 'extractingFeatures', progress: status === 'completed' ? 100 : 25,
       inputs: { request: { mode: 'materials', items: [item] }, sources: [], importedReconstruction: false, unused: [] },
     });
     const group = status === 'completed' ? '#completed-task-group-content' : '#unfinished-task-group-content';
     await act(async () => container.querySelector<HTMLElement>(`${group} .project-row`)!.click());
     await flush();
-    const controls = [...container.querySelectorAll<HTMLButtonElement>('.source-input-card .material-mask-trigger')];
+    expect(container.querySelector('.source-input-card')).not.toBeNull();
+    const media = container.querySelector('.project-detail-page > .project-configuration-detail')!;
+    expect((await openStep('probingVideo')).querySelector('.source-input-card')).toBeNull();
+    const controls = [...media.querySelectorAll<HTMLButtonElement>('.source-input-card .material-mask-trigger')];
     expect(controls.map(control => [control.querySelector('.material-mask-value')?.textContent, control.disabled]))
       .toEqual([['saved-bg', true], ['saved-fg.png', true]]);
     expect(container.querySelector('.mask-ai-entry, .mask-custom-entry')).toBeNull();
@@ -1325,21 +1364,21 @@ describe("App preview workspace", () => {
 
   it("adds, selects, and deletes independent standby drafts while retaining one", async () => {
     expect(Array.from(container.querySelectorAll(".group-toggle > span"), (node) => node.textContent)).toEqual(["新任务", "已完成", "未完成"]);
-    const add = container.querySelector<HTMLButtonElement>(".group-add-action");
+    expect(Array.from(container.querySelectorAll(".task-summary b"), (node) => node.textContent)).toEqual(["1", "1", "0"]);
     const heading = container.querySelector<HTMLElement>(".new-task-group .group-heading")!;
+    const add = heading.querySelector<HTMLButtonElement>(".group-add-action")!;
     const newTasksToggle = heading.querySelector<HTMLButtonElement>(".group-toggle")!;
     const queueToggle = heading.querySelector<HTMLButtonElement>(".queue-toggle")!;
     const projectCount = heading.querySelector<HTMLElement>(".group-count")!;
     expect(projectCount.textContent).toBe("1 个项目");
-    expect(heading.children[0]).toBe(newTasksToggle);
-    expect(heading.children[1]).toBe(add);
-    expect(heading.children[2]).toBe(queueToggle);
-    expect(heading.children[3]).toBe(projectCount);
+    expect([...heading.children]).toEqual([newTasksToggle, add, queueToggle, projectCount]);
+    expect(add.textContent).toBe("新增");
     expect(queueToggle.getAttribute("aria-checked")).toBe("false");
     expect(container.querySelectorAll(".draft-row")).toHaveLength(1);
-    await act(async () => add?.click());
+    await act(async () => add.click());
     expect(container.querySelectorAll(".draft-row")).toHaveLength(2);
     expect(projectCount.textContent).toBe("2 个项目");
+    expect(container.querySelector(".task-summary b")?.textContent).toBe("2");
     expect(container.querySelectorAll(".draft-row.selected")).toHaveLength(1);
 
     const remove = container.querySelectorAll<HTMLButtonElement>(".draft-row .danger-link");
@@ -2060,7 +2099,8 @@ describe("App preview workspace", () => {
     await act(async () => languageButton?.dispatchEvent(new MouseEvent("click", { bubbles: true })));
 
     expect(container.textContent).toContain("Create New Task");
-    expect(container.textContent).toContain("Task List");
+    expect(container.querySelector(".projects-pane .pane-header h2")?.textContent).toBe("Task List");
+    expect(Array.from(container.querySelectorAll(".group-toggle > span"), node => node.textContent)).toEqual(["New Tasks", "Completed", "Unfinished"]);
     expect(container.textContent).toContain("Start Generation");
     expect(container.textContent).toContain("Checking engines");
     expect(languageButton?.textContent).toContain("中文");
@@ -2643,7 +2683,7 @@ describe("App preview workspace", () => {
 
   it("shows only the task panes until a completed project is opened", async () => {
     expect(container.textContent).toContain("创建新任务");
-    expect(container.textContent).toContain("任务列表");
+    expect(container.querySelector(".projects-pane .pane-header h2")?.textContent).toBe("任务列表");
     expect(container.querySelector(".preview-workspace")).toBeNull();
 
     const controlPane = container.querySelector<HTMLElement>(".control-pane");
@@ -2664,7 +2704,7 @@ describe("App preview workspace", () => {
     await flush();
 
     expect(container.textContent).toContain(project.name);
-    expect(container.textContent).toContain("任务列表");
+    expect(container.querySelector(".projects-pane .pane-header h2")?.textContent).toBe("任务列表");
     expect(container.querySelector<HTMLElement>(".control-pane")?.scrollTop).toBe(48);
     expect(container.querySelector<HTMLElement>(".projects-pane")?.scrollTop).toBe(96);
     expect(mocks.releaseGaussianPreview).toHaveBeenCalledWith(project.id);
@@ -2701,7 +2741,7 @@ describe("App preview workspace", () => {
     await flush();
 
     expect(container.textContent).toContain(project.name);
-    expect(container.textContent).toContain("任务列表");
+    expect(container.querySelector(".projects-pane .pane-header h2")?.textContent).toBe("任务列表");
     expect(container.textContent).toContain("PLY 无法读取");
     expect(container.querySelector(".preview-workspace")).toBeNull();
   });
@@ -2718,7 +2758,7 @@ describe("App preview workspace", () => {
     await flush();
 
     expect(container.textContent).toContain(project.name);
-    expect(container.textContent).toContain("任务列表");
+    expect(container.querySelector(".projects-pane .pane-header h2")?.textContent).toBe("任务列表");
     expect(container.querySelector(".preview-workspace")).toBeNull();
     expect(mocks.releaseGaussianPreview).toHaveBeenCalledWith(project.id);
 
@@ -2785,7 +2825,7 @@ describe("App preview workspace", () => {
     await flush();
 
     expect(container.textContent).toContain(project.name);
-    expect(container.textContent).toContain("任务列表");
+    expect(container.querySelector(".projects-pane .pane-header h2")?.textContent).toBe("任务列表");
     expect(container.textContent).toContain("预览资源释放失败");
     expect(container.querySelector(".preview-workspace")).toBeNull();
   });
@@ -3148,7 +3188,7 @@ describe("App preview workspace", () => {
     let rejectPicker!: (error:unknown)=>void;
     mocks.selectMaterialPaths.mockImplementationOnce(()=>new Promise((_,reject)=>{rejectPicker=reject;}));
     await act(async()=>container.querySelector<HTMLButtonElement>('.material-input-menu button:first-child')!.click());
-    await act(async()=>container.querySelector<HTMLButtonElement>('.project-group .group-add-action')!.click());await flush();
+    await act(async()=>container.querySelector<HTMLButtonElement>('.new-task-group .group-add-action')!.click());await flush();
     await act(async()=>rejectPicker({code:'UNSUPPORTED_INPUT',reason:'unsupported_input'}));await flush();
     expect(container.querySelector('[role="alertdialog"]')).toBeNull();
     expect(container.querySelector('.material-empty')).not.toBeNull();
@@ -3740,15 +3780,21 @@ describe("App preview workspace", () => {
     });
     await act(async () => useAppStore.getState().setProjects([running]));
     await flush();
-    await act(async () => container.querySelector<HTMLElement>('#unfinished-task-group-content .project-row')!.click());
+    await act(async () => container.querySelector<HTMLElement>(`#new-task-group-content .project-row[data-project-id="${running.id}"]`)!.click());
     await flush();
-    const configuration = container.querySelector('.unfinished-task-detail .project-configuration-detail')!;
-    expect(configuration).not.toBeNull();
-    expect(configuration.textContent).toContain('new-captures.mov');
-    for (const caption of ['补拍方案', '整体结构正常，但生成效果不满意', '增量重建', '允许失败后']) expect(configuration.textContent).not.toContain(caption);
-    expect(configuration.querySelector('.locked-setting')).toBeNull();
-    expect(configuration.querySelectorAll('.quality-option:disabled')).toHaveLength(3);
-    expect(configuration.querySelector<HTMLButtonElement>('.planner-switch')?.disabled).toBe(true);
+    const detail = container.querySelector('.project-detail-page')!;
+    expect(detail.querySelector('.project-configuration-detail')).not.toBeNull();
+    expect(detail.querySelector('li.active')?.getAttribute('data-stage')).toBe('trainingSplats');
+    const media = detail.querySelector('.project-configuration-detail')!;
+    await openStep('probingVideo');
+    expect(media.querySelector('.path-picker.readonly')?.textContent).toContain('new-captures.mov');
+    for (const caption of ['补拍方案', '整体结构正常，但生成效果不满意', '增量重建', '允许失败后']) expect(detail.textContent).not.toContain(caption);
+    expect(detail.querySelector('.locked-setting')).toBeNull();
+    expect(detail.querySelectorAll('.quality-option:disabled, .planner-switch:disabled')).toHaveLength(4);
+    const training = await openStep('trainingSplats');
+    expect(training.textContent).toContain('均衡');
+    expect(training.querySelector('.source-input-card, .quality-settings, .planner-switch')).toBeNull();
+    expect(detail.querySelector('.project-configuration-detail')).toBe(media);
     expect(mocks.startReshootPipeline).not.toHaveBeenCalled();
   });
 
@@ -3796,25 +3842,34 @@ describe("App preview workspace", () => {
     await act(async () => { container.querySelector<HTMLElement>(".project-group:not(.new-task-group):not(.unfinished) .project-row")?.click(); });
     await flush();
 
-    const detail = container.querySelector(".project-detail-page");
+    const detail = container.querySelector(".project-detail-page")!;
     expect(detail).not.toBeNull();
-    expect(detail?.querySelector('.result-actions')).toBeNull();
-    expect(detail?.querySelector(":scope > .project-path")).toBeNull();
-    expect(detail?.querySelector(".project-configuration-detail")).not.toBeNull();
-    expect(detail?.querySelector(".path-picker.readonly")?.textContent).toContain("input.mp4");
-    expect(detail?.querySelector(".locked-quality-settings [aria-checked=true]")?.textContent).toContain("均衡");
-    expect(detail?.querySelector<HTMLButtonElement>(".planner-switch")?.disabled).toBe(true);
-    expect(detail?.querySelector(".locked-setting")).toBeNull();
-    for (const caption of ['补拍方案', '整体结构正常，但生成效果不满意', '增量重建', '允许失败后']) expect(detail?.querySelector('.project-configuration-detail')?.textContent).not.toContain(caption);
-    expect(detail?.querySelector('.generation-gpu-value')?.textContent).toBe('NVIDIA GeForce RTX 3060 Ti');
-    expect(detail?.querySelector('.generation-hardware-states')).toBeNull();
-    expect(detail?.textContent).not.toContain("COLMAP GPU 加速开启");
-    expect(detail?.textContent).not.toContain("COLMAP GPU 加速已开启");
-    expect(detail?.querySelector('.source-input-card .material-inspector .alpha-source-status')?.textContent).toBe("透明通道");
-    expect(detail?.querySelector('.alpha-source-status')?.classList.contains('readonly')).toBe(true);
-    expect(detail?.textContent).not.toContain("已自动提取透明画面和 COLMAP Mask");
-    expect(detail?.querySelector(".source-metrics")).toBeNull();
-    expect(detail?.querySelector(".primary-action")).toBeNull();
+    expect(detail.querySelector('.result-actions')).toBeNull();
+    expect(detail.querySelector(":scope > .project-path")).toBeNull();
+    const stats = detail.querySelector(':scope > .project-detail-stats')!;
+    expect([...stats.querySelectorAll('dd')].map(value => value.textContent)).toEqual([
+      '312,407', '70.3 MB', '90 / 90', '10,000', '1 小时 0 分', '均衡',
+    ]);
+    expect(detail.querySelector('.one-step')).toBeNull();
+    expect(detail.querySelectorAll('.quality-option:disabled, .planner-switch:disabled')).toHaveLength(4);
+    const media = detail.querySelector('.project-configuration-detail')!;
+    expect((await openStep('probingVideo')).querySelector('.project-configuration-detail')).toBeNull();
+    expect(media.querySelector(".path-picker.readonly")?.textContent).toContain("input.mp4");
+    expect(media.querySelector('.source-input-card .material-inspector .alpha-source-status.readonly')?.textContent).toBe("透明通道");
+    expect(media.textContent).not.toContain("已自动提取透明画面和 COLMAP Mask");
+    expect(detail.querySelector('.source-metrics, .generation-hardware, .locked-setting')).toBeNull();
+    for (const caption of ['补拍方案', '整体结构正常，但生成效果不满意', '增量重建', '允许失败后']) expect(detail.textContent).not.toContain(caption);
+    const training = await openStep('trainingSplats');
+    expect(training.querySelector('.source-input-card, .quality-settings, .planner-switch, .locked-setting')).toBeNull();
+    expect(detail.querySelector('.project-configuration-detail')).toBe(media);
+    expect(training.textContent).toContain("均衡");
+    expect(training.textContent).toContain("312,407 Splat");
+    expect(training.querySelector('.step-notes')?.textContent).toContain('NVIDIA GeForce RTX 3060 Ti');
+    expect(detail.querySelector('.generation-gpu-trigger, .generation-hardware-states')).toBeNull();
+    expect(detail.textContent).not.toContain("COLMAP GPU 加速开启");
+    expect(detail.textContent).not.toContain("COLMAP GPU 加速已开启");
+    expect(detail.querySelector(':scope > .project-detail-stats')).toBe(stats);
+    expect(detail.querySelector(".primary-action")).toBeNull();
     expect(container.querySelector(".project-detail-actions")).toBeNull();
     expect(container.querySelector("#completed-task-group-content .preview-link")).not.toBeNull();
     expect(container.querySelector("#completed-task-group-content .reshoot-link")).not.toBeNull();
@@ -3823,6 +3878,10 @@ describe("App preview workspace", () => {
 
   it("removes detail actions for unfinished projects while retaining their card actions", async () => {
     const failed = { ...project, id: "22222222-2222-2222-2222-222222222222", status: "failed" as const, finalPly: null };
+    mocks.getProjectTaskDetail.mockResolvedValueOnce({
+      project: failed, inputType: "video", sourcePath: "E:/input.mp4", projectsRoot: "E:/Projects",
+      plannerEnabled: true, stage: "trainingSplats", progress: 70, logs: [],
+    });
     await act(async () => useAppStore.getState().setProjects([failed]));
     await flush();
     await act(async () => container.querySelector<HTMLElement>("#unfinished-task-group-content .project-row")?.click());
@@ -3830,8 +3889,15 @@ describe("App preview workspace", () => {
 
     expect(container.querySelector(".project-detail-actions")).toBeNull();
     expect(container.querySelector(".unfinished-task-detail")).not.toBeNull();
-    expect(container.querySelector(".locked-quality-settings [aria-checked=true]")?.textContent).toContain("均衡");
-    expect(container.querySelector<HTMLButtonElement>(".unfinished-task-detail .planner-switch")?.disabled).toBe(true);
+    expect(container.querySelectorAll('.quality-settings, .planner-switch, .source-input-card')).toHaveLength(3);
+    const gpu = container.querySelector<HTMLButtonElement>(".project-configuration-detail .generation-gpu-trigger")!;
+    expect(gpu.dataset.deviceId).toBe('test-gpu');
+    expect(gpu.disabled).toBe(false);
+    const training = await openStep('trainingSplats');
+    expect(training.textContent).toContain("均衡");
+    expect(training.querySelector(".generation-hardware, .quality-settings")).toBeNull();
+    expect(container.querySelectorAll(".generation-gpu-trigger")).toHaveLength(1);
+    expect(container.querySelector(".project-configuration-detail .generation-gpu-trigger")).toBe(gpu);
     expect(container.querySelector(".unfinished-task-detail .primary-action")?.textContent).toContain("继续生成");
     expect(container.querySelector("#unfinished-task-group-content .resume-link")).not.toBeNull();
     expect(container.querySelectorAll("#unfinished-task-group-content .project-actions button")).toHaveLength(3);
@@ -3871,7 +3937,13 @@ describe("App preview workspace", () => {
       useAppStore.getState().setProjects([{ ...project, registeredRatio: 0.62 }]);
     });
     await flush();
-    expect(container.querySelector(".project-quality-warning")?.textContent).toContain("62.0%");
+    expect(container.querySelector(".project-row .project-quality-warning")?.textContent).toContain("62.0%");
+    await act(async () => container.querySelector<HTMLElement>("#completed-task-group-content .project-row")!.click());
+    await flush();
+    const warning = container.querySelector(".project-detail-page > .project-quality-warning[role=status]")!;
+    expect(warning.textContent).toContain("62.0%");
+    await openStep("reconstructing");
+    expect(container.querySelector(".project-detail-page > .project-quality-warning")).toBe(warning);
   });
 
   it("does not treat imported COLMAP provenance as this task's registration rate", async () => {
@@ -3913,6 +3985,600 @@ describe("App preview workspace", () => {
     await act(async () => handler({ task, events: [], dropped_event_count: 0 }));
     await flush();
   };
+
+  it("keeps legacy engine output grouped by source without assigning unsequenced text to a step", async () => {
+    mocks.getProjectTaskDetail.mockResolvedValueOnce({
+      project, inputType: 'video', sourcePath: 'E:/input.mp4', projectsRoot: 'E:/Projects',
+      plannerEnabled: true, stage: 'completed', progress: 100, logs: [
+        { source: 'colmap', message: 'Registered 89 images' },
+        { source: 'brush', message: 'Loaded 89 images' },
+        { source: 'brush', message: 'Brush 训练 · 7/15000 步' },
+      ],
+    });
+    await act(async () => container.querySelector<HTMLElement>('#completed-task-group-content .project-row')!.click());
+    await flush();
+    const sources = () => [...container.querySelectorAll('.live-log .legacy-source-log')].map(group => [
+      group.querySelector('summary')?.textContent,
+      [...group.querySelectorAll('.log-line p')].map(line => line.textContent),
+    ]);
+    const expected = [['colmap', ['Registered 89 images']], ['brush', ['Loaded 89 images', 'Brush 训练 · 7/15000 步']]];
+    expect(sources()).toEqual(expected);
+    const training = await openStep('trainingSplats');
+    expect(training.querySelector('.step-actor')).toBeNull();
+    expect(container.querySelector('.live-log .step-no-logs')?.textContent).toBe('这一步没有可用的日志。');
+    expect(container.querySelector('.live-log .legacy-source-log, .live-log .log-line')).toBeNull();
+    await act(async () => container.querySelector<HTMLButtonElement>('.step-toggle[aria-expanded=true]')!.click());
+    expect(sources()).toEqual(expected);
+    expect(mocks.readSharedTaskLogs).not.toHaveBeenCalled();
+  });
+
+  it("uses each run's own steps, trigger and journal when a manual continuation follows an Agent failure", async () => {
+    const event = (runId: string, sequence: number, stage: string, kind: 'stage' | 'log', message: string): PipelineEvent => ({
+      taskId: 'shared-1', runId, sequence, stage, kind, message, level: 'info',
+      timestamp: new Date(Date.parse(project.createdAt) + (runId === 'old' ? 0 : 1_800_000) + sequence * 1000).toISOString(),
+      engine: stage === 'trainingSplats' ? 'brush' : stage === 'reconstructing' ? 'colmap' : 'system',
+      progress: 50, stageProgress: null, indeterminate: true, current: null, total: null, unit: null,
+      elapsedMs: sequence * 1000, acceleration: null,
+    });
+    const old = [
+      event('old', 1, 'reconstructing', 'stage', 'Mapping started'),
+      event('old', 2, 'reconstructing', 'log', 'Registered 89 images'),
+      event('old', 3, 'trainingSplats', 'stage', 'Original training'),
+      event('old', 4, 'trainingSplats', 'log', 'GPU device lost'),
+    ];
+    const current = [
+      event('run-1', 1, 'trainingSplats', 'stage', 'Training from checkpoint'),
+      event('run-1', 2, 'trainingSplats', 'log', 'Brush finished'),
+      event('run-1', 3, 'exporting', 'stage', 'Writing final.ply'),
+    ];
+    // The old registry only points at its journal. The new one retains
+    // boundaries even when its journal tail starts midway through a step.
+    const task = sharedTask({ agent_created: true, runs: [
+      { run_id: 'old', kind: 'initial', source: 'mcp', agent_created: true, status: 'failed',
+        started_at: old[0].timestamp, has_activity: true, error: {
+          code: 'pipeline_failed', message: '旧训练设备失去响应', failed_stage: 'trainingSplats', engine: 'brush',
+          exit_code: 2, failure_id: null, classification: 'brush_gpu', classification_is_heuristic: true,
+        } },
+      { run_id: 'run-1', kind: 'continue', source: 'cli', agent_created: false, status: 'completed',
+        started_at: current[0].timestamp,
+        step_history: [current[0], current[2]].map(({ stage, sequence, timestamp }) => ({ stage, sequence, timestamp })) },
+    ] });
+    mocks.readSharedTaskLogs.mockImplementation(async (_taskId, runId) => ({
+      ...emptyLogPage, activity_journal_persisted: true,
+      activity_events: runId === 'old' ? [...old,
+        { ...event('old', 5, 'matching', 'stage', 'foreign task'), taskId: 'other' },
+        event('run-1', 6, 'exporting', 'stage', 'foreign run'),
+      ] : [...current.slice(1), old[3]],
+      entries: [{ source: 'brush', text: 'unsequenced duplicate', partial_line: false }],
+    }));
+    await publishTask(task);
+    const row = container.querySelector<HTMLElement>('.completed-task-group .project-row[data-task-id="shared-1"]')!;
+    expect(row.querySelector('.task-origin')).toBeNull();
+    await act(async () => row.click());
+    await flush();
+    const steps = stepRows();
+    expect(steps.map(({ dataset: data }) => [data.taskId, data.runId, data.source, data.stage, data.status])).toEqual([
+      ['shared-1', 'old', 'mcp', 'reconstructing', 'completed'],
+      ['shared-1', 'old', 'mcp', 'trainingSplats', 'failed'],
+      ['shared-1', 'run-1', 'cli', 'trainingSplats', 'completed'],
+      ['shared-1', 'run-1', 'cli', 'exporting', 'completed'],
+    ]);
+    expect(steps.map(step => !!stepToggle(step).querySelector('.by-agent'))).toEqual([true, true, false, false]);
+    expect(steps.map(step => stepToggle(step).querySelector('b')?.textContent)).toEqual(['相机重建', 'Splat 训练', 'Splat 训练', '结果发布']);
+    expect(container.querySelector('.one-step, .legacy-source-log')).toBeNull();
+    const lines = () => [...container.querySelectorAll('.live-log .log-line p')].map(line => line.textContent);
+    const mapping = await openStep('reconstructing', 'old');
+    expect(mapping.querySelector('.execution-error')).toBeNull();
+    expect(lines()).toEqual(['Mapping started', 'Registered 89 images']);
+    const failed = await openStep('trainingSplats', 'old');
+    expect(failed.querySelector('.step-actor')?.textContent).toBe('Agent 触发');
+    expect(failed.querySelector('time')?.dateTime).toBe(old[2].timestamp);
+    expect(failed.querySelector('.execution-error')?.textContent).toBe('旧训练设备失去响应');
+    expect(failed.querySelector('.generation-hardware')).toBeNull();
+    expect(lines()).toEqual(['Original training', 'GPU device lost']);
+    expect(mocks.readSharedTaskLogs).toHaveBeenCalledWith(task.task_id, 'old', undefined);
+    const resumed = await openStep('trainingSplats', 'run-1');
+    expect(resumed.querySelector('.step-actor')?.textContent).toBe('手动触发');
+    expect(resumed.querySelector('time')?.dateTime).toBe(current[0].timestamp);
+    expect(resumed.querySelector('.execution-error')).toBeNull();
+    expect(lines()).toEqual(['Brush finished']);
+    expect(mocks.readSharedTaskLogs).toHaveBeenCalledWith(task.task_id, task.run_id, undefined);
+    expect(container.querySelector(timeline)?.textContent).not.toMatch(/CLI|MCP|续跑|执行记录|编号|来源|第\s*\d+\s*次执行/);
+    await openStep('exporting', 'run-1');
+    expect(lines()).toEqual(['Writing final.ply']);
+    await act(async () => stepToggle(steps[3]).click());
+    expect(container.querySelector('.one-step')).toBeNull();
+    expect(container.querySelector('.log-toolbar > span')?.textContent).toBe('任务日志');
+    expect(lines()).toEqual(['Brush finished', 'Writing final.ply']);
+  });
+
+  describe("desktop control, history and queue", () => {
+    let snapshot: desktopApi.DesktopSnapshot;
+    let invalidate: () => void;
+    let close: () => void;
+    const release = vi.fn();
+    const operation: desktopApi.DesktopOperation = {
+      operationId: "step", kind: "extract", source: "cli", status: "running", startedAt: project.createdAt,
+      endedAt: null, taskId: null, runId: null, projectId: null, summary: "scenery.mov", error: null, progress: 31.5,
+    };
+    const button = (selector: string) => container.querySelector<HTMLButtonElement>(selector)!;
+    const click = async (selector: string) => { await act(async () => button(selector).click()); await flush(); };
+    const change = async (patch: Partial<desktopApi.DesktopSnapshot>) => {
+      snapshot = { ...snapshot, ...patch };
+      await act(async () => invalidate());
+      await flush();
+    };
+    const mount = async (key = "controlled") => {
+      await act(async () => root.render(<LanguageProvider><App key={key} /></LanguageProvider>));
+      await flush();
+    };
+    const manual = ".control-pair button:first-child", agent = ".control-pair button:last-child";
+    const unconfigured: agentApi.AgentIntegrations = {
+      onboarded: false, clients: agentApi.agentClients.map(client => ({ client, state: "available" })),
+    };
+    beforeEach(() => {
+      snapshot = { revision: 8, agent: false, connected: false, offline: false, settling: false,
+        active: null, activeRunId: null, operations: [] };
+      release.mockReset();
+      mocks.cancelSharedTask.mockReset().mockResolvedValue(undefined);
+      vi.spyOn(desktopApi, "desktopControlAvailable").mockReturnValue(true);
+      vi.spyOn(desktopApi, "getDesktopSnapshot").mockImplementation(async () => snapshot);
+      vi.spyOn(desktopApi, "onDesktopControl").mockImplementation(async handler => { invalidate = handler; return release; });
+      vi.spyOn(desktopApi, "onDesktopCloseRequested").mockImplementation(async handler => { close = handler; return release; });
+      vi.spyOn(desktopApi, "setDesktopControl").mockResolvedValue(undefined);
+      vi.spyOn(desktopApi, "cancelDesktopOperation").mockResolvedValue(undefined);
+      vi.spyOn(desktopApi, "stopAndExitDesktop").mockResolvedValue(undefined);
+      vi.spyOn(agentApi, "getAgentIntegrations").mockResolvedValue({ ...unconfigured, onboarded: true });
+      vi.spyOn(agentApi, "manageAgentIntegration").mockResolvedValue(unconfigured);
+      vi.spyOn(agentApi, "dismissAgentOnboarding").mockResolvedValue(undefined);
+    });
+    afterEach(() => {
+      const subscriptions = [desktopApi.desktopControlAvailable, desktopApi.getDesktopSnapshot,
+        desktopApi.onDesktopControl, desktopApi.onDesktopCloseRequested, desktopApi.setDesktopControl,
+        desktopApi.cancelDesktopOperation, desktopApi.stopAndExitDesktop,
+        agentApi.getAgentIntegrations, agentApi.manageAgentIntegration, agentApi.dismissAgentOnboarding];
+      for (const method of subscriptions) vi.mocked(method).mockRestore();
+    });
+
+    it("opens setup on first use, keeps manual control after cancel and setup, and requires a new handover", async () => {
+      const configured: agentApi.AgentIntegrations = {
+        onboarded: false, clients: unconfigured.clients.map(item => item.client === "codex" ? { ...item, state: "configured" } : item),
+      };
+      const read = vi.mocked(agentApi.getAgentIntegrations).mockResolvedValue(unconfigured);
+      vi.mocked(agentApi.manageAgentIntegration).mockResolvedValueOnce(configured);
+      await mount();
+      button(agent).focus();
+      await click(agent);
+      expect(read).toHaveBeenCalledOnce();
+      expect(document.activeElement?.id).toBe("settings-tab-mcp");
+      expect(button("#settings-tab-mcp").textContent).toBe("Agent 接入");
+      expect(container.querySelectorAll("#settings-panel-mcp [data-agent-client]")).toHaveLength(5);
+      expect(container.querySelector(".settings-heading .agent-mode")?.textContent).toContain("人工接管");
+      await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+      expect(container.querySelector(".settings-dialog")).toBeNull();
+      expect(document.activeElement).toBe(button(agent));
+      expect(agentApi.dismissAgentOnboarding).not.toHaveBeenCalled();
+      expect(agentApi.manageAgentIntegration).not.toHaveBeenCalled();
+      expect(desktopApi.setDesktopControl).not.toHaveBeenCalled();
+      await click(agent);
+      await click('[data-agent-client="codex"] [data-agent-action="connect"]');
+      expect(agentApi.manageAgentIntegration).toHaveBeenCalledExactlyOnceWith("codex", "connect");
+      expect(container.querySelector('[data-agent-action="dismiss"]')).toBeNull();
+      expect(container.querySelector('[data-agent-connection]')).toBeNull();
+      await click(".settings-heading > button");
+      expect(button(manual).getAttribute("aria-pressed")).toBe("true");
+      expect(desktopApi.setDesktopControl).not.toHaveBeenCalled();
+      read.mockResolvedValue(configured);
+      await click(agent);
+      expect(desktopApi.setDesktopControl).toHaveBeenCalledExactlyOnceWith(snapshot, true, false);
+    });
+
+    it("remembers an explicit alternative setup without handing over on dismissal or on read failure", async () => {
+      vi.mocked(agentApi.getAgentIntegrations).mockRejectedValueOnce(new Error("private diagnostic"))
+        .mockResolvedValueOnce(unconfigured);
+      await mount();
+      await click(agent);
+      expect(container.querySelector("#settings-panel-mcp")?.textContent).not.toContain("private diagnostic");
+      expect(desktopApi.setDesktopControl).not.toHaveBeenCalled();
+      await click('[data-agent-action="retry"]');
+      await click('[data-agent-action="dismiss"]');
+      expect(agentApi.dismissAgentOnboarding).toHaveBeenCalledOnce();
+      expect(container.querySelector(".settings-dialog")).toBeNull();
+      expect(desktopApi.setDesktopControl).not.toHaveBeenCalled();
+      await click(agent);
+      expect(desktopApi.setDesktopControl).toHaveBeenCalledExactlyOnceWith(snapshot, true, false);
+    });
+
+    it.each(["manual", "revision", "settings"])("ignores a delayed setup read after a new %s choice", async reason => {
+      let finish!: (data: agentApi.AgentIntegrations) => void;
+      const read = vi.mocked(agentApi.getAgentIntegrations).mockImplementationOnce(() => new Promise(done => { finish = done; }));
+      await mount();
+      await act(async () => { button(agent).click(); button(agent).click(); });
+      expect(read).toHaveBeenCalledOnce();
+      expect(button(agent).getAttribute("aria-disabled")).toBe("true");
+      if (reason === "manual") await click(manual);
+      else if (reason === "revision") await change({ revision: 9 });
+      else {
+        await click(".topbar-actions .settings-action:not(.language-action)");
+        await click(".settings-heading button");
+      }
+      await act(async () => finish({ ...unconfigured, onboarded: true }));
+      expect(desktopApi.setDesktopControl).not.toHaveBeenCalled();
+      expect(button(agent).getAttribute("aria-disabled")).toBe("false");
+      await click(agent);
+      expect(desktopApi.setDesktopControl).toHaveBeenCalledExactlyOnceWith(snapshot, true, false);
+    });
+
+    it("binds no project, waits for the authoritative mode and ignores repeated clicks and old revisions", async () => {
+      mocks.getProjectOverview.mockResolvedValue({ projectsRoot: "", projects: [] });
+      await mount();
+      expect(button(manual).getAttribute("aria-pressed")).toBe("true");
+      await act(async () => {
+        button(manual).focus();
+        button(manual).dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      });
+      expect(document.activeElement).toBe(button(agent));
+      let resolve!: () => void;
+      vi.mocked(desktopApi.setDesktopControl).mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+      await act(async () => { button(agent).click(); button(agent).click(); });
+      expect(desktopApi.setDesktopControl).toHaveBeenCalledExactlyOnceWith(snapshot, true, false);
+      expect(button(manual).getAttribute("aria-pressed")).toBe("true");
+      expect(button(".queue-toggle").disabled).toBe(true);
+      snapshot = { ...snapshot, revision: 9, agent: true };
+      await act(async () => resolve());
+      expect(button(agent).getAttribute("aria-pressed")).toBe("true");
+      expect(container.textContent).toContain("等待 Agent 连接");
+      expect(container.querySelector('.topbar [data-agent-connection="waiting"]')?.textContent).toBe("等待 Agent 连接");
+      await change({ connected: true });
+      expect(container.textContent).toContain("Agent 已连接");
+      expect(container.querySelector('.topbar [data-agent-connection="connected"]')?.textContent).toBe("Agent 已连接");
+      await change({ offline: true, connected: false });
+      expect(container.textContent).toContain("Agent 已离线");
+      expect(container.querySelector('.topbar [data-agent-connection="offline"]')?.textContent).toBe("Agent 已断开");
+      await change({ revision: 8, agent: false });
+      expect(button(agent).getAttribute("aria-pressed")).toBe("true");
+      await click(".language-action");
+      expect(button(manual).textContent).toBe("Manual");
+      expect(container.textContent).toContain("Agent offline");
+      expect(container.querySelector('.topbar [data-agent-connection="offline"]')?.textContent).toBe("Agent disconnected");
+      await mount("other");
+      expect(release).toHaveBeenCalledTimes(2);
+    });
+
+    it("coalesces invalidations during a read, locks out failed reads, and recovers with an authoritative refresh", async () => {
+      let finish!: (value: desktopApi.DesktopSnapshot) => void;
+      const read = vi.mocked(desktopApi.getDesktopSnapshot);
+      read.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      await mount();
+      await act(async () => { invalidate(); invalidate(); invalidate(); });
+      expect(read).toHaveBeenCalledOnce();
+      expect(button(agent).getAttribute("aria-disabled")).toBe("true");
+      const old = snapshot;
+      snapshot = { ...snapshot, revision: 9, agent: true };
+      await act(async () => finish(old));
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(button(agent).getAttribute("aria-pressed")).toBe("true");
+      read.mockRejectedValueOnce(new Error("no response"));
+      await change({});
+      await click(manual);
+      expect(desktopApi.setDesktopControl).not.toHaveBeenCalled();
+      expect(container.querySelector(".desktop-issue")?.textContent).toContain("无法同步");
+      await click(".refresh-action");
+      expect(button(manual).getAttribute("aria-disabled")).toBe("false");
+      await click(manual);
+      expect(desktopApi.setDesktopControl).toHaveBeenCalledExactlyOnceWith(snapshot, false, false);
+      expect(button(agent).getAttribute("aria-pressed")).toBe("true");
+    });
+
+    it("keeps each training call's operator, progress and parameters when an agent changes the preset", async () => {
+      const task = sharedTask({
+        source: 'cli', agent_created: true, custom_training: true,
+        runs: [
+          { run_id: 'original', kind: 'initial', source: 'gui', agent_created: false, status: 'interrupted',
+            started_at: project.createdAt, ended_at: '2026-08-22T14:04:00Z', step_history: [
+              { stage: 'trainingSplats', sequence: 1, timestamp: project.createdAt, stage_progress: 40,
+                parameters: { training_steps: 12000, max_resolution: 1024 } },
+            ] },
+          { run_id: 'run-1', kind: 'continue', source: 'cli', agent_created: true, status: 'completed',
+            started_at: '2026-08-22T14:05:00Z', ended_at: project.completedAt, step_history: [
+              { stage: 'trainingSplats', sequence: 1, timestamp: '2026-08-22T14:05:00Z',
+                parameters: { training_steps: 18000, max_resolution: 2048 } },
+              { stage: 'exporting', sequence: 9, timestamp: '2026-08-22T14:07:05Z' },
+            ] },
+        ],
+      });
+      mocks.getSharedTasks.mockResolvedValue([task]);
+      mocks.getProjectOverview.mockResolvedValue({ projectsRoot: 'E:/Projects', projects: [project] });
+      await mount();
+      await click('.project-row[data-task-id="shared-1"]');
+      const [first, second] = stepRows().filter(row => row.dataset.stage === 'trainingSplats');
+      expect(stepToggle(first).querySelector('.by-agent')).toBeNull();
+      expect(stepToggle(first).querySelector('.stage-percentage')?.textContent).toBe('40.0%');
+      expect(stepToggle(second).querySelector('.by-agent')?.textContent).toBe('Agent');
+      expect(stepToggle(second).querySelector('.step-duration')?.textContent).toMatch(/2.*5/);
+      for (const selector of ['.project-detail-stats', '.project-row.selected .project-stats']) {
+        expect(container.querySelector(selector)?.textContent).toContain('自定义');
+      }
+      expect(container.querySelector(timeline)?.textContent).not.toMatch(/CLI|续跑|original|run-1|12,000|18,000/);
+      for (const [row, expected, other] of [[first, '12000', '18000'], [second, '18000', '12000']] as const) {
+        await act(async () => stepToggle(row).click());
+        const values = expandedStep(row).querySelector('.step-params')?.textContent?.replaceAll(',', '');
+        expect(values).toContain(expected);
+        expect(values).not.toContain(other);
+      }
+    });
+
+    it("folds only the matching receipt into the current run without changing its stop target", async () => {
+      const running = sharedTask({
+        source: "cli", status: "running", stage: "trainingSplats", estimated_progress: 65, progress: 27.5,
+        runs: [{ run_id: "run-1", kind: "initial", source: "cli", started_at: project.createdAt, step_history: [
+          { stage: "reconstructing", sequence: 1, timestamp: project.createdAt },
+          { stage: "trainingSplats", sequence: 4, timestamp: "2026-08-22T14:15:00Z" },
+        ] }],
+      });
+      const receipt = { ...operation, projectId: running.project_id, taskId: running.task_id, runId: running.run_id, kind: "generate", agentCreated: true };
+      await mount();
+      await publishTask(running);
+      await change({ active: running.task_id, activeRunId: running.run_id, operations: [
+        receipt, { ...receipt, runId: "different", operationId: "another", status: "failed", agentCreated: false,
+          startedAt: "2026-08-22T13:00:00Z", endedAt: "2026-08-22T13:01:00Z" },
+      ] });
+      expect(container.querySelector(".history-view")).toBeNull();
+      expect(stepRows()).toHaveLength(0);
+      expect(container.querySelector('.topbar .desktop-activity')).toBeNull();
+      expect(container.querySelector('.project-row .project-activity')?.textContent).toContain('Splat 训练');
+      await click('.project-row[data-task-id="shared-1"]');
+      const rows = stepRows();
+      expect(rows.map(({ dataset: data }) => [data.operationId, data.taskId, data.runId, data.stage, data.status])).toEqual([
+        ["another", running.task_id, "different", "generate", "failed"],
+        [undefined, running.task_id, running.run_id, "reconstructing", "completed"],
+        [undefined, running.task_id, running.run_id, "trainingSplats", "running"],
+      ]);
+      const [unrelated, previous, active] = rows;
+      expect(unrelated.querySelector(".by-agent")).toBeNull();
+      expect(previous.querySelector(".by-agent")?.textContent).toBe("Agent");
+      await act(async () => stepToggle(active).click());
+      const detail = expandedStep(active);
+      expect(detail.querySelector(".execution-status")?.textContent).toBe("运行中");
+      expect(detail.querySelector(".step-head")?.textContent).toContain("Agent 触发");
+      expect(detail.querySelector("time")?.dateTime).toBe("2026-08-22T14:15:00Z");
+      expect(stepToggle(active).querySelector(".by-agent")?.textContent).toBe("Agent");
+      expect(stepToggle(active).querySelector('.execution-title')?.textContent).toBe("Splat 训练");
+      expect(container.querySelector(".current-phase .stage-percentage")).toBeNull();
+      expect(stepToggle(active).querySelector('.stage-percentage')?.textContent).toBe('27.5%');
+      expect(container.querySelector(".live-heading .mono")?.textContent).toBe("65.0%");
+      expect(container.querySelector(".execution-ids, .execution-ids-button")).toBeNull();
+      expect(container.querySelector(timeline)?.textContent).not.toMatch(/CLI|MCP|来源|编号|执行记录|第\s*\d+\s*次执行|续跑|shared-1|run-1|another/);
+      await click(".cancel-action");
+      expect(mocks.cancelSharedTask).toHaveBeenCalledExactlyOnceWith(running.task_id, running.run_id, 8);
+      expect(desktopApi.cancelDesktopOperation).not.toHaveBeenCalled();
+    });
+
+    it("stops only the authoritative task and run while an agent controls another project", async () => {
+      const running = sharedTask({ source: "cli", status: "running", stage: "trainingSplats" });
+      await mount();
+      await publishTask(running);
+      await change({ agent: true, revision: 12, active: running.task_id, activeRunId: running.run_id });
+      expect(button(".control-pane .primary-action").disabled).toBe(true);
+      await click('.project-row[data-task-id="shared-1"]');
+      await act(async () => { button(".cancel-action").click(); button(".cancel-action").click(); });
+      expect(mocks.cancelSharedTask).toHaveBeenCalledExactlyOnceWith(running.task_id, running.run_id, 12);
+      expect(desktopApi.cancelDesktopOperation).not.toHaveBeenCalled();
+      expect(mocks.cancelPipeline).not.toHaveBeenCalled();
+      expect(desktopApi.setDesktopControl).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])("requires an explicit takeover decision bound to the current run (stop=%s)", async stop => {
+      snapshot = { ...snapshot, agent: true, active: "job", activeRunId: "r1" };
+      await mount();
+      await click(manual);
+      expect(document.activeElement?.textContent).toBe("完成当前步骤后接管");
+      await act(async () => { document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+      expect(document.activeElement).toBe(button(manual));
+      await click(manual);
+      await change({ activeRunId: "r2" });
+      expect(container.querySelector(".takeover-choices")).toBeNull();
+      expect(desktopApi.setDesktopControl).not.toHaveBeenCalled();
+      await click(manual);
+      await click(stop ? ".takeover-stop" : ".takeover-choices button:first-of-type");
+      expect(desktopApi.setDesktopControl).toHaveBeenCalledExactlyOnceWith(snapshot, false, stop);
+      await change({ revision: 9, agent: false, settling: true });
+      expect(button(".queue-toggle").disabled).toBe(true);
+      expect(button(agent).getAttribute("aria-disabled")).toBe("true");
+    });
+
+    it("does not silently retarget a native exit, even when already settling", async () => {
+      snapshot = { ...snapshot, settling: true, active: "step", operations: [operation] };
+      await mount();
+      await act(async () => close());
+      expect(document.activeElement?.textContent).toBe("留在应用");
+      await click(".desktop-exit button:first-child");
+      expect(desktopApi.stopAndExitDesktop).not.toHaveBeenCalled();
+      await act(async () => close());
+      await change({ active: "task", activeRunId: "run", operations: [] });
+      expect(container.querySelector(".desktop-exit .takeover-stop")).toBeNull();
+      await click(".desktop-exit button:last-child");
+      expect(desktopApi.stopAndExitDesktop).not.toHaveBeenCalled();
+      await click(".desktop-exit .takeover-stop");
+      expect(desktopApi.stopAndExitDesktop).toHaveBeenCalledExactlyOnceWith(snapshot);
+      expect(button(".desktop-exit button:last-child").disabled).toBe(true);
+    });
+
+    it("keeps a completed result while Agent works and locates its exact project only on request", async () => {
+      const existing = sharedTask({ source: "mcp", runs: [
+        { run_id: "old", kind: "initial", source: "cli", status: "failed", started_at: project.createdAt,
+          stages: ["matching", "reconstructing"] },
+        { run_id: "run-1", kind: "continue", source: "gui", status: "completed", started_at: "2026-08-22T14:30:00Z",
+          stages: ["trainingSplats", "exporting"] },
+      ] });
+      const other = { ...project, id: 'other', name: '另一个项目', projectPath: 'E:/other' };
+      mocks.getSharedTasks.mockResolvedValue([existing]);
+      mocks.getProjectOverview.mockResolvedValue({ projectsRoot: "E:/Projects", projects: [project, other] });
+      mocks.getProjectTaskDetail.mockResolvedValueOnce({
+        project: other, sourcePath: 'E:/other.mov', inputType: 'video', projectsRoot: 'E:/Projects', plannerEnabled: true,
+        stage: 'completed', progress: 100, logs: [{ source: 'brush', message: 'other project output' }],
+      });
+      await mount();
+      await click('.project-row[data-project-id="other"]');
+      const active = { ...operation, projectId: project.id, agentCreated: true, kind: 'training', startedAt: '2026-08-22T15:10:00Z' };
+      const unbound = { ...operation, operationId: 'legacy' };
+      await change({ active: "step", agent: true, operations: [active, unbound] });
+      expect(container.querySelector('.project-row.selected')?.getAttribute('data-project-id')).toBe('other');
+      expect(stepRows().map(row => row.dataset.stage)).toEqual([
+        'probingVideo', 'extractingFrames', 'extractingFeatures', 'matching', 'reconstructing', 'trainingSplats', 'exporting',
+      ]);
+      expect(container.querySelector(`${timeline} > li:is([data-task-id], [data-operation-id])`)).toBeNull();
+      expect(container.querySelector('.live-log .legacy-source-log')?.textContent).toContain('other project output');
+      expect(container.querySelectorAll('.completed-task-group .project-row')).toHaveLength(2);
+      expect(container.querySelector('.completed-task-group .project-activity')?.textContent).toContain('Agent');
+      expect(container.querySelector('.topbar .desktop-activity')).toBeNull();
+      expect(container.querySelector('.completed-task-group .project-activity')?.textContent).toContain('31.5%');
+      await change({ operations: [{ ...active, progress: 18 }, unbound] });
+      expect(container.querySelector('.completed-task-group .project-activity')?.textContent).toContain('31.5%');
+      await click('.project-row[data-task-id="shared-1"]');
+      expect(container.querySelector('.project-row.selected')?.getAttribute('data-project-id')).toBe(project.id);
+      const rows = stepRows();
+      expect(rows.map(({ dataset: data }) => [data.runId ?? data.operationId, data.stage, data.status])).toEqual([
+        ['old', 'matching', 'completed'], ['old', 'reconstructing', 'failed'],
+        ['run-1', 'trainingSplats', 'completed'], ['run-1', 'exporting', 'completed'],
+        ['step', 'training', 'running'],
+      ]);
+      const standalone = rows[4];
+      expect(standalone.dataset.operationId).toBe('step');
+      expect(standalone.querySelector('.stage-percentage')?.textContent).toBe('31.5%');
+      await act(async () => stepToggle(standalone).click());
+      expect(expandedStep(standalone).querySelector('.step-head')?.textContent).toContain('Agent 触发');
+      expect(container.querySelector('.shared-task-detail > .project-detail-stats')).not.toBeNull();
+      expect(container.querySelector('.log-toolbar > span')?.textContent).toBe('步骤日志 · Splat 训练');
+      expect([...container.querySelectorAll('.live-log .log-line p')].map(line => line.textContent)).toEqual(['Splat 训练 · 运行中']);
+      expect(container.querySelector('.live-log')?.textContent).not.toContain('other project output');
+      expect(container.querySelector('.live-log .log-line > span')?.textContent).toBe('Agent');
+      expect(button('.project-row.selected .preview-link').disabled).toBe(false);
+      await click('.cancel-action');
+      expect(desktopApi.cancelDesktopOperation).toHaveBeenCalledExactlyOnceWith("step", 8);
+      expect(mocks.cancelSharedTask).not.toHaveBeenCalled();
+      await change({ active: null, operations: [{ ...active, status: 'cancelled', endedAt: '2026-08-22T15:10:15Z' }, unbound] });
+      expect(container.querySelectorAll('.completed-task-group .project-row')).toHaveLength(2);
+      expect(container.querySelector('.project-activity')).toBeNull();
+      const cancelled = expandedStep(standalone);
+      expect(standalone.dataset.status).toBe('cancelled');
+      expect(cancelled.textContent).toContain('当前模型未更改');
+      expect([...container.querySelectorAll('.live-log .log-line p')].map(line => line.textContent)).toEqual([
+        'Splat 训练 · 运行中', 'Splat 训练 · 已取消',
+      ]);
+      await act(async () => stepToggle(standalone).click());
+      expect(standalone.querySelector('.one-step')).toBeNull();
+      expect(standalone.querySelector('.by-agent')?.textContent).toBe('Agent');
+      expect(container.querySelectorAll(`${timeline} .by-agent`)).toHaveLength(1);
+      expect(button('.project-row.selected .preview-link').disabled).toBe(false);
+    });
+
+    it("locates a standalone candidate under the waiting project's own collapsed group", async () => {
+      const paused = { ...project, status: "interrupted", finalPly: null, completedAt: null } as const;
+      const existing = sharedTask({ source: "cli", status: "waiting", stage: "reconstructing" });
+      mocks.getSharedTasks.mockResolvedValue([existing]);
+      mocks.getProjectOverview.mockResolvedValue({ projectsRoot: "E:/Projects", projects: [paused] });
+      await mount();
+      const toggle = '[aria-controls="unfinished-task-group-content"]';
+      if (button(toggle).getAttribute("aria-expanded") === "true") await click(toggle);
+      await change({ active: "step", agent: true, operations: [
+        { ...operation, projectId: project.id, agentCreated: true, kind: "candidate" },
+      ] });
+      expect(button(toggle).getAttribute("aria-expanded")).toBe("false");
+      await click(toggle);
+      await click('#unfinished-task-group-content .project-row[data-task-id="shared-1"]');
+      expect(button(toggle).getAttribute("aria-expanded")).toBe("true");
+      expect(container.querySelector('#unfinished-task-group-content .project-row.selected')?.getAttribute('data-project-id')).toBe(project.id);
+      const candidates = stepRows().filter(row => row.dataset.operationId === 'step');
+      expect(candidates).toHaveLength(1);
+      expect(candidates[0].dataset.stage).toBe('candidate');
+      await act(async () => stepToggle(candidates[0]).click());
+      expect(expandedStep(candidates[0]).querySelector('.step-head')?.textContent).toContain('Agent 触发');
+    });
+
+    const prepareQueue = async () => {
+      const gpuSelection = { localDeviceId: "test-gpu", deviceKind: "discreteGpu", selectionConfidence: "uniqueModel" } as const;
+      const first = { ...createGenerationDraft(1), gpuSelection, inputPath: "E:/first.mov" };
+      const next = { ...createGenerationDraft(2), gpuSelection, inputPath: "E:/second.mov" };
+      mocks.inspectMaterialInputs.mockImplementation(inputs => Promise.resolve(maskInspection(inputs)));
+      saveTaskWorkspace([first, next], { kind: "draft", id: first.id }, 3);
+      await mount();
+      await click(".queue-toggle");
+      expect(button(".queue-toggle").getAttribute("aria-checked")).toBe("true");
+      return { first, next };
+    };
+    it.each(["cli", "mcp"] as const)("never lets an external %s run replace a draft or trigger the desktop queue", async source => {
+      const { first, next } = await prepareQueue();
+      const external = sharedTask({ source, status: "running", stage: "reconstructing", agent_created: null });
+      const focus = button(".language-action");
+      focus.focus();
+      await change({ active: external.task_id, activeRunId: external.run_id });
+      await publishTask(external);
+      mocks.getAppRuntimeStatus.mockResolvedValue({ pipelineRunning: true, pipelineWorkspaceTaskId: null });
+      await act(async () => { window.dispatchEvent(new Event("focus")); });
+      await flush();
+      expect(document.activeElement).toBe(focus);
+      expect(loadTaskWorkspace().drafts.map(draft => draft.id)).toEqual([first.id, next.id]);
+      expect(loadTaskWorkspace().drafts.some(draft => draft.running)).toBe(false);
+      await publishTask({ ...external, revision: 2, status: "waiting", substage: "reconstruction" });
+      await publishTask({ ...external, revision: 3, status: "cancelled" });
+      await publishTask({ ...external, revision: 4, status: "completed" });
+      await change({ active: null, activeRunId: null });
+      expect(JSON.parse(localStorage.getItem(TASK_WORKSPACE_STORAGE_KEY)!).selected).toEqual({ kind: "draft", id: first.id });
+      expect(mocks.startInputsPipeline).not.toHaveBeenCalled();
+      expect(mocks.startPipeline).not.toHaveBeenCalled();
+      expect(mocks.resumePipeline).not.toHaveBeenCalled();
+    });
+    it("keeps Agent review out of the draft queue and removes both continue actions until the service releases review", async () => {
+      const { first, next } = await prepareQueue();
+      const review = { goal: "保留建筑主体", output: "spz", maxRetries: 2, timeoutMinutes: 15, closed: false,
+        pending: "masks", history: [] };
+      const item = sharedTask({ source: "cli", agent_created: true, status: "waiting", stage: "extractingFrames", review });
+      await publishTask(item);
+      await click('[data-task-id="shared-1"] .project-select');
+      const actions = () => container.querySelectorAll('[data-task-id="shared-1"] .resume-link, .shared-task-detail .primary-action');
+      expect(container.querySelector('.agent-review[data-review-stage="masks"]')?.textContent).toContain(review.goal);
+      expect(actions()).toHaveLength(0);
+      await publishTask({ ...item, revision: 2, review: { ...review, closed: true, pending: null } });
+      expect(container.querySelector('.agent-review[data-review-state="closed"]')).not.toBeNull();
+      expect(actions()).toHaveLength(0);
+      await publishTask({ ...item, revision: 3, run_id: "run-2", review: null });
+      expect(container.querySelector(".agent-review")).toBeNull();
+      expect(actions()).toHaveLength(2);
+      expect(loadTaskWorkspace().drafts.map(draft => draft.id)).toEqual([first.id, next.id]);
+      expect(mocks.startInputsPipeline).not.toHaveBeenCalled();
+      expect(mocks.startPipeline).not.toHaveBeenCalled();
+      expect(mocks.resumePipeline).not.toHaveBeenCalled();
+    });
+    it.each(["normal", "handover", "TASK_WAITING", "CONTROL_CHANGED"] as const)(
+      "rechecks the revision and only advances a GUI queue on ordinary success (%s)", async scenario => {
+        const { first, next } = await prepareQueue();
+        let complete!: () => void;
+        const result = { projectId: project.id, projectPath: project.projectPath, finalPly: project.finalPly, fileSize: 10,
+          splatCount: 10, inputImages: 48, registeredImages: 48, registeredRatio: 1, points3d: 10, durationMs: 1,
+          completedAt: project.completedAt, warning: null, logsDirectory: "E:/logs" };
+        mocks.startInputsPipeline.mockImplementationOnce(() => new Promise((resolve, reject) => {
+          complete = () => scenario === "normal" || scenario === "handover" ? resolve(result) : reject({ code: scenario });
+        })).mockRejectedValueOnce({ code: "TASK_BUSY" });
+        await act(async () => { const start = button(".control-pane .primary-action"); start.click(); start.click(); });
+        await flush();
+        expect(mocks.startInputsPipeline).toHaveBeenCalledOnce();
+        expect(mocks.startInputsPipeline.mock.calls[0][8]).toBe(8);
+        if (scenario === "handover") {
+          await change({ agent: true, revision: 9 });
+          await change({ agent: false, revision: 10 });
+        }
+        if (scenario === "normal" || scenario === "handover") {
+          mocks.getProjectOverview.mockResolvedValue({ projectsRoot: "E:/Projects", projects: [{ ...project, workspaceTaskId: first.id }] });
+        }
+        await act(async () => complete());
+        await flush();
+        expect(mocks.startInputsPipeline.mock.calls.map(call => call[3])).toEqual(scenario === "normal" ? [first.id, next.id] : [first.id]);
+        expect(button(".queue-toggle").getAttribute("aria-checked")).toBe("false");
+        expect(useAppStore.getState().phase).not.toBe("failed");
+        expect(container.querySelector(".failure-dialog")).toBeNull();
+      });
+  });
 
   describe("local record names", () => {
     const completed = "#completed-task-group-content .project-row";
@@ -4137,7 +4803,7 @@ describe("App preview workspace", () => {
       const confirm = vi.mocked(confirmAndDeleteProject);
       confirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
       await click(completed + " .danger-link");
-      expect(confirm).toHaveBeenLastCalledWith(project, undefined, "同名");
+      expect(confirm).toHaveBeenLastCalledWith(project, undefined, "同名", undefined);
       expect(localStorage.getItem(storageKey(project.id))).not.toBeNull();
       mocks.getProjectOverview.mockResolvedValue({ ...overview, projects: [second] });
       await click(completed + " .danger-link");
@@ -4178,7 +4844,7 @@ describe("App preview workspace", () => {
       await rename("补拍 #2", ".unfinished .project-row");
       await publishTask(sharedTask({ task_kind: "reshoot", status: "starting", revision: 2 }));
       expect(container.querySelector(".record-rename")).toBeNull();
-      expect(container.querySelector('[data-task-id="shared-1"] strong')?.textContent).toBe("补拍 #2");
+      expect(container.querySelector('.project-row[data-task-id="shared-1"] strong')?.textContent).toBe("补拍 #2");
       expect(heading()).toBe("补拍 #2");
       await publishTask(sharedTask({ task_kind: "reshoot", revision: 3 }));
       expect(title()).toBe("补拍 #2");
@@ -4191,6 +4857,7 @@ describe("App preview workspace", () => {
       gpu_selection:{localDeviceId:'test-gpu',deviceKind:'discreteGpu',selectionConfidence:'uniqueModel'},
       generation_policy:{version:8,autoRetryEnabled:true,frameSamplingRatio:null,geometryAssistanceEnabled:true},
     });
+    const interrupted = { ...project, workspaceTaskId: task.task_id, status: 'interrupted' as const, finalPly: null, completedAt: null };
     const standby = createGenerationDraft(1);
     const second = createGenerationDraft(2);
     await act(async () => root.unmount());
@@ -4199,7 +4866,10 @@ describe("App preview workspace", () => {
     let resolveOverview!: (overview: import('../types/pipeline').ProjectOverview) => void;
     mocks.getSharedTasks.mockImplementation(() => new Promise(resolve => { resolveSnapshot = resolve; }));
     mocks.getProjectOverview.mockClear().mockImplementation(() => new Promise(resolve => { resolveOverview = resolve; }));
-    mocks.getProjectTaskDetail.mockClear();
+    mocks.getProjectTaskDetail.mockClear().mockResolvedValue({
+      project: interrupted, inputType: task.input_type, sourcePath: task.input_path, projectsRoot: task.projects_root,
+      stage: task.stage, progress: 95, gpuSelection: task.gpu_selection, generationPolicy: task.generation_policy, logs: [],
+    });
     mocks.checkGeometryCapabilities.mockClear();
     root = createRoot(container);
     await act(async () => root.render(<LanguageProvider><App/></LanguageProvider>));
@@ -4212,7 +4882,7 @@ describe("App preview workspace", () => {
     expect((container.querySelector('.primary-action') as HTMLButtonElement).disabled).toBe(true);
     await act(async () => {
       resolveSnapshot([task]);
-      resolveOverview({projectsRoot:'E:/Projects',plannerEnabled:true,projects:[{...project, workspaceTaskId:task.task_id, status:'interrupted', finalPly:null}]});
+      resolveOverview({projectsRoot:'E:/Projects',plannerEnabled:true,projects:[interrupted]});
     });
     await flush();
     expect(JSON.parse(localStorage.getItem('ooo-splat-task-workspace-v1')!).selected).toEqual({kind:'draft', id:standby.id});
@@ -4220,9 +4890,17 @@ describe("App preview workspace", () => {
     expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(1);
     await act(async () => container.querySelector<HTMLElement>(`.project-row[data-task-id="${task.task_id}"]`)!.click());
     await flush();
-    expect(container.querySelector('.shared-task-detail .geometry-assistance-switch')?.getAttribute('aria-checked')).toBe('true');
-    expect(container.querySelector('.shared-task-detail .generation-hardware-states')?.textContent).toContain('深度与法线辅助可用');
-    expect(container.querySelector('.shared-task-detail .generation-hardware-states')?.textContent).toContain('使用 Test GPU');
+    const config = container.querySelector('.shared-task-detail > .project-configuration-detail')!;
+    expect(config.querySelector('.geometry-assistance-switch')?.getAttribute('aria-checked')).toBe('true');
+    expect(stepRows().at(-1)?.dataset.stage).toBe('exporting');
+    expect(stepRows().at(-1)?.dataset.status).toBe('interrupted');
+    const training = await openStep('trainingSplats', task.run_id!);
+    expect(training.querySelector('.execution-status')?.textContent).toBe('已完成');
+    expect(training.textContent).toContain('深度与法线辅助已开启');
+    expect(config.querySelector('.generation-hardware-states')?.textContent).toContain('深度与法线辅助可用');
+    expect(config.querySelector('.generation-hardware-states')?.textContent).toContain('使用 Test GPU');
+    expect(config.querySelector('.generation-gpu-selector.readonly')).not.toBeNull();
+    expect(training.querySelector('.generation-gpu-trigger, .planner-switch, .quality-settings')).toBeNull();
     await act(async () => container.querySelector<HTMLButtonElement>(`.project-row[data-draft-id="${standby.id}"]`)!.click());
     await flush();
     expect(container.querySelector('.generation-hardware-states')?.textContent).toContain('深度与法线辅助可用');
@@ -4360,13 +5038,15 @@ describe("App preview workspace", () => {
   });
 
   it("merges a shared task and its old project into one original project row with direct actions", async () => {
-    await publishTask(sharedTask());
+    await publishTask(sharedTask({ agent_created: true }));
     const rows = container.querySelectorAll(".project-row:not(.draft-row)");
     expect(rows).toHaveLength(1);
     const row = rows[0];
     expect(row.querySelector(".project-stats")?.textContent).toContain("PLY");
+    expect(row.querySelector(".project-path")?.getAttribute("title")).toBe(project.projectPath);
     expect(row.querySelector(".project-path")?.textContent).toBe(project.projectPath);
-    expect(row.querySelector(".task-origin")?.textContent).toContain("由 AI Agent 创建");
+    expect(row.querySelector(".task-origin")?.textContent).toBe("Agent");
+    expect(row.textContent).not.toMatch(/CLI|MCP|由 AI Agent 创建/);
     expect(row.querySelector(".preview-link")).not.toBeNull();
     expect(row.querySelector(".reshoot-link")).not.toBeNull();
     expect(container.textContent).not.toContain("项目操作");
@@ -4391,13 +5071,33 @@ describe("App preview workspace", () => {
     expect(mocks.startPipeline).not.toHaveBeenCalled();
   });
 
-  it("uses the interrupted task state over a stale running project after reopening", async () => {
-    mocks.getProjectOverview.mockResolvedValue({ projectsRoot: "E:\\Projects", projects: [{ ...project, status: "running" }] });
+  it("keeps the interrupted training step over a stale running project and completed detail after reopening", async () => {
+    const stale = { ...project, status: "running" as const, finalPly: null, completedAt: null };
+    mocks.getProjectOverview.mockResolvedValue({ projectsRoot: "E:\\Projects", projects: [stale] });
+    await act(async () => useAppStore.getState().setProjects([stale]));
+    // This older registry has no journal or step history. Only the task knows
+    // where it stopped, and the checkpoint still describes a previous result.
+    mocks.getProjectTaskDetail.mockResolvedValueOnce({
+      project, inputType: "video", sourcePath: "E:/input.mp4", projectsRoot: "E:/Projects",
+      plannerEnabled: true, stage: "completed", progress: 100, logs: [],
+    });
     await publishTask(sharedTask({ status: "interrupted", stage: "trainingSplats", estimated_progress: 65 }));
-    await act(async () => container.querySelector<HTMLElement>('[data-task-id="shared-1"]')!.click());
+    await act(async () => container.querySelector<HTMLElement>('.unfinished .project-row[data-task-id="shared-1"]')!.click());
+    await flush();
+    expect(mocks.getProjectTaskDetail).toHaveBeenCalledWith(project.id);
     expect(container.querySelector(".pane-header .run-state")?.textContent).toBe("已中断");
     expect(container.querySelector('.unfinished [data-task-id="shared-1"] .status-copy')?.textContent).toBe("已中断");
-    expect(container.querySelector(".shared-task-detail .stage-timeline .interrupted")).not.toBeNull();
+    const steps = stepRows();
+    expect(steps.map(step => step.dataset.stage)).toEqual([
+      "probingVideo", "extractingFrames", "extractingFeatures", "matching", "reconstructing", "trainingSplats",
+    ]);
+    expect(steps.map(step => step.dataset.status)).toEqual([
+      "completed", "completed", "completed", "completed", "completed", "interrupted",
+    ]);
+    expect(container.querySelector(".current-phase b")?.textContent).toBe("Splat 训练");
+    expect(container.querySelector(`${timeline} > li.pending[data-stage="exporting"] > button:disabled`)).not.toBeNull();
+    const training = await openStep("trainingSplats", "run-1");
+    expect(training.querySelector(".execution-status")?.textContent).toBe("已中断");
     expect(container.querySelector(".shared-task-detail .cancel-action")).toBeNull();
   });
 
@@ -4408,15 +5108,24 @@ describe("App preview workspace", () => {
     expect(row.classList.contains('drag-disabled')).toBe(true);
     expect(row.querySelector('.draft-drag-indicator svg')).not.toBeNull();
     expect(row.querySelector('.project-title-line strong')?.textContent).toBe('orbit.mov');
+    expect(row.querySelector('.project-path')?.getAttribute('title')).toBe('E:\\Media\\orbit.mov');
     expect(row.querySelector('.project-path')?.textContent).toBe('E:\\Media\\orbit.mov');
+    expect(row.querySelector('.project-activity')?.textContent).toContain('Splat 训练');
+    expect(row.querySelector('.task-origin')).toBeNull();
+    expect(row.querySelector('.row-percent')?.textContent).toBe('65.0%');
     expect(row.querySelector('.project-stats')).toBeNull();
     expect(row.querySelector<HTMLButtonElement>('.danger-link')?.disabled).toBe(true);
     expect(row.hasAttribute('data-draft-id')).toBe(false);
     await act(async () => { row.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', altKey: true, bubbles: true })); });
-    expect(container.querySelector('[data-task-id="shared-1"]')).toBe(row);
+    expect(container.querySelector('.project-row[data-task-id="shared-1"]')).toBe(row);
     await act(async () => row.click());
     expect(container.querySelector('.shared-task-detail .locked-setting')).toBeNull();
-    expect(container.querySelector<HTMLButtonElement>('.shared-task-detail .planner-switch')?.disabled).toBe(true);
+    expect(container.querySelector('.shared-task-detail .planner-switch:disabled')).not.toBeNull();
+    const training = await openStep('trainingSplats', 'run-1');
+    expect(training.querySelector('.step-actor')).toBeNull();
+    expect(container.querySelector('.shared-task-detail .by-agent')).toBeNull();
+    expect(training.textContent).toContain('均衡');
+    expect(training.querySelector('.quality-settings, .planner-switch, .generation-gpu-trigger')).toBeNull();
   });
 
   it('reorders GUI drafts while ignoring a submitted new-task row in pointer hit testing', async () => {

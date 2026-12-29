@@ -475,7 +475,8 @@ pub(in crate::pipeline) fn recorded_model(
     checkpoint: &InputCheckpoint,
 ) -> Result<PathBuf> {
     let work = project.join("work");
-    let visual = work.join("colmap/authoritative");
+    let visual =
+        crate::pipeline::stage_control::colmap_dir(project, Some(checkpoint)).join("authoritative");
     match &checkpoint.insv_scale {
         None => Ok(visual),
         Some(binding) => check_binding(project, &visual, &batches(&work, checkpoint), binding),

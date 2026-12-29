@@ -34,6 +34,8 @@ mod gps_runner;
 pub(super) mod insv_rig;
 #[path = "insv_scale.rs"]
 pub(super) mod insv_scale;
+#[path = "review_masks.rs"]
+pub(crate) mod review_masks;
 use feature_progress::{FeatureGroupProgress, FeatureProgressScope};
 #[cfg(test)]
 #[path = "feature_progress_tests.rs"]
@@ -58,6 +60,8 @@ mod masked_preparation;
 pub(super) mod moge_fallback;
 #[path = "prepared_recovery.rs"]
 pub(super) mod prepared_recovery;
+#[path = "reconstruction_candidates.rs"]
+mod reconstruction_candidates;
 #[cfg(test)]
 #[path = "recovery_8016f801.rs"]
 mod recovery_8016f801;
@@ -68,6 +72,11 @@ mod repeated_reshoot_validation;
 mod reshoot_runner;
 #[path = "retry_archive.rs"]
 mod retry_archive;
+#[path = "stage_boundaries.rs"]
+mod stage_boundaries;
+#[cfg(test)]
+#[path = "stage_control_tests.rs"]
+mod stage_control_tests;
 pub(crate) async fn rename_initialization_entry(
     source: &Path,
     destination: &Path,
@@ -82,6 +91,34 @@ pub(crate) use terminal_persistence::TerminalSaveContext;
 #[path = "training_initialization.rs"]
 mod training_initialization;
 pub(super) use training_initialization::owned_path;
+
+/// The review must use the same effective coordinate system as training.
+pub(super) fn review_model(
+    paths: &ProjectPaths,
+    state: &PipelineStateFile,
+) -> Result<crate::reconstruction::direct_input::Model> {
+    let inputs = state
+        .inputs
+        .as_ref()
+        .ok_or_else(stage_control::invalid_artifact)?;
+    let model = if let Some(gps) = state
+        .gps
+        .as_ref()
+        .filter(|g| matches!(g.status.as_str(), "complete" | "matching"))
+    {
+        let path = paths.colmap.join("gps-v1/model");
+        crate::pipeline::artifacts::validate_recovery_path(&paths.project, &path)?;
+        if gps.output_identity.as_ref() != Some(&gps_runner::model_identity(&path)?) {
+            return Err(stage_control::invalid_artifact());
+        }
+        path
+    } else {
+        insv_scale::recorded_model(&paths.project, inputs)?
+    };
+    let model = crate::reconstruction::direct_input::read_model(&model)?;
+    insv_rig::validate_model(&model, inputs)?;
+    Ok(model)
+}
 #[path = "working_database.rs"]
 mod working_database;
 
@@ -108,6 +145,8 @@ use crate::{
             PreparationContext, PreparationDiagnosticContext, RetryPreparationOperation,
         },
         runtime::{RuntimeSnapshot, RuntimeTracker},
+        stage_control::{self, StageControl, StageOverrides, WaitingCheckpoint},
+        work_order::CompletedStep,
         EventKind, EventLevel, PipelineEngine, PipelineEvent, PipelineStage,
     },
     planner::{
@@ -632,6 +671,9 @@ impl EventSink {
     }
 
     fn terminal(&self, error: &SplatError) {
+        if matches!(error, SplatError::StageStopped(_)) {
+            return;
+        }
         let cancelled = matches!(error, SplatError::Cancelled);
         let _dispatch = self
             .dispatch
@@ -715,6 +757,7 @@ type ProjectReadyFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Res
 type ProjectReadyObserver = Arc<dyn Fn(ProjectMetadata) -> ProjectReadyFuture + Send + Sync>;
 
 pub struct PipelineRunner {
+    stage_control: StageControl,
     project_ready: Option<ProjectReadyObserver>,
     creation_intent: Option<crate::project::creation::ProjectCreationIntent>,
     invocation_access: Option<super::access::InvocationAccess>,
@@ -835,6 +878,7 @@ impl PipelineRunner {
         emit: impl Fn(PipelineEvent) + Send + Sync + 'static,
     ) -> Self {
         Self {
+            stage_control: StageControl::default(),
             invocation_access: None,
             project_ready: None,
             creation_intent: None,
@@ -2427,6 +2471,7 @@ impl PipelineRunner {
         quality: Quality,
         project_manager: ProjectManager,
     ) -> Result<PipelineResult> {
+        self.stage_control.validate()?;
         let project_manager = project_manager.with_creation_intent(self.creation_intent.clone());
         if let Some(inputs) = &self.inputs {
             return Box::pin(self.generate_inputs(project_manager, inputs.clone(), quality, None))
@@ -2453,6 +2498,9 @@ impl PipelineRunner {
         }
         // The old scalar entry point is still callable. A singleton can be
         // inspected, but it must never create a new single-photo project.
+        if self.stage_control.agent_review || !self.stage_control.overrides.is_empty() {
+            return Err(SplatError::Process("UNSUPPORTED_INPUT".into()));
+        }
         if input.is_dir() || (input.is_file() && crate::video::image_sequence::is_image_file(input))
         {
             let source =
@@ -2531,6 +2579,11 @@ impl PipelineRunner {
         project_id: uuid::Uuid,
     ) -> Result<ReshootSourceInfo> {
         let (project, metadata) = catalog::load_registered_project(project_id).await?;
+        if metadata.is_steps_project() || metadata.adopted_artifact_id().is_some() {
+            return Err(SplatError::Process(
+                "独立训练版本不能复用原项目相机进行补拍".into(),
+            ));
+        }
         let mut info = ReshootSourceInfo {
             source_identity: String::new(),
             projection: crate::video::panorama::VideoProjection::Perspective,
@@ -2590,12 +2643,17 @@ impl PipelineRunner {
             serde_json::from_slice(&read_durable_json_bytes(project.join("state.json")).await?)?;
         info.source_alpha_channel = inputs_runner::reshoot_geometry_restriction(&source_state);
         info.planner_enabled = source_state.planner_enabled;
+        if stage_control::correction_binding(&source_state).is_some() {
+            info.reason = Some("已采用单帧遮罩修正的项目暂不支持高清补拍。".into());
+            return Ok(info);
+        }
         if source_state.panorama.is_some() {
             info.reason = Some("全景项目暂不支持高清补拍。".into());
             return Ok(info);
         }
         let frames = project.join("work/frames");
-        let database = project.join("work/colmap/database.db");
+        let database =
+            stage_control::colmap_dir(&project, source_state.inputs.as_ref()).join("database.db");
         if !database.is_file()
             || std::fs::metadata(&database).map_or(true, |value| value.len() == 0)
         {
@@ -2603,7 +2661,7 @@ impl PipelineRunner {
             return Ok(info);
         }
         let reconstruction =
-            match reusable_reconstruction(&project, &frames, metadata.output.as_ref()).await {
+            match reshoot_reconstruction(&project, &frames, &metadata, &source_state).await {
                 Ok(value) => value,
                 Err(error) => {
                     info.reason = Some(format!("原项目的相机重建结果不可用：{error}"));
@@ -2783,6 +2841,7 @@ impl PipelineRunner {
         projects_root: &Path,
         requested_quality: Quality,
     ) -> Result<PipelineResult> {
+        self.stage_control.validate()?;
         if let Some(inputs) = &self.inputs {
             return Box::pin(self.generate_inputs(
                 ProjectManager::with_root(projects_root.to_path_buf()),
@@ -2791,6 +2850,9 @@ impl PipelineRunner {
                 Some(source_project_id),
             ))
             .await;
+        }
+        if !self.stage_control.overrides.is_empty() {
+            return Err(SplatError::Process("UNSUPPORTED_INPUT".into()));
         }
         if let Some(options) = &self.reshoot_options {
             return Box::pin(self.generate_reshoot_v2(
@@ -2944,6 +3006,7 @@ impl PipelineRunner {
     }
 
     pub async fn resume(&self, project_id: uuid::Uuid) -> Result<PipelineResult> {
+        self.stage_control.validate()?;
         // A caller may reuse a runner without a run UUID. Continuation is a
         // fresh validation boundary even then; never import an earlier call's
         // in-memory evidence instead of checking saved artifacts.
@@ -2966,7 +3029,7 @@ impl PipelineRunner {
             .preparation_context
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(context);
-        let paths = ProjectPaths::existing(project_id, project.clone());
+        let mut paths = ProjectPaths::existing(project_id, project.clone());
         self.retry_preparation_context(&paths);
         // Bind the internally registered location even if project.json cannot be
         // read. No Project/stage event is emitted until metadata is available.
@@ -2988,6 +3051,11 @@ impl PipelineRunner {
                 catalog::read_project_metadata_at(&project, project_id),
             )
             .await?;
+        if metadata.is_steps_project() || metadata.adopted_artifact_id().is_some() {
+            return Err(SplatError::Process(
+                "INVALID_STAGE: 此项目不可作为原生成任务继续".into(),
+            ));
+        }
         let manager = ProjectManager::with_root(
             project
                 .parent()
@@ -3006,6 +3074,8 @@ impl PipelineRunner {
             .await?;
         // Publication and existing artifacts are inspected before probing any
         // engine or requiring original source media that may no longer be needed.
+        stage_control::candidates::bind_selected_paths(&mut paths, &state)?;
+        stage_control::review::bind_mask_paths(&mut paths, &state)?;
         Box::pin(self.execute_work_order(manager, paths, &mut metadata, state, None)).await
     }
 
@@ -3328,8 +3398,11 @@ impl PipelineRunner {
         warning: Option<String>,
     ) -> Result<PipelineResult> {
         self.events.source(None);
-        let mut activity =
-            self.application_activity(PipelineStage::Exporting, "正在校验并发布 final.ply", None);
+        let mut activity = if self.stage_control.reached(CompletedStep::Training) {
+            self.application_activity(PipelineStage::TrainingSplats, "正在校验训练结果", None)
+        } else {
+            self.application_activity(PipelineStage::Exporting, "正在校验并发布 final.ply", None)
+        };
         // Freeze the facts before publication. A crash here must not send the
         // next continuation back through training-data preparation or Brush.
         let info = inspect_gaussian_ply(candidate)?;
@@ -3365,12 +3438,33 @@ impl PipelineRunner {
             self.ensure_reshoot_candidate_connection(paths, state, hash)
                 .await?;
         }
+        // Includes publish-only continuation. No geometry postprocessing or
+        // publication transaction has begun when a training stop succeeds.
+        if self.stage_control.reached(CompletedStep::Training) {
+            state.validated_output.get_or_insert_with(|| output.clone());
+            self.stage_boundary(manager, paths, metadata, state, CompletedStep::Training)
+                .await?;
+        }
+        stage_control::review::consume_waiting(state, &self.stage_control)?;
+        let delivery = stage_control::review::delivery(state).cloned();
         let has_postprocessing = state
             .brush_training
             .geometry
             .as_ref()
             .is_some_and(|g| g.effective.post_cull);
-        let (candidate, output, geometry, geometry_skip_receipt) = if has_postprocessing {
+        let (candidate, output, geometry, geometry_skip_receipt) = if let Some(saved) = &delivery {
+            // The reviewed bytes may be a filtered derivative of the frozen
+            // raw PLY. Do not run depth, voting or filtering a second time.
+            let candidate = saved
+                .checked_path(paths, state, &self.process_manager.child_token())
+                .await?;
+            (
+                candidate,
+                saved.output.clone(),
+                saved.identity.geometry.clone(),
+                saved.identity.geometry_skip_receipt.clone(),
+            )
+        } else if has_postprocessing {
             // Geometry work owns its own operation and quiet notices. Rebind
             // the publication activity once that work has really finished.
             drop(activity);
@@ -3422,15 +3516,12 @@ impl PipelineRunner {
         {
             state.validated_output = Some(output.clone());
         }
-        manager.write_state(&paths.state, state).await?;
-        let publication = crate::pipeline::publication::publish_candidate(
-            &paths.project,
-            &paths
-                .work
-                .join(crate::pipeline::publication::TRANSACTION_FILE_NAME),
-            &candidate,
-            &paths.project.join("final.ply"),
-            output,
+        let identity = if let Some(saved) = &delivery {
+            crate::pipeline::publication::PublicationIdentity {
+                run_id: self.execution_run_id,
+                ..saved.identity.clone()
+            }
+        } else {
             crate::pipeline::publication::PublicationIdentity {
                 rgb_fallback: state
                     .brush_training
@@ -3450,7 +3541,47 @@ impl PipelineRunner {
                 configuration_identity: state
                     .generation_policy
                     .map(|policy| format!("generation-policy-v{}", policy.version)),
-            },
+            }
+        };
+        if self.stage_control.agent_review && delivery.is_none() {
+            Box::pin(stage_control::review::seal_delivery(
+                paths,
+                state,
+                &candidate,
+                output.clone(),
+                identity.clone(),
+                &self.process_manager.child_token(),
+            ))
+            .await?;
+        }
+        if self.stage_control.agent_review
+            && (self.stage_control.reached(CompletedStep::Training)
+                || !delivery.as_ref().is_some_and(|d| d.approved))
+        {
+            self.stop_at_checkpoint(
+                manager,
+                paths,
+                metadata,
+                state,
+                CompletedStep::Training,
+                Some(stage_control::review::Gate::Delivery),
+            )
+            .await?;
+            return Err(stage_control::invalid_artifact());
+        }
+        // Approval and the exact receipt survive a crash between the state
+        // write and the first publication transaction write.
+        manager.write_state(&paths.state, state).await?;
+        let publication = crate::pipeline::publication::publish_candidate_checked(
+            &paths.project,
+            &paths
+                .work
+                .join(crate::pipeline::publication::TRANSACTION_FILE_NAME),
+            &candidate,
+            &paths.project.join("final.ply"),
+            output,
+            identity,
+            delivery.as_ref().map(|d| d.sha256.as_str()),
             &self.process_manager.child_token(),
         )
         .await?;
@@ -3520,55 +3651,61 @@ impl PipelineRunner {
         // Prepared/installed transactions have not committed yet. Validate
         // reshoot connectivity before reconciliation can install or commit;
         // committed historical output remains authoritative and unchanged.
-        let mut was_pending = false;
-        match read_durable_json_bytes(&transaction_path).await {
-            Ok(bytes) => {
-                let transaction: crate::pipeline::publication::PublicationTransaction =
-                    serde_json::from_slice(&bytes)?;
-                was_pending = matches!(
-                    transaction.phase,
-                    crate::pipeline::publication::PublicationPhase::Prepared
-                        | crate::pipeline::publication::PublicationPhase::OutputInstalled
-                );
-                if was_pending
-                    && (metadata.reshoot.is_some()
-                        || crate::pipeline::reshoot_connection::required(state))
-                    && crate::pipeline::publication::has_publication_payload(
-                        &paths.project,
-                        &transaction,
-                    )
-                    .await?
-                {
-                    if !crate::pipeline::reshoot_connection::required(state) {
-                        return Err(SplatError::Process(
-                            legacy_work_order::UNRESTORABLE_RECIPE.into(),
-                        ));
-                    }
-                    self.ensure_reshoot_candidate_connection(
-                        paths,
-                        state,
-                        transaction.candidate_sha256,
-                    )
-                    .await?;
-                    project_manager.write_state(&paths.state, state).await?;
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        let Some(reconciled) = crate::pipeline::publication::reconcile_publication(
-            &paths.project,
-            &transaction_path,
-            &self.process_manager.child_token(),
-        )
-        .await?
+        let Some(transaction) =
+            crate::pipeline::publication::load_transaction(&paths.project, &transaction_path)
+                .await?
         else {
             return Ok(None);
         };
+        stage_control::review::verify_transaction(state, &transaction)?;
+        if stage_control::review_enabled(state) {
+            owned_path(&paths.project, &transaction_path)?;
+            owned_path(
+                &paths.project,
+                &paths.project.join(&transaction.candidate_relative_path),
+            )?;
+            owned_path(
+                &paths.project,
+                &paths.project.join(&transaction.destination_relative_path),
+            )?;
+        }
+        let was_pending = matches!(
+            transaction.phase,
+            crate::pipeline::publication::PublicationPhase::Prepared
+                | crate::pipeline::publication::PublicationPhase::OutputInstalled
+        );
+        if was_pending
+            && (metadata.reshoot.is_some() || crate::pipeline::reshoot_connection::required(state))
+            && crate::pipeline::publication::has_publication_payload(&paths.project, &transaction)
+                .await?
+        {
+            if !crate::pipeline::reshoot_connection::required(state) {
+                return Err(SplatError::Process(
+                    legacy_work_order::UNRESTORABLE_RECIPE.into(),
+                ));
+            }
+            self.ensure_reshoot_candidate_connection(
+                paths,
+                state,
+                transaction.candidate_sha256.clone(),
+            )
+            .await?;
+            project_manager.write_state(&paths.state, state).await?;
+        }
+        let reconciled = crate::pipeline::publication::reconcile_loaded_publication(
+            &paths.project,
+            &transaction_path,
+            transaction,
+            &self.process_manager.child_token(),
+        )
+        .await?;
 
         if reconciled.disposition
             == crate::pipeline::publication::ReconcileDisposition::CandidateRebuildRequired
         {
+            if stage_control::review_enabled(state) {
+                return Err(stage_control::invalid_artifact());
+            }
             // Publication proved that neither the validated candidate nor the
             // installed output belongs to this attempt. Invalidate training
             // and publication only; the artifact normalizer can still retain
@@ -3702,11 +3839,17 @@ impl PipelineRunner {
     async fn execute_configured_work_order(
         &self,
         project_manager: ProjectManager,
-        paths: ProjectPaths,
+        mut paths: ProjectPaths,
         metadata: &mut ProjectMetadata,
         mut state: PipelineStateFile,
         acceleration: Option<&crate::engines::ColmapAccelerationStatus>,
     ) -> Result<PipelineResult> {
+        stage_control::verify_waiting(&state)?;
+        stage_control::review::check_invocation(&state, &self.stage_control)?;
+        stage_control::overrides(&state).validate()?;
+        if acceleration.is_none() && !self.stage_control.overrides.is_empty() {
+            Box::pin(self.apply_waiting_overrides(&paths, &mut state)).await?;
+        }
         self.restore_source_metrics(&state);
         if let Some(requested) = state
             .generation_policy
@@ -3779,6 +3922,16 @@ impl PipelineRunner {
         )
         .await?
         {
+            if self.stage_control.agent_review {
+                Box::pin(crate::pipeline::artifacts::restore_review_training_receipt(
+                    &paths,
+                    &mut state,
+                    &candidate,
+                    self.execution_run_id,
+                    &self.process_manager.child_token(),
+                ))
+                .await?;
+            }
             self.process_manager
                 .observe_fact(super::run_observation::Fact::PublicationReused);
             let output = state.validated_output.clone().ok_or_else(|| {
@@ -3800,6 +3953,13 @@ impl PipelineRunner {
                     warning,
                 )
                 .await;
+        }
+        // A reviewed training output must either publish directly or fail
+        // closed. A broken candidate is never permission to start Brush.
+        if stage_control::waiting_step(&state) == Some(CompletedStep::Training)
+            || stage_control::review::delivery(&state).is_some()
+        {
+            return Err(stage_control::invalid_artifact());
         }
         validate_work_order_recipe(&state, metadata.quality)?;
         Box::pin(self.check_saved_moge_output(&paths, &state)).await?;
@@ -3950,6 +4110,7 @@ impl PipelineRunner {
         if state.inputs.is_some() {
             self.reconcile_collection_bridge(&project_manager, &paths, &mut state)
                 .await?;
+            stage_control::review::bind_mask_paths(&mut paths, &state)?;
         }
         let normalization_activity = self.observed_activity("正在检查可复用结果");
         let resume = self
@@ -4021,7 +4182,18 @@ impl PipelineRunner {
         };
         normalization_activity.finish();
         drop(normalization_activity);
-        if artifacts_changed {
+        // Validate the requested handoff before persisting a downgrade or
+        // archiving anything. Historical work orders retain recovery policy.
+        stage_control::verify_waiting(&state)?;
+        stage_control::candidates::verify_selection(paths.id, &state)?;
+        // Commit the decision together with the verified reuse boundary.
+        // A private Bridge generation has its own, later verification.
+        let reviewed = self.stage_control.approved_review.is_some()
+            && !stage_control::review::has_supplemental(&state);
+        if reviewed {
+            stage_control::review::consume_waiting(&mut state, &self.stage_control)?;
+        }
+        if artifacts_changed || reviewed {
             self.retry_preparation_step(
                 &paths,
                 RetryPreparationOperation::WriteRetryReuseBarrier,
@@ -4148,6 +4320,7 @@ impl PipelineRunner {
         project_manager
             .write_metadata(&paths.metadata, metadata)
             .await?;
+        stage_control::review::consume_waiting(&mut state, &self.stage_control)?;
         let result = if let Some(resume) = resume {
             let warning = state
                 .inputs
@@ -4161,6 +4334,7 @@ impl PipelineRunner {
                 acceleration,
                 Some((resume.model, resume.report, warning)),
                 resume.dataset,
+                false,
             ))
             .await
         } else if state.inputs.is_some() {
@@ -4179,6 +4353,9 @@ impl PipelineRunner {
                 .await
         };
 
+        if matches!(&result, Err(SplatError::StageStopped(_))) {
+            return result;
+        }
         if let Err(error) = &result {
             let cancelled = matches!(error, SplatError::Cancelled);
             metadata.status = if cancelled {
@@ -4358,7 +4535,10 @@ impl PipelineRunner {
         let source_metadata: ProjectMetadata = serde_json::from_slice(
             &read_durable_json_bytes(source_root.join("project.json")).await?,
         )?;
-        if !catalog::project_is_durably_completed(source_root, &source_metadata).await {
+        if source_metadata.is_steps_project()
+            || source_metadata.adopted_artifact_id().is_some()
+            || !catalog::project_is_durably_completed(source_root, &source_metadata).await
+        {
             return Err(SplatError::Process(
                 "只有已完成且结果完整的项目可以进行高清补拍".into(),
             ));
@@ -4403,10 +4583,10 @@ impl PipelineRunner {
                 &read_durable_json_bytes(source_root.join("state.json")).await?,
             )?;
             let frames = source_root.join("work/frames");
-            let database = source_root.join("work/colmap/database.db");
+            let database =
+                stage_control::colmap_dir(source_root, state.inputs.as_ref()).join("database.db");
             let reconstruction =
-                reusable_reconstruction(source_root, &frames, source_metadata.output.as_ref())
-                    .await?;
+                reshoot_reconstruction(source_root, &frames, &source_metadata, &state).await?;
             let resolved = resolve_reshoot_colmap_input(
                 source_root,
                 &source_metadata,
@@ -4767,6 +4947,14 @@ impl PipelineRunner {
         let backend_label = if acceleration.use_gpu() { "GPU" } else { "CPU" };
         let sfm_preset = metadata.quality.preset();
         if !checkpoint.supplemental_features_complete {
+            self.stage_boundary(
+                project_manager,
+                paths,
+                metadata,
+                &mut state,
+                CompletedStep::Masks,
+            )
+            .await?;
             tokio::fs::copy(&base_database, &database).await?;
             self.events.stage(
                 PipelineStage::ExtractingFeatures,
@@ -4804,6 +4992,14 @@ impl PipelineRunner {
         }
 
         if !checkpoint.incremental_matching_complete {
+            self.stage_boundary(
+                project_manager,
+                paths,
+                metadata,
+                &mut state,
+                CompletedStep::Features,
+            )
+            .await?;
             self.events
                 .stage(PipelineStage::Matching, 0.0, "正在补充新旧画面之间的联系");
             colmap::match_exhaustive(
@@ -4847,6 +5043,14 @@ impl PipelineRunner {
         }
         let mut output = ColmapOutput::default();
         if !checkpoint.incremental_reconstruction_complete {
+            self.stage_boundary(
+                project_manager,
+                paths,
+                metadata,
+                &mut state,
+                CompletedStep::Matching,
+            )
+            .await?;
             let base = base_model.clone();
             let original_names =
                 crate::presets::spawn_pipeline_blocking(move || read_registered_images(&base))
@@ -5227,6 +5431,16 @@ impl PipelineRunner {
             };
         let source_duration_seconds = prepared.video.as_ref().map(|video| video.duration);
         self.record_frame_metrics(&state, prepared.extracted_frames, Some(&prepared.plan));
+        if !state.features_complete {
+            self.stage_boundary(
+                project_manager,
+                paths,
+                metadata,
+                &mut state,
+                CompletedStep::Masks,
+            )
+            .await?;
+        }
 
         let database = paths.colmap.join("database.db");
         let sparse = paths.colmap.join("sparse");
@@ -5372,6 +5586,16 @@ impl PipelineRunner {
         }
 
         // Resumes deliberately consult the persisted strategy, never the new-run builder.
+        if !state.matching_complete {
+            self.stage_boundary(
+                project_manager,
+                paths,
+                metadata,
+                &mut state,
+                CompletedStep::Features,
+            )
+            .await?;
+        }
         let (sequential_matching, loop_detection) = image_matching_policy(
             prepared.input_type,
             state.image_matching_strategy,
@@ -5447,6 +5671,16 @@ impl PipelineRunner {
             );
         }
 
+        if !state.reconstruction_complete {
+            self.stage_boundary(
+                project_manager,
+                paths,
+                metadata,
+                &mut state,
+                CompletedStep::Matching,
+            )
+            .await?;
+        }
         let allow_two_view_tracks = if state.generation_policy.is_some() {
             self.actual_transparency(paths, &mut state, prepared.has_alpha)
                 .await?
@@ -5755,7 +5989,12 @@ impl PipelineRunner {
             None
         };
         let legacy_cap_enabled = super::splat_budget::oom_retry_enabled(state);
-        let resolved = super::splat_budget::apply_current_budget(
+        let overrides = stage_control::overrides(state);
+        let mut template = template;
+        if let Some(steps) = overrides.training_steps {
+            template.preset.total_steps = steps as usize;
+        }
+        let resolved = super::splat_budget::apply_current_budget_with_limit(
             &mut state.brush_training,
             budget,
             template,
@@ -5763,6 +6002,7 @@ impl PipelineRunner {
             initial,
             legacy_cap_enabled,
             storage,
+            overrides.max_splats,
         )?;
         let details = state
             .brush_training
@@ -9113,7 +9353,7 @@ fn work_order_candidate(paths: &ProjectPaths, state: &PipelineStateFile) -> Opti
         reusable_brush_candidate(
             &paths
                 .brush
-                .join(format!("collection-training-{training_attempt}")),
+                .join(stage_control::training_dir_name(state, training_attempt)),
         )
     } else if let Some(recipe) = state
         .reshoot
@@ -9241,6 +9481,33 @@ struct ReusableModelCandidate {
     model: PathBuf,
     report: ReconstructionReport,
     candidate_id: Option<String>,
+}
+
+/// A historical scalar project can have several unnamed sparse submodels.
+/// Once a user selected a reconstruction, even equal view/point counts in a
+/// different model must never replace that choice as the reshoot baseline.
+async fn reshoot_reconstruction(
+    project: &Path,
+    frames: &Path,
+    metadata: &ProjectMetadata,
+    state: &PipelineStateFile,
+) -> Result<ReusableReconstruction> {
+    if !stage_control::has_reconstruction_choice(state) {
+        return reusable_reconstruction(project, frames, metadata.output.as_ref()).await;
+    }
+    stage_control::candidates::verify_selection(metadata.id, state)?;
+    if stage_control::correction_binding(state).is_some() {
+        return Err(SplatError::Process("UNSUPPORTED_INPUT".into()));
+    }
+    let model = stage_control::colmap_dir(project, state.inputs.as_ref()).join("authoritative");
+    crate::pipeline::artifacts::validate_recovery_path(project, &model)?;
+    let frames = frames.to_path_buf();
+    crate::presets::spawn_pipeline_blocking(move || {
+        let report = ReconstructionValidator::validate(&frames, &model)?;
+        Ok(ReusableReconstruction { model, report })
+    })
+    .await
+    .map_err(|error| SplatError::Process(error.to_string()))?
 }
 
 async fn reusable_reconstruction(

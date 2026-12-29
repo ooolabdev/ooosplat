@@ -26,11 +26,15 @@ pub mod reshoot;
 pub mod reshoot_connection;
 pub mod reshoot_snapshot;
 pub(crate) mod retry_preparation;
+pub(crate) mod review_render;
 pub mod run_observation;
 pub mod runner;
 pub mod runtime;
 pub mod splat_budget;
 pub(crate) mod sqlite_recovery;
+pub(crate) mod stage_control;
+#[path = "../desktop/steps/geometry_engine.rs"]
+pub(crate) mod standalone_geometry;
 pub mod state;
 pub(crate) mod training_masks;
 pub mod work_order;

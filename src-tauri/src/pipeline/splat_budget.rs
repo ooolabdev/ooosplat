@@ -30,8 +30,8 @@ mod current;
 #[cfg(test)]
 pub(crate) use current::verify_launch_limit;
 pub(crate) use current::{
-    apply_current_budget, calculate_current, oom_retry_enabled, record_retry_limit,
-    switch_to_sparse_initialization, verify_frozen_launch, BudgetInput,
+    apply_current_budget, apply_current_budget_with_limit, calculate_current, oom_retry_enabled,
+    record_retry_limit, switch_to_sparse_initialization, verify_frozen_launch, BudgetInput,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -46,6 +46,9 @@ pub struct MemoryProtection {
     pub hardware_cap: Option<u32>,
     pub initial_points: u64,
     pub effective_max_splats: u32,
+    /// Independent of the measured budget and of any consumed OOM retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_max_splats: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_max_splats: Option<u32>,
 }

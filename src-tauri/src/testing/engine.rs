@@ -93,6 +93,9 @@ fn fixture<'a>(h: &'a Harness, path: &str) -> Result<&'a InputFixture> {
         .find(|i| i.kind == "video" && h.root.join("fixtures").join(&i.name) == path)
         .ok_or_else(|| invalid("undeclared video input"))
 }
+
+const SELECTION_SCRIPTS: [&str; 3] = ["-/filter:v", "-filter_script:v", "-filter_complex_script"];
+
 pub(super) fn operation(spec: &ProcessSpec) -> Result<(String, String)> {
     let name = spec
         .executable
@@ -138,7 +141,11 @@ pub(super) fn operation(spec: &ProcessSpec) -> Result<(String, String)> {
                 "probe"
             }
             .into(),
-            "ffmpeg" => if args.iter().any(|a| a == "-frames:v") {
+            // A mask selection also caps its output with -frames:v, even
+            // when a single selected frame is written to a PNG sequence.
+            "ffmpeg" => if args.iter().any(|a| a == "-frames:v")
+                && !args.iter().any(|a| SELECTION_SCRIPTS.contains(&a.as_ref()))
+            {
                 "preview"
             } else {
                 "extract"
@@ -207,6 +214,8 @@ fn help() -> String {
 // accepted as though the simulated engine had honoured it.
 fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<()> {
     let operation = operation.strip_prefix("check-").unwrap_or(operation);
+    let rgba =
+        engine == "ffmpeg" && operation == "extract" && args.iter().any(|a| a == "-/filter:v");
     let allowed = match (engine, operation) {
         ("colmap", "help") => "-h --help -version",
         ("brush", "help") => "--help",
@@ -225,7 +234,9 @@ fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<
         ("brush", "train") => "--export-every --export-name --export-path --growth-grad-threshold --growth-select-fraction --growth-start-iter --growth-stop-iter --max-resolution --max-splats --refine-every --sh-degree --sh-storage --total-train-iters --max-scene-batch-cache-size --alpha-mode --lr-mean --lr-mean-end --lr-coeffs-dc --lr-opac --lr-scale --lr-rotation --mean-noise-weight --geometry-supervision --geometry-orientation --geometry-free-space --geometry-depth-distortion --geometry-orientation-weight --geometry-free-space-weight --geometry-depth-distortion-weight --foreground-masks",
         ("ffprobe", "probe") => "-v -of -select_streams -show_entries -show_frames -show_format -show_streams",
         ("ffprobe", "timestamps") => "-v -of -select_streams -show_entries -show_frames -show_format -show_streams -threads:v",
-        ("ffmpeg", "extract" | "preview") => "-filter_script:v -filter_complex_script -fps_mode -hide_banner -i -nostats -nostdin -progress -q:v -start_number -stats_enc_pre -stats_enc_pre_fmt -y -ss -vf -frames:v -map -c:v -pix_fmt -copyts",
+        ("ffmpeg", "preview") => "-v -i -frames:v -vf -q:v",
+        ("ffmpeg", "extract") if rgba => "-hide_banner -nostdin -nostats -y -copyts -i -map -/filter:v -frames:v -c:v -pix_fmt -fps_mode -stats_enc_pre -stats_enc_pre_fmt -start_number -progress",
+        ("ffmpeg", "extract") => "-filter_script:v -filter_complex_script -fps_mode -hide_banner -i -nostats -nostdin -progress -q:v -start_number -stats_enc_pre -stats_enc_pre_fmt -y -map -c:v -pix_fmt -copyts",
         _ => return Err(invalid("unmodelled argument grammar")),
     };
     let switches = [
@@ -243,6 +254,7 @@ fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<
         "--foreground-masks",
     ];
     let mut seen = BTreeSet::new();
+    let split_alpha = engine == "ffmpeg" && args.iter().any(|a| a == "-filter_complex_script");
     let mut positionals = 0;
     let mut last_positional = None;
     let mut index = usize::from(engine == "colmap");
@@ -255,8 +267,8 @@ fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<
         if !flag.starts_with('-') {
             positionals += 1;
             last_positional = Some(index);
-            // FFmpeg options are scoped to each output (frames and masks).
-            if engine == "ffmpeg" {
+            // Only the legacy alpha graph has a second output option scope.
+            if split_alpha {
                 seen.clear();
             }
             index += 1;
@@ -282,11 +294,55 @@ fn validate_arguments(engine: &str, operation: &str, args: &[String]) -> Result<
     }
     let maximum = match engine {
         "colmap" => 0,
-        "ffmpeg" => 2,
+        "ffmpeg" if split_alpha => 2,
         _ => 1,
     };
     if positionals > maximum {
         return Err(invalid("unexpected positional engine argument"));
+    }
+    if engine == "ffmpeg" {
+        if argument(args, "-i")?.is_empty() {
+            return Err(invalid("missing FFmpeg input"));
+        }
+        let output = last_positional.ok_or_else(|| invalid("missing FFmpeg output"))?;
+        if operation == "preview" {
+            if output + 1 != args.len()
+                || argument(args, "-v")? != "error"
+                || argument(args, "-frames:v")? != "1"
+                || argument(args, "-vf")? != "scale=640:-2"
+                || argument(args, "-q:v")? != "4"
+                || !args[output].ends_with(".jpg")
+            {
+                return Err(invalid("unexpected FFmpeg preview"));
+            }
+        } else if args
+            .iter()
+            .filter(|a| SELECTION_SCRIPTS.contains(&a.as_str()))
+            .count()
+            != 1
+        {
+            return Err(invalid("expected exactly one FFmpeg selection script"));
+        }
+        if rgba {
+            let count = argument(args, "-frames:v")?;
+            if !seen.contains("-copyts")
+                || argument(args, "-map")? != "0:v:0"
+                || !count.bytes().all(|b| b.is_ascii_digit())
+                || !count.parse::<usize>().is_ok_and(|n| n > 0)
+                || argument(args, "-c:v")? != "png"
+                || argument(args, "-pix_fmt")? != "rgba"
+                || argument(args, "-fps_mode")? != "passthrough"
+                || argument(args, "-stats_enc_pre")?.is_empty()
+                || argument(args, "-stats_enc_pre_fmt")? != "{n}\t{ni}\t{ptsi}\t{tbi}"
+                || argument(args, "-start_number")? != "1"
+                || Path::new(&args[output])
+                    .file_name()
+                    .is_none_or(|name| name != "frame_%06d.png")
+                || args[output + 1..] != ["-progress", "pipe:1"]
+            {
+                return Err(invalid("unexpected FFmpeg RGBA frame selection"));
+            }
+        }
     }
     if engine == "ffprobe"
         && operation == "timestamps"
@@ -383,6 +439,7 @@ pub async fn execute(
         "--probe-webgpu",
         "--geometry-capability",
         "-i",
+        "-/filter:v",
         "-filter_script:v",
         "-filter_complex_script",
         "-stats_enc_pre",
@@ -653,6 +710,19 @@ pub async fn execute(
                 _ = tokio::time::sleep(Duration::from_millis(millis)) => {},
                 _ = cancel.cancelled() => return Err(SplatError::Cancelled),
             }
+        }
+        if let Some(iteration) = fault.as_ref().and_then(|f| f.training_iteration) {
+            if engine != "brush" || operation != "train" {
+                return Err(invalid("training iteration fixture requires Brush training"));
+            }
+            let total = argument(&args, "--total-train-iters")?.parse::<u64>()
+                .map_err(|_| invalid("invalid training iteration total"))?;
+            if !(1..=total).contains(&iteration) {
+                return Err(invalid("training iteration fixture outside recipe"));
+            }
+            let line = format!("Training progress: iteration={iteration} total={total} elapsed_secs=2 lod=0");
+            if let Some(file) = &mut log { writeln!(file, "{line}")?; }
+            emit(&spec, &lifecycle, ProcessUpdate::Line { stream: ProcessStream::Stdout, line }, false);
         }
         if let Some(gate)=fault.as_ref().and_then(|f|f.gate.as_ref()) {
             h.pending.lock().unwrap().insert(gate.clone());
@@ -1042,8 +1112,12 @@ fn extract(h: &Harness, args: &[String]) -> Result<String> {
 }
 fn extract_scoped(h: &Harness, args: &[String], scope: &lifecycle::Scope) -> Result<String> {
     let i = fixture(h, argument(args, "-i")?)?;
-    let script =
-        argument(args, "-filter_script:v").or_else(|_| argument(args, "-filter_complex_script"))?;
+    let filter = SELECTION_SCRIPTS
+        .into_iter()
+        .find(|flag| args.iter().any(|arg| arg == *flag))
+        .ok_or_else(|| invalid("missing FFmpeg selection script"))?;
+    let rgba = filter == "-/filter:v";
+    let script = safe_path(&h.root, Path::new(argument(args, filter)?))?;
     let text = std::fs::read_to_string(script)?;
     let mut indices = Vec::new();
     let mut rest = text.as_str();
@@ -1056,6 +1130,9 @@ fn extract_scoped(h: &Harness, args: &[String], scope: &lifecycle::Scope) -> Res
         rest = tail;
     }
     indices.sort_unstable();
+    if rgba && indices.windows(2).any(|p| p[0] == p[1]) {
+        return Err(invalid("duplicate RGBA selection index"));
+    }
     indices.dedup();
     let source_count = (i.fps * i.duration).round() as u64;
     if indices.iter().any(|index| *index >= source_count) {
@@ -1068,9 +1145,6 @@ fn extract_scoped(h: &Harness, args: &[String], scope: &lifecycle::Scope) -> Res
             "only exact source-index extraction is supported by this fixture adapter",
         ));
     }
-    // Deliberate fixture-only encoder loss. The requested indices are still
-    // recorded unchanged; production must decide whether this output is legal.
-    indices.retain(|index| !i.missing_frames.contains(index));
     let (width, height) = if let Some((_, tail)) = text.split_once("scale=") {
         let dims = tail
             .split(':')
@@ -1078,22 +1152,56 @@ fn extract_scoped(h: &Harness, args: &[String], scope: &lifecycle::Scope) -> Res
             .map(str::parse::<u32>)
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(invalid)?;
-        (dims[0], dims[1])
+        let [width, height] = dims.as_slice() else {
+            return Err(invalid("missing FFmpeg scale dimensions"));
+        };
+        (*width, *height)
     } else {
         (i.width, i.height)
     };
+    if rgba {
+        // Native mask frames keep the source raster. Only the thumbnail
+        // variant trims at the last selected frame and scales with area.
+        let (prefix, suffix) = if text.starts_with("trim=") {
+            if !(1..=i.width.min(160)).contains(&width)
+                || !(1..=i.height.min(160)).contains(&height)
+            {
+                return Err(invalid("invalid RGBA thumbnail dimensions"));
+            }
+            let end = indices.last().copied().unwrap() + 1;
+            (
+                format!("trim=end_frame={end},select='"),
+                format!("',setpts=N/TB,scale={width}:{height}:flags=area,format=rgba"),
+            )
+        } else {
+            (
+                "select='".to_owned(),
+                "',setpts=N/TB,format=rgba".to_owned(),
+            )
+        };
+        if argument(args, "-frames:v")? != indices.len().to_string()
+            || !text.starts_with(&prefix)
+            || !text.ends_with(&suffix)
+            || text.matches('\'').count() != 2
+        {
+            return Err(invalid("RGBA filter and selected frame count disagree"));
+        }
+    }
+    // Deliberate fixture-only encoder loss. Compare -frames:v against the
+    // original selection first; do not pad a short output or invent its PTS.
+    indices.retain(|index| !i.missing_frames.contains(index));
     let patterns = args
         .iter()
         .filter(|s| s.contains("%06d"))
         .collect::<Vec<_>>();
-    if patterns.is_empty() {
+    if patterns.is_empty() || (rgba && patterns.len() != 1) {
         return Err(invalid("missing exact extraction output pattern"));
     }
     let stats = args
         .windows(2)
         .filter(|w| w[0] == "-stats_enc_pre")
-        .map(|w| w[1].as_str())
-        .collect::<Vec<_>>();
+        .map(|w| safe_path(&h.root, Path::new(&w[1])))
+        .collect::<Result<Vec<_>>>()?;
     for (pattern_index, pattern) in patterns.into_iter().enumerate() {
         let mask = pattern.ends_with(".png.png");
         for (n, _) in indices.iter().enumerate() {
@@ -1115,8 +1223,8 @@ fn extract_scoped(h: &Harness, args: &[String], scope: &lifecycle::Scope) -> Res
                     &path,
                     width,
                     height,
-                    i.alpha,
-                    i.transparent,
+                    rgba || i.alpha,
+                    i.alpha && i.transparent,
                     i.name.bytes().fold(indices[n] as u8, u8::wrapping_add),
                 )?;
             }
@@ -1346,6 +1454,127 @@ mod tests {
         assert!(extract(&h, &args).is_err());
         assert!(!h.root.join("frames").exists());
     }
+
+    fn rgba_args(root: &Path, count: &str) -> Vec<String> {
+        let file = |name: &str| root.join(name).display().to_string();
+        vec![
+            "-hide_banner".into(),
+            "-nostdin".into(),
+            "-nostats".into(),
+            "-y".into(),
+            "-copyts".into(),
+            "-i".into(),
+            file("fixtures/clip.mp4"),
+            "-map".into(),
+            "0:v:0".into(),
+            "-/filter:v".into(),
+            file("selection.ffscript"),
+            "-frames:v".into(),
+            count.into(),
+            "-c:v".into(),
+            "png".into(),
+            "-pix_fmt".into(),
+            "rgba".into(),
+            "-fps_mode".into(),
+            "passthrough".into(),
+            "-stats_enc_pre".into(),
+            file("frames.stats"),
+            "-stats_enc_pre_fmt".into(),
+            "{n}\t{ni}\t{ptsi}\t{tbi}".into(),
+            "-start_number".into(),
+            "1".into(),
+            file("frames/frame_%06d.png"),
+            "-progress".into(),
+            "pipe:1".into(),
+        ]
+    }
+
+    fn checked_ffmpeg(args: &[String]) -> Result<String> {
+        let (engine, op) = operation(&ProcessSpec {
+            executable: "ffmpeg.exe".into(),
+            args: args.iter().map(OsString::from).collect(),
+            working_directory: None,
+            log_path: None,
+            observer: None,
+        })?;
+        validate_arguments(&engine, &op, args)?;
+        Ok(op)
+    }
+
+    #[test]
+    fn ffmpeg_distinguishes_bounded_rgba_sequences_from_one_preview() {
+        let preview = [
+            "-v",
+            "error",
+            "-i",
+            "clip.mp4",
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=640:-2",
+            "-q:v",
+            "4",
+            "preview.jpg",
+        ]
+        .map(str::to_owned);
+        assert_eq!(checked_ffmpeg(&preview).unwrap(), "preview");
+        let args = rgba_args(Path::new("."), "1");
+        assert_eq!(checked_ffmpeg(&args).unwrap(), "extract");
+        for (flag, replacement) in [
+            ("-/filter:v", "-filter_script:v"),
+            ("-copyts", "-mystery"),
+            ("-frames:v", "-/filter:v"),
+            ("1", "0"),
+            ("1", "+1"),
+            ("png", "rawvideo"),
+            ("rgba", "rgb24"),
+            ("0:v:0", "0:v:1"),
+            ("{n}\t{ni}\t{ptsi}\t{tbi}", "{n}"),
+        ] {
+            let mut bad = args.clone();
+            *bad.iter_mut().find(|a| a.as_str() == flag).unwrap() = replacement.into();
+            assert!(checked_ffmpeg(&bad).is_err(), "accepted {bad:?}");
+        }
+        for extra in ["-filter_complex_script", "-/filter:v", "-vf", "-frames:v"] {
+            let mut bad = args.clone();
+            bad.splice(0..0, [extra.into(), "1".into()]);
+            assert!(checked_ffmpeg(&bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn rgba_extraction_uses_source_indices_pts_and_alpha_without_filling_missing_frames() {
+        for alpha in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let h = harness(
+                dir.path(),
+                json!({
+                    "name":"rgba","allowedOperations":["ffmpeg:extract"],
+                    "inputs":[{"name":"clip.mp4","kind":"video","width":40,"height":32,
+                        "fps":5,"duration":1,"timestamps":[1.0,1.2,1.4,1.6,1.805],
+                        "alpha":alpha,"transparent":alpha,"missingFrames":[2]}]
+                }),
+            );
+            let script = h.root.join("selection.ffscript");
+            std::fs::write(&script, r"select='if(eq(n\,2)\,1\,if(lt(n\,2)\,eq(n\,0)\,eq(n\,4)))',setpts=N/TB,format=rgba").unwrap();
+            assert!(extract(&h, &rgba_args(&h.root, "2")).is_err());
+            assert!(!h.root.join("frames").exists());
+            let args = rgba_args(&h.root, "3");
+            assert_eq!(checked_ffmpeg(&args).unwrap(), "extract");
+            extract(&h, &args).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(h.root.join("frames.stats")).unwrap(),
+                "0\t0\t1000000\t1/1000000\n1\t4\t1805000\t1/1000000\n"
+            );
+            let image = image::open(h.root.join("frames/frame_000002.png")).unwrap();
+            let pixels = image.as_rgba8().unwrap();
+            assert_eq!(pixels.dimensions(), (40, 32));
+            assert_eq!(pixels.get_pixel(0, 0)[3], if alpha { 0 } else { 255 });
+            assert_eq!(pixels.get_pixel(39, 0)[3], 255);
+            assert!(!h.root.join("frames/frame_000003.png").exists());
+        }
+    }
+
     #[test]
     fn dataset_is_positional_even_when_options_follow_it() {
         let args =

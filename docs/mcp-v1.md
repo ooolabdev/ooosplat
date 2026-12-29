@@ -4,7 +4,7 @@ MCP v1 lets a **local** AI Agent operate the running OOOSplat desktop app. It us
 
 ## Enable and connect
 
-1. Open **Settings → MCP** in the desktop app. MCP is off by default.
+1. Open **Settings → Agent connections → Advanced settings** in the desktop app. MCP is off by default. The [bundled CLI integration](desktop-cli.md) works without it.
 2. The app automatically authorizes `<projects root>/Inputs`. Enabling MCP creates this empty default directory; put local videos or image folders there. The settings page shows its path and provides a copy button. Add other input directories if needed. User-added scopes remain separate from the built-in scope. Image symlinks must stay inside the selected input directory; redirected default input folders are rejected.
 3. Keep port `39877`, or select another available local port, save the settings and enable MCP. A bind failure is shown in settings; the app does not silently choose a different port.
 4. Copy the client configuration. Local connections do not require a token:
@@ -38,16 +38,24 @@ Only `127.0.0.1` is bound. A cloud Agent cannot directly access the user's compu
 
 ## Tools
 
+The desktop-control interface has 21 tools. `get_app_status.desktop_capabilities` shares the CLI discovery format. Installation hints and cached devices are not evidence of successful inference.
+
 All tools have input/output JSON Schemas and structured results. MCP fields use snake_case (existing nested application requests retain camelCase). `quality` is `fast`, `balanced` or `high`. UUIDs are strings. Unknown progress, ETA, engine version and failure evidence are null. In `get_app_status.engines`, `cpu_only` is `true`, `false` or `null` (unknown/not applicable); the nullable output contract fixes [#95](https://github.com/ooolabdev/ooosplat/issues/95).
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
-| `get_app_status` | `{}` | App/engine versions, capabilities, geometry resource status, active task, start availability and recommended polling interval |
+| `get_app_status` | `{}` or `{"capabilities_only":true}` | Full status by default. Opt into passive discovery or heartbeat to return only the app version, public control state and CLI-equivalent capabilities without probing engines or reading tasks. |
 | `inspect_generation_input` | `input_path` **or** ordered `inputs`, plus `quality`; optional `generation_policy`, `source_project_id` | Cached per-source analysis, identities, estimated plans, estimated geometry mode, GPS summary, concrete GPU options and bilingual source-bound questions |
 | `inspect_reshoot_input` | Required `source_project_id`, authorized `input_path`, `quality`; optional `generation_policy` | Read-only source/input analysis, projection, identities, warm-start availability and estimated geometry mode |
 | `create_generation_task` | Required `input_path` **or** `inputs`, `quality`, `client_request_id`; optional preflight identity, answers, policy, reshoot source and concrete `gpu_selection`; legacy `reshoot_options` retained | Persisted task only after all required answers; generation has not started |
 | `start_task` | Required `task_id`; optional `retry_failed_run_id`, concrete `gpu_selection` | Start a created task; the legacy run-ID field aliases the same continuation flow as `resume_task` |
-| `resume_task` | Required `task_id`, `expected_run_id`; optional concrete `gpu_selection` | Continue failed/cancelled/interrupted work, preserving its saved actual recipe, GPU and consumed remedy allowances |
+| `resume_task` | Required `task_id`, `expected_run_id`; optional concrete `gpu_selection`, `stop_after` | Continue waiting/failed/cancelled/interrupted work using the saved recipe, device and remaining remedies |
+| `list_candidates` | `task_id`, `run_id` | Active reconstruction, candidate summaries and current list revision |
+| `inspect_candidate` | Same IDs plus `candidate_id`, `expected_revision` | Registered views and camera centers; unregistered names |
+| `adopt_candidate`, `reject_candidate` | Same as inspect | Change the selected reconstruction or reject a candidate; does not start training |
+| `disconnect_agent` | `control_revision`, `agent_session` | Release this session without stopping the accepted calculation |
+| `inspect_agent_review` | `task_id`, `run_id`, `control_revision`, `agent_session`; masks may also use `offset`, `limit`, `view` and `crop` | Inspect the current checkpoint. Returns a replacement `evidence` identifier and local images or reconstruction metrics. |
+| `decide_agent_review` | Same four IDs, `evidence`, `decision`, `reason`; stage-specific `visual`, `patch` or `overrides` | Approve, correct, retry or reject using the latest inspection. Re-read the task after every change. |
 | `list_tasks` | Optional `cursor`, `limit` (default 50, maximum 100) | Tasks with bounded run observations, `next_cursor`, `has_more` |
 | `get_task_status` | Required `task_id` | State, stage, progress, frozen/actual configuration, time, errors, run identities, local artifacts and saved culling summary |
 | `read_task_logs` | Required `task_id`; optional `run_id`, `sources`, `cursor`, `tail_lines`, `max_bytes` | Bounded text chunks, cursor, truncation/reset flags and registered sources |
@@ -69,7 +77,7 @@ created → starting → running → completed / failed
                  cancelling → cancelled
 ```
 
-After an app restart, leftover active states become `interrupted`. No job is automatically restarted. `resume_task` accepts `failed`, `cancelled` and `interrupted` with the matching last run ID. It validates existing artifacts and executes only missing, unfinished or incompatible work, using the saved policy, actual recipe, reshoot route and consumed remedy allowances. An existing project's unreadable or corrupt state is an error, not permission to guess defaults. If no project was created yet, the saved original request/configuration can re-enter preparation; having no completed cache alone does not prevent continuation. Mismatched runs return `STALE_RUN_ID`; active and completed tasks cannot restart.
+After an app restart, a persisted, unconsumed stage stop remains `waiting`. Unfinished runs without a recoverable stop or committed result become `interrupted`. No job is automatically restarted. `resume_task` accepts `waiting`, `failed`, `cancelled` and `interrupted` with the matching last run ID. It validates existing artifacts and executes only missing, unfinished or incompatible work, using the saved policy, actual recipe, reshoot route and consumed remedy allowances. An existing project's unreadable or corrupt state is an error, not permission to guess defaults. If no project was created yet, the saved original request/configuration can re-enter preparation; having no completed cache alone does not prevent continuation. Mismatched runs return `STALE_RUN_ID`; active and completed tasks cannot restart.
 
 `start_task.retry_failed_run_id` remains a compatibility alias for that same continuation behavior, including cancelled/interrupted tasks. It no longer restores initial parameters, upgrades the strategy or renews automatic-remedy allowances. Every explicit continuation creates a new run with `kind: "continue"`; historical `resume`/`retry` records are not rewritten. A consumed allowance does not block the user's explicit next execution, but prevents another automatic point-cap reduction or reshoot-plan fallback. A valid training candidate only needs publication recovery, and a committed matching result never starts Brush again. Unfinished Brush training restarts from its recorded initialization; this is not optimizer-state resumption.
 
@@ -80,6 +88,20 @@ Continuation checks access for the work actually needed. Proven project-local ca
 `progress` is an observed stage percentage when actual counters are available; `estimated_progress` is the existing overall stage estimate. These are different measurements. `runtime` contains the latest existing engine runtime snapshot when available. ETA is an estimate based on observed training rate and becomes null when unavailable. `actual_configuration` contains resolved frame/resolution/Brush settings as the Runner saves checkpoints, without transferring large frame lists.
 
 Completed results contain only local paths, sizes and model metadata. PLY contents and Base64 models are never returned. If the user deletes a project through the GUI, its row and artifacts are removed; the task's identity remains queryable with `project_deleted: true` and `result: null`.
+
+## Desktop control and saved stops / 全局接管和阶段停点
+
+The desktop must be open. GUI, CLI and MCP share one execution slot; task or run source can be `gui`, `cli` or `mcp`. Changing projects does not change who controls the app. Inspect `get_app_status.control` before acting. Manual mode still allows ordinary authorized MCP requests; include `control_revision` on writes to reject a stale decision. Do not replay a denied command under a fresh revision automatically.
+
+After the user selects Agent in the top bar, the local agent connects with `ooosplat --json control connect --via mcp --control-revision <revision>`. Pass its `session` as `agent_session` together with `control_revision` on MCP writes. Call `get_app_status` with both fields to renew the session before 90 seconds of inactivity. Never log the session. This does not expand the authorized input roots. Reconnect only after checking the current controller; a CLI session cannot stand in for an MCP session.
+
+`create_generation_task`, `start_task` and `resume_task` accept `stop_after`: `masks`, `reconstruction` or `training` (before publication). Creation still does not start the task. A verified stop releases the slot and reports `waiting`, not a failure. At a supported photo reconstruction stop, list and inspect candidates using the same run ID. Use the **candidate list revision**, not the desktop control revision, for `expected_revision`. Refresh on `STALE_REVISION`. Adopt explicitly, then call `resume_task` with the waiting run's ID. The accepted continuation returns a new run ID. See the [local CLI guide](desktop-cli.md) for candidate creation and individual steps.
+
+### Delegated review / 受托审核
+
+Review is opt-in. In a live delegated MCP session, add `"review":{"goal":"Keep the product and remove the background","maxRetries":2,"timeoutMinutes":30,"output":"ply"}` to `create_generation_task` for a new material task. Only `goal` is mandatory. The client request ID binds the plan. Creation does not start training. An output preference is not permission to export. Existing ordinary generation and reshoot requests require no review fields.
+
+When `review.pending` is non-null, use the two review tools, not ordinary resume. Inspect AI masks (`masks`), anomalous registration (`reconstruction`) and the final post-processed candidate (`delivery`). Authorization of the input roots is checked again. Each inspection replaces the previous ticket. Images are temporary local files, not upload grants. Only set `visual:true` after examining the images. If the agent cannot examine them, it must not approve visual stages. For edits and retries use `patch` or `overrides` as documented by the input schema. If a reconstruction retry produced another candidate, compare and adopt it explicitly, then inspect again. The [CLI review guide](desktop-cli.md) describes the shared limits, pixel coordinates, expiry and decision semantics.
 
 ## Input preflight and answers / 素材预检与回答
 

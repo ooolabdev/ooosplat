@@ -53,6 +53,46 @@ fn changed() -> SplatError {
 }
 
 impl ArtifactRecorder {
+    pub(in crate::pipeline) fn registered_pixel_proof(state: &PipelineStateFile) -> Option<&str> {
+        state
+            .artifact_manifests
+            .entries
+            .get(RECONSTRUCTION)?
+            .semantic_identity
+            .as_deref()?
+            .strip_prefix(PIXELS)
+    }
+
+    /// Candidate inspection is valid before either the RGB or geometry
+    /// training route has been selected. Check the same provenance chain as
+    /// training and, when present, the actual registered pixel receipt.
+    pub(in crate::pipeline) fn verify_reviewed_model(
+        &self,
+        paths: &ProjectPaths,
+        state: &PipelineStateFile,
+        names: impl Iterator<Item = String>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let model = verified_chain(state)?.ok_or_else(untrusted_artifact)?;
+        Self::verify_corrected_inputs(paths, state, cancel)?;
+        if let Some(semantic) = model.semantic_identity.as_deref() {
+            let expected = semantic
+                .strip_prefix(PIXELS)
+                .ok_or_else(untrusted_artifact)?;
+            let files = names
+                .map(|name| {
+                    let path =
+                        crate::reconstruction::direct_input::image_path(&paths.frames, &name)?;
+                    Ok((name, path))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if self.registered_pixels(files, cancel, None)? != expected {
+                return Err(untrusted_artifact());
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::pipeline) fn registered_pixels(
         &self,
         mut files: Vec<(String, PathBuf)>,
@@ -204,6 +244,57 @@ impl ArtifactRecorder {
         .map_err(|e| SplatError::Process(e.to_string()))?
     }
 
+    pub(super) fn verify_corrected_inputs(
+        paths: &ProjectPaths,
+        state: &PipelineStateFile,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let inputs = state.inputs.as_ref().ok_or_else(untrusted_artifact)?;
+        let revised_masks = inputs
+            .stage_control
+            .as_deref()
+            .is_some_and(|c| c.mask_generation.is_some());
+        if revised_masks
+            || (super::super::stage_control::correction_binding(state).is_some()
+                && super::super::stage_control::waiting_step(state)
+                    == Some(super::super::work_order::CompletedStep::Reconstruction))
+        {
+            if revised_masks && inputs.insv_rig.is_some() {
+                crate::pipeline::runner::insv_rig::verify_mask_handoff(paths, inputs, cancel)
+                    .map_err(|error| match error {
+                        SplatError::Cancelled => SplatError::Cancelled,
+                        _ => super::super::stage_control::invalid_artifact(),
+                    })?;
+            }
+            // The registered RGB digest alone cannot detect a replaced
+            // foreground sidecar. Reject it before clearing the handoff.
+            let saved = state
+                .artifact_manifests
+                .entries
+                .get(PREPARED)
+                .ok_or_else(untrusted_artifact)?;
+            if revised_masks && source_identity(state, inputs)? != saved.upstream_identity {
+                return Err(super::super::stage_control::invalid_artifact());
+            }
+            let current = capture_prepared_cancellable(
+                paths,
+                state,
+                inputs,
+                &saved.attempt_id,
+                &saved.upstream_identity,
+                cancel,
+            )
+            .map_err(|error| match error {
+                SplatError::Cancelled => SplatError::Cancelled,
+                _ => super::super::stage_control::invalid_artifact(),
+            })?;
+            if !exact_manifest_match(saved, &current) {
+                return Err(super::super::stage_control::invalid_artifact());
+            }
+        }
+        Ok(())
+    }
+
     fn prove_training_inputs(
         &self,
         paths: &ProjectPaths,
@@ -212,6 +303,7 @@ impl ArtifactRecorder {
         cancel: &CancellationToken,
     ) -> Result<Option<TrainingResume>> {
         let inputs = state.inputs.as_ref().ok_or_else(untrusted_artifact)?;
+        Self::verify_corrected_inputs(paths, state, cancel)?;
         let count = inputs.sources.iter().map(|s| s.names.len() as u64).sum();
         let pixels = model
             .semantic_identity
@@ -380,7 +472,7 @@ fn eligible(state: &PipelineStateFile) -> bool {
         && state.artifact_manifests.version == ARTIFACT_MANIFEST_VERSION
 }
 
-fn intact(manifest: &ArtifactManifest) -> Result<bool> {
+pub(super) fn intact(manifest: &ArtifactManifest) -> Result<bool> {
     Ok(&make_manifest(
         &manifest.attempt_id,
         &manifest.upstream_identity,
@@ -403,7 +495,9 @@ pub(super) fn same_model(saved: &ArtifactManifest, actual: &ArtifactManifest) ->
         && intact(saved)?)
 }
 
-pub(super) fn verified_chain(state: &PipelineStateFile) -> Result<Option<&ArtifactManifest>> {
+pub(super) fn verified_manifest_chain(
+    state: &PipelineStateFile,
+) -> Result<Option<&ArtifactManifest>> {
     let inputs = state.inputs.as_ref().ok_or_else(untrusted_artifact)?;
     let mut upstream = source_identity(state, inputs)?;
     for key in [PREPARED, FEATURES, MATCHING, RECONSTRUCTION] {
@@ -418,7 +512,14 @@ pub(super) fn verified_chain(state: &PipelineStateFile) -> Result<Option<&Artifa
         }
         upstream.clone_from(&entry.artifact_identity);
     }
-    let model = &state.artifact_manifests.entries[RECONSTRUCTION];
+    Ok(state.artifact_manifests.entries.get(RECONSTRUCTION))
+}
+
+pub(super) fn verified_chain(state: &PipelineStateFile) -> Result<Option<&ArtifactManifest>> {
+    let Some(model) = verified_manifest_chain(state)? else {
+        return Ok(None);
+    };
+    let inputs = state.inputs.as_ref().ok_or_else(untrusted_artifact)?;
     if model.expected_count == 0
         || model.expected_count
             != inputs

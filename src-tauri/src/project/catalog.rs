@@ -16,13 +16,19 @@ use crate::{
     },
     project::{
         manager::{atomic_write_json, read_durable_json_bytes},
-        PipelineStateFile, ProjectMetadata, ProjectStatus, PROJECT_APP_ID,
+        steps, PipelineStateFile, ProjectMetadata, ProjectStatus, PROJECT_APP_ID,
     },
     reconstruction::ply::inspect_gaussian_ply,
 };
 
 static PROJECT_INDEX_LOCK: Mutex<()> = Mutex::const_new(());
 static SETTINGS_LOCK: Mutex<()> = Mutex::const_new(());
+
+/// Hold only while re-reading and replacing the final project view. Resolve
+/// the registered path before taking this lock to avoid a nested index read.
+pub(crate) async fn lock_project_updates() -> tokio::sync::MutexGuard<'static, ()> {
+    PROJECT_INDEX_LOCK.lock().await
+}
 
 pub async fn runtime_samples() -> Vec<RuntimeSample> {
     let Ok(index) = load_index().await else {
@@ -185,11 +191,31 @@ struct ProjectIndex {
     projects: Vec<IndexedProject>,
 }
 
+impl ProjectIndex {
+    fn registered(&self, id: Uuid) -> Result<&IndexedProject> {
+        let mut entries = self.projects.iter().filter(|entry| entry.id == id);
+        let item = entries
+            .next()
+            .ok_or_else(|| SplatError::Process("项目索引中不存在该项目".into()))?;
+        if entries.next().is_some()
+            || self
+                .projects
+                .iter()
+                .any(|other| other.id != id && other.path == item.path)
+        {
+            return Err(SplatError::Process("项目 ID 或目录存在重复登记".into()));
+        }
+        Ok(item)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectSummary {
     pub id: Uuid,
     pub workspace_task_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted_artifact_id: Option<Uuid>,
     pub task_kind: &'static str,
     pub name: String,
     pub status: ProjectStatus,
@@ -255,10 +281,16 @@ async fn completion_snapshot(root: &Path, metadata: &ProjectMetadata) -> Complet
             }
             _ => true,
         });
-    let state = read_durable_json_bytes(root.join("state.json"))
-        .await
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<crate::project::PipelineStateFile>(&bytes).ok());
+    // Independent steps never infer readiness or resumability from a
+    // generation checkpoint. A selected version supersedes that view too.
+    let state = if metadata.steps.is_some() {
+        None
+    } else {
+        read_durable_json_bytes(root.join("state.json"))
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<PipelineStateFile>(&bytes).ok())
+    };
     let state_completed = state
         .as_ref()
         .is_some_and(|state| state.stage == PipelineStage::Completed);
@@ -270,12 +302,23 @@ async fn completion_snapshot(root: &Path, metadata: &ProjectMetadata) -> Complet
         .as_ref()
         .and_then(|s| s.creation.as_ref())
         .is_none_or(|c| c.ready);
-    let marked_complete = metadata.status == ProjectStatus::Completed || state_completed;
+    let marked_complete = if metadata.steps.is_some() {
+        metadata.adopted_model().is_some()
+    } else {
+        metadata.status == ProjectStatus::Completed || state_completed
+    };
     let info = if let Some(path) = path.clone().filter(|_| creation_ready) {
-        tokio::task::spawn_blocking(move || inspect_gaussian_ply(&path).ok())
-            .await
-            .ok()
-            .flatten()
+        let selection = metadata.adopted_model().cloned();
+        tokio::task::spawn_blocking(move || {
+            inspect_gaussian_ply(&path).ok().filter(|info| {
+                selection
+                    .as_ref()
+                    .is_none_or(|model| model.matches_summary(&path, info))
+            })
+        })
+        .await
+        .ok()
+        .flatten()
     } else {
         None
     };
@@ -289,6 +332,11 @@ async fn completion_snapshot(root: &Path, metadata: &ProjectMetadata) -> Complet
 }
 
 pub fn project_model_path(root: &Path, metadata: &ProjectMetadata) -> Option<PathBuf> {
+    if metadata.steps.is_some() {
+        steps::validate_owner(root, metadata).ok()?;
+        let path = metadata.adopted_model()?.path(root).ok()?;
+        return path.is_file().then_some(path);
+    }
     if let Some(imported) = &metadata.imported {
         return imported
             .canonical_model_path
@@ -306,6 +354,16 @@ pub fn project_model_path(root: &Path, metadata: &ProjectMetadata) -> Option<Pat
 
 pub(crate) async fn project_is_durably_completed(root: &Path, metadata: &ProjectMetadata) -> bool {
     use crate::pipeline::publication::{self, CommittedPublicationStatus};
+    if metadata.steps.is_some() {
+        let Some(model) = metadata.adopted_model() else {
+            return false;
+        };
+        return steps::validate_owner(root, metadata).is_ok()
+            && model
+                .verify(root, &tokio_util::sync::CancellationToken::new())
+                .await
+                .unwrap_or(false);
+    }
     let transaction = root.join("work").join(publication::TRANSACTION_FILE_NAME);
     match publication::load_transaction(root, &transaction).await {
         Ok(Some(transaction)) => {
@@ -327,13 +385,15 @@ pub(crate) async fn project_is_durably_completed(root: &Path, metadata: &Project
 pub(crate) static INSV_TEST_APP_DATA: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 pub(crate) fn app_data_root() -> Result<PathBuf> {
+    #[cfg(ooosplat_native_qa)]
+    return Ok(crate::native_qa::data());
     #[cfg(all(test, windows))]
     if let Some(root) = INSV_TEST_APP_DATA.get() {
         return Ok(root.clone());
     }
     #[cfg(all(feature = "e2e", not(test)))]
     return crate::testing::data_root();
-    #[cfg(any(not(feature = "e2e"), test))]
+    #[cfg(all(not(ooosplat_native_qa), any(not(feature = "e2e"), test)))]
     dirs::data_local_dir()
         .map(|v| v.join("SplatStudio"))
         .ok_or_else(|| SplatError::Process("无法定位本机应用数据目录".into()))
@@ -341,13 +401,15 @@ pub(crate) fn app_data_root() -> Result<PathBuf> {
 fn settings_path() -> Result<PathBuf> {
     Ok(app_data_root()?.join("settings.json"))
 }
-fn index_path() -> Result<PathBuf> {
+pub(super) fn index_path() -> Result<PathBuf> {
     Ok(app_data_root()?.join("project-index.json"))
 }
 pub fn default_projects_root() -> Result<PathBuf> {
+    #[cfg(ooosplat_native_qa)]
+    return Ok(crate::native_qa::data().join("projects"));
     #[cfg(all(feature = "e2e", not(test)))]
     return crate::testing::data_root().map(|root| root.join("projects"));
-    #[cfg(any(not(feature = "e2e"), test))]
+    #[cfg(all(not(ooosplat_native_qa), any(not(feature = "e2e"), test)))]
     dirs::document_dir()
         .or_else(|| dirs::home_dir().map(|home| home.join("Documents")))
         .or_else(|| dirs::data_local_dir().map(|data| data.join("Documents")))
@@ -357,6 +419,7 @@ pub fn default_projects_root() -> Result<PathBuf> {
 
 pub async fn load_settings() -> Result<AppSettings> {
     let path = settings_path()?;
+    steps::authorize_e2e(&path)?;
     if path.is_file() {
         if let Ok(bytes) = tokio::fs::read(&path).await {
             if let Ok(value) = serde_json::from_slice(&bytes) {
@@ -383,6 +446,7 @@ async fn save_settings_unlocked(settings: &AppSettings) -> Result<()> {
 
 /// 记住项目根目录。
 pub async fn save_projects_root(root: PathBuf) -> Result<AppSettings> {
+    steps::authorize_e2e(&root)?;
     crate::project::ProjectManager::validate_root(&root).await?;
     let _guard = SETTINGS_LOCK.lock().await;
     let mut settings = load_settings().await?;
@@ -416,16 +480,26 @@ pub async fn save_mcp_settings(mcp: crate::mcp::McpSettings) -> Result<AppSettin
     Ok(settings)
 }
 
-async fn load_index_from(path: &Path) -> Result<ProjectIndex> {
-    if let Ok(bytes) = read_durable_json_bytes(path).await {
-        if let Ok(value) = serde_json::from_slice(&bytes) {
-            return Ok(value);
-        }
-    }
-    Ok(ProjectIndex {
+fn empty_index() -> ProjectIndex {
+    ProjectIndex {
         schema_version: 1,
         projects: Vec::new(),
-    })
+    }
+}
+
+async fn read_index_strict(path: &Path) -> Result<ProjectIndex> {
+    steps::authorize_e2e(path)?;
+    match read_durable_json_bytes(path).await {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(empty_index()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn load_index_from(path: &Path) -> Result<ProjectIndex> {
+    Ok(read_index_strict(path)
+        .await
+        .unwrap_or_else(|_| empty_index()))
 }
 
 async fn load_index() -> Result<ProjectIndex> {
@@ -434,6 +508,7 @@ async fn load_index() -> Result<ProjectIndex> {
 }
 
 async fn save_index_to(path: &Path, index: &ProjectIndex) -> Result<()> {
+    steps::authorize_e2e(path)?;
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -457,25 +532,119 @@ pub async fn register_project(id: Uuid, path: &Path) -> Result<()> {
     register_project_at(&index_path()?, id, path).await
 }
 
+/// Reserve the ID, directory and index entry together. Unlike registration
+/// of a recovered pipeline task this must never rebind an existing ID.
+pub(super) async fn register_new_step_project(
+    index_path: &Path,
+    metadata: &ProjectMetadata,
+) -> Result<()> {
+    let _guard = PROJECT_INDEX_LOCK.lock().await;
+    let root = &metadata.project_path;
+    steps::validate_owner(root, metadata)?;
+    let mut index = read_index_strict(index_path).await?;
+    if index
+        .projects
+        .iter()
+        .any(|entry| entry.id == metadata.id || entry.path == *root)
+    {
+        return Err(SplatError::Process("项目 ID 或目录已登记".into()));
+    }
+    tokio::fs::create_dir(root).await?;
+    let path = root.join("project.json");
+    if let Err(error) = atomic_write_json(&path, metadata).await {
+        let _ = tokio::fs::remove_dir(root).await;
+        return Err(error);
+    }
+    index.projects.push(IndexedProject {
+        id: metadata.id,
+        path: root.clone(),
+    });
+    if let Err(error) = save_index_to(index_path, &index).await {
+        let _ = tokio::fs::remove_file(path).await;
+        let _ = tokio::fs::remove_dir(root).await;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// The large copy happens without this lock. A deletion, rebind or edit in
+/// the meantime must not be overwritten when the new version becomes visible.
+pub(super) async fn commit_step_selection(
+    index_path: &Path,
+    metadata: &ProjectMetadata,
+    previous: &[u8],
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let _guard = PROJECT_INDEX_LOCK.lock().await;
+    let root = &metadata.project_path;
+    steps::validate_owner(root, metadata)?;
+    let index = read_index_strict(index_path).await?;
+    let path = root.join("project.json");
+    let selection = metadata
+        .adopted_model()
+        .ok_or_else(|| SplatError::Process("没有要采用的模型".into()))?;
+    if index.registered(metadata.id)?.path != *root
+        || read_durable_json_bytes(&path).await? != previous
+        || !selection.ready_to_publish(root)?
+    {
+        return Err(SplatError::Process("项目已变更，请刷新后重新采用".into()));
+    }
+    if cancel.is_cancelled() {
+        return Err(SplatError::Cancelled);
+    }
+    super::manager::atomic_write_selection(&path, metadata, cancel).await
+}
+
 pub async fn validate_registered_final_ply(source: &Path) -> Result<PathBuf> {
+    validate_registered_final_ply_from(&index_path()?, source).await
+}
+
+async fn validate_registered_final_ply_from(index_path: &Path, source: &Path) -> Result<PathBuf> {
+    registered_export_source_from(index_path, source)
+        .await
+        .map(|(_, path)| path)
+}
+
+/// The compatibility copy command receives a path. Bind it to the catalog
+/// owner in the same pass that validates it is the currently published model.
+pub(crate) async fn registered_export_source(source: &Path) -> Result<(Uuid, PathBuf)> {
+    registered_export_source_from(&index_path()?, source).await
+}
+
+async fn registered_export_source_from(
+    index_path: &Path,
+    source: &Path,
+) -> Result<(Uuid, PathBuf)> {
+    steps::authorize_e2e(source)?;
     let source = std::fs::canonicalize(source)?;
     if source.file_name().and_then(|value| value.to_str()) != Some("final.ply") {
         return Err(SplatError::InvalidPath(source));
     }
-    let index = load_index().await?;
-    for item in index.projects {
+    let index = {
+        let _guard = PROJECT_INDEX_LOCK.lock().await;
+        read_index_strict(index_path).await?
+    };
+    for item in &index.projects {
+        if steps::authorize_e2e(&item.path).is_err() {
+            continue;
+        }
         let root = match std::fs::canonicalize(&item.path) {
             Ok(path) => path,
             Err(_) => continue,
         };
-        let direct = root.join("final.ply");
-        let legacy = root.join("output").join("final.ply");
-        if [direct, legacy]
-            .into_iter()
-            .filter_map(|path| std::fs::canonicalize(path).ok())
-            .any(|path| path == source)
+        if !source.starts_with(&root) {
+            continue;
+        }
+        index.registered(item.id)?;
+        let Ok(metadata) = read_project_metadata_at(&item.path, item.id).await else {
+            continue;
+        };
+        if project_model_path(&item.path, &metadata)
+            .and_then(|path| path.canonicalize().ok())
+            .is_some_and(|path| path == source)
+            && project_is_durably_completed(&item.path, &metadata).await
         {
-            return Ok(source);
+            return Ok((item.id, source));
         }
     }
     Err(SplatError::InvalidPath(source))
@@ -486,14 +655,10 @@ pub(crate) async fn load_registered_project_from(
     id: Uuid,
 ) -> Result<(PathBuf, ProjectMetadata)> {
     let _guard = PROJECT_INDEX_LOCK.lock().await;
-    let index = load_index_from(index_path).await?;
-    let item = index
-        .projects
-        .into_iter()
-        .find(|item| item.id == id)
-        .ok_or_else(|| SplatError::Process("项目索引中不存在该项目".into()))?;
+    let index = read_index_strict(index_path).await?;
+    let item = index.registered(id)?;
     let metadata = read_project_metadata_at(&item.path, id).await?;
-    Ok((item.path, metadata))
+    Ok((item.path.clone(), metadata))
 }
 
 /// Resolve a requested project before reading metadata, so continuation errors
@@ -506,32 +671,24 @@ pub(crate) async fn registered_project_path_from(index_path: &Path, id: Uuid) ->
     let _guard = PROJECT_INDEX_LOCK.lock().await;
     // Unlike background catalog scans, an explicit continuation must surface a
     // broken/unreadable index instead of treating it as an empty registry.
-    let bytes = match read_durable_json_bytes(index_path).await {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(SplatError::Process("项目索引中不存在该项目".into()));
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let index: ProjectIndex = serde_json::from_slice(&bytes)?;
-    index
-        .projects
-        .into_iter()
-        .find(|item| item.id == id)
-        .map(|item| item.path)
-        .ok_or_else(|| SplatError::Process("项目索引中不存在该项目".into()))
+    let index = read_index_strict(index_path).await?;
+    let item = index.registered(id)?;
+    steps::authorize_e2e(&item.path)?;
+    Ok(item.path.clone())
 }
 
 /// Identical metadata/ownership validation for already-bound tasks and catalog
 /// continuations. Callers attach preparation diagnostics around this read.
 pub(crate) async fn read_project_metadata_at(path: &Path, id: Uuid) -> Result<ProjectMetadata> {
+    steps::authorize_e2e(&path.join("project.json"))?;
     let bytes = read_durable_json_bytes(path.join("project.json")).await?;
-    let metadata: ProjectMetadata = serde_json::from_slice(&bytes)?;
+    let mut metadata: ProjectMetadata = serde_json::from_slice(&bytes)?;
     if !has_project_ownership(&metadata, path, id) {
         return Err(SplatError::Process(
             "项目身份校验失败，拒绝访问预览文件".into(),
         ));
     }
+    metadata.apply_step_selection(path);
     Ok(metadata)
 }
 
@@ -557,11 +714,24 @@ pub async fn load_registered_project_summary(
 pub async fn registered_final_ply_for_project(
     id: Uuid,
 ) -> Result<(PathBuf, PathBuf, ProjectMetadata)> {
-    let (root, metadata) = load_registered_project(id).await?;
+    registered_final_ply_from(&index_path()?, id).await
+}
+
+async fn registered_final_ply_from(
+    index_path: &Path,
+    id: Uuid,
+) -> Result<(PathBuf, PathBuf, ProjectMetadata)> {
+    let (root, metadata) = load_registered_project_from(index_path, id).await?;
+    if metadata.adopted_model().is_some() {
+        steps::validate_model_access(&root, metadata.editing)?;
+    }
     if !project_is_durably_completed(&root, &metadata).await {
         return Err(SplatError::Process("只有已完成的项目可以预览".into()));
     }
-    if metadata.imported.is_none() && metadata.model != "final.ply" {
+    if metadata.imported.is_none()
+        && metadata.adopted_model().is_none()
+        && metadata.model != "final.ply"
+    {
         return Err(SplatError::Process("项目模型路径无效".into()));
     }
     let path = project_model_path(&root, &metadata)
@@ -596,6 +766,30 @@ pub async fn registered_final_ply_for_project(
 pub fn geometry_publication(
     root: &Path,
 ) -> Result<Option<crate::reconstruction::splat_transform::geometry_culling::GeometryPublication>> {
+    geometry_for_edits(root, None)
+}
+
+fn geometry_for_edits(
+    root: &Path,
+    editing: Option<crate::project::GaussianEditing>,
+) -> Result<Option<crate::reconstruction::splat_transform::geometry_culling::GeometryPublication>> {
+    // Geometry votes are indexed by the old publication's raw point order,
+    // even when the adopted model happens to have the very same point count.
+    match crate::project::manager::read_durable_json_bytes_sync(root.join("project.json")) {
+        Ok(bytes) => {
+            let metadata: ProjectMetadata = serde_json::from_slice(&bytes)?;
+            if metadata.steps.is_some() {
+                if editing.is_some_and(|state| state != metadata.editing) {
+                    return Err(SplatError::Process(
+                        "模型或编辑已更改，请重新加载后再导出".into(),
+                    ));
+                }
+                return Ok(None);
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     let path = root
         .join("work")
         .join(crate::pipeline::publication::TRANSACTION_FILE_NAME);
@@ -635,7 +829,14 @@ pub fn geometry_publication(
 pub async fn registered_editable_ply_for_project(
     id: Uuid,
 ) -> Result<(PathBuf, PathBuf, ProjectMetadata)> {
-    let (root, final_ply, metadata) = registered_final_ply_for_project(id).await?;
+    registered_editable_ply_from(&index_path()?, id).await
+}
+
+async fn registered_editable_ply_from(
+    index_path: &Path,
+    id: Uuid,
+) -> Result<(PathBuf, PathBuf, ProjectMetadata)> {
+    let (root, final_ply, metadata) = registered_final_ply_from(index_path, id).await?;
     let path = if let Some(geometry) = geometry_publication(&root)? {
         let root = root.clone();
         tokio::task::spawn_blocking(move || {
@@ -673,8 +874,9 @@ pub fn effective_edit_mask(
     root: &Path,
     editing: crate::project::GaussianEditing,
 ) -> Result<Vec<u8>> {
+    let geometry = geometry_for_edits(root, Some(editing))?;
     let mut mask = crate::reconstruction::edit_mask::read_mask(root, editing)?;
-    if let Some(g) = geometry_publication(root)? {
+    if let Some(g) = geometry {
         let automatic = g.mask(
             root,
             editing.culling_threshold.unwrap_or(g.default_threshold),
@@ -695,6 +897,7 @@ pub fn effective_edit_mask(
 }
 
 async fn scan_root(root: &Path, destinations: &mut Vec<PathBuf>) -> Result<()> {
+    steps::authorize_e2e(root)?;
     if !root.is_dir() {
         return Ok(());
     }
@@ -721,10 +924,14 @@ async fn rebuild_index_at(index_path: &Path, roots: &[PathBuf]) -> Result<Vec<Pr
     }
     let mut seen = HashSet::new();
     paths.retain(|path| seen.insert(path.clone()));
+    let mut ids = HashSet::new();
     let mut summaries = Vec::new();
     let mut valid = Vec::new();
     for path in paths {
         if let Ok(summary) = summarize_project(&path).await {
+            if !ids.insert(summary.id) {
+                continue;
+            }
             valid.push(IndexedProject {
                 id: summary.id,
                 path,
@@ -732,13 +939,42 @@ async fn rebuild_index_at(index_path: &Path, roots: &[PathBuf]) -> Result<Vec<Pr
             summaries.push(summary);
         }
     }
-    summaries.sort_by(|a, b| {
-        b.completed_at
-            .unwrap_or(b.created_at)
-            .cmp(&a.completed_at.unwrap_or(a.created_at))
-    });
+    sort_summaries(&mut summaries);
     index.projects = valid;
     save_index_to(index_path, &index).await?;
+    Ok(summaries)
+}
+
+fn sort_summaries(summaries: &mut [ProjectSummary]) {
+    summaries.sort_by_key(|project| {
+        std::cmp::Reverse(project.completed_at.unwrap_or(project.created_at))
+    });
+}
+
+/// CLI listing is observational. Do not discover unregistered directories,
+/// create an index or prune offline projects as a side effect of a query.
+pub(crate) async fn list_registered_projects() -> Result<Vec<ProjectSummary>> {
+    list_registered_projects_from(&index_path()?).await
+}
+
+async fn list_registered_projects_from(index_path: &Path) -> Result<Vec<ProjectSummary>> {
+    let index = {
+        let _guard = PROJECT_INDEX_LOCK.lock().await;
+        read_index_strict(index_path).await?
+    };
+    let mut summaries = Vec::new();
+    let mut ids = HashSet::new();
+    for entry in index.projects {
+        let Ok(metadata) = read_project_metadata_at(&entry.path, entry.id).await else {
+            continue;
+        };
+        if let Ok(summary) = summarize_project_metadata(&entry.path, metadata).await {
+            if ids.insert(summary.id) {
+                summaries.push(summary);
+            }
+        }
+    }
+    sort_summaries(&mut summaries);
     Ok(summaries)
 }
 
@@ -758,8 +994,12 @@ pub async fn get_overview() -> Result<ProjectOverview> {
 }
 
 async fn summarize_project(project: &Path) -> Result<ProjectSummary> {
+    steps::authorize_e2e(&project.join("project.json"))?;
     let bytes = read_durable_json_bytes(project.join("project.json")).await?;
     let metadata: ProjectMetadata = serde_json::from_slice(&bytes)?;
+    if !has_project_ownership(&metadata, project, metadata.id) {
+        return Err(SplatError::Process("项目目录所有权校验失败".into()));
+    }
     summarize_project_metadata(project, metadata).await
 }
 
@@ -767,11 +1007,16 @@ pub(crate) async fn summarize_project_metadata(
     project: &Path,
     mut metadata: ProjectMetadata,
 ) -> Result<ProjectSummary> {
+    metadata.apply_step_selection(project);
+    let standalone = metadata.is_steps_project();
+    let adopted_artifact_id = metadata.adopted_artifact_id();
     let completion = completion_snapshot(project, &metadata).await;
     if !completion.creation_ready {
         return Err(SplatError::Process("Project creation is not ready".into()));
     }
-    let final_ply = completion.path;
+    let final_ply = completion
+        .path
+        .filter(|_| adopted_artifact_id.is_none() || completion.info.is_some());
     let imported_project = metadata.imported.is_some();
     let completion_inconsistent =
         completion.marked_complete && completion.info.is_none() && !imported_project;
@@ -793,7 +1038,7 @@ pub(crate) async fn summarize_project_metadata(
         .source_path
         .file_name()
         .and_then(|v| v.to_str())
-        .unwrap_or("视频")
+        .unwrap_or(if standalone { "" } else { "视频" })
         .to_string();
     let output = metadata.output.as_ref();
     let source_available = metadata
@@ -803,7 +1048,10 @@ pub(crate) async fn summarize_project_metadata(
     Ok(ProjectSummary {
         id: metadata.id,
         workspace_task_id: metadata.workspace_task_id,
-        task_kind: if imported_project {
+        adopted_artifact_id,
+        task_kind: if standalone {
+            "steps"
+        } else if imported_project {
             "import"
         } else if metadata.reshoot.is_some() {
             "reshoot"
@@ -833,18 +1081,22 @@ pub(crate) async fn summarize_project_metadata(
         created_at: metadata.created_at,
         completed_at,
         duration_ms: metadata.duration_ms,
-        quality: (!imported_project).then_some(metadata.quality),
+        quality: (!imported_project && !standalone).then_some(metadata.quality),
         source_name,
         model_format: metadata.imported.as_ref().map(|value| value.source_format),
         source_available,
-        reshoot_eligible: completion.inputs_reshoot_eligible.or_else(|| {
-            metadata.imported.as_ref().map(|value| {
-                value
-                    .colmap
-                    .as_ref()
-                    .is_some_and(|colmap| colmap.reshoot_eligible)
+        reshoot_eligible: if metadata.steps.is_some() {
+            Some(false)
+        } else {
+            completion.inputs_reshoot_eligible.or_else(|| {
+                metadata.imported.as_ref().map(|value| {
+                    value
+                        .colmap
+                        .as_ref()
+                        .is_some_and(|colmap| colmap.reshoot_eligible)
+                })
             })
-        }),
+        },
         reshoot_reason: metadata
             .imported
             .as_ref()
@@ -852,13 +1104,15 @@ pub(crate) async fn summarize_project_metadata(
             .and_then(|colmap| colmap.reshoot_reason.clone()),
         // Imported projects did not run OOOSplat reconstruction. Their optional COLMAP data is
         // provenance for reshoot compatibility, not a registration result for this task.
-        registered_ratio: if imported_project {
+        registered_ratio: if imported_project || standalone {
             None
         } else {
             output.map(|value| value.registered_ratio)
         },
-        points_3d: output.map(|v| v.points_3d),
-        failure_message: if completion_inconsistent {
+        points_3d: output.filter(|_| !standalone).map(|v| v.points_3d),
+        failure_message: if completion_inconsistent && adopted_artifact_id.is_some() {
+            Some("已采用的模型不可用，请重新采用训练成果".into())
+        } else if completion_inconsistent {
             Some("完成记录与 final.ply 不一致，可以继续任务以修复结果".into())
         } else {
             metadata.failure_message
@@ -869,31 +1123,21 @@ pub(crate) async fn summarize_project_metadata(
 pub async fn delete_project(id: Uuid) -> Result<()> {
     let _guard = PROJECT_INDEX_LOCK.lock().await;
     let index_path = index_path()?;
-    let mut index = load_index_from(&index_path).await?;
-    let item = index
+    let mut index = read_index_strict(&index_path).await?;
+    let item = index.registered(id)?;
+    if index
         .projects
         .iter()
-        .find(|item| item.id == id)
-        .cloned()
-        .ok_or_else(|| SplatError::Process("项目索引中不存在该项目".into()))?;
-    let bytes = read_durable_json_bytes(item.path.join("project.json")).await?;
-    let metadata: ProjectMetadata = serde_json::from_slice(&bytes)?;
-    if metadata.id != id {
-        return Err(SplatError::Process("项目身份校验失败，拒绝删除".into()));
-    }
-    let owned = has_project_ownership(&metadata, &item.path, id);
-    if !owned {
+        .any(|other| other.id != id && other.path.starts_with(&item.path))
+    {
         return Err(SplatError::Process(
-            "目录没有 OOOSplat 所有权标记，拒绝删除".into(),
+            "项目目录与其他登记项冲突，拒绝删除".into(),
         ));
     }
-    let mut targets = vec![item.path.clone()];
-    if metadata.app_id != PROJECT_APP_ID {
-        let legacy_work = app_data_root()?.join("work").join(id.to_string());
-        if legacy_work.exists() {
-            targets.push(legacy_work);
-        }
-    }
+    steps::authorize_e2e(&item.path.join("project.json"))?;
+    let bytes = read_durable_json_bytes(item.path.join("project.json")).await?;
+    let metadata: ProjectMetadata = serde_json::from_slice(&bytes)?;
+    let targets = deletion_targets(item, &metadata)?;
     tokio::task::spawn_blocking(move || trash::delete_all(targets))
         .await
         .map_err(|e| SplatError::Process(e.to_string()))?
@@ -902,12 +1146,37 @@ pub async fn delete_project(id: Uuid) -> Result<()> {
     save_index_to(&index_path, &index).await
 }
 
+fn deletion_targets(item: &IndexedProject, metadata: &ProjectMetadata) -> Result<Vec<PathBuf>> {
+    if metadata.id != item.id {
+        return Err(SplatError::Process("项目身份校验失败，拒绝删除".into()));
+    }
+    if !has_project_ownership(metadata, &item.path, item.id) {
+        return Err(SplatError::Process(
+            "目录没有 OOOSplat 所有权标记，拒绝删除".into(),
+        ));
+    }
+    let mut targets = vec![item.path.clone()];
+    if metadata.app_id != PROJECT_APP_ID {
+        let legacy_work = app_data_root()?.join("work").join(item.id.to_string());
+        if legacy_work.exists() {
+            targets.push(legacy_work);
+        }
+    }
+    Ok(targets)
+}
+
 fn has_project_ownership(metadata: &ProjectMetadata, path: &Path, id: Uuid) -> bool {
+    if metadata.steps.is_some() || steps::is_step_folder(path, id) {
+        return metadata.id == id && steps::validate_owner(path, metadata).is_ok();
+    }
     let id_string = id.to_string();
     metadata.id == id
         && (metadata.app_id == PROJECT_APP_ID
             || path.file_name().and_then(|value| value.to_str()) == Some(id_string.as_str()))
 }
+
+#[cfg(test)]
+mod step_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1003,6 +1272,7 @@ mod tests {
             editing: Default::default(),
             reshoot: None,
             imported: None,
+            steps: None,
         }
     }
 
@@ -1263,6 +1533,7 @@ mod tests {
             editing: Default::default(),
             reshoot: None,
             imported: None,
+            steps: None,
         };
         assert!(!has_project_ownership(
             &metadata,

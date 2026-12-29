@@ -189,13 +189,44 @@ pub async fn publish_candidate(
     transaction_path: &Path,
     candidate: &Path,
     destination: &Path,
+    output: ProjectOutput,
+    identity: PublicationIdentity,
+    cancel: &CancellationToken,
+) -> Result<PublicationOutcome> {
+    publish_candidate_checked(
+        project_root,
+        transaction_path,
+        candidate,
+        destination,
+        output,
+        identity,
+        None,
+        cancel,
+    )
+    .await
+}
+
+/// Check the digest used by the transaction itself. A separate check before
+/// entering publication would still allow a replacement before Prepared.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn publish_candidate_checked(
+    project_root: &Path,
+    transaction_path: &Path,
+    candidate: &Path,
+    destination: &Path,
     mut output: ProjectOutput,
     identity: PublicationIdentity,
+    expected_sha256: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<PublicationOutcome> {
     let candidate_relative_path = project_relative_path(project_root, candidate)?;
     let destination_relative_path = project_relative_path(project_root, destination)?;
     ensure_transaction_path(project_root, transaction_path)?;
+    if expected_sha256.is_some() {
+        for path in [candidate, destination, transaction_path] {
+            super::runner::owned_path(project_root, path)?;
+        }
+    }
     if candidate == destination {
         return Err(SplatError::Process(
             "Publication candidate and destination must be different files".into(),
@@ -203,6 +234,12 @@ pub async fn publish_candidate(
     }
     let candidate_info = inspect_ply(candidate).await?;
     let candidate_sha256 = hash_file(candidate).await?;
+    if expected_sha256.is_some_and(|expected| expected != candidate_sha256) {
+        return Err(super::stage_control::invalid_artifact());
+    }
+    if expected_sha256.is_some() && cancel.is_cancelled() {
+        return Err(SplatError::Cancelled);
+    }
     if let Some(geometry) = &identity.geometry {
         verify_geometry_publication(
             project_root,
@@ -309,9 +346,22 @@ pub async fn reconcile_publication(
     transaction_path: &Path,
     cancel: &CancellationToken,
 ) -> Result<Option<ReconcileOutcome>> {
-    let Some(mut transaction) = load_transaction(project_root, transaction_path).await? else {
+    let Some(transaction) = load_transaction(project_root, transaction_path).await? else {
         return Ok(None);
     };
+    reconcile_loaded_publication(project_root, transaction_path, transaction, cancel)
+        .await
+        .map(Some)
+}
+
+/// Use the very transaction the runner inspected before authorizing recovery.
+/// Reloading it after the review check could install a different candidate.
+pub(super) async fn reconcile_loaded_publication(
+    project_root: &Path,
+    transaction_path: &Path,
+    mut transaction: PublicationTransaction,
+    cancel: &CancellationToken,
+) -> Result<ReconcileOutcome> {
     if matches!(
         transaction.phase,
         PublicationPhase::Prepared | PublicationPhase::OutputInstalled
@@ -357,10 +407,10 @@ pub async fn reconcile_publication(
                     // Keep the forensic transaction in place. The caller can
                     // distinguish this from an absent transaction and clear
                     // only the Brush candidate checkpoint before retraining.
-                    return Ok(Some(ReconcileOutcome {
+                    return Ok(ReconcileOutcome {
                         disposition: ReconcileDisposition::CandidateRebuildRequired,
                         publication: outcome(project_root, transaction)?,
-                    }));
+                    });
                 }
             }
         }
@@ -378,10 +428,10 @@ pub async fn reconcile_publication(
     } else {
         ReconcileDisposition::ViewsRequired
     };
-    Ok(Some(ReconcileOutcome {
+    Ok(ReconcileOutcome {
         disposition,
         publication: outcome(project_root, transaction)?,
-    }))
+    })
 }
 
 pub async fn mark_reconciled(
@@ -861,6 +911,36 @@ mod tests {
             source_identity: Some("source".into()),
             configuration_identity: Some("config".into()),
         }
+    }
+
+    #[tokio::test]
+    async fn replacing_a_reviewed_candidate_with_the_same_size_cannot_prepare_a_transaction() {
+        let root = tempfile::tempdir().unwrap();
+        let candidate = root.path().join("work/brush/final.ply.tmp");
+        std::fs::create_dir_all(candidate.parent().unwrap()).unwrap();
+        write_valid_ply(&candidate, 7);
+        let mut bytes = std::fs::read(&candidate).unwrap();
+        bytes.extend_from_slice(&[0u8; 7 * 7 * 4]);
+        std::fs::write(&candidate, &bytes).unwrap();
+        let approved = hash_file(&candidate).await.unwrap();
+        *bytes.last_mut().unwrap() = 1;
+        std::fs::write(&candidate, &bytes).unwrap();
+        let final_ply = root.path().join("final.ply");
+        let transaction_path = root.path().join("work").join(TRANSACTION_FILE_NAME);
+        let result = publish_candidate_checked(
+            root.path(),
+            &transaction_path,
+            &candidate,
+            &final_ply,
+            output(),
+            identity(),
+            Some(&approved),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(result, Err(SplatError::Process(code)) if code == "ARTIFACT_INVALID"));
+        assert!(!transaction_path.exists());
+        assert!(!final_ply.exists());
     }
 
     #[tokio::test]

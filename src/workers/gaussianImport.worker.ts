@@ -16,6 +16,9 @@ type ReadReply = { type: "readReply"; requestId: number; bytes?: ArrayBuffer; er
 type WriteReply = { type: "writeReply"; requestId: number; written?: number; error?: string };
 type Incoming = StartMessage | ReadReply | WriteReply | { type: "cancel" };
 
+// Both directions share imports.rs::MAX_CHUNK_BYTES. The PLY writer can pass
+// several MiB in a single call and the desktop acknowledges cumulative offsets.
+const CHUNK = 1_024_000;
 let cancelled = false;
 let sequence = 0;
 const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
@@ -38,7 +41,7 @@ class ImportReadStream extends ReadStream {
     if (cancelled) throw new Error("cancelled");
     const remaining = this.end == null ? target.byteLength : Math.max(0, this.end - this.offset);
     if (remaining === 0) return 0;
-    const length = Math.min(1_024_000, target.byteLength, remaining);
+    const length = Math.min(CHUNK, target.byteLength, remaining);
     const bytes = await rpc<ArrayBuffer>("read", { filename: this.filename, offset: this.offset, length });
     const source = new Uint8Array(bytes);
     target.set(source);
@@ -60,9 +63,14 @@ class ImportReadFileSystem implements ReadFileSystem {
 class ImportWriter implements Writer {
   bytesWritten = 0;
   async write(data: Uint8Array) {
-    if (cancelled) throw new Error("cancelled");
-    const copy = data.slice();
-    this.bytesWritten = await rpc<number>("write", { offset: this.bytesWritten, bytes: copy.buffer }, [copy.buffer]);
+    for (let start = 0; start < data.byteLength; start += CHUNK) {
+      if (cancelled) throw new Error("cancelled");
+      const copy = data.slice(start, start + CHUNK);
+      const expected = this.bytesWritten + copy.byteLength;
+      const written = await rpc<number>("write", { offset: this.bytesWritten, bytes: copy.buffer }, [copy.buffer]);
+      if (written !== expected) throw new Error("导入转换分块顺序无效");
+      this.bytesWritten = written;
+    }
   }
   close() {}
   abort() { cancelled = true; }

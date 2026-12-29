@@ -1,10 +1,33 @@
 use super::*;
+#[path = "review_tests.rs"]
+mod review;
+
 use rmcp::{
     transport::{
         streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport,
     },
     ServiceExt,
 };
+
+/// HTTP may construct several layers of futures per poll. A new slow path must
+/// not embed its entire pipeline state in every MCP request on the worker stack.
+#[test]
+fn mcp_http_dispatch_has_a_bounded_inline_state() {
+    let root = tempfile::tempdir().unwrap();
+    let tools = McpTools {
+        app: None,
+        tasks: TaskService::at(root.path().join("registry")),
+        engines: EnginePaths::from_root(root.path().join("engines")),
+        settings: McpSettings::default(),
+        telemetry: None,
+    };
+    let name = "inspect_reshoot_input";
+    let outer = std::mem::size_of_val(&tools.dispatch(name, json!({})));
+    let control = std::mem::size_of_val(&tools.controlled(name, json!({})));
+    let pipeline = std::mem::size_of_val(&tools.dispatch_inner(name, json!({})));
+    eprintln!("MCP inline state in bytes: outer={outer}, control={control}, pipeline={pipeline}");
+    assert!(outer < 16 * 1024, "MCP dispatch grew to {outer} bytes");
+}
 
 /// Validate the JSON Schema vocabulary used by the advertised output
 /// contracts against real structuredContent. Select the successful branch for
@@ -421,7 +444,7 @@ async fn continuation_defers_original_reads_and_uses_the_current_callers_scope()
             Err(crate::error::SplatError::Cancelled)
         })
     }));
-    let tools = McpTools {
+    let mut tools = McpTools {
         app: None,
         tasks: reloaded.clone(),
         engines: crate::engines::EnginePaths::from_root(root.path().join("missing-engines")),
@@ -431,6 +454,21 @@ async fn continuation_defers_original_reads_and_uses_the_current_callers_scope()
         },
         telemetry: None,
     };
+    // A missing original is not a grant. Even a publication-only resume
+    // requires current authorization of the original parent.
+    let denied = tools
+        .dispatch(
+            "resume_task",
+            json!({"task_id":task.task_id,"expected_run_id":stopped.run_id}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code, "PATH_NOT_AUTHORIZED");
+    assert_eq!(
+        reloaded.get(task.task_id).await.unwrap().run_id,
+        stopped.run_id
+    );
+    tools.settings.input_roots = vec![root.path().canonicalize().unwrap()];
     let accepted = tools
         .dispatch(
             "resume_task",
@@ -942,7 +980,21 @@ async fn official_client_token_free_http_smoke_and_local_request_rejections() {
     );
     let client = ().serve(transport).await.unwrap();
     let definitions = client.list_tools(None).await.unwrap();
-    assert_eq!(definitions.tools.len(), 14);
+    assert_eq!(definitions.tools.len(), 21);
+    for name in [
+        "list_candidates",
+        "inspect_candidate",
+        "adopt_candidate",
+        "reject_candidate",
+        "disconnect_agent",
+        "inspect_agent_review",
+        "decide_agent_review",
+    ] {
+        assert!(
+            definitions.tools.iter().any(|tool| tool.name == name),
+            "Missing {name}"
+        );
+    }
     assert!(definitions.tools.iter().all(|t| t.output_schema.is_some()));
     let app_status = client
         .call_tool(CallToolRequestParams::new("get_app_status"))
@@ -1385,19 +1437,22 @@ fn local_request_guard_keeps_host_and_origin_checks_without_credentials() {
 }
 
 #[test]
-fn schemas_and_annotations_match_the_fourteen_tool_contracts() {
+fn schemas_and_annotations_match_the_tool_contracts() {
     for tool in definitions() {
         let annotation = tool.annotations.unwrap();
         assert_eq!(annotation.open_world_hint, Some(false));
         assert_eq!(
             annotation.idempotent_hint,
-            Some(tool.name != "confirm_model_export")
+            Some(!matches!(
+                tool.name.as_ref(),
+                "confirm_model_export" | "decide_agent_review"
+            ))
         );
         assert_eq!(
             annotation.destructive_hint,
             Some(matches!(
                 tool.name.as_ref(),
-                "cancel_task" | "cancel_model_export"
+                "cancel_task" | "cancel_model_export" | "decide_agent_review"
             ))
         );
         assert_eq!(tool.input_schema["additionalProperties"], false);
@@ -1477,6 +1532,14 @@ async fn task_status_bounds_execution_evidence_and_excludes_local_gps_and_tokens
         .insert("device_driver_version".into(), "616.92".into());
     let execution = crate::pipeline::brush_execution::BrushExecutionSnapshot::new(&runtime, None);
     task.runs.push(crate::tasks::TaskRun {
+        agent_created: None,
+        stages: vec![],
+        step_history: Default::default(),
+        training_changes: None,
+        source: None,
+        status: None,
+        control_revision: None,
+        operation_id: None,
         run_id: Uuid::new_v4(),
         kind: "generation".into(),
         continued_from_status: None,

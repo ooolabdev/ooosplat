@@ -38,6 +38,7 @@ interface Props {
   onColmapImages?: (model: string, images: string) => void;
   /** Supplied only by a mask-capable generation/detail owner. */
   maskControls?: {
+    controlRevision?: number;
     gpu?: import('../types/pipeline').GpuSelection | null;
     quality?: import('../types/pipeline').Quality;
     solo?: boolean;
@@ -144,6 +145,7 @@ function MaterialInspector({ id, item, analysis, error, checking, disabled, read
       <MaterialMaskSelectors saved={item.masks}
       material={currentAnalysis && { source: item.source, identity: currentAnalysis.identity,
         gpu: maskControls.gpu,
+        controlRevision: maskControls.controlRevision,
         rigSide: maskControls.solo && item.source.kind === 'video' && /\.insv$/i.test(item.source.path)
           ? maskControls.quality === 'fast' ? 1024 : maskControls.quality === 'balanced' ? 1536 : 0
           : undefined,
@@ -278,7 +280,7 @@ export function MaterialInputs({ inputs, discovery, analyses, errors = {}, check
   return <div className={`material-inputs source-input-card${readOnly ? ' read-only' : ''}${dragActive ? ' drag-active' : ''}`}>
     <div className={`material-input-content${dragActive ? ' hidden-for-drop' : ''}`} aria-hidden={dragActive || undefined} inert={dragActive || undefined}>
       {total > 0 && <div className="material-input-summary">
-        <div><strong>{t('inputs.groups', { count: total })}</strong>
+        <div><strong>{total === 1 ? t('inputs.group') : t('inputs.groups', { count: total })}</strong>
           <small>{actionCount ? t(actionCount === 1 ? 'inputs.oneNeedsConfirmation' : 'inputs.needsConfirmation', { count: actionCount }) : t('inputs.allReady')}</small></div>
         {!readOnly && <div className="material-add-actions material-input-menu">
           <button type="button" disabled={disabled || exclusive} onClick={onFiles}><FilePlus2 size={14} aria-hidden="true" />{t('inputs.files')}</button>

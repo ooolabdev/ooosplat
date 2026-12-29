@@ -303,12 +303,15 @@ struct InventoryCache {
 const STATUS_RETRY: Duration = Duration::from_secs(60);
 
 impl InventoryCache {
+    fn fresh(&self, key: &InventoryKey) -> Option<GpuInventory> {
+        let (recorded, saved_key, value) = self.ready.as_ref()?;
+        (saved_key == key && recorded.elapsed() <= INVENTORY_TTL).then(|| value.clone())
+    }
+
     fn begin(&mut self, key: &InventoryKey, query: InventoryQuery) -> Result<Option<GpuInventory>> {
         if query != InventoryQuery::Refresh {
-            if let Some((recorded, saved_key, value)) = &self.ready {
-                if saved_key == key && recorded.elapsed() <= INVENTORY_TTL {
-                    return Ok(Some(value.clone()));
-                }
+            if let Some(value) = self.fresh(key) {
+                return Ok(Some(value));
             }
         }
         #[cfg(windows)]
@@ -357,6 +360,15 @@ impl InventoryCache {
 }
 
 static INVENTORY_CACHE: OnceLock<Mutex<InventoryCache>> = OnceLock::new();
+
+/// Discovery must neither wait for a running probe nor start one on a cache miss.
+pub(crate) fn cached_inventory(paths: &EnginePaths) -> Option<GpuInventory> {
+    INVENTORY_CACHE
+        .get()?
+        .try_lock()
+        .ok()?
+        .fresh(&inventory_key(paths))
+}
 
 pub async fn inventory(paths: &EnginePaths, refresh: bool) -> Result<GpuInventory> {
     let query = if refresh {
@@ -1538,6 +1550,33 @@ mod tests {
             &a.cubecl_device(),
             false
         ));
+    }
+
+    #[test]
+    fn discovery_only_reads_fresh_inventory_for_the_same_engine_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = EnginePaths {
+            root: root.path().into(),
+            brush: root.path().join("brush"),
+            colmap: root.path().join("colmap"),
+            ffmpeg: root.path().join("ffmpeg"),
+            ffprobe: root.path().join("ffprobe"),
+        };
+        let mut cache = InventoryCache::default();
+        let key = inventory_key(&paths);
+        assert!(cache.fresh(&key).is_none());
+        cache
+            .finish(&paths, inventory_key(&paths), Ok(test_inventory()))
+            .unwrap();
+        assert_eq!(
+            cache.fresh(&key).unwrap().devices[0].local_device_id,
+            "test-gpu"
+        );
+        std::fs::File::create_new(&paths.brush).unwrap();
+        assert!(cache.fresh(&inventory_key(&paths)).is_none());
+        cache.ready.as_mut().unwrap().0 -= INVENTORY_TTL + Duration::from_secs(1);
+        assert!(cache.fresh(&key).is_none());
+        assert!(cache.ready.is_some());
     }
 
     #[cfg(windows)]

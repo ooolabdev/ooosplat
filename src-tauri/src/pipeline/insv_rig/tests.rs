@@ -422,6 +422,7 @@ fn recovery_rejects_changed_contents_or_manifest_even_at_the_same_size() {
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(&file, b"original").unwrap();
     let mut data = project::Manifest {
+        review: Default::default(),
         attitudes: Default::default(),
         usable: Default::default(),
         version: 1,

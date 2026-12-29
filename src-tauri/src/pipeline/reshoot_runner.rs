@@ -316,6 +316,9 @@ fn imported_source_names(colmap: &crate::project::ImportedColmapProvenance) -> R
 
 pub(super) async fn source_assets(id: uuid::Uuid) -> Result<SourceAssets> {
     let (root, metadata) = catalog::load_registered_project(id).await?;
+    if metadata.is_steps_project() || metadata.adopted_artifact_id().is_some() {
+        return Err(invalid("独立训练版本不能复用原项目相机进行补拍"));
+    }
     if !catalog::project_is_durably_completed(&root, &metadata).await {
         return Err(invalid("只有已完成且结果完整的项目可以进行高清补拍"));
     }
@@ -360,6 +363,7 @@ fn imported_source_assets(root: PathBuf, metadata: ProjectMetadata) -> Result<So
 async fn internal_source_assets(root: PathBuf, metadata: ProjectMetadata) -> Result<SourceAssets> {
     let state: PipelineStateFile =
         serde_json::from_slice(&read_durable_json_bytes(root.join("state.json")).await?)?;
+    stage_control::candidates::verify_selection(metadata.id, &state)?;
     if state.inputs.as_ref().is_some_and(|i| !i.reshoot_eligible) {
         return Err(invalid("外部项目没有可复用的 COLMAP 数据"));
     }
@@ -371,7 +375,8 @@ async fn internal_source_assets(root: PathBuf, metadata: ProjectMetadata) -> Res
         .map_err(|e| SplatError::Process(e.to_string()))?;
     }
     let images = root.join("work/frames");
-    let database = root.join("work/colmap/database.db");
+    let colmap_root = stage_control::colmap_dir(&root, state.inputs.as_ref());
+    let database = colmap_root.join("database.db");
     let masks = root.join("work/masks");
     let expected = state
         .frames
@@ -402,7 +407,7 @@ async fn internal_source_assets(root: PathBuf, metadata: ProjectMetadata) -> Res
         .as_ref()
         .is_some_and(|g| matches!(g.status.as_str(), "complete" | "matching"))
     {
-        let model = root.join("work/colmap/gps-v1/model");
+        let model = colmap_root.join("gps-v1/model");
         if super::gps_runner::model_identity(&model).ok()
             != state.gps.as_ref().and_then(|g| g.output_identity.clone())
         {
@@ -1759,6 +1764,10 @@ impl PipelineRunner {
             );
         }
         self.record_frame_metrics(&state, checkpoint.reshoot_frame_count, None);
+        if !checkpoint.supplemental_features_complete {
+            self.stage_boundary(manager, paths, metadata, &mut state, CompletedStep::Masks)
+                .await?;
+        }
         if recipe.uses_normal_parameters() && recipe.camera_assignment.is_none() {
             let headers = recipe
                 .new_names
@@ -1928,6 +1937,16 @@ impl PipelineRunner {
                 "复用已完成的补拍缓存：特征提取",
             );
         }
+        if !checkpoint.incremental_matching_complete {
+            self.stage_boundary(
+                manager,
+                paths,
+                metadata,
+                &mut state,
+                CompletedStep::Features,
+            )
+            .await?;
+        }
         self.reshoot_matching(
             paths,
             &state,
@@ -1938,6 +1957,16 @@ impl PipelineRunner {
         .await?;
         checkpoint.incremental_matching_complete = true;
         save_recipe(manager, paths, &mut state, &checkpoint, &recipe).await?;
+        if !checkpoint.incremental_reconstruction_complete {
+            self.stage_boundary(
+                manager,
+                paths,
+                metadata,
+                &mut state,
+                CompletedStep::Matching,
+            )
+            .await?;
+        }
         if recipe.actual.reconstruction == ReconstructionMode::Full
             && !checkpoint.incremental_reconstruction_complete
         {

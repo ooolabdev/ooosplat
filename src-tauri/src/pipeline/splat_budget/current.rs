@@ -518,10 +518,11 @@ pub(super) fn validate_current(
         return Err(invalid());
     }
     if let Some(p) = d.protection {
-        let normal = normal_launch_limit(
+        let normal = bounded_launch_limit(
             budget.requested_max_splats,
             p.hardware_cap,
             p.initial_points,
+            p.user_max_splats,
         )
         .map_err(|_| invalid())?;
         if (p.storage == Some(BrushStorage::Quant16M8) && p.hardware_cap.is_some())
@@ -557,9 +558,43 @@ fn normal_launch_limit(requested: u32, hardware: Option<u32>, initial: u64) -> R
     Ok(requested.min(hardware.unwrap_or(u32::MAX)).max(initial))
 }
 
+fn bounded_launch_limit(
+    requested: u32,
+    hardware: Option<u32>,
+    initial: u64,
+    user: Option<u32>,
+) -> Result<u32> {
+    if user.is_some_and(|cap| cap == 0 || u64::from(cap) < initial) {
+        return Err(SplatError::Process("INVALID_ARGUMENT".into()));
+    }
+    normal_launch_limit(requested.min(user.unwrap_or(u32::MAX)), hardware, initial)
+}
+
+pub(crate) fn apply_current_budget(
+    train: &mut BrushTrainingCheckpoint,
+    budget: FineSplatBudget,
+    template: ResolvedBrushTrainingPreset,
+    memory: Option<u64>,
+    initial: u64,
+    legacy_cap_enabled: bool,
+    storage: Option<BrushStorage>,
+) -> Result<ResolvedBrushTrainingPreset> {
+    apply_current_budget_with_limit(
+        train,
+        budget,
+        template,
+        memory,
+        initial,
+        legacy_cap_enabled,
+        storage,
+        None,
+    )
+}
+
 /// Only alter the point-related fields of the selected training template.
 /// A consumed OOM retry is an additional constraint, never a new allowance.
-pub(crate) fn apply_current_budget(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_current_budget_with_limit(
     train: &mut BrushTrainingCheckpoint,
     mut budget: FineSplatBudget,
     mut template: ResolvedBrushTrainingPreset,
@@ -567,6 +602,7 @@ pub(crate) fn apply_current_budget(
     initial: u64,
     legacy_cap_enabled: bool,
     storage: Option<BrushStorage>,
+    user_max_splats: Option<u32>,
 ) -> Result<ResolvedBrushTrainingPreset> {
     if train
         .execution_options
@@ -583,7 +619,7 @@ pub(crate) fn apply_current_budget(
         legacy_cap_enabled && storage != Some(BrushStorage::Quant16M8),
     );
     let raw = budget.requested_max_splats;
-    let normal_cap = normal_launch_limit(raw, hardware, initial)?;
+    let normal_cap = bounded_launch_limit(raw, hardware, initial, user_max_splats)?;
     let retry = if train.oom_retry_used {
         // A later run may be limited further by the current raster or GPU.
         // Preserve the already consumed, originally authorized retry bound.
@@ -627,6 +663,7 @@ pub(crate) fn apply_current_budget(
         hardware_cap: hardware,
         initial_points: initial,
         effective_max_splats: actual_cap,
+        user_max_splats,
         retry_max_splats: retry,
     });
     validate_current(
@@ -781,7 +818,15 @@ pub(crate) fn verify_frozen_launch(
     let mut retry = None;
     let normal = if let Some(b) = budget.filter(|b| b.version == CURRENT_VERSION) {
         let protection = b.current.and_then(|d| d.protection).ok_or_else(invalid)?;
+        let overrides = crate::pipeline::stage_control::overrides(state);
         if protection.memory_mib != resolved.detected_total_memory_mb
+            || protection.user_max_splats != overrides.max_splats
+            || overrides
+                .training_steps
+                .is_some_and(|n| n as usize != preset.total_steps)
+            || overrides
+                .max_resolution
+                .is_some_and(|n| preset.max_resolution > n)
             || (policy.is_some_and(|p| p.uses_joint_splat_budget() && p.auto_retry_enabled)
                 && protection.storage != Some(BrushStorage::Quant16M8)
                 && protection.hardware_cap.is_none())
@@ -797,10 +842,11 @@ pub(crate) fn verify_frozen_launch(
             protection.hardware_cap.is_some(),
         )?;
         retry = protection.retry_max_splats;
-        Some(normal_launch_limit(
+        Some(bounded_launch_limit(
             b.requested_max_splats,
             protection.hardware_cap,
             initial,
+            protection.user_max_splats,
         )?)
     } else if policy.is_some_and(|p| p.uses_joint_splat_budget()) {
         return Err(invalid());
@@ -888,6 +934,7 @@ pub(crate) fn switch_to_sparse_initialization(
     initial: u64,
     memory: Option<u64>,
 ) -> Result<()> {
+    let limit = crate::pipeline::stage_control::overrides(state).max_splats;
     let train = &mut state.brush_training;
     let mut actual = train.resolved.ok_or_else(invalid)?;
     let mut hardware = actual.panorama.and_then(|p| p.memory_max_splats);
@@ -906,7 +953,7 @@ pub(crate) fn switch_to_sparse_initialization(
         p.initial_points = initial;
     }
     if let Some(requested) = actual.configured_max_splats {
-        let normal = normal_launch_limit(requested, hardware, initial)?;
+        let normal = bounded_launch_limit(requested, hardware, initial, limit)?;
         let cap = normal.min(retry.unwrap_or(u32::MAX));
         actual.preset.max_splats = Some(cap);
         if let Some(p) = train
@@ -978,6 +1025,64 @@ mod tests {
         template.panorama = None;
         template
     }
+    #[test]
+    fn explicit_cap_preserves_the_measured_budget_and_spent_retry() {
+        let budget = ordinary_budget(Quality::High, 20_000_000_000);
+        let mut train = BrushTrainingCheckpoint::default();
+        let original = apply_current_budget_with_limit(
+            &mut train,
+            budget,
+            template(),
+            Some(8192),
+            500,
+            true,
+            None,
+            Some(1_500_000),
+        )
+        .unwrap();
+        assert_eq!(original.preset.max_splats, Some(1_500_000));
+        assert_eq!(
+            original.configured_max_splats,
+            Some(budget.requested_max_splats)
+        );
+        let saved = serde_json::to_vec(&train).unwrap();
+        let mut train: BrushTrainingCheckpoint = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(
+            verify_saved_launch_limit(&train, original, 500, Quality::High).unwrap(),
+            1_500_000
+        );
+        train.oom_retry_used = true;
+        train.oom_retry_started = true;
+        train.oom_retry_source_count = Some(1_000_000);
+        record_retry_limit(&mut train, 800_000).unwrap();
+        let actual = apply_current_budget_with_limit(
+            &mut train,
+            budget,
+            original,
+            Some(8192),
+            500,
+            true,
+            None,
+            Some(2_000_000),
+        )
+        .unwrap();
+        assert_eq!(actual.preset.max_splats, Some(800_000));
+        assert!(train.oom_retry_used && train.oom_retry_started);
+        let receipt = serde_json::to_vec(&train).unwrap();
+        assert!(apply_current_budget_with_limit(
+            &mut train,
+            budget,
+            actual,
+            Some(8192),
+            500,
+            true,
+            None,
+            Some(499),
+        )
+        .is_err());
+        assert_eq!(serde_json::to_vec(&train).unwrap(), receipt);
+    }
+
     #[test]
     fn hardware_limit_is_linear_floored_and_conservative() {
         for gib in [4, 6, 8, 12, 16, 24] {

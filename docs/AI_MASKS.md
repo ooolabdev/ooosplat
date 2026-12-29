@@ -40,18 +40,23 @@
 - **人物及影子**：额外识别与人物脚部相连的影子，不清除所有暗色区域。全景还会检查左右接缝和上下极区。
 - 笔形角标表示有单独修正，警示角标表示已预览画面的遮罩范围可能异常。左右方向键切换画面，Ctrl / ⌘ + Z 撤销，Ctrl / ⌘ + Shift + Z 重做。
 
-## 独立调用
+## 在项目内单独生成遮罩
 
-```text
-splatstudio mask-models
-splatstudio mask shoe.jpg new-shoe
-splatstudio mask shoe.jpg selected-shoe --target shoe
-splatstudio mask clip.insv new-frame --frame 717 --foreground --shadows
-splatstudio mask clip.mp4 people --foreground --panorama --frame 30
-splatstudio mask photos corrected --frame 4 --recipe selection.json
+先用 `project list` 查找项目，或按下例创建一个项目。以下各条 `mask` 可以单独运行。已有项目可直接把 `$projectId` 设为已核对的项目 UUID。首次处理也可用 `--new-project "遮罩对照"` 代替 `--project-id $projectId`，后续使用返回的 `projectId`。两个参数互斥。`--dry-run` 同样要求指定项目，预检不会创建项目或写出遮罩。
+
+```powershell
+ooosplat mask-models
+$project = ooosplat --json project create --name "遮罩对照" | ConvertFrom-Json
+$projectId = $project.projectId
+ooosplat mask shoe.jpg new-shoe --project-id $projectId
+ooosplat mask shoe.jpg selected-shoe --project-id $projectId --target shoe
+ooosplat mask clip.insv new-frame --project-id $projectId --frame 717 --foreground --shadows
+ooosplat mask clip.mp4 people --project-id $projectId --foreground --panorama --frame 30
+ooosplat mask photos corrected --project-id $projectId --frame 4 --recipe selection.json
+ooosplat --json artifact list --project-id $projectId
 ```
 
-`mask-models` 只查询。每次 `mask` 只处理一个视角，不创建任务、不启动训练。第二个路径须是**尚不存在**的结果目录，父目录须存在，不能放进作为输入的图片文件夹。视频用从 0 开始的原片帧号，照片按素材顺序从 0 计数。默认使用 CPU，可传入 `--gpu <本机设备 ID>`，设备 ID 见 `generate --inspect`。桌面和 CLI 需使用支持 `--mask-request` 的同版推理程序。
+`mask-models` 只查询。每次 `mask` 只处理一个视角，产物登记到指定项目，不启动完整生成或训练。第二个路径须是**尚不存在**的结果目录，父目录须存在，不能放进作为输入的图片文件夹。视频用从 0 开始的原片帧号，照片按素材顺序从 0 计数。默认使用 CPU，可传入 `--gpu <本机设备 ID>`，设备 ID 见 `generate --inspect`。桌面和 CLI 需使用支持 `--mask-request` 的同版推理程序。
 
 - 普通模式默认寻找主体；传入 `--foreground` 表示忽略目标，默认目标为 `person`。全景 MP4 处理人物时加 `--panorama`，INSV 人物模式自动启用。影子处理使用 `--shadows`。
 - `--recipe` 直接指定目标和修正方式，不再与 `--target`、`--panorama`、`--shadows` 同用。配方不会改变保留或忽略角色，忽略时仍要加 `--foreground`。

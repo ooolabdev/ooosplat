@@ -289,6 +289,10 @@ pub struct ProjectMetadata {
     /// references only; OOOSplat deletes only its own project and cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported: Option<ImportedProjectProvenance>,
+    /// Independent steps have no generation checkpoint. An ordinary project
+    /// can also adopt a step result without changing its original recipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<super::steps::ProjectSteps>,
 }
 
 /// Where a derived reshoot project came from, and what was added to it.

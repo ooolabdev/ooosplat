@@ -44,7 +44,7 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 
 ### Create and Manage Tasks
 
-![OOOSplat create-task and task-list workspace](assets/screenshots/task-workspace.png)
+![OOOSplat new task and project list](assets/screenshots/task-workspace.png)
 
 ### Preview and Adjust Gaussian Splats
 
@@ -156,11 +156,11 @@ Sample media: [Download from Quark Drive](https://pan.quark.cn/s/1dde892a1324) t
 
 1. Once the 0.9.2 installers are released: On Windows, run `OOOSplat-0.9.2-x64-windows.exe`. On an Apple Silicon Mac, open `OOOSplat-0.9.2-arm64-macos.dmg` and drag OOOSplat into Applications. On Ubuntu 24.04, run `sudo apt install ./OOOSplat-0.9.2-x64-linux.deb`.
 2. Start OOOSplat and confirm that the bundled engine status in the top bar is healthy. Use the `EN / 中文` action in the upper-right corner to switch the interface language instantly.
-3. Select a draft under “Task List → New Tasks,” or choose Add, then use Add files, Add folders, or drag and drop. Wait for each source's detection; choose ordinary or panorama processing inside that source if the type is uncertain. To use masks, select an input and set its background or foreground mask in the details.
+3. Choose a draft under “Projects → Drafts” or click “New project”. Use Add files, Add folders, or drag and drop. Wait for detection to finish and, if needed, choose ordinary or panorama processing for each input. Select an input to set its background or foreground mask in the details.
 4. Choose the projects root; OOOSplat remembers the last location.
 5. Select the Fast, Balanced, or Detailed quality preset. Videos retain 6/8/12 FPS by default; expand More settings to adjust each clip's retained frame rate.
 6. In Hardware, confirm or change the GPU and review COLMAP acceleration and assistance availability. Enable the optional depth and normal assistance if needed, then select “Start Generation.” Each image set above 100 images requires an inline capture-order answer before starting. Choose Unordered for focus-stacked macro images.
-7. Follow the selected task's stages, progress, and logs on the left. Click any task on the right to switch details. Generated projects appear under Completed or Unfinished; completed projects offer Preview.
+7. Choose “Locate current execution” in the top bar, or select a project on the right and expand “Execution history” on the left to see who ran each step, its progress and logs. When an Agent retrains a completed project in a separate step, the current model remains available for preview. To switch models, find the training entry, click “Use this version” and confirm.
 8. Edit the model in “Preview → Adjust.” Transforms, crops, and deletions are saved automatically in the project; each project's view is stored locally on this device. “Save edits” confirms that the current edits and view have been saved. Choose standard PLY, compressed PLY, SPZ, or SOG directly from “Export,” with no second format confirmation. Both Adjust and Animation support model export.
 9. Switch to Animation, choose Portrait or Landscape, and use Export → Export video for a 30 FPS, 23-second MP4 at 1080×1920 or 1920×1080 respectively. Both Adjust and Animation can export offline HTML. Exports use the current edits, can be cancelled, and provide access to the output folder on completion.
 10. To add detail, choose Reshoot on a completed project. Select the new media and type, optionally adjust quality/Automatic retry, then answer the model-condition question. Ordinary inputs also ask whether capture settings are the same; there is no separate plan confirmation. Enabling Automatic retry allows a slower fallback if needed. New and old views must overlap and show the same scene.
@@ -392,39 +392,53 @@ Run `npm run setup:engines` before the first build and make Python 3.11 availabl
 
 ## CLI
 
-The repository also provides the `splatstudio` diagnostic CLI:
+Open OOOSplat first, then run `ooosplat` (`splatstudio` remains an alias). The GUI, CLI and MCP share one execution slot. With the app closed, commands return `CLIENT_NOT_RUNNING`. Local CLI access does not require MCP.
 
-Each CLI `generate` call creates a new task. Standalone query, cancel and continue commands are not available; continue existing tasks through the desktop app or MCP.
+`generate` automatically creates a project for a new end-to-end run. Use `--project-id UUID` to run `extract` (alias `process`), `mask`, `sfm`, `geometry` or `train` in an existing project. You can create one first with `project create --name NAME` or start from source media with `--new-project NAME`. The two project flags are mutually exclusive.
+
+`sfm`, `geometry` and `train` can inherit the upstream project with `--from-artifact UUID`. Any explicit project ID must match. `--dry-run` checks ownership without creating a project. A standalone training result becomes the project's current model only when you select it with `artifact adopt`.
+
+Pass `--no-wait --json` to get the operation ID on submission. Closing the terminal does not cancel accepted work. Expand the project's history or run `ooosplat task list` to find it. See the [step, resume and control guide (Chinese)](docs/desktop-cli.md).
 
 On multi-GPU systems, use `generate ... --inspect` to list local device IDs, then select a concrete adapter with `--gpu <device-id>`. If no saved default applies, the CLI lists the available adapters and stops instead of choosing automatically.
 
 ```powershell
 # Check all bundled engines
-cargo run --manifest-path src-tauri\Cargo.toml --bin splatstudio -- health
+ooosplat health
 
 # Read video metadata
-cargo run --manifest-path src-tauri\Cargo.toml --bin splatstudio -- probe "D:\Videos\orbit.mp4"
+ooosplat probe "D:\Videos\orbit.mp4"
 
 # Show the frame extraction plan without writing frames
-cargo run --manifest-path src-tauri\Cargo.toml --bin splatstudio -- plan "D:\Videos\orbit.mp4" --quality balanced
+ooosplat plan "D:\Videos\orbit.mp4" --quality balanced
 
-# Extract frames only
-cargo run --manifest-path src-tauri\Cargo.toml --bin splatstudio -- extract "D:\Videos\orbit.mp4" "D:\Frames" --quality fast
+# Extract frames in a new project, then inspect the project and its artifacts
+$frames = ooosplat --json extract "D:\Videos\orbit.mp4" "D:\Frames" --new-project "Orbit" --quality fast | ConvertFrom-Json
+ooosplat --json project list
+ooosplat --json project inspect $frames.projectId
+ooosplat --json artifact list --project-id $frames.projectId
 
 # Run the complete pipeline
-cargo run --manifest-path src-tauri\Cargo.toml --bin splatstudio -- generate "D:\Videos\orbit.mp4" --projects-root "D:\Splat Projects" --quality balanced
+ooosplat generate "D:\Videos\orbit.mp4" --projects-root "D:\Splat Projects" --quality balanced
 
 # Use the same command with a folder for an image sequence
-cargo run --manifest-path src-tauri\Cargo.toml --bin splatstudio -- generate "D:\Photos\object" --projects-root "D:\Splat Projects" --quality balanced
+ooosplat generate "D:\Photos\object" --projects-root "D:\Splat Projects" --quality balanced
+
+ooosplat --json control status
+ooosplat --json task list
 ```
 
-For development or diagnostics, use the global `--engine-dir <path>` argument or the `OOOSPLAT_ENGINE_DIR` environment variable to override the default engine directory.
+For development, set `OOOSPLAT_ENGINE_DIR` before starting the app. The CLI's `--engine-dir` only checks that it points to the desktop's Brush executable; it does not switch engines.
 
 Linux FFmpeg/FFprobe retain their individual environment/PATH discovery. Brush defaults to managed `linux/brush/brush_app`, with no PATH fallback; explicit `OOOSPLAT_BRUSH` diagnostic overrides must support the new CLI. COLMAP is resolved only as `linux/colmap/bin/colmap` below the managed root, with no individual `OOOSPLAT_COLMAP` or PATH fallback.
 
+## Agent connections
+
+Keep OOOSplat open. In **Settings → Agent connections**, set up Codex, Claude Code, WorkBuddy or dsh, then start a new session in that client. Setup does not grant control. Select **Agent** in the top bar when you want it to act. The default workflow uses the bundled CLI and does not require MCP. See the [desktop command and review guide](docs/desktop-cli.md).
+
 ## MCP (optional)
 
-Enable it under Settings → MCP to let local AI agents such as Codex inspect ordinary/panorama inputs, collect generation and reshoot answers, start/resume tasks, and read status and logs. Agents can also export saved edits as standard PLY, compressed PLY, SPZ, or SOG without opening preview; files stay in the project's `exports/` directory, and SPZ range adjustments require user approval. The service is off by default, listens only on `127.0.0.1`, and needs no token.
+Enable it under Settings → Agent connections → Advanced settings to let local AI agents such as Codex inspect ordinary/panorama inputs, collect generation and reshoot answers, start/resume tasks, and read status and logs. Agents can also export saved edits as standard PLY, compressed PLY, SPZ, or SOG without opening preview; files stay in the project's `exports/` directory, and SPZ range adjustments require user approval. The service is off by default, listens only on `127.0.0.1`, and needs no token.
 
 MCP also reports bundled geometry resource readiness, actual acceleration and retry records, and supports reading and exporting saved culling settings. For new tasks, `generation_policy.geometryAssistanceEnabled` defaults to `false`. Resource readiness does not prove GPU execution; turning assistance off after it was explicitly requested but found unavailable requires user consent.
 
@@ -465,11 +479,11 @@ A low registration rate usually means COLMAP could not find enough continuous, o
 
 ### Why does a project use so much disk space?
 
-Each project keeps source copies, input images, COLMAP data, and Brush intermediates for diagnostics and resuming. Image sequences prefer internal hard links to reduce duplicate physical copies. After confirming the result, use Delete in Task List to move the complete project to the Recycle Bin.
+Each project keeps source copies, input images, COLMAP data, and Brush intermediates for diagnostics and resuming. Image sequences prefer internal hard links to reduce duplicate physical copies. After confirming the result, use Delete in Projects to move the complete project to the Recycle Bin.
 
 ### Can I view final.ply directly in OOOSplat?
 
-Yes. Select “Preview” on a completed project in the task list to open its `.ply` in the dedicated preview workspace. “Adjust” supports whole-model Transform plus rectangle, sphere, and box Gaussian selection, with non-destructive deletion, cropping, inversion, undo, and redo. Edits are saved automatically in the project; “Save edits” confirms that the current edits and view have been saved without creating a model file. Choosing a model format directly from “Export” creates or safely replaces the edited model, while the original `final.ply` remains unchanged. Reopening restores edits; projects with a trusted training camera open at the first training view by default, and other projects retain the existing compatible view. Yellow selections and undo history do not persist between sessions. “Animation” adds a 5-second reveal, an 8-second shockwave, a continuous orbit, watermarked portrait/landscape MP4 export, and offline HTML export. External standard/compressed PLY, SOG, SPZ, SPLAT, and KSPLAT files can be imported from “Completed → Import”; LCC/LCC2, Streamed SOG, 2DGS, and ordinary point-cloud PLY files are not supported.
+Yes. Select “Preview” on a completed project under Projects to open its `.ply` in the dedicated preview workspace. “Adjust” supports whole-model Transform plus rectangle, sphere, and box Gaussian selection, with non-destructive deletion, cropping, inversion, undo, and redo. Edits are saved automatically in the project; “Save edits” confirms that the current edits and view have been saved without creating a model file. Choosing a model format directly from “Export” creates or safely replaces the edited model, while the original `final.ply` remains unchanged. Reopening restores edits; projects with a trusted training camera open at the first training view by default, and other projects retain the existing compatible view. Yellow selections and undo history do not persist between sessions. “Animation” adds a 5-second reveal, an 8-second shockwave, a continuous orbit, watermarked portrait/landscape MP4 export, and offline HTML export. External standard/compressed PLY, SOG, SPZ, SPLAT, and KSPLAT files can be imported from “Completed → Import”; LCC/LCC2, Streamed SOG, 2DGS, and ordinary point-cloud PLY files are not supported.
 
 `W/S` move forward/backward along the current view direction, with S reversing W; `A/D` strafe horizontally with camera yaw, independently of pitch and roll. The default speed is 15% of the current visible height per second. The bottom-right slider applies a 0.1×–5.0× multiplier; `Shift` gives a further 3× speed. Auto locate view returns from any view to the first training camera, using the earliest registered panorama's front face for panorama projects. It is disabled without a reliable training camera. A project with a trusted training camera opens at that view by default. Other projects retain the existing compatible view behavior. See the [navigation notes](docs/PREVIEW_NAVIGATION.md).
 

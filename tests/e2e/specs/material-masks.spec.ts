@@ -1,8 +1,7 @@
-import { test, expect, e2eExecutable, type NativeApp } from '../fixtures/native';
+import { test, expect, type NativeApp } from '../fixtures/native';
 import { readFile, readdir, writeFile } from 'node:fs/promises';
 import { criticalHashes } from '../fixtures/lifecycle';
 import { connectNativeMcp } from '../fixtures/mcp';
-import { spawn } from 'node:child_process';
 import path from 'node:path';
 
 type MaskRoleLabel = '背景遮罩' | '前景遮罩';
@@ -362,24 +361,36 @@ test.describe('MCP and CLI mask recipe parity',()=>{
     expect(mcpState.brushTraining.fineSplatBudget.effectivePixels).toBe(30*30*32);
     const manifest=path.join(app.root,'mask-inputs.json');
     await writeFile(manifest,JSON.stringify(inputs),{flag:'wx'});
-    const token=await readFile(path.join(app.root,'.owner'),'utf8');
     const projects=path.join(app.root,'cli-projects');
-    await app.stop();
-    const result=await new Promise<{code:number|null;output:string}>((resolve,reject)=>{
-      const child=spawn(e2eExecutable('splatstudio-e2e'),['generate','--input-manifest',manifest,'--quality','fast','--geometry-assistance','false','--gpu','e2e-gpu-0','--projects-root',projects],{cwd:path.resolve('.'),windowsHide:true,env:{...process.env,OOOSPLAT_E2E_ROOT:app.root,OOOSPLAT_E2E_TOKEN:token,TEMP:path.join(app.root,'temp'),TMP:path.join(app.root,'temp')},stdio:['ignore','pipe','pipe']});
-      let output='';child.stdout.on('data',chunk=>output+=chunk);child.stderr.on('data',chunk=>output+=chunk);
-      child.once('error',reject);child.once('exit',code=>resolve({code,output}));
-    });
+    const stale = path.join(app.root, 'stale-inputs.json');
+    await writeFile(stale, JSON.stringify({ ...inputs, items: inputs.items.map(item => ({
+      ...item, identity: 'previous-import-identity',
+    })) }), { flag: 'wx' });
+    const refused = await app.runCli(['--json', '--dry-run', 'generate', '--input-manifest', stale,
+      '--quality', 'fast', '--geometry-assistance', 'false', '--gpu', 'e2e-gpu-0', '--projects-root', projects]);
+    expect(refused.code, refused.stderr).toBe(1);
+    expect(JSON.parse(refused.stderr).code).toBe('INPUT_CHANGED');
+    await expect(readdir(projects)).rejects.toMatchObject({ code: 'ENOENT' });
+    const result=await app.runCli([
+      'generate','--input-manifest',manifest,'--quality','fast','--geometry-assistance','false',
+      '--gpu','e2e-gpu-0','--projects-root',projects,
+    ]);
     expect(result.code,result.output).toBe(0);
-    // The CLI also persists a hidden task-record registry in this root.
-    const directories=(await readdir(projects,{withFileTypes:true})).filter(entry=>entry.isDirectory()&&!entry.name.startsWith('.'));
+    const entries=await readdir(projects,{withFileTypes:true});
+    expect(entries.map(entry=>entry.name)).not.toContain('.cli-task-records');
+    const directories=entries.filter(entry=>entry.isDirectory()&&!entry.name.startsWith('.'));
     expect(directories).toHaveLength(1);
     const dir=directories[0].name;
     const cli=JSON.parse(await readFile(path.join(projects,dir,'state.json'),'utf8'));
     expect(cli.inputs.request.items[0].masks.foreground.identity).toBe(mcpState.inputs.request.items[0].masks.foreground.identity);
     expect(cli.brushTraining.fineSplatBudget.effectivePixels).toBe(mcpState.brushTraining.fineSplatBudget.effectivePixels);
     expect(cli.brushTraining.resolved.preset).toEqual(mcpState.brushTraining.resolved.preset);
-    await app.start(); const after=await app.snapshot();
+    const after=await app.snapshot();
+    expect(after.tasks).toHaveLength(2);
+    const cliTask=after.tasks.find(task=>task.task_id!==created.task_id)!;
+    expect(cliTask.status).toBe('completed');
+    expect(app.project(after,cliTask.task_id).path).toBe(path.join(projects,dir));
+    expect(JSON.parse(result.stdout)).toEqual(cliTask.result);
     const trains=after.calls.filter(call=>call.operation==='train');
     expect(trains).toHaveLength(2);
     expect(trains.every(call=>call.args.includes('--foreground-masks')&&!call.args.includes('--alpha-mode'))).toBe(true);

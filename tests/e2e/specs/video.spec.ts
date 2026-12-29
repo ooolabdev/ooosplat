@@ -4,6 +4,10 @@ import { test, expect, type NativeApp, type Scenario, type Snapshot } from '../f
 import { completed, json } from '../fixtures/lifecycle';
 import { flags, ordinary, panorama, brushOptions } from '../expected/recipes';
 import { assertSampling } from '../expected/contracts';
+import {
+  expandStep, expectCollapsedSteps, expectLogScope, expectStepParameter, expectTaskConfiguration,
+  openSavedSampling, runSteps, stepButton,
+} from './desktop-projects';
 
 for (const quality of ['fast', 'balanced', 'high'] as const) {
   test.describe(`ordinary video ${quality}`, () => {
@@ -70,11 +74,37 @@ test.describe('29.97 FPS with nonzero VFR timestamps', () => {
     expect(extraction.args.filter(arg => arg === 'passthrough')).toHaveLength(1);
     expect(extraction.args).toContain('-stats_enc_pre');
     await app.selectTask();
-    await app.page.locator('.shared-task-detail .more-settings-button').click();
-    const fps=app.page.locator('.shared-task-detail .frame-sampling-control.disabled');
-    await expect(fps.locator('.frame-sampling-head strong')).toHaveText('调整帧率');
-    const gray=await fps.locator('output').evaluate(element=>getComputedStyle(element).color);
-    await expect(fps.locator('.frame-sampling-head strong')).toHaveCSS('color',gray);
+    const ref = await app.reference();
+    // The collection may prepare inputs before probing this video. The last
+    // extraction is the one that actually invokes FFmpeg for this source.
+    const frames = runSteps(app, ref, 'extractingFrames').last();
+    await expectCollapsedSteps(app);
+    const config = await expectTaskConfiguration(app, ref.taskId, 'vfr.mp4', 'balanced');
+    const savedRate = await openSavedSampling(config);
+    await expect(savedRate).toHaveText('8 FPS');
+    await expect(stepButton(frames).locator('.execution-title')).toHaveText('视频抽帧');
+    const details = await expandStep(frames);
+    await expect(details.locator('.step-sampling')).toContainText('8 FPS');
+    await expectStepParameter(details, '抽帧频率', '8 FPS');
+    await expectStepParameter(details, '抽取帧数', '80');
+    await expect(details.locator('input, select, [role="slider"]')).toHaveCount(0);
+    await expect(savedRate).toHaveText('8 FPS');
+    const log = await expectLogScope(app, '步骤日志 · 视频抽帧');
+    await expect(log).toContainText('FFmpeg 开始提取画面');
+    await expect(log).not.toContainText('正在提取画面信息');
+    await app.page.locator('.language-action').click();
+    await expect(stepButton(frames).locator('.execution-title')).toHaveText('Video frame extraction');
+    await expectStepParameter(details, 'Sampling rate', '8 FPS');
+    await expectStepParameter(details, 'Frames extracted', '80');
+    const englishLog = await expectLogScope(app, 'Step log · Video frame extraction');
+    await expect(englishLog).toContainText('FFmpeg started extracting frames');
+    await expect(englishLog).not.toContainText('FFmpeg 开始提取画面');
+    await app.page.locator('.language-action').click();
+    await stepButton(frames).click();
+    await expectCollapsedSteps(app);
+    const all = await expectLogScope(app, '任务日志');
+    await expect(all).toContainText('FFmpeg 开始提取画面');
+    await expect(all).toContainText('正在提取画面信息');
   });
 });
 test.describe('all frames', () => {

@@ -107,6 +107,7 @@ jobs:
           npm run verify:telemetry:release
           npm test
           npm run test:engine-scripts
+          node --test scripts/playwright-e2e-evidence.test.mjs scripts/smoke-desktop-cli.test.mjs
           npm run test:inference-bundle
           npm run verify:colmap-lock
           npm run build
@@ -194,7 +195,12 @@ jobs:
           test -n "$dmg"
           plist="$app/Contents/Info.plist"
           executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")"
+          test "$executable" = ooo-splat
           test -x "$app/Contents/MacOS/$executable"
+          for binary in ooo-splat ooosplat splatstudio; do
+            test -x "$app/Contents/MacOS/$binary"
+            file "$app/Contents/MacOS/$binary" | grep -q arm64
+          done
           for engine in ffmpeg ffprobe brush_app; do
             test -x "$app/Contents/Resources/engines/macos/arm64/bin/$engine"
             file "$app/Contents/Resources/engines/macos/arm64/bin/$engine" | grep -q arm64
@@ -206,16 +212,27 @@ jobs:
           test -s "$colmap_root/lib/colmap/vocab_tree_faiss_flickr100K_words256K.bin"
           test -s "$colmap_root/BUILD-INFO.json"
           test -s "$colmap_root/BUNDLED-COMPONENTS.json"
-          python scripts/inference-bundle.py smoke --pack "$app/Contents/Resources/engines/inference/bundle" --cli "$app/Contents/MacOS/splatstudio"
+          python scripts/inference-bundle.py smoke --pack "$app/Contents/Resources/engines/inference/bundle"
           hdiutil verify "$dmg"
           mount="$(mktemp -d)"
           trap 'hdiutil detach "$mount" >/dev/null 2>&1 || true; rmdir "$mount"' EXIT
           # The freshly built DMG embeds our repository's Apache-2.0 license.
           # Accept that license for this read-only CI inspection without a GUI prompt.
           hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$dmg" <<< 'Y'
+          for binary in ooo-splat ooosplat splatstudio; do
+            test -x "$mount/OOOSplat.app/Contents/MacOS/$binary"
+            cmp "$app/Contents/MacOS/$binary" "$mount/OOOSplat.app/Contents/MacOS/$binary"
+          done
           python scripts/inference-bundle.py verify --pack "$mount/OOOSplat.app/Contents/Resources/engines/inference/bundle"
 
-      - name: Record packaged inference smoke evidence
+      - name: Verify both installed CLIs with the packaged macOS desktop
+        if: github.event_name != 'pull_request'
+        run: |
+          app="$(find src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' -print -quit)"
+          test -n "$app"
+          node scripts/smoke-desktop-cli.mjs package "$app/Contents/MacOS" "$app/Contents/Resources/engines"
+
+      - name: Record inference and desktop CLI smoke evidence
         if: github.event_name != 'pull_request' && always()
         uses: actions/upload-artifact@v7
         with:
@@ -223,6 +240,7 @@ jobs:
           path: |
             .cache/inference-bundle/smoke-*/report.json
             .cache/inference-bundle/smoke-*/*.log
+            .cache/desktop-cli/smoke-*/report.json
           if-no-files-found: ignore
           include-hidden-files: true
           retention-days: 14

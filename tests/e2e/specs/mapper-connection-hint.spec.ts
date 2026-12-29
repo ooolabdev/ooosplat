@@ -1,4 +1,8 @@
 import { test, expect } from '../fixtures/native';
+import {
+  expandStep, expectCollapsedSteps, expectStepParameter, expectTaskConfiguration, lastRunStep,
+  openSavedSampling, runSteps, stepTimeline,
+} from './desktop-projects';
 
 for (const outcome of ['mapper_bad_pair', 'geometry', 'io'] as const) {
   test.describe(`terminal mapper failure: ${outcome}`, () => {
@@ -117,17 +121,30 @@ test.describe('successful Mapper process with rejected intrinsics', () => {
     const error=detail.locator('.task-failure-detail > .detail-error');
     await expect(error).toHaveCSS('border-top-color','rgba(0, 0, 0, 0)');
     await expect(error).toHaveCSS('border-bottom-color','rgba(0, 0, 0, 0)');
-    expect(await detail.evaluate(element=>{
-      const banner=element.querySelector('.task-failure-detail')!;
-      const divider=element.querySelector('.project-configuration-detail > .form-section')!;
+    const ref = { taskId: task.task_id, runId: task.run_id };
+    await expect(lastRunStep(app, ref)).toHaveAttribute('data-stage', 'reconstructing');
+    await expect(lastRunStep(app, ref)).toHaveAttribute('data-status', 'failed');
+    await expectCollapsedSteps(app);
+    await expect(stepTimeline(app).locator('li.pending[data-stage="trainingSplats"] > button')).toBeDisabled();
+    await expect(runSteps(app, ref, 'trainingSplats')).toHaveCount(0);
+    const config = await expectTaskConfiguration(app, task.task_id, 'clip.mp4', 'fast');
+    expect(await detail.evaluate(element => {
+      const banner = element.querySelector('.task-failure-detail')!;
+      const divider = element.querySelector('.project-configuration-detail > .form-section')!;
+      const timeline = element.querySelector('.live-process .project-executions')!;
       return banner.getBoundingClientRect().bottom <= divider.getBoundingClientRect().top
-        && getComputedStyle(divider).borderTopColor !== 'rgba(0, 0, 0, 0)';
+        && getComputedStyle(divider).borderTopColor !== 'rgba(0, 0, 0, 0)'
+        && divider.getBoundingClientRect().bottom <= timeline.getBoundingClientRect().top;
     })).toBe(true);
-    await detail.locator('.more-settings-button').click();
-    const fps=detail.locator('.frame-sampling-control.disabled');
-    await expect(fps.locator('.frame-sampling-head strong')).toHaveText('调整帧率');
-    const gray=await fps.locator('output').evaluate(element=>getComputedStyle(element).color);
-    await expect(fps.locator('.frame-sampling-head strong')).toHaveCSS('color',gray);
+    await expect(config.locator('.generation-gpu-value')).toContainText('E2E GPU 0');
+    const savedRate = await openSavedSampling(config);
+    const frames = await expandStep(runSteps(app, ref, 'extractingFrames').last());
+    const rate = app.project(failed).state.inputs.sources[0].frames.samplingFps;
+    expect(rate).toBeGreaterThan(0);
+    await expect(savedRate).toHaveText(`${rate} FPS`);
+    await expect(frames.locator('.step-sampling')).toContainText(`${rate} FPS`);
+    await expectStepParameter(frames, '抽帧频率', `${rate} FPS`);
+    await expect(frames.locator('input, select, [role="slider"]')).toHaveCount(0);
     await expect(detail).not.toContainText('错误分类为启发式判断');
   });
 });
@@ -144,22 +161,14 @@ test.describe('successful recovery after an invalid successful Mapper', () => {
     const hint = await app.page.evaluate(({taskId, runId}) => (window as any).__TAURI_INTERNALS__.invoke('get_mapper_connection_hint', {taskId, runId}), {taskId: task.task_id, runId: task.run_id});
     expect(hint).toBeNull();
     await app.selectTask(task.task_id);
+    await expectTaskConfiguration(app, task.task_id, 'photos-with-a-very-long-historical-task-title', 'fast');
+    const training = runSteps(app, { taskId: task.task_id, runId: task.run_id }, 'trainingSplats');
+    const details = await expandStep(training);
     await expect(app.page.locator('.shared-task-detail .generation-hardware-states')).toHaveCount(0);
     await expect(app.page.locator('.mapper-connection-hint')).toHaveCount(0);
-    await expect(app.page.locator('.shared-task-detail .generation-hardware-section')).toHaveCount(1);
-    await expect(app.page.locator('.shared-task-detail .generation-gpu-icon')).toHaveCount(1);
-    const layout = await app.page.evaluate(() => {
-      const label = document.querySelector<HTMLElement>('.shared-task-detail .generation-gpu-label')!;
-      const value = document.querySelector<HTMLElement>('.shared-task-detail .generation-gpu-value')!;
-      const icon = document.querySelector<HTMLElement>('.shared-task-detail .generation-gpu-icon')!;
-      const state = document.querySelector<HTMLElement>('.control-pane > .pane-header > .run-state')!;
-      return { delta: Math.abs(label.getBoundingClientRect().left - value.getBoundingClientRect().left),
-        iconLeft: icon.getBoundingClientRect().right <= label.getBoundingClientRect().left,
-        whiteSpace: getComputedStyle(state).whiteSpace, shrink: getComputedStyle(state).flexShrink };
-    });
-    expect(layout.delta).toBeLessThanOrEqual(1);
-    expect(layout.iconLeft).toBe(true);
-    expect(layout.whiteSpace).toBe('nowrap');
-    expect(layout.shrink).toBe('0');
+    await expect(details.locator('.step-notes')).toContainText('E2E GPU 0');
+    const state = app.page.locator('.control-pane > .pane-header > .run-state');
+    await expect(state).toHaveCSS('white-space', 'nowrap');
+    await expect(state).toHaveCSS('flex-shrink', '0');
   });
 });

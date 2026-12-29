@@ -44,7 +44,7 @@ https://github.com/user-attachments/assets/5b9e8cef-4c71-4bfa-ba23-641fcdd37659
 
 ### タスクの作成と管理
 
-![OOOSplat のタスク作成とタスク一覧のワークスペース](assets/screenshots/task-workspace.png)
+![OOOSplat のタスク作成とプロジェクト一覧のワークスペース](assets/screenshots/task-workspace.png)
 
 ### Gaussian Splat のプレビューと調整
 
@@ -156,11 +156,11 @@ sudo apt install ./OOOSplat-0.9.2-x64-linux.deb
 
 1. 0.9.2 のインストーラー公開後：Windows では `OOOSplat-0.9.2-x64-windows.exe` を実行します。Apple Silicon の Mac では `OOOSplat-0.9.2-arm64-macos.dmg` を開き、OOOSplat を「アプリケーション」にドラッグします。Ubuntu 24.04 では `sudo apt install ./OOOSplat-0.9.2-x64-linux.deb` を実行します。
 2. OOOSplat を起動し、上部バーにある同梱エンジンの状態が正常であることを確認します。右上の `EN / 中文` を使うと、インターフェースの言語をすぐに切り替えられます。
-3. 「Task List → New Tasks」で下書きを選ぶか、Add を選び、Add files、Add folders、またはドラッグ＆ドロップで素材を追加します。素材ごとの判別が終わるのを待ち、種類がはっきりしない場合は、その素材の入力欄で通常かパノラマかの処理を選びます。 マスクを使う場合は、素材を選択して詳細欄で背景・前景マスクを指定します。
+3. 「Projects → Drafts」で下書きを選ぶか、「New project」をクリックします。Add files、Add folders、またはドラッグ＆ドロップで素材を追加します。素材ごとの判別が終わるのを待ち、種類がはっきりしない場合は、その素材の入力欄で通常かパノラマかの処理を選びます。マスクを使う場合は、素材を選択して詳細欄で背景・前景マスクを指定します。
 4. プロジェクトのルートを選びます。OOOSplat は最後に使った場所を記憶します。
 5. Fast、Balanced、Detailed のいずれかの品質プリセットを選びます。動画はデフォルトで 6/8/12 FPS を残します。More settings を開くと、動画ごとに残すフレームレートを調整できます。
 6. Hardware で使用する GPU を確認・変更し、COLMAP の高速化と補助計算の利用可否を確認します。必要なら初期設定でオフの深度・法線補助を有効にしてから「Start Generation」を選びます。100 枚を超える画像セットごとに、開始前に撮影順への回答が必要です。深度合成したマクロ画像では Unordered を選んでください。
-7. 選んだタスクの段階、進捗、ログを左側で確認します。右側の任意のタスクをクリックすると詳細が切り替わります。生成したプロジェクトは Completed か Unfinished に表示され、完了したプロジェクトでは Preview を使えます。
+7. 上部バーの「Locate current execution」で処理中のプロジェクトに移動するか、右側でプロジェクトを選び、左側の「Execution history」を開くと、実行者、進捗、ログを確認できます。Agent が完了済みのプロジェクトで個別に再学習を行っても、現在のモデルは引き続きプレビューできます。モデルを切り替えるには、該当する学習履歴で「Use this version」を選び、確定します。
 8. 「Preview → Adjust」でモデルを編集します。変形、切り抜き、削除はプロジェクトに自動で保存され、各プロジェクトのビューはこのデバイスにローカルで保存されます。「Save edits」は、現在の編集とビューが保存されたことを確認するためのものです。標準 PLY、圧縮 PLY、SPZ、SOG は「Export」から直接選べ、形式をもう一度確認する手順はありません。Adjust と Animation のどちらでもモデルを書き出せます。
 9. Animation に切り替えて Portrait か Landscape を選び、Export → Export video を使うと、それぞれ 1080×1920 または 1920×1080 の、30 FPS、23 秒の MP4 が書き出されます。Adjust と Animation のどちらでもオフラインの HTML を書き出せます。書き出しには現在の編集が使われ、キャンセルでき、完了すると出力先のフォルダーを開けます。
 10. 細部を追加するには、完了したプロジェクトで Reshoot を選びます。新しい素材と種類を選び、必要に応じて品質と Automatic retry を調整してから、モデルの状態についての質問に答えます。通常の入力では、撮影の設定が同じかどうかも尋ねられます。別途プランを確認する手順はありません。Automatic retry を有効にすると、必要な場合に時間のかかるフォールバックを使えるようになります。新しいビューと古いビューは重なり合い、同じシーンを写している必要があります。
@@ -392,39 +392,53 @@ dist-artifacts\OOOSplat-0.9.2-x64-windows.exe
 
 ## CLI
 
-リポジトリには、診断用の `splatstudio` CLI も用意されています：
+先に OOOSplat を起動し、`ooosplat` を実行します（従来の `splatstudio` も利用可能）。GUI・CLI・MCP は同時に 1 件だけ実行できます。アプリが閉じていると `CLIENT_NOT_RUNNING` を返します。ローカル CLI の利用に MCP の有効化は不要です。
 
-CLI の `generate` は、呼び出すたびに新しいタスクを作成します。独立した照会、キャンセル、続行のコマンドはまだありません。既存タスクを続行するには、デスクトップアプリか MCP を使ってください。
+`generate` で一連の処理を新しく始めると、プロジェクトが自動的に作成されます。`extract`（別名 `process`）、`mask`、`sfm`、`geometry`、`train` を個別に実行する場合は、`--project-id UUID` でプロジェクトを指定します。`project create --name NAME` で先に作成するか、元素材から始めるときに `--new-project NAME` で新規作成することもできます。2 つのプロジェクト指定オプションは併用できません。
+
+`sfm`、`geometry`、`train` では、`--from-artifact UUID` で前のステップの成果物が属するプロジェクトを引き継げます。プロジェクト ID も指定する場合は一致が必要です。`--dry-run` でも所属を確認し、プロジェクトは作成しません。個別の学習結果は、`artifact adopt` で明示的に採用したときに初めて現在のモデルになります。
+
+`--no-wait --json` で受付時に操作 ID を取得します。端末を閉じても受け付けた処理は止まりません。プロジェクトの履歴を展開するか、`ooosplat task list` で確認できます。[ステップ実行・再開と制御権のガイド（中国語）](docs/desktop-cli.md)も参照してください。
 
 複数 GPU 環境では、先に `generate ... --inspect` でローカルのデバイス ID を確認し、`--gpu <device-id>` で具体的な GPU を選択できます。保存済みの既定 GPU がない場合、CLI は候補を表示して停止し、自動選択は行いません。
 
 ```powershell
-# Check all bundled engines
-cargo run --manifest-path src-tauri\Cargo.toml --bin splatstudio -- health
+# 同梱エンジンの状態を確認
+ooosplat health
 
-# Read video metadata
-cargo run --manifest-path src-tauri\Cargo.toml --bin splatstudio -- probe "D:\Videos\orbit.mp4"
+# 動画のメタデータを取得
+ooosplat probe "D:\Videos\orbit.mp4"
 
-# Show the frame extraction plan without writing frames
-cargo run --manifest-path src-tauri\Cargo.toml --bin splatstudio -- plan "D:\Videos\orbit.mp4" --quality balanced
+# フレームを書き出さずに抽出計画を確認
+ooosplat plan "D:\Videos\orbit.mp4" --quality balanced
 
-# Extract frames only
-cargo run --manifest-path src-tauri\Cargo.toml --bin splatstudio -- extract "D:\Videos\orbit.mp4" "D:\Frames" --quality fast
+# 新規プロジェクトでフレームを抽出し、プロジェクトと成果物を確認
+$frames = ooosplat --json extract "D:\Videos\orbit.mp4" "D:\Frames" --new-project "周回撮影" --quality fast | ConvertFrom-Json
+ooosplat --json project list
+ooosplat --json project inspect $frames.projectId
+ooosplat --json artifact list --project-id $frames.projectId
 
-# Run the complete pipeline
-cargo run --manifest-path src-tauri\Cargo.toml --bin splatstudio -- generate "D:\Videos\orbit.mp4" --projects-root "D:\Splat Projects" --quality balanced
+# 一連の処理を実行
+ooosplat generate "D:\Videos\orbit.mp4" --projects-root "D:\Splat Projects" --quality balanced
 
-# Use the same command with a folder for an image sequence
-cargo run --manifest-path src-tauri\Cargo.toml --bin splatstudio -- generate "D:\Photos\object" --projects-root "D:\Splat Projects" --quality balanced
+# 連続画像の場合は同じコマンドにフォルダーを指定
+ooosplat generate "D:\Photos\object" --projects-root "D:\Splat Projects" --quality balanced
+
+ooosplat --json control status
+ooosplat --json task list
 ```
 
-開発や診断のために、グローバルな `--engine-dir <path>` 引数か `OOOSPLAT_ENGINE_DIR` 環境変数で、デフォルトのエンジンのディレクトリを上書きできます。
+開発時はアプリを起動する前に `OOOSPLAT_ENGINE_DIR` を設定してください。CLI の `--engine-dir` は同じ Brush 実行ファイルを指しているか確認するだけで、実行エンジンを切り替えません。
 
 Linux の FFmpeg/FFprobe は、それぞれ個別の環境変数／PATH による検出を維持します。Brush のデフォルトは管理下の `linux/brush/brush_app` で、PATH へのフォールバックはありません。診断用に明示的に `OOOSPLAT_BRUSH` で上書きする場合は、新しい CLI に対応している必要があります。COLMAP は管理下のルートの下にある `linux/colmap/bin/colmap` としてのみ解決され、個別の `OOOSPLAT_COLMAP` や PATH へのフォールバックはありません。
 
+## エージェントの接続
+
+OOOSplat を開いたまま、**Settings → Agent connections** で Codex、Claude Code、WorkBuddy、dsh のいずれかを設定し、選んだクライアントで新しいセッションを開始します。接続設定だけでは操作権は移りません。実行を任せるときに上部バーで **Agent** に切り替えてください。標準では同梱の CLI を利用するため、MCP は不要です。[操作とレビューの手順](docs/desktop-cli.md)もご覧ください。
+
 ## MCP（オプション）
 
-Settings → MCP で有効にすると、Codex などのローカルの AI エージェントが、通常／パノラマの入力を確認し、生成と再撮影の回答を集め、タスクを開始／再開し、状態とログを読めるようになります。エージェントは、プレビューを開かずに、保存済みの編集を標準 PLY、圧縮 PLY、SPZ、SOG として書き出すこともできます。ファイルはプロジェクトの `exports/` ディレクトリにとどまり、SPZ の範囲の調整にはユーザーの承認が必要です。このサービスはデフォルトでオフで、`127.0.0.1` でのみ待ち受け、トークンは必要ありません。
+Settings → Agent connections → Advanced settings で有効にすると、Codex などのローカルの AI エージェントが、通常／パノラマの入力を確認し、生成と再撮影の回答を集め、タスクを開始／再開し、状態とログを読めるようになります。エージェントは、プレビューを開かずに、保存済みの編集を標準 PLY、圧縮 PLY、SPZ、SOG として書き出すこともできます。ファイルはプロジェクトの `exports/` ディレクトリにとどまり、SPZ の範囲の調整にはユーザーの承認が必要です。このサービスはデフォルトでオフで、`127.0.0.1` でのみ待ち受け、トークンは必要ありません。
 
 MCP では、内蔵された深度・法線補助のリソース状態、実際の高速化処理と再試行の記録、保存済みの浮遊点除去設定を確認・書き出しできます。新規タスクの `generation_policy.geometryAssistanceEnabled` のデフォルトは `false` です。リソース検証の成功は GPU 推論の成功を保証しません。明示的に有効にした補助が利用できない場合は、無効にする前にユーザーの同意が必要です。
 
@@ -465,11 +479,11 @@ M シリーズの CPU と GPU はユニファイドメモリを共有します�
 
 ### プロジェクトがディスク容量を多く使うのはなぜですか？
 
-各プロジェクトは、診断と再開のために、元素材のコピー、入力画像、COLMAP のデータ、Brush の中間ファイルを保持しています。画像シーケンスでは、物理的なコピーの重複を減らすために内部のハードリンクを優先して使います。結果を確認したら、Task List の Delete を使ってプロジェクト全体をごみ箱に移してください。
+各プロジェクトは、診断と再開のために、元素材のコピー、入力画像、COLMAP のデータ、Brush の中間ファイルを保持しています。画像シーケンスでは、物理的なコピーの重複を減らすために内部のハードリンクを優先して使います。結果を確認したら、Projects の Delete を使ってプロジェクト全体をごみ箱に移してください。
 
 ### final.ply を OOOSplat で直接表示できますか？
 
-はい。タスク一覧で完了したプロジェクトの「Preview」を選ぶと、その `.ply` が専用のプレビューのワークスペースで開きます。「Adjust」では、モデル全体の Transform と、矩形、球、ボックスによる Gaussian の選択ができ、非破壊の削除、切り抜き、反転、元に戻す、やり直しに対応しています。編集はプロジェクトに自動で保存されます。「Save edits」は、モデルのファイルを作らずに、現在の編集とビューが保存されたことを確認するためのものです。「Export」からモデルの形式を直接選ぶと、編集したモデルを作成するか安全に置き換え、元の `final.ply` は変わりません。開き直すと保存済みの編集が復元されます。信頼できる学習カメラがあれば最初の学習ビューを優先し、なければ従来の互換ビューを使用します。黄色の選択と元に戻す履歴は、セッションをまたいで残りません。「Animation」では、5 秒の表示演出、8 秒の衝撃波、連続した周回、透かし入りの縦長／横長の MP4 の書き出し、オフラインの HTML の書き出しが加わります。外部の標準／圧縮 PLY、SOG、SPZ、SPLAT、KSPLAT のファイルは「Completed → Import」から取り込めます。LCC/LCC2、Streamed SOG、2DGS、通常の点群の PLY ファイルには対応していません。
+はい。プロジェクト一覧で完了したプロジェクトの「Preview」を選ぶと、その `.ply` が専用のプレビューのワークスペースで開きます。「Adjust」では、モデル全体の Transform と、矩形、球、ボックスによる Gaussian の選択ができ、非破壊の削除、切り抜き、反転、元に戻す、やり直しに対応しています。編集はプロジェクトに自動で保存されます。「Save edits」は、モデルのファイルを作らずに、現在の編集とビューが保存されたことを確認するためのものです。「Export」からモデルの形式を直接選ぶと、編集したモデルを作成するか安全に置き換え、元の `final.ply` は変わりません。開き直すと保存済みの編集が復元されます。信頼できる学習カメラがあれば最初の学習ビューを優先し、なければ従来の互換ビューを使用します。黄色の選択と元に戻す履歴は、セッションをまたいで残りません。「Animation」では、5 秒の表示演出、8 秒の衝撃波、連続した周回、透かし入りの縦長／横長の MP4 の書き出し、オフラインの HTML の書き出しが加わります。外部の標準／圧縮 PLY、SOG、SPZ、SPLAT、KSPLAT のファイルは「Completed → Import」から取り込めます。LCC/LCC2、Streamed SOG、2DGS、通常の点群の PLY ファイルには対応していません。
 
 `W/S` は現在の視線方向に前後移動し、S は W と逆向きに進みます。`A/D` はカメラの水平方向の向きに合わせて横移動し、俯仰や傾きには影響されません。デフォルトでは 1 秒あたり現在の表示の高さの 15% の速さで進みます。右下のスライダーで 0.1×〜5.0× の倍率をかけられ、`Shift` でさらに 3 倍の速さになります。Auto locate view は、どのビューからでも最初の学習カメラに戻ります。パノラマのプロジェクトでは、最も早い有効な登録済み画面の front 面を使います。信頼できる学習カメラがない場合は無効になります。信頼できる学習カメラがあるプロジェクトは、プレビューを開くたびにそのビューを優先します。参照カメラがない場合は従来の互換ビューを使用します。[ナビゲーションのノート](docs/PREVIEW_NAVIGATION.md)を参照してください。
 

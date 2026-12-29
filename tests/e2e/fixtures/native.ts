@@ -19,6 +19,8 @@ export interface GpuFixture {
   probeFailure?: 'dxc' | 'queue_oom' | 'fail_fast' | 'crash';
 }
 export interface Scenario {
+  /** Explicitly simulate only the mask worker's selection, before inversion and corrections. */
+  maskFixture?: boolean;
   name: string; inputs: Media[]; allowedOperations?: string[]; multipleGpus?: boolean; cpuColmap?: boolean; sharedJsonReaders?: boolean;
   gpuMemoryMib?: (number | null)[];
   legacyBrush?: boolean;
@@ -27,12 +29,13 @@ export interface Scenario {
   geometry?: boolean; geometryWebgpu?: boolean; geometryBundled?: boolean; geometryCompute?: boolean;
   bundledBrushQuant16M8?: boolean;
   sogSh3Fixture?: boolean;
+  reviewFixture?: boolean;
   assistanceUnavailable?: boolean;
   startupWhileChecking?: boolean;
   faults?: { operation: string; occurrence: number; outcome: 'success' | 'geometry' | 'mapper_bad_pair' | 'mapper_rejected_success'
     | 'mapper_empty_then_valid' | 'mapper_empty_only' | 'mapper_dangling_empty' | 'mapper_broken_nonempty'
     | 'truncated_matrix' | 'damaged_prior_group'
-    | 'disconnected_matches' | 'oom' | 'oom_unknown' | 'oom_legacy' | 'export' | 'crash' | 'io' | 'zero' | 'webgpu_incompatible' | 'geometry_incompatible' | 'geometry_oom' | 'dxc' | 'queue_oom' | 'fail_fast' | 'native_failed' | 'io_then_incompatible'; gate?: string; cpuPreflightMs?: number; gpuProbeMs?: number; registered?: number; task?: number; source?: string; registeredBySource?: Record<string, number> }[];
+    | 'disconnected_matches' | 'oom' | 'oom_unknown' | 'oom_legacy' | 'export' | 'crash' | 'io' | 'zero' | 'webgpu_incompatible' | 'geometry_incompatible' | 'geometry_oom' | 'dxc' | 'queue_oom' | 'fail_fast' | 'native_failed' | 'io_then_incompatible'; gate?: string; cpuPreflightMs?: number; gpuProbeMs?: number; trainingIteration?: number; registered?: number; task?: number; source?: string; registeredBySource?: Record<string, number> }[];
   barriers?: BarrierRule[];
   lateEvent?: { id: string; task: number; operation: string };
 }
@@ -119,7 +122,8 @@ const operations = [
 const workspace = path.resolve('.');
 // Launch the binaries built by this invocation, including when Cargo uses a
 // shared target directory. A stale executable can otherwise pass recipe tests.
-export const e2eExecutable = (name: 'ooo-splat-e2e' | 'splatstudio-e2e') =>
+type CliBinary = 'splatstudio-e2e' | 'ooosplat-e2e';
+export const e2eExecutable = (name: 'ooo-splat-e2e' | CliBinary) =>
   path.resolve(workspace, process.env.CARGO_TARGET_DIR || 'src-tauri/target', 'debug', `${name}.exe`);
 async function freePort() {
   const server = net.createServer();
@@ -138,6 +142,28 @@ export class NativeApp {
   private readonly configuredAssistance = new Set<string>();
   constructor(public root: string, private token: string, private playwright: typeof import('@playwright/test').chromium,
     private geometryAvailable = false, private keepMissingVideos = false) {}
+  async runCli(args: string[], binary: CliBinary = 'splatstudio-e2e') {
+    if (await readFile(path.join(this.root, '.owner'), 'utf8') !== this.token) {
+      throw new Error('CLI test-root ownership mismatch');
+    }
+    // Only use the built test clients. Never resolve a command via PATH or
+    // supply the desktop's CDP port. The session is bound by ROOT + TOKEN.
+    const temp = path.join(this.root, 'temp');
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^OOOSPLAT_/i.test(key)));
+    const child = spawn(e2eExecutable(binary), args, {
+      cwd: this.root, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...env, OOOSPLAT_E2E_ROOT: this.root, OOOSPLAT_E2E_TOKEN: this.token,
+        TEMP: temp, TMP: temp, TMPDIR: temp },
+    });
+    let stdout = '', stderr = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    return { code, stdout, stderr, output: stdout + stderr };
+  }
   async start(waitForAssistance = true) {
     const port = await freePort();
     this.process = spawn(e2eExecutable('ooo-splat-e2e'), [], {
@@ -346,10 +372,11 @@ export class NativeApp {
     this.process = null;
   }
 }
-export const test = base.extend<{ app: NativeApp; scenario: Scenario; keepMissingVideos: boolean }>({
+export const test = base.extend<{ app: NativeApp; scenario: Scenario; keepMissingVideos: boolean; startClosed: boolean }>({
   scenario: [{ name: 'ordinary', inputs: [{ name: 'photos', kind: 'images' }] }, { option: true }],
   keepMissingVideos: [false, { option: true }],
-  app: async ({ playwright, scenario, keepMissingVideos }, use, info) => {
+  startClosed: [false, { option: true }],
+  app: async ({ playwright, scenario, keepMissingVideos, startClosed }, use, info) => {
     test.skip(process.platform !== 'win32', 'Native E2E requires Windows WebView2');
     const token = randomUUID();
     const root = path.join(workspace, '.cache/e2e/runs', `${info.workerIndex}-${token}`);
@@ -364,7 +391,7 @@ export const test = base.extend<{ app: NativeApp; scenario: Scenario; keepMissin
     await writeFile(path.join(root, 'scenario.json'), JSON.stringify({ ...nativeScenario, allowedOperations: scenario.allowedOperations ?? (scenario.geometry ? [...operations, 'brush:help', 'inference:predict', 'inference:check-predict', ...(scenario.geometryBundled ? ['inference:probe', 'inference:check-probe'] : []), 'colmap:image_undistorter', ...(scenario.geometryCompute ? ['geometry:free_space', 'geometry:votes', 'geometry:check-pair'] : [])] : operations) }, null, 2));
     const app = new NativeApp(root, token, playwright.chromium, Boolean(scenario.geometry && !assistanceUnavailable), keepMissingVideos);
     try {
-      await app.start(!startupWhileChecking);
+      if (!startClosed) await app.start(!startupWhileChecking);
       await use(app);
     } finally {
       if (app.browser) {

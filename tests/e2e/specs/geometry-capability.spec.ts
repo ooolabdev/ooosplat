@@ -4,6 +4,7 @@ import type { GenerationInputs, InputsInspection, MaterialInput } from '../../..
 import type { GenerationPolicy } from '../../../src/types/pipeline';
 import type { StartReceipt } from '../../../src/types/tasks';
 import path from 'node:path';
+import { expandStep, expectCollapsedSteps, expectTaskConfiguration, runSteps } from './desktop-projects';
 
 const photos = { name:'photos', kind:'images' as const, count:30, width:128, height:96 };
 const base = { inputs:[photos], geometry:true, geometryWebgpu:true, geometryCompute:true };
@@ -77,7 +78,7 @@ test.describe('device capability cache',()=>{
     const before = await app.snapshot();
     expect(before.calls.filter(c=>c.operation==='check-predict').map(c=>c.capabilityRequest.device.kind)).toEqual(['webgpu','cpu']);
     expectCapabilitySequence(before, ['success', 'success']);
-    await app.page.locator('.new-task-group .group-add-action').click();
+    await app.page.locator('.projects-pane .new-task-group .group-add-action').click();
     await expect(selector(app)).toHaveAttribute('data-device-id','e2e-gpu-0');
     await expect(toggle(app)).toHaveAttribute('aria-checked','false');
     await expect(status(app)).toContainText('使用 E2E GPU 0');
@@ -244,7 +245,7 @@ test.describe('ordinary generation while checking',()=>{
     const done=await app.waitTerminal();
     expect(done.calls.filter(c=>c.operation==='predict')).toHaveLength(0);
     expect(app.project(done).state.generationPolicy.geometryAssistanceEnabled).toBe(false);
-    await app.page.locator('.new-task-group .group-add-action').click();
+    await app.page.locator('.projects-pane .new-task-group .group-add-action').click();
     await expect(selector(app)).toHaveAttribute('data-device-id','e2e-gpu-0');
     await expect(toggle(app)).toBeEnabled();
     const retried=(await app.snapshot()).calls.filter(c=>c.operation==='check-predict');
@@ -341,8 +342,8 @@ test.describe('early interruption of a qualified generation',()=>{
     expect(route).toMatchObject({device:{kind:'webgpu',index:3},compute:'webgpu',selection:{localDeviceId:'e2e-gpu-0'}});
     await app.cancelTask();const cancelled=await app.waitTerminal('cancelled');
     await app.stop();await app.start();
-    await expect(app.page.locator('#new-task-group-content .project-row').first()).toHaveAttribute('aria-pressed','true');
-    await expect(app.page.locator('#new-task-group-content .project-row').first()).not.toHaveAttribute('data-task-id',app.taskId);
+    await expect(app.page.locator('.projects-pane .new-task-group .project-row[data-draft-id]').first()).toHaveAttribute('aria-pressed','true');
+    await expect(app.page.locator('.projects-pane .new-task-group .project-row[data-draft-id]').first()).not.toHaveAttribute('data-task-id',app.taskId);
     const restarted=await app.snapshot();
     expectStartupCapabilityChecks(cancelled,restarted,['brush:help','inference:check-predict','geometry:check-pair']);
     await app.continueTask();
@@ -355,6 +356,17 @@ test.describe('early interruption of a qualified generation',()=>{
     await app.selectTask();
     await expect(app.page.locator('.project-detail-stats')).toHaveCSS('border-bottom-color','rgba(0, 0, 0, 0)');
     await expect(app.page.locator('.project-detail-stats + .project-configuration-detail')).toHaveCSS('margin-top','20px');
+    await expectCollapsedSteps(app);
+    const ref = await app.reference();
+    const config = await expectTaskConfiguration(app, ref.taskId, 'photos', 'balanced');
+    const assistance = config.getByRole('switch', { name: '深度与法线辅助', exact: true });
+    await expect(assistance).toBeDisabled();
+    await expect(assistance).toHaveAttribute('aria-checked', 'true');
+    await expect(app.page.locator('.shared-task-detail .generation-hardware-section')).toHaveCount(0);
+    const training = await expandStep(runSteps(app, ref, 'trainingSplats'));
+    await expect(training.locator('.step-notes')).toContainText('E2E GPU 0');
+    await expect(training.locator('.step-notes')).toContainText('深度与法线辅助已开启');
+    await expect(config.getByRole('combobox', { name: '使用显卡', exact: true })).toHaveCount(0);
     await expect(app.page.locator('.shared-task-detail .generation-hardware-states')).toHaveCount(0);
   });
 });

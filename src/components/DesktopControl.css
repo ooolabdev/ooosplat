@@ -1,0 +1,182 @@
+.topbar { container: title-bar / inline-size; position: relative; }
+.desktop-control {
+  position: absolute;
+  z-index: 23;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  display: flex;
+  align-items: center;
+  user-select: none;
+}
+
+/* Anchor only the switch to the window center. Connection notices and
+   native titlebar buttons have different widths across platforms. */
+.control-pair {
+  display: grid;
+  position: relative;
+  grid-template-columns: 1fr 1fr;
+  min-width: 182px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--border-control, var(--line));
+  background: color-mix(in srgb, var(--ink) 7%, var(--control-surface));
+  box-shadow: inset 0 1px 2px rgb(18 31 51 / 8%);
+}
+.control-pair::before {
+  content: ""; position: absolute; inset: 2px auto 2px 2px;
+  width: calc(50% - 2px); border-radius: inherit;
+  background: var(--accent-fill); box-shadow: 0 2px 6px rgb(23 92 220 / 23%);
+  transition: transform 180ms cubic-bezier(.2,.8,.2,1);
+}
+.control-pair:not(:has([aria-pressed=true]))::before { display: none; }
+.control-pair:has(button:last-child[aria-pressed=true])::before { transform: translateX(100%); }
+.control-pair button {
+  position: relative;
+  height: 24px;
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: inherit;
+  padding: 0 9px;
+  font: 600 11.5px/1.25 var(--font-sans);
+  white-space: nowrap;
+  cursor: pointer;
+  background: transparent;
+  color: var(--text-secondary, #515b6d);
+}
+.control-pair button:hover:not([aria-disabled=true]):not([aria-pressed=true]) { color: var(--ink); }
+.control-pair button[aria-pressed=true] { color: white; }
+.control-pair button[aria-disabled=true] { cursor: default; }
+.control-pair svg { stroke-width: 1.8; flex: none; }
+@media (prefers-reduced-motion: reduce) {
+  .control-pair::before { transition: none; }
+}
+@container title-bar (max-width: 900px) {
+  .topbar .version-tag { display: none; }
+  .desktop-control .desktop-agent-connection { font-size: 11px; }
+}
+@container title-bar (max-width: 760px) {
+  .control-pair { min-width: 146px; }
+  .control-pair button { padding-inline: 6px; }
+  .control-pair svg { display: none; }
+  .topbar .window-control { width: 34px; }
+}
+@container title-bar (max-width: 665px) {
+  .desktop-control .desktop-agent-connection { font-size: 0; gap: 0; }
+  .topbar-actions > .settings-action, .topbar-actions .engine-summary { width: 26px; }
+}
+.desktop-agent-connection {
+  position: absolute;
+  right: calc(100% + 12px);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary, #515b6d);
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.desktop-agent-connection::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--faint);
+}
+.desktop-agent-connection[data-agent-connection="connected"]::before { background: var(--green); }
+.desktop-agent-connection[data-agent-connection="offline"]::before { background: var(--amber); }
+
+.control-pair button:focus-visible, .desktop-confirm button:focus-visible,
+.takeover-choices button:focus-visible, .step-toggle:focus-visible,
+.reconstruction-candidates :focus-visible, .execution-list :focus-visible {
+  outline: 2px solid var(--focus-ring, var(--blue));
+  outline-offset: 1px;
+}
+.takeover-choices {
+  position: absolute;
+  z-index: 26;
+  top: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: 284px;
+  display: grid;
+  grid-template-columns: minmax(0,1fr) auto;
+  align-items: center;
+  padding: 7px;
+  background: var(--raised-surface, var(--input-surface));
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 8px 28px rgb(19 26 39 / 14%);
+}
+.takeover-choices strong { padding-left: 9px; font-size: 13px; }
+.takeover-choices p {
+  grid-column: 1 / -1;
+  margin: 0 0 4px;
+  padding: 0 9px 11px;
+  color: var(--muted);
+  font-size: 12px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  border-bottom: 1px solid var(--line-faint);
+}
+.takeover-choices button {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 36px;
+  padding: 0 9px;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  color: var(--ink);
+  font-size: 13px;
+  cursor: pointer;
+}
+.takeover-choices button svg { width: 16px; }
+.takeover-choices .takeover-cancel {
+  grid-column: 2;
+  grid-row: 1;
+  min-height: 28px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.takeover-choices button:hover, .takeover-choices button:focus-visible { background: var(--inset-surface); }
+.takeover-choices .takeover-stop, .desktop-confirm [role="alert"] { color: var(--danger-text, var(--red)); }
+.desktop-confirm {
+  width: min(420px, calc(100vw - 48px));
+  padding: 22px 24px 20px;
+  color: var(--ink);
+  background: var(--raised-surface, var(--input-surface));
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: 0 18px 64px rgb(9 17 31 / 24%);
+}
+.desktop-confirm::backdrop { background: rgb(16 23 36 / 42%); }
+.desktop-confirm h2 { font: 650 17px/1.45 var(--font-sans); }
+.desktop-confirm p { margin: 10px 0 0; font-size: 13px; line-height: 1.6; color: var(--text-secondary, #515b6d); overflow-wrap: anywhere; }
+.desktop-confirm footer { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 22px; }
+.desktop-confirm button {
+  padding: 0 14px;
+  min-height: 32px;
+  color: var(--ink);
+  background: transparent;
+  border: 1px solid var(--line-dark);
+  border-radius: 7px;
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.desktop-confirm button:enabled:hover { background: var(--inset-surface); }
+.desktop-confirm [data-confirm-candidate]:not(.takeover-stop) {
+  background: var(--accent-fill);
+  border-color: var(--accent-fill);
+  color: white;
+}
+.desktop-confirm [data-confirm-candidate]:not(.takeover-stop):enabled:hover { background: var(--accent-pressed); }
+.desktop-confirm .takeover-stop { color: var(--danger-text, var(--red)); border-color: currentColor; }
+.desktop-confirm .takeover-stop:enabled:hover { background: var(--tint-danger, #fff2ef); }

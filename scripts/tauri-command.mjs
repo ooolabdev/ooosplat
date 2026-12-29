@@ -66,11 +66,12 @@ if (isEntryPoint()) {
     // starting Tauri/Cargo; never modify the user's global environment.
     for (const key of ["TEMP", "TMP"]) if (overrides[key]) mkdirSync(overrides[key], { recursive: true });
     Object.assign(process.env, overrides);
-    // Only the ordinary local Windows entry manages its prerequisites. Leave
-    // explicit CLI options, custom runtimes, packaging and CI alone.
-    if (process.platform === "win32" && process.arch === "x64" && args.length === 1 && isLocalDev(args, process.env)) {
-      const { prepareDev } = await import("./prepare-dev.mjs");
-      prepareDev(workspace);
+    // Plain local dev needs the bundled command clients. Only Windows x64
+    // bootstraps engine and npm prerequisites. Never override explicit options.
+    if (args.length === 1 && isLocalDev(args, process.env)) {
+      const { prepareDev, prepareDesktopCommands } = await import("./prepare-dev.mjs");
+      if (process.platform === "win32" && process.arch === "x64") prepareDev(workspace);
+      prepareDesktopCommands(workspace);
     }
     // Run the installed CLI's normal entry point in this same process. This
     // preserves argument handling, console/signals and the exit behavior.

@@ -5,7 +5,9 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { useI18n } from '../i18n';
+import { localizePipelineMessage, useI18n } from '../i18n';
+import { pipelineErrorMessage } from '../lib/pipelineError';
+import { isTaskAdmissionConflict } from '../lib/taskAdmission';
 import { pauseModel, requireMaskModels, useMaskModels } from '../lib/maskModels';
 import { aiLayer, targetKey } from '../lib/materialMasks';
 import type { InputSource, MaskRecipe, MaskTarget, MaskRole, MaskSource, MaterialMasks } from '../types/inputs';
@@ -20,6 +22,7 @@ import { presetOf, presetTarget, ready, targetOf, useMaskRecipe, type Preset } f
 import './maskEditor.css';
 
 export interface PreviewSource {
+  controlRevision?: number;
   source: InputSource; identity: string; count: number; frames?: number[]; panorama?: boolean;
   gpu?: GpuSelection | null; rigSide?: number;
 }
@@ -35,7 +38,9 @@ interface Props {
 }
 
 export function MaskEditor({ material, role, source, selection, onSave, onSwitch, onClose }: Props) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const controlError = (error: unknown) => isTaskAdmissionConflict(error)
+    ? localizePipelineMessage(locale, pipelineErrorMessage(error) ?? t('parts.busy')) : null;
   const dialog = useRef<HTMLDialogElement>(null);
   const foreground = role === 'foreground';
   const initial=aiLayer(source);
@@ -85,7 +90,9 @@ export function MaskEditor({ material, role, source, selection, onSave, onSwitch
     });
   }
   function requestError(e: unknown, failed?:number) {
-    const issue=e instanceof Error?e.message:String(e);
+    const conflict=controlError(e);
+    if (conflict) { setError(conflict); return; }
+    const issue=pipelineErrorMessage(e) ?? String(e);
     if(failed===undefined && issue.includes('未找到目标'))flag(true);
     const reason=t(issue.includes('未找到目标')?'ai.empty':issue.includes('已发生变化')?'ai.changed'
       :issue==='invalid'||issue.includes('安装或修复')?'ai.missing'
@@ -177,7 +184,7 @@ export function MaskEditor({ material, role, source, selection, onSave, onSwitch
         aria-label={label} title={label} aria-pressed={tool===id} onClick={()=>setTool(id)}>
       <Icon size={15}/><span>{label}</span></button>;
   }
-  const status=viewError ? t(String(viewError).includes('已发生变化')?'ai.changed':'ai.readFailed') :
+  const status=viewError ? controlError(viewError) ?? t(pipelineErrorMessage(viewError)?.includes('已发生变化')?'ai.changed':'ai.readFailed') :
     error ?? (merged&&custom.error?t('ai.customError'):empty?t('ai.empty'):null);
   const hasDownload=transfer?.action==='download' && (batch.running || preview.busy || saving);
   const loading=preview.busy || (merged && custom.hasCustom && !custom.mask && !custom.error);
