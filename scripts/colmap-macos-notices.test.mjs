@@ -11,6 +11,19 @@ const common = path.join(workspace, "scripts", "colmap-macos-common.sh");
 const bash = process.env.OOOSPLAT_TEST_BASH || "bash";
 const bashTest = spawnSync(bash, ["--version"], { windowsHide: true }).status === 0 ? test : test.skip;
 const portable = file => file.replaceAll("\\", "/");
+
+bashTest("macOS release without extra formulae does not touch Homebrew or require ccache", () => {
+  const result = spawnSync(bash, ["-c", `
+    uname() { case "$1" in -s) echo Darwin;; -m) echo arm64;; *) return 1;; esac; }
+    brew() { echo "unexpected brew call" >&2; return 97; }
+    git() { echo "unexpected git call" >&2; return 98; }
+    ccache() { echo "unexpected ccache call" >&2; return 99; }
+    source ./scripts/setup-macos-build-deps.sh
+  `], { cwd: workspace, windowsHide: true, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /No Homebrew formulae required/);
+});
+
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ooosplat-macos-notices-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

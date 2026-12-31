@@ -253,11 +253,13 @@ mod tests {
             "runtimeLibraries":[asset("dep")],
             "models":{(inference::MOGE2_MODEL_ID):{
                 "graphs":{"geometry":{"path":"graph", "sha256":inference::MOGE2_SHA256}},
-                "auxiliary":[asset("aux")]
+                "auxiliary":[asset("model-auxiliary")]
             }}
         });
         fs::write(&manifest, data.to_string()).unwrap();
-        for name in ["worker", "runtime", "brush", "dep", "aux", "graph"] {
+        // AUX is a reserved device name on Windows outside verbatim paths.
+        let dependencies = ["worker", "runtime", "brush", "dep", "model-auxiliary"];
+        for name in dependencies.into_iter().chain(["graph"]) {
             fs::write(root.join(name), b"x").unwrap();
         }
         assert!(inspect(&manifest, &brush).is_err());
@@ -270,7 +272,7 @@ mod tests {
         assert_eq!(preview.provider, Provider::Cpu);
         assert_eq!(preview.state, State::Ready);
         assert!(!preview.gpu_compute);
-        for name in ["worker", "runtime", "brush", "dep", "aux"] {
+        for name in dependencies {
             fs::write(root.join(name), []).unwrap();
             assert!(inspect(&manifest, &brush).is_err(), "{name}");
             fs::write(root.join(name), b"x").unwrap();

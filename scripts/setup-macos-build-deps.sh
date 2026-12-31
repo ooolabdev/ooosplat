@@ -8,7 +8,20 @@ fi
 
 workspace="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 manifest="$workspace/engines/manifest.macos.json"
-core_commit="$(node -e 'process.stdout.write(require(process.argv[1]).buildEnvironment.homebrewCoreCommit.toLowerCase())' "$manifest")"
+# FFmpeg invokes clang directly. Brush and COLMAP use pinned releases. Avoid
+# updating Homebrew or installing a compiler cache when no formula is needed.
+core_commit="$(node -e '
+  const { buildTools, runtimeFormulae, homebrewCoreCommit } = require(process.argv[1]).buildEnvironment;
+  if (!Array.isArray(buildTools) || !Array.isArray(runtimeFormulae)) throw new Error("Invalid build dependencies");
+  if (buildTools.length || runtimeFormulae.length) {
+    if (!/^[0-9a-f]{40}$/i.test(homebrewCoreCommit)) throw new Error("Invalid Homebrew/core revision");
+    process.stdout.write(homebrewCoreCommit.toLowerCase());
+  }
+' "$manifest")"
+if [[ -z "$core_commit" ]]; then
+  echo "No Homebrew formulae required by the macOS engine manifest."
+  exit 0
+fi
 build_tools=()
 while IFS= read -r formula; do
   build_tools+=("$formula")
@@ -34,8 +47,9 @@ git -C "$core_repository" fetch origin "$core_commit" --depth=1
 # (for example Formula/r/rustup.rb). The runner is disposable, so discard
 # those image-local changes before pinning homebrew/core for reproducibility.
 git -C "$core_repository" checkout --force --detach "$core_commit"
-brew install "${build_tools[@]}"
-ccache --set-config=max_size=2G
+if ((${#build_tools[@]})); then
+  brew install "${build_tools[@]}"
+fi
 
 # The macOS Alpha targets the same macOS 15 generation as the pinned runner,
 # so pinned arm64 bottles are valid build inputs. Runtime dylibs are copied into

@@ -8,9 +8,7 @@
     "runner": "macos-15",
     "homebrewCoreCommit": "67A856E0A75FE0E5A822AE2D5A53538403AED8AE",
     "usePinnedHomebrewBottles": true,
-    "buildTools": [
-      "ccache"
-    ],
+    "buildTools": [],
     "runtimeFormulae": []
   },
   "distribution": {
