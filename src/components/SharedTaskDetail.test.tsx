@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LanguageProvider } from '../i18n';
+import type { ExecutionRecord } from '../app/executionHistory';
 import { mergeTask, type SharedTask, type TaskReview } from '../types/tasks';
 import type { GpuSelection, ProjectSummary, ReshootRecipeSummary } from '../types/pipeline';
 
@@ -178,16 +179,63 @@ describe('reconstruction stop points and origin', () => {
     registeredImages: 20, points3D: 320, overrides: { matching: 'sequential' } };
   const alternative: desktop.ReconstructionCandidate = { ...original, id: 'b', status: 'candidate', registeredImages: 26 };
   const list: desktop.ReconstructionList = { active: 'a', revision: 4, candidates: [original, alternative] };
-  const show = async (changes: Partial<SharedTask> = {}, revision = 9, canDecide = true) => {
+  const show = async (changes: Partial<SharedTask> = {}, revision = 9, canDecide = true, recovery = false) => {
     const value = task({ status: 'waiting', substage: 'reconstruction', stage: 'reconstructing',
       project_id: project.id, input_type: 'images', input_path: 'photos', ...changes });
     await act(async () => root.render(<LanguageProvider><SharedTaskDetail task={value} project={project} onResume={resume}
-      showRuntimePanel={false} controlRevision={revision} canDecide={canDecide} /></LanguageProvider>));
+      showRuntimePanel={false} controlRevision={revision} canDecide={canDecide}
+      externalError={recovery ? '缺少文件' : undefined} externalErrorCode={recovery ? 'ARTIFACT_INVALID' : undefined} /></LanguageProvider>));
   };
   const click = async (selector: string) => {
     await act(async () => container.querySelector<HTMLButtonElement>(selector)!.click());
   };
   afterEach(() => { vi.restoreAllMocks(); });
+  it.each([false, true])('pins rapid recovery across a pending refresh (removed=%s)', async removed => {
+    const read = vi.spyOn(desktop, 'listReconstructionCandidates').mockResolvedValue(list);
+    const decision = vi.spyOn(desktop, 'decideReconstructionCandidate');
+    const inspect = vi.spyOn(desktop, 'inspectReconstructionCandidate').mockResolvedValue({
+      ...alternative, revision: 5, registered: [{name:'frame_000123.png', cameraId:1, center:[1,2,3]}],
+      sourceNames: { 'frame_000123.png': 'flowers.png' },
+    });
+    await show();
+    let complete!: (result: desktop.ReconstructionList) => void;
+    read.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+    await show({}, 9, true, true);
+    await click('.recovery-action');
+    expect(inspect).not.toHaveBeenCalled();
+    const next = { ...alternative, id: removed ? 'c' : 'b', revision: 5 };
+    await act(async () => complete({ active:'a', revision:5, candidates:[original, next] }));
+    if (removed) {
+      expect(container.textContent).toContain('该版本已不可用');
+      expect(container.querySelector('details[open]')).toBeNull();
+      expect(inspect).not.toHaveBeenCalled();
+    } else {
+      expect(document.activeElement).toBe(container.querySelector('[data-candidate-id="b"] summary'));
+      expect(container.textContent).toContain('flowers.png');
+      expect(container.textContent).not.toContain('frame_000123');
+      read.mockResolvedValue({ active:'a', revision:6, candidates:[original, next] });
+      await click('.reconstruction-candidates .refresh-action');
+      expect(container.querySelector('[data-candidate-id="b"] details[open]')).not.toBeNull();
+      expect(container.querySelector<HTMLButtonElement>('[data-candidate-id="b"] [data-candidate-action="adopt"]')?.disabled).toBe(true);
+    }
+    expect(decision).not.toHaveBeenCalled();
+    expect(resume).not.toHaveBeenCalled();
+  });
+  it('disarms an open decision if a delayed inspection rejects that version', async () => {
+    vi.spyOn(desktop, 'listReconstructionCandidates').mockResolvedValue(list);
+    const decide = vi.spyOn(desktop, 'decideReconstructionCandidate');
+    let fail!: (reason: Error) => void;
+    vi.spyOn(desktop, 'inspectReconstructionCandidate').mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    await show();
+    await click('[data-candidate-id="b"] summary');
+    await click('[data-candidate-action="adopt"]');
+    expect(container.querySelector('.candidate-decision')).not.toBeNull();
+    await act(async () => fail(new Error('ARTIFACT_INVALID')));
+    expect(container.querySelector('.candidate-decision')).toBeNull();
+    expect(container.querySelector<HTMLButtonElement>('[data-candidate-action="adopt"]')!.disabled).toBe(true);
+    expect(decide).not.toHaveBeenCalled();
+  });
+
   it('preserves candidate inspection and cancels a manual decision when review takes over', async () => {
     vi.spyOn(desktop, 'listReconstructionCandidates').mockResolvedValue(list);
     const decide = vi.spyOn(desktop, 'decideReconstructionCandidate');
@@ -629,23 +677,68 @@ describe('restored shared task detail', () => {
     };
     await render(input);
     assertSource();
-    expect(config().querySelectorAll('.quality-option:disabled')).toHaveLength(3);
-    expect(config().querySelector('.quality-option[aria-checked=true]')?.textContent).toContain('均衡');
+    expect(config().querySelectorAll('.quality-option:disabled')).toHaveLength(4);
+    expect(config().querySelector('.quality-option[aria-checked=true]')?.textContent).toContain('平衡');
     expect(config().querySelectorAll('.planner-switch:disabled, .geometry-assistance-switch:disabled')).toHaveLength(2);
     expect(config().querySelector('.generation-hardware-section')).toBeNull();
 
     const withAgent = { ...input, runs: [{ ...input.runs![0], agent_created: true }, input.runs![1]] };
     await render(withAgent);
     assertSource();
-    expect(config().querySelector('.quality-settings, .planner-switch, .geometry-assistance-switch')).toBeNull();
+    expect(config().querySelectorAll('.quality-option:disabled')).toHaveLength(4);
+    expect(config().querySelector('[role=radio][aria-checked=true]')?.textContent).toBe('平衡');
+    expect(config().querySelector('.more-settings-button, .planner-switch, .geometry-assistance-switch')).toBeNull();
     expect(config().querySelectorAll('.generation-hardware-section')).toHaveLength(1);
     expect(container.querySelector('.execution-row .by-agent')).toBeNull();
-    if (status === 'completed') {
-      const grade = () => container.querySelector('.model-metrics > div:last-child dd')?.textContent;
-      expect(grade()).toBe('均衡');
-      await render({ ...withAgent, custom_training: true });
-      expect(grade()).toBe('自定义');
-    }
+    const grade = () => container.querySelector('.model-metrics > div:last-child dd')?.textContent;
+    if (status === 'completed') expect(grade()).toBe('平衡');
+    await render({ ...withAgent, custom_training: true });
+    expect(config().querySelector('[role=radio][aria-checked=true]')?.textContent).toBe('自定义');
+    if (status === 'completed') expect(grade()).toBe('自定义');
+    await render({ ...input, custom_training: true });
+    expect(config().querySelector('[role=radio][aria-checked=true]')?.textContent).toBe('自定义');
+    expect(config().querySelectorAll('.generation-hardware-section')).toHaveLength(1);
+  });
+
+  it('shows only the selected manual retraining as active and restores its published custom result', async () => {
+    const saved = task({ status: 'completed', stage: 'completed', source: 'gui', project_id: project.id,
+      custom_training: false, display_progress: 100 });
+    const active: ExecutionRecord = {
+      key: 'operation:retrain', operationId: 'retrain', source: 'gui', summary: 'brush',
+      taskId: null, runId: null, projectId: project.id, startedAt: '2026-10-06T00:02:00Z', endedAt: null,
+      kind: 'training', status: 'running', progress: 63.5, error: null, manualGeneration: true,
+    };
+    const onCancel = vi.fn();
+    const renderHistory = async (operation: ExecutionRecord | null, customTraining: boolean, adopted = false) => {
+      const records = operation && operation.projectId === project.id ? [operation] : [];
+      await act(async () => root.render(<LanguageProvider>
+        <SharedTaskDetail task={saved} project={adopted ? { ...project, adoptedArtifactId: 'new-model' } : project}
+          projectDetail={null} hardwareSelector={<button data-replace-gpu>Replace</button>}
+          history={{ projectId: project.id, active: operation, records,
+            canDecide: false, hasModel: true, customTraining, retrained: true,
+            engineSummary: 'COLMAP → Brush', onCancel, onRefresh: vi.fn() }} />
+      </LanguageProvider>));
+    };
+    await renderHistory(active, true);
+    expect(container.querySelector('.project-detail-stats, .project-model-summary, [data-replace-gpu]')).toBeNull();
+    expect(container.querySelector('.generation-hardware-section')).not.toBeNull();
+    expect(container.querySelector('.project-tier-method')?.textContent).toBe('COLMAP → Brush');
+    expect(container.querySelector('.quality-option[aria-checked=true]')?.textContent).toBe('自定义');
+    expect(container.querySelector('.live-heading .mono')?.textContent).toBe('63.5%');
+    await act(async () => container.querySelector<HTMLButtonElement>('.cancel-action')!.click());
+    expect(onCancel).toHaveBeenCalledOnce();
+    expect(mocks.cancel).not.toHaveBeenCalled();
+
+    await renderHistory(null, true);
+    expect(container.querySelector('.model-metrics > div:last-child dd')?.textContent).toBe('自定义');
+    expect(container.querySelector('.cancel-action, .generation-hardware-states')).toBeNull();
+    await renderHistory(null, true, true);
+    expect(container.querySelector('.project-model-summary .project-tier-line b')?.textContent).toBe('自定义');
+    await renderHistory({ ...active, projectId: 'other-project' }, false);
+    expect(container.querySelector('.model-metrics > div:last-child dd')?.textContent).toBe('平衡');
+    expect(container.querySelector('.quality-option[aria-checked=true]')?.textContent).toBe('平衡');
+    expect(container.querySelector('.generation-hardware-section')).not.toBeNull();
+    expect(container.querySelector('.cancel-action, .generation-hardware-states')).toBeNull();
   });
 
   it('starts a created task and cancels only the selected task/run identity', async () => {
@@ -802,7 +895,7 @@ describe('restored shared task detail', () => {
       expect(container.querySelector('.locked-setting')).not.toBeNull();
       expect(container.querySelectorAll('.execution-row[data-run-id]')).toHaveLength(1);
       await expandStage('trainingSplats');
-      expect(container.querySelector('.one-step')?.textContent).toContain('均衡');
+      expect(container.querySelector('.one-step')?.textContent).toContain('平衡');
     }
     await render(task({ status: 'interrupted', task_kind: 'reshoot' }));
     expect(container.querySelector('.locked-setting')).not.toBeNull();
@@ -821,7 +914,8 @@ describe('restored shared task detail', () => {
       expect(configuration.textContent).not.toContain(locale === 'zh-CN' ? '增量重建' : 'Incremental reconstruction');
       expect(configuration.textContent).not.toContain(locale === 'zh-CN' ? '允许失败后' : 'Allow a slower fallback');
       expect(configuration.querySelector('.locked-setting')).toBeNull();
-      expect(configuration.querySelectorAll('.quality-option, .planner-switch')).toHaveLength(4);
+      expect(configuration.querySelectorAll('.quality-option:disabled')).toHaveLength(4);
+      expect(configuration.querySelector('.planner-switch:disabled')).not.toBeNull();
       expect(mocks.detail).toHaveBeenCalledWith(project.id);
     }
   });
@@ -840,7 +934,8 @@ describe('restored shared task detail', () => {
     expect(configuration.textContent).not.toContain(locale === 'zh-CN' ? '允许失败后' : 'Allow a slower fallback');
     expect(configuration.querySelector('input[type="checkbox"]')).toBeNull();
     expect(configuration.querySelector('.locked-setting')).toBeNull();
-    expect(configuration.querySelectorAll('.quality-option, .planner-switch')).toHaveLength(4);
+    expect(configuration.querySelectorAll('.quality-option:disabled')).toHaveLength(4);
+    expect(configuration.querySelector('.planner-switch:disabled')).not.toBeNull();
     expect(configuration.textContent).toContain('E:\\Media\\orbit.mov');
     expect(reshootRecipe.options.allowFallback).toBe(true);
   });

@@ -4,17 +4,21 @@ import { taskBasename } from '../app/taskPresentation';
 import { displayPath } from '../lib/displayPath';
 import { MediaSourceStatus } from './MediaSourceStatus';
 import { FrameSamplingControl } from './FrameSamplingControl';
-import {MaterialInputs, materialMetadataSummary} from './MaterialInputs';
+import { MaterialInputs, materialMetadataSummary } from './MaterialInputs';
 import { MaterialMaskSelectors } from './MaterialMaskSelectors';
-import {FrameFpsControl} from './FrameFpsControl';
+import { FrameFpsControl } from './FrameFpsControl';
 import { GeometryAssistanceSwitch } from './GeometryAssistanceSwitch';
 import { HistoricalHardwarePanel } from './GenerationHardwarePanel';
+import { ProjectTier } from './ProjectTier';
 import { useState, type ReactNode } from 'react';
 import type { ColmapAccelerationStatus, DeviceGeometryCapability, FramePlan, GeometryRunObservation, GpuSelection, ImageSequenceInfo, InputType, Quality, ResolvedHardwareSummary, RuntimeEstimate, VideoInfo } from '../types/pipeline';
 
 export interface TaskConfigurationProps {
   agentInvolved?: boolean;
-  inputs?:import('../types/inputs').SavedInputs|null;
+  customTraining?: boolean;
+  engineSummary?: string;
+  retrained?: boolean;
+  inputs?: import('../types/inputs').SavedInputs | null;
   gpsAssistance?: import('../types/inputs').GpsAssistanceSummary | null;
   generationPolicy?: import('../types/pipeline').GenerationPolicy | null;
   geometryAssistanceEffective?: boolean | null;
@@ -78,16 +82,23 @@ function savedFramePlan(frames: import('../types/inputs').SavedInputs['sources']
   };
 }
 
-export function TaskConfiguration({ agentInvolved, inputs,gpsAssistance = inputs?.gpsAssistance,generationPolicy, geometryAssistanceEffective, automaticallyRetried, sourcePath, projectsRoot, inputType, quality, plannerEnabled, completed, active = false, acceleration, resolvedHardware, savedSelection, geometryObservation, geometryCapability, onGeometryRefresh, hardwareSelector, selectionAcceleration, video, imageSequence, inheritedFrom, videoProjection, inputProjection, reshootRecipe }: TaskConfigurationProps) {
-  const { t } = useI18n();
-  const [samplingOpen,setSamplingOpen]=useState(false);
+export function TaskConfiguration({
+  agentInvolved, customTraining, engineSummary, retrained, inputs, gpsAssistance = inputs?.gpsAssistance,
+  generationPolicy, geometryAssistanceEffective, automaticallyRetried, sourcePath, projectsRoot, inputType,
+  quality, plannerEnabled, completed, active = false, acceleration, resolvedHardware, savedSelection,
+  geometryObservation, geometryCapability, onGeometryRefresh, hardwareSelector, selectionAcceleration,
+  video, imageSequence, inheritedFrom, videoProjection, inputProjection, reshootRecipe,
+}: TaskConfigurationProps) {
+  const { locale, t } = useI18n();
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const geometryEnabled = geometryAssistanceEffective ?? generationPolicy?.geometryAssistanceEnabled;
   const onlyNormals = savedNormalsOnly(inputs, geometryObservation, video, imageSequence);
-  const showDevice = agentInvolved || hardwareSelector || (!completed && !active && (resolvedHardware || savedSelection));
+  const compact = Boolean(agentInvolved || retrained || customTraining);
+  const showDevice = compact || hardwareSelector || (!completed && !active && (resolvedHardware || savedSelection));
   const visibleSourcePath = displayPath(sourcePath);
   const visibleProjectsRoot = displayPath(projectsRoot);
   const savedAnalyses = Object.fromEntries((inputs?.sources ?? []).map(source => [source.id, {
-    id: source.id, identity: source.identity, video: source.video,
+    id: source.id, identity: source.identity, video: source.video, name: source.names?.[0],
     imageSequence: source.imageSequence ?? null, dimensions: source.dimensions,
     plan: savedFramePlan(source.frames),
     gpsDetected: gpsAssistance?.detectedSourceIds.includes(source.id),
@@ -95,7 +106,20 @@ export function TaskConfiguration({ agentInvolved, inputs,gpsAssistance = inputs
     projectionDetection: { sourceIdentity: source.identity, confirmedErp: source.projection === 'equirectangular',
       supportedErp: source.projection === 'equirectangular', requiresChoice: false, reason: '', previewJpeg: [] },
   }]));
-  const savedVideoMaterials=inputs?.request.mode==='materials'?inputs.request.items.flatMap(item=>{const source=inputs.sources.find(value=>value.id===item.id);if(!source?.video)return[];const defaultTarget={fast:6,balanced:8,high:12}[quality];const target=generationPolicy?.frameSamplingFps??(generationPolicy?.frameSamplingRatio!=null&&inputs.sources.filter(value=>value.video).length===1?generationPolicy.frameSamplingRatio*source.video.fps:null)??Math.min(defaultTarget,source.video.fps);const policyVersion=generationPolicy?.version??0;return[{id:item.id,name:source.names[0]??item.id,video:source.video,plan:savedFramePlan(source.frames),frameSamplingRange:null,removalFps:policyVersion>=5?(item.frameRemovalFps??null):Math.max(.1,source.video.fps-Math.min(source.video.fps,target)),defaultRemovalFps:policyVersion===5?defaultTarget:policyVersion>=6?undefined:Math.max(.1,source.video.fps-Math.min(source.video.fps,defaultTarget))}];}):[];
+  // A historical frame plan is authoritative. A preset cannot reconstruct a missing plan.
+  const savedVideoMaterials = inputs?.request.mode === 'materials' ? inputs.request.items.flatMap(item => {
+    const source = savedAnalyses[item.id];
+    if (!source?.video) return [];
+    const name = source.name || (item.source.kind === 'video' ? taskBasename(item.source.path) : t('inputs.video'));
+    return [{ id: item.id, name, video: source.video, plan: source.plan, removalFps: item.frameRemovalFps ?? null }];
+  }) : [];
+  const legacyVideo = !inputs && inputType === 'video' && generationPolicy && video && Number.isFinite(video.fps) && video.fps > 0
+    ? video : null;
+  const savedFps = generationPolicy?.frameSamplingFps;
+  const legacyRatio = legacyVideo && savedFps != null && Number.isFinite(savedFps) && savedFps > 0
+    ? Math.min(1, savedFps / legacyVideo.fps) : generationPolicy?.frameSamplingRatio ?? null;
+  const showPlanner = !customTraining || !!generationPolicy;
+  const hasSampling = savedVideoMaterials.length > 0 || !!legacyVideo;
   return <div className="project-configuration-detail">
     {!active && !completed && reshootRecipe && <div className="form-section"><label className="field-label">{t('reshoot.planTitle')}</label>
       <p>{t(`reshoot.condition.${reshootRecipe.options.condition}`)}</p>
@@ -115,20 +139,36 @@ export function TaskConfiguration({ agentInvolved, inputs,gpsAssistance = inputs
     <div className="form-section"><label className="field-label">{t('project.root')}</label>
       <div className="path-picker compact readonly" title={visibleProjectsRoot}><FolderOpen size={18} /><span><strong>{taskBasename(visibleProjectsRoot)}</strong><small>{visibleProjectsRoot}</small></span></div>
     </div>
-    {!agentInvolved && <div className="form-section">
-      <div className="field-label-row"><label className="field-label">{t('quality.label')}</label><span className="quality-header-actions">{savedVideoMaterials.length>0&&<button className="more-settings-button" type="button" aria-expanded={samplingOpen} onClick={()=>setSamplingOpen(open=>!open)}>{t(samplingOpen?'sampling.less':'sampling.more')}</button>}{!active && !completed && inheritedFrom && <span className="locked-setting"><Lock size={12} />{t(inheritedFrom === 'reshoot' ? 'reshoot.inheritedReadonly' : 'project.inheritedReadonly')}</span>}</span></div>
+    <div className="form-section project-tier-section">
+      <div className="field-label-row">
+        <h2 className="field-label">{locale === 'zh-CN' ? '生成档位' : 'Generation preset'}</h2>
+        <span className="quality-header-actions">
+          {engineSummary && <span className="project-tier-method">{engineSummary}</span>}
+          {hasSampling && <button className="more-settings-button" type="button" aria-expanded={settingsOpen}
+            onClick={() => setSettingsOpen(open => !open)}>{t(settingsOpen ? 'sampling.less' : 'sampling.more')}</button>}
+          {!active && !completed && inheritedFrom && <span className="locked-setting">
+            <Lock size={12} aria-hidden="true" />{t(inheritedFrom === 'reshoot' ? 'reshoot.inheritedReadonly' : 'project.inheritedReadonly')}
+          </span>}
+        </span>
+      </div>
       <div className="quality-settings locked-quality-settings">
-        {samplingOpen && (inputs
-          ? <FrameFpsControl materials={savedVideoMaterials} quality={quality} disabled onChange={()=>{}}/>
-          : generationPolicy && inputType === 'video'
-            ? <FrameSamplingControl video={video ?? null} quality={quality} value={generationPolicy.frameSamplingRatio} disabled onChange={() => {}} />
-            : null)}
-        <div className="quality-list" role="radiogroup" aria-label={t('quality.label')}>{(['fast', 'balanced', 'high'] as const).map(value => <button key={value} type="button" role="radio" disabled aria-checked={quality === value} className={quality === value ? 'quality-option selected' : 'quality-option'}><span className="radio-mark"><span /></span><span><strong>{t(`quality.${value}`)}</strong><small>{t(`quality.${value}Hint`)}</small></span></button>)}</div>
-        <button className="planner-switch" type="button" role="switch" aria-checked={generationPolicy?.autoRetryEnabled ?? plannerEnabled} disabled><span><strong>{t(generationPolicy ? 'retry.label' : 'planner.label')}</strong><small>{t(generationPolicy ? 'retry.hint' : 'planner.hint')}</small></span><i aria-hidden="true"><span /></i></button>
-        {typeof geometryEnabled === 'boolean' && <GeometryAssistanceSwitch enabled={geometryEnabled} disabled />}
+        {settingsOpen && savedVideoMaterials.map(material => <div key={material.id}>
+          {savedVideoMaterials.length > 1 && <p className="project-tier-source">{material.name}</p>}
+          <FrameFpsControl materials={[material]} quality={quality} disabled onChange={() => {}} />
+        </div>)}
+        {settingsOpen && legacyVideo && <FrameSamplingControl video={legacyVideo} quality={quality}
+          value={legacyRatio} disabled onChange={() => {}} />}
+        <ProjectTier quality={quality} customTraining={customTraining} />
+        {(!compact || (hasSampling && settingsOpen)) && <>
+          {showPlanner && <button className="planner-switch" type="button" role="switch" aria-checked={generationPolicy?.autoRetryEnabled ?? plannerEnabled} disabled>
+            <span><strong>{t(generationPolicy ? 'retry.label' : 'planner.label')}</strong><small>{t(generationPolicy ? 'retry.hint' : 'planner.hint')}</small></span>
+            <i aria-hidden="true"><span /></i>
+          </button>}
+          {typeof geometryEnabled === 'boolean' && <GeometryAssistanceSwitch enabled={geometryEnabled} disabled />}
+        </>}
         {completed && automaticallyRetried && <p className="field-note">{t('retry.used')}</p>}
       </div>
-    </div>}
+    </div>
     {showDevice && <HistoricalHardwarePanel completed={completed} resolved={resolvedHardware} savedSelection={savedSelection} status={acceleration}
       observation={geometryObservation} selector={hardwareSelector} selectionAcceleration={selectionAcceleration}
       geometryCapability={geometryCapability} normalsOnly={onlyNormals} onGeometryRefresh={onGeometryRefresh} active={active} />}

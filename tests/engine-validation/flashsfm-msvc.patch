@@ -1,0 +1,29 @@
+diff --git a/csrc/common.h b/csrc/common.h
+index 2bb9f72..677d722 100644
+--- a/csrc/common.h
++++ b/csrc/common.h
+@@ -14,0 +15,3 @@
++#ifdef _WIN32
++#define API extern "C" __declspec(dllexport)
++#else
+@@ -15,0 +19 @@
++#endif
+diff --git a/csrc/ra.cpp b/csrc/ra.cpp
+index ac5d49e..a15e979 100644
+--- a/csrc/ra.cpp
++++ b/csrc/ra.cpp
+@@ -66 +66,6 @@ static bool chol(std::vector<D> &A, int n) {
+-extern "C" __attribute__((visibility("default"))) int fs_rotavg(int N, int P, const int *pairs, const float *Rel,
++#ifdef _WIN32
++extern "C" __declspec(dllexport)
++#else
++extern "C" __attribute__((visibility("default")))
++#endif
++int fs_rotavg(int N, int P, const int *pairs, const float *Rel,
+diff --git a/flashsfm/lib.py b/flashsfm/lib.py
+index 82614c3..ccaed8f 100644
+--- a/flashsfm/lib.py
++++ b/flashsfm/lib.py
+@@ -5 +5 @@ import ctypes, os, torch
+-_L = ctypes.CDLL(os.path.join(os.path.dirname(__file__), "libflashsfm.so"))
++_L = ctypes.CDLL(os.path.join(os.path.dirname(__file__), "flashsfm.dll" if os.name == "nt" else "libflashsfm.so"))

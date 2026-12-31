@@ -1,3 +1,6 @@
+mod preview;
+mod scan;
+
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -15,7 +18,7 @@ use crate::{
         PipelineStage,
     },
     project::{
-        manager::{atomic_write_json, read_durable_json_bytes},
+        manager::{atomic_write_json, read_durable_json_bytes, read_durable_json_bytes_sync},
         steps, PipelineStateFile, ProjectMetadata, ProjectStatus, PROJECT_APP_ID,
     },
     reconstruction::ply::inspect_gaussian_ply,
@@ -192,11 +195,16 @@ struct ProjectIndex {
 }
 
 impl ProjectIndex {
+    fn check_version(&self) -> Result<()> {
+        if self.schema_version != 1 {
+            return Err(SplatError::Process("不支持此版本的项目索引".into()));
+        }
+        Ok(())
+    }
+
     fn registered(&self, id: Uuid) -> Result<&IndexedProject> {
         let mut entries = self.projects.iter().filter(|entry| entry.id == id);
-        let item = entries
-            .next()
-            .ok_or_else(|| SplatError::Process("项目索引中不存在该项目".into()))?;
+        let item = entries.next().ok_or(SplatError::ProjectNotFound)?;
         if entries.next().is_some()
             || self
                 .projects
@@ -243,6 +251,9 @@ pub struct ProjectOverview {
     pub projects_root: PathBuf,
     pub planner_enabled: bool,
     pub projects: Vec<ProjectSummary>,
+    /// Last seen on an inaccessible volume. Never feed these to task recovery.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending_projects: Vec<ProjectSummary>,
 }
 
 struct CompletionSnapshot {
@@ -251,6 +262,56 @@ struct CompletionSnapshot {
     path: Option<PathBuf>,
     info: Option<crate::reconstruction::ply::PlyInfo>,
     marked_complete: bool,
+}
+
+/// The large per-frame and per-camera checkpoint arrays are irrelevant after
+/// validation. Keep just the three facts needed by the catalog, in memory.
+#[derive(Clone, Copy, Default)]
+struct CheckpointFacts {
+    completed: bool,
+    creation_pending: bool,
+    inputs_reshoot_eligible: Option<bool>,
+}
+
+impl CheckpointFacts {
+    fn parse(bytes: &[u8]) -> Self {
+        let Ok(state) = serde_json::from_slice::<PipelineStateFile>(bytes) else {
+            return Self::default();
+        };
+        Self {
+            completed: state.stage == PipelineStage::Completed,
+            creation_pending: state.creation.is_some_and(|creation| !creation.ready),
+            inputs_reshoot_eligible: state.inputs.map(|inputs| inputs.reshoot_eligible),
+        }
+    }
+
+    fn for_overview(bytes: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+        use std::{
+            collections::HashMap,
+            sync::{LazyLock, Mutex},
+        };
+
+        // Timestamps and size alone miss same-size replacements. Match the
+        // exact checkpoint contents, never a persisted summary or a PLY.
+        if bytes.len() < 8192 {
+            return Self::parse(bytes);
+        }
+        static PARSED: LazyLock<Mutex<HashMap<[u8; 32], CheckpointFacts>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        let key: [u8; 32] = Sha256::digest(bytes).into();
+        let locked = || PARSED.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(facts) = locked().get(&key).copied() {
+            return facts;
+        }
+        let facts = Self::parse(bytes);
+        let mut entries = locked();
+        if entries.len() >= 4096 {
+            entries.clear();
+        }
+        entries.insert(key, facts);
+        facts
+    }
 }
 
 fn imported_source_matches(metadata: &ProjectMetadata) -> bool {
@@ -272,7 +333,11 @@ fn imported_source_matches(metadata: &ProjectMetadata) -> bool {
         && modified_ms == imported.source_fingerprint.modified_ms
 }
 
-async fn completion_snapshot(root: &Path, metadata: &ProjectMetadata) -> CompletionSnapshot {
+fn completion_snapshot(
+    root: &Path,
+    metadata: &ProjectMetadata,
+    state: CheckpointFacts,
+) -> CompletionSnapshot {
     let path = project_model_path(root, metadata)
         .filter(|path| path.is_file())
         .filter(|_| match metadata.imported.as_ref() {
@@ -281,50 +346,23 @@ async fn completion_snapshot(root: &Path, metadata: &ProjectMetadata) -> Complet
             }
             _ => true,
         });
-    // Independent steps never infer readiness or resumability from a
-    // generation checkpoint. A selected version supersedes that view too.
-    let state = if metadata.steps.is_some() {
-        None
-    } else {
-        read_durable_json_bytes(root.join("state.json"))
-            .await
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<PipelineStateFile>(&bytes).ok())
-    };
-    let state_completed = state
-        .as_ref()
-        .is_some_and(|state| state.stage == PipelineStage::Completed);
-    let inputs_reshoot_eligible = state
-        .as_ref()
-        .and_then(|s| s.inputs.as_ref())
-        .map(|i| i.reshoot_eligible);
-    let creation_ready = state
-        .as_ref()
-        .and_then(|s| s.creation.as_ref())
-        .is_none_or(|c| c.ready);
+    // A selected version supersedes the generation checkpoint too.
+    let creation_ready = !state.creation_pending;
     let marked_complete = if metadata.steps.is_some() {
         metadata.adopted_model().is_some()
     } else {
-        metadata.status == ProjectStatus::Completed || state_completed
+        metadata.status == ProjectStatus::Completed || state.completed
     };
-    let info = if let Some(path) = path.clone().filter(|_| creation_ready) {
-        let selection = metadata.adopted_model().cloned();
-        tokio::task::spawn_blocking(move || {
-            inspect_gaussian_ply(&path).ok().filter(|info| {
-                selection
-                    .as_ref()
-                    .is_none_or(|model| model.matches_summary(&path, info))
-            })
+    let info = path.as_deref().filter(|_| creation_ready).and_then(|path| {
+        inspect_gaussian_ply(path).ok().filter(|info| {
+            metadata
+                .adopted_model()
+                .is_none_or(|model| model.matches_summary(path, info))
         })
-        .await
-        .ok()
-        .flatten()
-    } else {
-        None
-    };
+    });
     CompletionSnapshot {
         creation_ready,
-        inputs_reshoot_eligible,
+        inputs_reshoot_eligible: state.inputs_reshoot_eligible,
         path,
         info,
         marked_complete,
@@ -333,8 +371,9 @@ async fn completion_snapshot(root: &Path, metadata: &ProjectMetadata) -> Complet
 
 pub fn project_model_path(root: &Path, metadata: &ProjectMetadata) -> Option<PathBuf> {
     if metadata.steps.is_some() {
+        let model = metadata.adopted_model()?;
         steps::validate_owner(root, metadata).ok()?;
-        let path = metadata.adopted_model()?.path(root).ok()?;
+        let path = model.path(root).ok()?;
         return path.is_file().then_some(path);
     }
     if let Some(imported) = &metadata.imported {
@@ -375,8 +414,17 @@ pub(crate) async fn project_is_durably_completed(root: &Path, metadata: &Project
         Ok(None) => {}
         Err(_) => return false,
     }
-    let snapshot = completion_snapshot(root, metadata).await;
-    snapshot.marked_complete && snapshot.info.is_some()
+    let root = root.to_owned();
+    let metadata = metadata.clone();
+    tokio::task::spawn_blocking(move || {
+        let state = read_durable_json_bytes_sync(root.join("state.json"))
+            .map(|bytes| CheckpointFacts::parse(&bytes))
+            .unwrap_or_default();
+        let snapshot = completion_snapshot(&root, &metadata, state);
+        snapshot.marked_complete && snapshot.info.is_some()
+    })
+    .await
+    .unwrap_or(false)
 }
 
 // The ignored, single-process native generation test also runs blocking
@@ -490,7 +538,11 @@ fn empty_index() -> ProjectIndex {
 async fn read_index_strict(path: &Path) -> Result<ProjectIndex> {
     steps::authorize_e2e(path)?;
     match read_durable_json_bytes(path).await {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Ok(bytes) => {
+            let index: ProjectIndex = serde_json::from_slice(&bytes)?;
+            index.check_version()?;
+            Ok(index)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(empty_index()),
         Err(e) => Err(e.into()),
     }
@@ -517,7 +569,8 @@ async fn save_index_to(path: &Path, index: &ProjectIndex) -> Result<()> {
 
 async fn register_project_at(index_path: &Path, id: Uuid, path: &Path) -> Result<()> {
     let _guard = PROJECT_INDEX_LOCK.lock().await;
-    let mut index = load_index_from(index_path).await?;
+    // Only discovery can repair a damaged registry, after preserving it.
+    let mut index = read_index_strict(index_path).await?;
     index
         .projects
         .retain(|item| item.id != id && item.path != path);
@@ -896,53 +949,9 @@ pub fn effective_edit_mask(
     Ok(mask)
 }
 
-async fn scan_root(root: &Path, destinations: &mut Vec<PathBuf>) -> Result<()> {
-    steps::authorize_e2e(root)?;
-    if !root.is_dir() {
-        return Ok(());
-    }
-    let mut entries = tokio::fs::read_dir(root).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        let path = entry.path();
-        if path.is_dir() && path.join("project.json").is_file() {
-            destinations.push(path);
-        }
-    }
-    Ok(())
-}
-
+#[cfg(test)]
 async fn rebuild_index_at(index_path: &Path, roots: &[PathBuf]) -> Result<Vec<ProjectSummary>> {
-    let _guard = PROJECT_INDEX_LOCK.lock().await;
-    let mut index = load_index_from(index_path).await?;
-    let mut paths = index
-        .projects
-        .iter()
-        .map(|v| v.path.clone())
-        .collect::<Vec<_>>();
-    for root in roots {
-        scan_root(root, &mut paths).await?;
-    }
-    let mut seen = HashSet::new();
-    paths.retain(|path| seen.insert(path.clone()));
-    let mut ids = HashSet::new();
-    let mut summaries = Vec::new();
-    let mut valid = Vec::new();
-    for path in paths {
-        if let Ok(summary) = summarize_project(&path).await {
-            if !ids.insert(summary.id) {
-                continue;
-            }
-            valid.push(IndexedProject {
-                id: summary.id,
-                path,
-            });
-            summaries.push(summary);
-        }
-    }
-    sort_summaries(&mut summaries);
-    index.projects = valid;
-    save_index_to(index_path, &index).await?;
-    Ok(summaries)
+    Ok(scan::rebuild_index_at(index_path, roots).await?.projects)
 }
 
 fn sort_summaries(summaries: &mut [ProjectSummary]) {
@@ -978,21 +987,35 @@ async fn list_registered_projects_from(index_path: &Path) -> Result<Vec<ProjectS
     Ok(summaries)
 }
 
-pub async fn get_overview() -> Result<ProjectOverview> {
-    let settings = load_settings().await?;
+fn project_roots(settings: &AppSettings) -> Result<Vec<PathBuf>> {
     let default_root = default_projects_root()?;
     let mut roots = vec![default_root.clone()];
     if settings.projects_root != default_root {
         roots.push(settings.projects_root.clone());
     }
-    let summaries = rebuild_index_at(&index_path()?, &roots).await?;
+    Ok(roots)
+}
+
+/// A read-only first page. Only get_overview may supply projects for recovery.
+pub(crate) async fn startup_preview(selected: Option<Uuid>) -> Result<Vec<ProjectSummary>> {
+    preview::startup_at(&index_path()?, selected, async {
+        project_roots(&load_settings().await?)
+    })
+    .await
+}
+
+pub async fn get_overview() -> Result<ProjectOverview> {
+    let settings = load_settings().await?;
+    let view = scan::rebuild_index_at(&index_path()?, &project_roots(&settings)?).await?;
     Ok(ProjectOverview {
         projects_root: settings.projects_root,
         planner_enabled: settings.planner_enabled,
-        projects: summaries,
+        projects: view.projects,
+        pending_projects: view.pending_projects,
     })
 }
 
+#[cfg(test)]
 async fn summarize_project(project: &Path) -> Result<ProjectSummary> {
     steps::authorize_e2e(&project.join("project.json"))?;
     let bytes = read_durable_json_bytes(project.join("project.json")).await?;
@@ -1005,18 +1028,40 @@ async fn summarize_project(project: &Path) -> Result<ProjectSummary> {
 
 pub(crate) async fn summarize_project_metadata(
     project: &Path,
-    mut metadata: ProjectMetadata,
+    metadata: ProjectMetadata,
 ) -> Result<ProjectSummary> {
+    let project = project.to_owned();
+    tokio::task::spawn_blocking(move || verified_summary(&project, metadata))
+        .await
+        .map_err(|error| SplatError::Process(error.to_string()))?
+}
+
+fn verified_summary(project: &Path, mut metadata: ProjectMetadata) -> Result<ProjectSummary> {
     metadata.apply_step_selection(project);
-    let standalone = metadata.is_steps_project();
-    let adopted_artifact_id = metadata.adopted_artifact_id();
-    let completion = completion_snapshot(project, &metadata).await;
+    // A genuine missing optional file otherwise costs 300 ms of Windows
+    // replacement retries. Continue to read existing checkpoints durably.
+    let state = if metadata.steps.is_none() {
+        let state_path = project.join("state.json");
+        steps::authorize_e2e(&state_path)?;
+        match state_path.metadata() {
+            Ok(meta) if meta.is_file() => {
+                CheckpointFacts::for_overview(&read_durable_json_bytes_sync(state_path)?)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                CheckpointFacts::default()
+            }
+            Err(error) => return Err(error.into()),
+            _ => return Err(SplatError::InvalidPath(state_path)),
+        }
+    } else {
+        CheckpointFacts::default()
+    };
+    let completion = completion_snapshot(project, &metadata, state);
     if !completion.creation_ready {
         return Err(SplatError::Process("Project creation is not ready".into()));
     }
-    let final_ply = completion
-        .path
-        .filter(|_| adopted_artifact_id.is_none() || completion.info.is_some());
+    let adopted_artifact_id = metadata.adopted_artifact_id();
+    let final_ply = completion.path.filter(|_| completion.info.is_some());
     let imported_project = metadata.imported.is_some();
     let completion_inconsistent =
         completion.marked_complete && completion.info.is_none() && !imported_project;
@@ -1034,6 +1079,51 @@ pub(crate) async fn summarize_project_metadata(
             .and_then(|p| p.metadata().ok()?.modified().ok())
             .map(DateTime::<Utc>::from)
     });
+    let source_available = metadata
+        .imported
+        .as_ref()
+        .map(|_| imported_source_matches(&metadata));
+    let reshoot_eligible = if metadata.steps.is_some() {
+        Some(false)
+    } else {
+        completion.inputs_reshoot_eligible.or_else(|| {
+            metadata.imported.as_ref().map(|value| {
+                value
+                    .colmap
+                    .as_ref()
+                    .is_some_and(|colmap| colmap.reshoot_eligible)
+            })
+        })
+    };
+    let reshoot_reason = metadata
+        .imported
+        .as_ref()
+        .and_then(|value| value.colmap.as_ref())
+        .and_then(|colmap| colmap.reshoot_reason.clone());
+    if completion_inconsistent {
+        metadata.failure_message = Some(if adopted_artifact_id.is_some() {
+            "已采用的模型不可用，请重新采用训练成果".into()
+        } else {
+            "完成记录与 final.ply 不一致，可以继续任务以修复结果".into()
+        });
+    }
+    let mut summary = metadata_summary(project, metadata);
+    summary.completed_at = completed_at;
+    summary.final_ply = final_ply;
+    summary.source_available = source_available;
+    summary.reshoot_eligible = reshoot_eligible;
+    summary.reshoot_reason = reshoot_reason;
+    if let Some(info) = info {
+        summary.file_size = Some(info.file_size);
+        summary.splat_count = Some(info.splat_count);
+    }
+    Ok(summary)
+}
+
+/// No filesystem access or inference of model availability from metadata.
+fn metadata_summary(project: &Path, metadata: ProjectMetadata) -> ProjectSummary {
+    let standalone = metadata.is_steps_project();
+    let imported_project = metadata.imported.is_some();
     let source_name = metadata
         .source_path
         .file_name()
@@ -1041,14 +1131,10 @@ pub(crate) async fn summarize_project_metadata(
         .unwrap_or(if standalone { "" } else { "视频" })
         .to_string();
     let output = metadata.output.as_ref();
-    let source_available = metadata
-        .imported
-        .as_ref()
-        .map(|_| imported_source_matches(&metadata));
-    Ok(ProjectSummary {
+    ProjectSummary {
         id: metadata.id,
         workspace_task_id: metadata.workspace_task_id,
-        adopted_artifact_id,
+        adopted_artifact_id: metadata.adopted_artifact_id(),
         task_kind: if standalone {
             "steps"
         } else if imported_project {
@@ -1069,39 +1155,18 @@ pub(crate) async fn summarize_project_metadata(
         },
         status: metadata.status,
         project_path: project.to_path_buf(),
-        final_ply,
-        file_size: info
-            .as_ref()
-            .map(|v| v.file_size)
-            .or_else(|| output.map(|v| v.file_size)),
-        splat_count: info
-            .as_ref()
-            .map(|v| v.splat_count)
-            .or_else(|| output.map(|v| v.splat_count)),
+        final_ply: None,
+        file_size: output.map(|v| v.file_size),
+        splat_count: output.map(|v| v.splat_count),
         created_at: metadata.created_at,
-        completed_at,
+        completed_at: metadata.completed_at,
         duration_ms: metadata.duration_ms,
         quality: (!imported_project && !standalone).then_some(metadata.quality),
         source_name,
         model_format: metadata.imported.as_ref().map(|value| value.source_format),
-        source_available,
-        reshoot_eligible: if metadata.steps.is_some() {
-            Some(false)
-        } else {
-            completion.inputs_reshoot_eligible.or_else(|| {
-                metadata.imported.as_ref().map(|value| {
-                    value
-                        .colmap
-                        .as_ref()
-                        .is_some_and(|colmap| colmap.reshoot_eligible)
-                })
-            })
-        },
-        reshoot_reason: metadata
-            .imported
-            .as_ref()
-            .and_then(|value| value.colmap.as_ref())
-            .and_then(|colmap| colmap.reshoot_reason.clone()),
+        source_available: None,
+        reshoot_eligible: None,
+        reshoot_reason: None,
         // Imported projects did not run OOOSplat reconstruction. Their optional COLMAP data is
         // provenance for reshoot compatibility, not a registration result for this task.
         registered_ratio: if imported_project || standalone {
@@ -1110,14 +1175,8 @@ pub(crate) async fn summarize_project_metadata(
             output.map(|value| value.registered_ratio)
         },
         points_3d: output.filter(|_| !standalone).map(|v| v.points_3d),
-        failure_message: if completion_inconsistent && adopted_artifact_id.is_some() {
-            Some("已采用的模型不可用，请重新采用训练成果".into())
-        } else if completion_inconsistent {
-            Some("完成记录与 final.ply 不一致，可以继续任务以修复结果".into())
-        } else {
-            metadata.failure_message
-        },
-    })
+        failure_message: metadata.failure_message,
+    }
 }
 
 pub async fn delete_project(id: Uuid) -> Result<()> {
@@ -1179,6 +1238,9 @@ fn has_project_ownership(metadata: &ProjectMetadata, path: &Path, id: Uuid) -> b
 mod step_tests;
 
 #[cfg(test)]
+mod startup_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1187,8 +1249,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let index = root.path().join("index.json");
         let id = Uuid::new_v4();
-        assert!(matches!(registered_project_path_from(&index, id).await,
-            Err(SplatError::Process(message)) if message == "项目索引中不存在该项目"));
+        assert!(matches!(
+            registered_project_path_from(&index, id).await,
+            Err(SplatError::ProjectNotFound)
+        ));
         std::fs::write(&index, b"{").unwrap();
         assert!(load_index_from(&index).await.unwrap().projects.is_empty());
         assert!(matches!(
@@ -1276,7 +1340,7 @@ mod tests {
         }
     }
 
-    fn write_valid_ply(path: &Path) {
+    pub(super) fn write_valid_ply(path: &Path) {
         std::fs::write(path, b"ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nproperty float f_dc_0\nproperty float opacity\nproperty float scale_0\nproperty float rot_0\nend_header\n").unwrap();
     }
     #[test]

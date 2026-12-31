@@ -1,4 +1,4 @@
-import { create } from "zustand";
+import { create, type StateCreator } from "zustand";
 import { getCurrentLocale, translate } from "../i18n";
 import type { GaussianCrop, GaussianEditState, GaussianEditorTool, GaussianPreviewDescriptor, GaussianTransform } from "../types/pipeline";
 
@@ -128,7 +128,7 @@ function applyEntry(state: GaussianTransformState, entry: HistoryEntry, directio
   };
 }
 
-export const useGaussianTransformStore = create<GaussianTransformState>((set, get) => ({
+const createPreviewState: StateCreator<GaussianTransformState> = (set, get, { setState: setSession }) => ({
   automaticMask: new Uint8Array(), defaultAutomaticMask: new Uint8Array(), cullingPreviewMask: null, cullingBusyToken: null, cullingReady: true,
   descriptor: null,
   transform: cloneTransform(IDENTITY_TRANSFORM),
@@ -137,10 +137,18 @@ export const useGaussianTransformStore = create<GaussianTransformState>((set, ge
   deletedMask: new Uint8Array(), selectionMask: new Uint8Array(), selectedCount: 0,
   history: [], future: [], transactionStart: null, cropTransactionStart: undefined,
   revision: 0, editChangeSerial: 0, saveState: "saved", saveError: null,
-  load: (descriptor) => {
+  load: (source) => {
+    // Each load owns a fresh identity for pending saves, even when reopening the same source.
+    // A training snapshot has no edit metadata from the current product.
+    const descriptor = source.historyArtifactId == null ? { ...source } : {
+      ...source,
+      transform: IDENTITY_TRANSFORM,
+      editing: { ...EMPTY_EDITING, sourceSplatCount: source.splatCount },
+      culling: null, editMaskAssetPath: null, editMaskAssetUrl: null,
+    };
     const length = packedMaskLength(descriptor.splatCount);
     const loadedEditing = descriptor.editing ?? { ...EMPTY_EDITING, sourceSplatCount: descriptor.splatCount };
-    set({
+    setSession({
       descriptor, transform: cloneTransform(descriptor.transform),
       automaticMask: new Uint8Array(), defaultAutomaticMask: new Uint8Array(), cullingPreviewMask: null, cullingBusyToken: null, cullingReady: !descriptor.culling,
       editing: { ...loadedEditing, crop: cloneCrop(loadedEditing.crop), sourceSplatCount: descriptor.splatCount },
@@ -149,7 +157,7 @@ export const useGaussianTransformStore = create<GaussianTransformState>((set, ge
       revision: 0, editChangeSerial: 0, saveState: "saved", saveError: null,
     });
   },
-  close: () => set({
+  close: () => setSession({
     descriptor: null, transform: cloneTransform(IDENTITY_TRANSFORM), editing: { ...EMPTY_EDITING }, tool: "transform",
     automaticMask: new Uint8Array(), defaultAutomaticMask: new Uint8Array(), cullingPreviewMask: null, cullingBusyToken: null, cullingReady: true,
     deletedMask: new Uint8Array(), selectionMask: new Uint8Array(), selectedCount: 0,
@@ -269,4 +277,11 @@ export const useGaussianTransformStore = create<GaussianTransformState>((set, ge
     set({ ...applyEntry(state, entry, "redo"), history: pushHistory(state.history, entry), future: state.future.slice(1), transactionStart: null, cropTransactionStart: undefined, revision: state.revision + 1, saveState: "dirty" });
   },
   setSaveState: (saveState, saveError = null) => set({ saveState, saveError }),
-}));
+});
+
+export const useGaussianTransformStore = create<GaussianTransformState>((set, get, api) =>
+  createPreviewState(update => {
+    // Only load/close may replace a history session, including during late editor callbacks.
+    if (get().descriptor?.historyArtifactId == null) set(update);
+  }, get, api),
+);

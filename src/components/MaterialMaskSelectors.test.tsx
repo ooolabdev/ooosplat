@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LanguageProvider, localizePipelineMessage } from '../i18n';
 import { assignMaterialMask, effectiveMaterialMasks, maskSourceKey, MaterialMaskSelectors } from './MaterialMaskSelectors';
-import { assignAiMask, maskSelectionIssue, maskSelectionReady } from '../lib/materialMasks';
+import { assignAiLayers, maskSelectionIssue, maskSelectionReady } from '../lib/materialMasks';
 import type { MaskRecipe, MaskSource, MaterialMasks } from '../types/inputs';
 import { viewportDropdownPlacement } from './useViewportDropdown';
 
@@ -14,10 +14,10 @@ const external = (name: string): MaskSource => ({
 
 // Exercise the selection and save boundary without starting a native preview.
 vi.mock('./MaskEditor', () => ({
-    MaskEditor: ({ role, onSave }: { role: string; onSave: (recipe: MaskRecipe) => void }) =>
-        <button data-test-editor={role} onClick={() => onSave({
+    MaskEditor: ({ selection, onSave }: { selection: MaterialMasks; onSave: (draft: MaterialMasks) => void }) =>
+        <button data-test-editor onClick={() => onSave(assignAiLayers(selection, null, {
             version: 1, target: 'person', positive: [], negative: [], bounds: null, strokes: [],
-        })} />,
+        }))} />,
 }));
 
 describe('per-material mask role controls', () => {
@@ -71,7 +71,7 @@ describe('per-material mask role controls', () => {
         });
     });
 
-    it('moves inverted presets to the free role and reverses frame targets without reversing brush strokes', () => {
+    it('preserves inverted targets and brush strokes on their own layer even if the other layer is free', () => {
         const target = { target: 'person', positive: [], negative: [], bounds: null };
         const recipe: MaskRecipe = {
             ...target, version: 1, inverted: true,
@@ -79,30 +79,30 @@ describe('per-material mask role controls', () => {
             strokes: [{ frame: 3, keep: true, radius: 150, points: [[3000, 4000]] }],
         };
         const empty = { foreground: null, background: null };
-        const moved = { ...recipe, inverted: false, overrides: [
-            { ...target, frame: 3, inverted: false }, { ...target, frame: 9, inverted: true },
-        ] };
-        expect(assignAiMask(empty, 'background', recipe)).toEqual({
-            background: null, foreground: { kind: 'ai', recipe: moved },
+        expect(assignAiLayers(empty, null, recipe)).toEqual({
+            background: null, foreground: { kind: 'ai', recipe },
         });
         const subject = { ...recipe, automatic: true, target: null };
-        expect(assignAiMask(empty, 'foreground', subject)).toEqual({
-            background: { kind: 'ai', recipe: { ...moved, automatic: true, target: null } }, foreground: null,
+        expect(assignAiLayers(empty, subject, recipe)).toEqual({
+            background: { kind: 'ai', recipe: subject }, foreground: { kind: 'ai', recipe },
         });
         expect(recipe.overrides?.map(view => view.inverted)).toEqual([true, undefined]);
         expect(recipe.strokes[0].keep).toBe(true);
     });
 
-    it('preserves a custom layer when moving the inverted preset and leaves manual targets in place', () => {
+    it('retains alpha and the external layer when committing both AI recipes', () => {
         const recipe: MaskRecipe = {
             version: 1, target: 'person', inverted: true, positive: [], negative: [], bounds: null, strokes: [],
         };
         const foreground = external('reserved');
-        expect(assignAiMask({ foreground, background: null }, 'background', recipe)).toEqual({
-            foreground: {kind:'combined', custom:foreground, recipe:{...recipe,inverted:false}}, background:null,
+        const background = { kind:'sourceAlpha' } as const;
+        const subject = { ...recipe, target:null, automatic:true };
+        expect(assignAiLayers({ foreground, background }, subject, recipe)).toEqual({
+            background: {kind:'combined', custom:background, recipe:subject},
+            foreground: {kind:'combined', custom:foreground, recipe},
         });
         const manual: MaskRecipe = { ...recipe, target: null, positive: [[2000, 3000]] };
-        expect(assignAiMask({ foreground: null, background: null }, 'foreground', manual)).toEqual({
+        expect(assignAiLayers({ foreground: null, background: null }, null, manual)).toEqual({
             foreground: { kind: 'ai', recipe: manual }, background: null,
         });
     });
@@ -111,13 +111,13 @@ describe('per-material mask role controls', () => {
         const recipe: MaskRecipe = {version:1, target:'sky', positive:[],negative:[],bounds:null,strokes:[]};
         const empty = {background:null, foreground:null};
         const source = { ...external('clouds'), identity:'original' } as MaskSource;
-        const first=assignAiMask(empty,'foreground',recipe);
+        const first=assignAiLayers(empty,null,recipe);
         const second=assignMaterialMask(empty,'foreground',source);
-        const both=assignAiMask(second,'foreground',recipe);
+        const both=assignAiLayers(second,null,recipe);
         expect(both).toEqual(assignMaterialMask(first,'foreground',source));
         expect(both.foreground).toEqual({kind:'combined',custom:source,recipe});
         expect(assignMaterialMask(both,'foreground',null)).toEqual(first);
-        expect(assignAiMask(both,'foreground',null)).toEqual(second);
+        expect(assignAiLayers(both,null,null)).toEqual(second);
         expect(assignMaterialMask(both,'background',source)).toEqual({...first,background:source});
         expect(maskSelectionReady(both,both)).toBe(true);
         const replaced=assignMaterialMask(both,'foreground',{kind:'external',
@@ -186,7 +186,7 @@ describe('per-material mask role controls', () => {
         expect(host.querySelector('.mask-ai-entry')?.textContent).toBe('AI 消除');
         await act(async () => host.querySelector<HTMLButtonElement>('.mask-ai-entry')!.click());
         expect(onChange).not.toHaveBeenCalled();
-        await act(async () => host.querySelector<HTMLButtonElement>('[data-test-editor="foreground"]')!.click());
+        await act(async () => host.querySelector<HTMLButtonElement>('[data-test-editor]')!.click());
         const saved: MaterialMasks = { background: { kind: 'sourceAlpha' }, foreground: {
             kind: 'ai', recipe: { version: 1, target: 'person', positive: [], negative: [], bounds: null, strokes: [] },
         } };

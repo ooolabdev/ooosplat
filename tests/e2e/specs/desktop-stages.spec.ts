@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { readFile, readdir } from 'node:fs/promises';
+import { readFile, readdir, realpath, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { Locator } from '@playwright/test';
 import {
@@ -9,10 +9,11 @@ import {
 import { flags } from '../expected/recipes';
 import { sha } from '../fixtures/lifecycle';
 import { connectNativeMcp } from '../fixtures/mcp';
+import { expectFileManagerTarget } from './project-location';
 import { expect, test, type NativeApp, type Scenario, type Snapshot, type TaskRef } from '../fixtures/native';
 import {
   expandStep, expectCleanHistory, expectStepParameter, expectTaskConfiguration, lastRunStep,
-  openTaskHistory, operationRow, runSteps, stepButton,
+  openTaskHistory, operationRow, projectRow, runSteps, stepButton,
 } from './desktop-projects';
 
 const inputs: Scenario['inputs'] = [{ name: 'ordinary', kind: 'images', count: 30 }];
@@ -36,7 +37,7 @@ const resume = (ref: TaskRef, ...args: string[]) => write('task', 'resume', ref.
 const list = (app: NativeApp, ref: TaskRef) => cli(app, ['artifact', 'list', '--task-id', ref.taskId]);
 const binding = (ref: TaskRef) => ['--task-id', ref.taskId, '--run-id', ref.runId];
 const decision = (ref: TaskRef, action: 'adopt' | 'reject', id: string, revision: number) =>
-  write('artifact', action, id, ...binding(ref), '--revision', String(revision));
+  ['artifact', action, id, ...binding(ref), '--revision', String(revision)];
 const calls = (s: Snapshot, operation: string) => s.calls.filter(c => c.operation === operation);
 const stopKeys = { masks: 'prepared', reconstruction: 'reconstruction', training: 'brushCandidate' };
 
@@ -124,7 +125,16 @@ test('masks, reconstruction and training checkpoints survive restart and publish
 
   // Preflight cannot consume the waiting run or alter already-built inputs.
   const beforePreflight = await cli(app, ['task', 'list']);
-  await refused(app, ['--dry-run', ...resume(mapped, '--matching', 'sequential')], 'INVALID_STAGE');
+  const projection = { taskId: mapped.taskId, runId: mapped.runId, projectId: mapped.projectId,
+    executionState: 'waiting', waitingReason: 'checkpoint' };
+  expect(beforePreflight.tasks[0]).toMatchObject({ ...projection, task_id: mapped.taskId, run_id: mapped.runId });
+  expect((await cli(app, ['project', 'list'])).projects[0]).toMatchObject(projection);
+  expect((await cli(app, ['project', 'inspect', mapped.projectId])).project).toMatchObject(projection);
+  const changed = await invoke(app, ['--dry-run', '--lang', 'en', ...resume(mapped, '--matching', 'sequential')]);
+  expect(changed.code).toBe(1);
+  expect(JSON.parse(changed.stderr)).toMatchObject({ code: 'INVALID_STAGE', message: expect.stringContaining('--matching'),
+    details: { stage: 'reconstruction', conflicts: ['--matching'], allowed: expect.arrayContaining(['--steps']),
+      nextAction: 'artifact create', requiresExplicitAdoption: true } });
   await refused(app, ['--dry-run', ...resume(mapped, '--max-features', '16384')], 'INVALID_STAGE');
   await refused(app, ['--dry-run', ...resume(mapped, '--max-splats', '1')], 'INVALID_ARGUMENT');
   await refused(app, ['--dry-run', 'control', 'connect', '--control-revision', '1'], 'INVALID_ARGUMENT');
@@ -196,6 +206,8 @@ test('masks, reconstruction and training checkpoints survive restart and publish
   for (const [run, steps] of [[trained, initialSteps], [again, 2400]] as const) {
     const detail = await expandStep(runSteps(app, run, 'trainingSplats'));
     await expectStepParameter(detail, '训练步数', steps.toLocaleString('zh-CN'));
+    await expect(detail.locator('.execution-status')).toHaveText('已完成');
+    await expect(detail.locator('.step-locate')).toHaveCount(run === again ? 1 : 0);
     await expect(config.getByRole('radio', { checked: true }).locator('strong')).toHaveText('快速');
   }
 });
@@ -283,6 +295,206 @@ async function switchControl(app: NativeApp, agent: boolean) {
   await expect(control(app)).toHaveAttribute('aria-busy', 'false');
 }
 
+test('an effective Agent training override stays custom through manual publication and restart', async ({ app }) => {
+  const mapped = await generate(app, '--stop-after', 'reconstruction');
+  const { taskId } = mapped;
+  const original = await waiting(app, mapped, 'reconstruction');
+  const projectId = app.task(original.s, taskId).project_id;
+  await openTaskHistory(app, taskId);
+  await expectTaskConfiguration(app, taskId, 'ordinary', 'fast');
+  await switchControl(app, true);
+  const { revision } = await cli(app, ['control', 'status']);
+  const lease = await cli(app, ['control', 'connect', '--control-revision', String(revision)]);
+  const trained = await cli(app, ['--agent-session', lease.session, '--control-revision', String(revision),
+    ...resume(mapped, '--steps', '2400', '--stop-after', 'training')]);
+  const paused = await waiting(app, trained, 'training');
+  const brush = calls(paused.s, 'train');
+  expect(brush).toHaveLength(1);
+  expect(flags(brush[0].args)['--total-train-iters']).toBe('2400');
+  const recorded = async (published = false) => {
+    const views = await app.page.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke('get_shared_tasks'));
+    expect(views).toMatchObject([{ task_id: taskId, quality: 'fast', custom_training: true }]);
+    await openTaskHistory(app, taskId);
+    await expectTaskConfiguration(app, taskId, 'ordinary', { agent: 'custom' });
+    await expect(projectRow(app, projectId).locator('.project-stats dd').last()).toHaveText('自定义');
+    const step = runSteps(app, trained, 'trainingSplats');
+    await expect(stepButton(step).locator('.by-agent')).toHaveText('Agent');
+    const details = await expandStep(step);
+    await expectStepParameter(details, '训练步数', '2,400');
+    await expect(details.locator('.execution-status')).toHaveText(published ? '已完成' : '等待确认');
+    await expect(details.locator('.step-preview')).toHaveCount(published ? 1 : 0);
+    if (published) {
+      const { project } = await cli(app, ['project', 'inspect', projectId]);
+      await expectFileManagerTarget(app, details.locator('.step-locate'), project.finalPly, 'model');
+      await expect(runSteps(app, mapped, 'reconstructing')).toHaveAttribute('data-status', 'completed');
+    } else await expect(details.locator('.step-locate')).toHaveCount(0);
+  };
+  await recorded();
+  await switchControl(app, false);
+  const published = await cli(app, resume(trained));
+  expect(published).toMatchObject({ taskId, status: 'completed' });
+  await recorded(true);
+  await expect(stepButton(lastRunStep(app, published)).locator('.by-agent')).toHaveCount(0);
+  await idle(app);
+  await app.stop();
+  await app.start();
+  await recorded(true);
+  const after = await app.snapshot();
+  expect(calls(after, 'mapper')).toEqual(calls(original.s, 'mapper'));
+  expect(calls(after, 'train')).toEqual(brush);
+});
+
+test('project retrain reuses a native project and switches the model only after explicit Agent adoption', async ({ app }) => {
+  const first = await generate(app);
+  await idle(app);
+  const id = first.projectId;
+  const inspect = () => cli(app, ['project', 'inspect', id]);
+  const before = await inspect();
+  expect(before.project).toMatchObject({ id, executionState: 'completed', retraining: {
+    canRetrain: true, requiresAdoption: true, trainers: expect.arrayContaining([
+      expect.objectContaining({ engine: 'brush', options: expect.arrayContaining(['max-resolution', 'max-splats']) })]),
+  } });
+  const oldModel = before.project.finalPly;
+  const originalHash = await sha(oldModel);
+  const initialCalls = (await app.snapshot()).calls;
+  await switchControl(app, true);
+  const { revision } = await cli(app, ['control', 'status']);
+  const lease = await cli(app, ['control', 'connect', '--control-revision', String(revision)]);
+  const auth = ['--agent-session', lease.session, '--control-revision', String(revision)];
+  const command = ['project', 'retrain', id, '--steps', '2400', '--gpu', 'e2e-gpu-0',
+    '--max-resolution', '1024', '--max-splats', '500000'];
+  await refused(app, [...auth, '--dry-run', ...command, '--engine', 'instantgs'], 'INVALID_ARGUMENT');
+  const plan = await cli(app, [...auth, ...command, '--dry-run']);
+  expect(plan).toMatchObject({ projectId: id, reuse: ['trainingDataset'], compute: ['training'],
+    details: { retraining: true, engine: 'brush', requiresAdoption: true, autoPublish: false,
+      parameters: { steps: 2400, maxResolution: 1024, maxSplats: 500000 } } });
+  expect((await inspect()).operations).toEqual(before.operations);
+  const once = [...auth, ...write(...command)];
+  const done = await cli(app, once);
+  await idle(app);
+  expect(done).toMatchObject({ status: 'completed', projectId: id, kind: 'training',
+    result: { artifactId: expect.any(String), retraining: true, requiresAdoption: true,
+      actualParameters: { steps: 2400 } } });
+  expect((await cli(app, once)).operationId).toBe(done.operationId);
+  const candidate = done.result.artifactId;
+  const version = () => cli(app, ['artifact', 'inspect', candidate]);
+  expect(await version()).toMatchObject({ valid: true, isCurrent: false, canAdopt: true, canUseAsInput: false });
+  expect((await inspect()).project.finalPly).toBe(oldModel);
+  expect(await sha(oldModel)).toBe(originalHash);
+  await openTaskHistory(app, first.taskId);
+  const node = operationRow(app, done.operationId);
+  await expect(node.locator('.branch-rail.end')).toBeVisible();
+  await expandStep(node);
+  await expect(node.locator('.version-actions strong')).toHaveText('待采用');
+  await cli(app, [...auth, 'artifact', 'adopt', candidate, '--revision', String(done.result.revision)]);
+  await idle(app);
+  expect(await version()).toMatchObject({ isCurrent: true, canAdopt: false });
+  const current = (await inspect()).project;
+  expect(current.adoptedArtifactId).toBe(candidate);
+  expect(current.finalPly).not.toBe(oldModel);
+  expect(await sha(current.finalPly)).toBe(await sha(path.join(done.result.output, 'final.ply')));
+  await app.stop();
+  await app.start();
+  expect((await cli(app, ['project', 'list'])).projects).toHaveLength(1);
+  expect((await inspect()).project).toMatchObject({ adoptedArtifactId: candidate, finalPly: current.finalPly });
+  expect(await sha(oldModel)).toBe(originalHash);
+  const activity = (await app.snapshot()).calls.slice(initialCalls.length);
+  expect(activity.filter(c => c.operation === 'train')).toHaveLength(1);
+  expect(activity.filter(c => ['mapper', 'feature_extractor', 'exhaustive_matcher', 'extract'].includes(c.operation))).toEqual([]);
+});
+
+test.describe('cancelling native project retraining', () => {
+  const gate = 'before-agent-retrain-output';
+  test.use({ scenario: { name: 'agent-cancel-retrain', inputs, faults: [
+    { operation: 'brush:train', occurrence: 2, outcome: 'success', gate },
+  ] } });
+
+  test('retraining rejects an original data change between the snapshot and delivery', async ({ app }) => {
+    const first = await generate(app);
+    await idle(app);
+    const inspect = () => cli(app, ['project', 'inspect', first.projectId]);
+    const before = await inspect();
+    const model = before.project.finalPly;
+    const hash = await sha(model);
+    const images = path.join(before.project.projectPath, 'work', 'brush', 'dataset', 'images');
+    const image = path.join(images, (await readdir(images))[0]);
+    const relative = path.relative(await realpath(app.root), await realpath(image));
+    expect(relative && !path.isAbsolute(relative) && !relative.startsWith('..')).toBe(true);
+    const changed = await readFile(image);
+    changed[changed.length - 1] ^= 1;
+    await switchControl(app, true);
+    const { revision } = await cli(app, ['control', 'status']);
+    const { session } = await cli(app, ['control', 'connect', '--control-revision', String(revision)]);
+    const auth = ['--agent-session', session, '--control-revision', String(revision)];
+    const args = ['project', 'retrain', first.projectId, '--gpu', 'e2e-gpu-0'];
+    const { operationId } = await cli(app, [...auth, ...write('--no-wait', ...args)]);
+    await expect.poll(async () => (await app.snapshot()).pending, { timeout: 30_000 }).toContain(gate);
+    // The project came from the CLI, not a click on the selected GUI draft.
+    app.taskId = first.taskId;
+    expect(calls(await app.snapshot(), 'train').at(-1)?.scope).toMatchObject({
+      taskId: first.taskId, runId: first.runId,
+    });
+    // Move the original aside: even if the fixture links two source files,
+    // this substitutes only a private dataset entry, never the other copy.
+    const saved = path.join(app.root, randomUUID());
+    await rename(image, saved);
+    try {
+      await writeFile(image, changed, { flag: 'wx' });
+      await app.release(gate);
+      await refused(app, ['task', 'wait', operationId], 'INPUT_CHANGED');
+      await idle(app);
+      await refused(app, [...auth, '--dry-run', ...args], 'INPUT_CHANGED');
+    } finally {
+      await rename(saved, image);
+    }
+    const after = await inspect();
+    expect(after.artifacts).toEqual(before.artifacts);
+    expect(after.project).toMatchObject({ finalPly: model, executionState: 'completed' });
+    expect(await sha(model)).toBe(hash);
+    expect(calls(await app.snapshot(), 'mapper')).toHaveLength(1);
+    expect((await cli(app, [...auth, '--dry-run', ...args])).reuse).toEqual(['trainingDataset']);
+  });
+
+  test('a cancelled Agent branch survives replay and never replaces or duplicates the native project', async ({ app }) => {
+    const first = await generate(app);
+    await idle(app);
+    const id = first.projectId;
+    const inspect = () => cli(app, ['project', 'inspect', id]);
+    const before = await inspect();
+    const hash = await sha(before.project.finalPly);
+    const command = ['project', 'retrain', id, '--gpu', 'e2e-gpu-0'];
+    await switchControl(app, true);
+    const { revision } = await cli(app, ['control', 'status']);
+    const { session } = await cli(app, ['control', 'connect', '--control-revision', String(revision)]);
+    const auth = ['--agent-session', session, '--control-revision', String(revision)];
+    await refused(app, [...auth, '--dry-run', ...command, '--max-splats', '1'], 'INVALID_ARGUMENT');
+    await refused(app, [...auth, '--dry-run', 'project', 'retrain', id, '--gpu', 'removed-gpu'], 'GPU_SELECTION_UNAVAILABLE');
+    expect((await inspect()).operations).toEqual(before.operations);
+    const once = [...auth, ...write('--no-wait', ...command)];
+    const operation = await cli(app, once);
+    const { operationId } = operation;
+    expect(operation).toMatchObject({ projectId: id, kind: 'training', status: 'running' });
+    await expect.poll(async () => (await app.snapshot()).pending, { timeout: 30_000 }).toContain(gate);
+    const active = (await inspect()).project;
+    expect(active).toMatchObject({ executionState: 'running', activeOperationId: operationId, finalPly: before.project.finalPly });
+    const stop = await invoke(app, [...auth, 'task', 'cancel', operationId]);
+    if (stop.code === 0) expect(JSON.parse(stop.stdout)).toMatchObject({ operationId });
+    else expect(JSON.parse(stop.stderr)).toMatchObject({ code: 'CANCELLED', details: { operationId } });
+    await refused(app, ['task', 'wait', operationId], 'CANCELLED');
+    await idle(app);
+    await refused(app, once, 'CANCELLED');
+    await app.stop();
+    await app.start();
+    const current = await inspect();
+    expect(current.project).toMatchObject({ executionState: 'completed', finalPly: before.project.finalPly });
+    expect(await sha(current.project.finalPly)).toBe(hash);
+    expect(current.operations.filter((r: any) => r.operationId === operationId)).toMatchObject([{ status: 'cancelled' }]);
+    expect((await cli(app, ['project', 'list'])).projects).toHaveLength(1);
+    expect(calls(await app.snapshot(), 'train')).toHaveLength(2);
+    expect(calls(await app.snapshot(), 'mapper')).toHaveLength(1);
+  });
+});
+
 test.describe('ordinary reconstruction alternatives', () => {
   // Distinguish the original, A and B even if two matchers use the same image set.
   test.use({ scenario: { name: 'desktop-candidates', inputs, faults: [
@@ -329,7 +541,9 @@ test.describe('ordinary reconstruction alternatives', () => {
       await expectCandidateStats(item, candidate);
       await expect(item.locator('svg')).toHaveCount(0);
       await item.locator('summary').click();
-      const names: string[] = candidate.registered.map((v: { name: string }) => v.name);
+      const names: string[] = candidate.registered.map((v: { name: string }) => candidate.sourceNames[v.name]);
+      const absent: string[] = candidate.unregistered.map((name: string) => candidate.sourceNames[name]);
+      expect([...names, ...absent].sort()).toEqual((await readdir((await app.snapshot()).inputs[0])).sort());
       const svg = item.locator('svg[role="img"]');
       await expect(svg).toBeVisible();
       await expect(svg.locator('circle')).toHaveCount(names.length);
@@ -339,7 +553,7 @@ test.describe('ordinary reconstruction alternatives', () => {
       const registered = lists.first().locator('li');
       await expect(registered).toHaveCount(names.length);
       expect((await registered.allTextContents()).map(v => v.split(' · ')[0]).sort()).toEqual([...names].sort());
-      await expect(lists.last().locator('li')).toHaveText(candidate.unregistered);
+      await expect(lists.last().locator('li')).toHaveText(absent);
       await item.locator('summary').click();
     }
     await row(a.id).locator('[data-candidate-action="reject"]').click();
@@ -398,6 +612,7 @@ test.describe('ordinary reconstruction alternatives', () => {
     const ids = { task_id: ref.taskId, run_id: ref.runId };
     expect(await client.call('list_candidates', ids)).toEqual(await list(app, ref));
     await app.selectTask(ref.taskId);
+    await history(app, ref, 'mcp', 'waiting');
     await expectTaskConfiguration(app, ref.taskId, 'ordinary', 'fast');
     await switchControl(app, true);
     // Switching control alone does not make a manual MCP run an Agent run.
@@ -422,6 +637,9 @@ test.describe('ordinary reconstruction alternatives', () => {
     expect(resumed.run_id).not.toBe(ref.runId);
     const trained = { taskId: ref.taskId, runId: resumed.run_id };
     await waiting(app, trained, 'training');
+    await openTaskHistory(app, ref.taskId);
+    await history(app, ref, 'mcp', 'completed');
+    await history(app, trained, 'mcp', 'waiting');
     await switchControl(app, false);
     const publish = { task_id: trained.taskId, expected_run_id: trained.runId };
     const state = path.join(pair.root, 'state.json'), digest = await sha(state);
@@ -431,15 +649,19 @@ test.describe('ordinary reconstruction alternatives', () => {
     expect(final).toMatchObject({ status: 'completed', taskId: ref.taskId });
     await trainedOnB(app, final, pair);
     await openTaskHistory(app, ref.taskId);
-    await history(app, ref, 'mcp', 'waiting');
-    await history(app, trained, 'mcp', 'waiting');
+    await history(app, ref, 'mcp', 'completed');
+    await history(app, trained, 'mcp', 'completed');
     await history(app, final, 'cli', 'completed');
+    const result = await expandStep(runSteps(app, trained, 'trainingSplats'));
+    await expect(result.locator('.step-preview')).toHaveCount(1);
+    const { project } = await cli(app, ['project', 'inspect', final.projectId]);
+    await expectFileManagerTarget(app, result.locator('.step-locate'), project.finalPly, 'model');
     // Delegation was granted only for the middle run, even though the first
     // two runs share the same transport and all three share a task.
     await expect(stepButton(lastRunStep(app, ref)).locator('.by-agent')).toHaveCount(0);
     await expect(stepButton(lastRunStep(app, trained)).locator('.by-agent')).toHaveText('Agent');
     await expect(stepButton(lastRunStep(app, final)).locator('.by-agent')).toHaveCount(0);
-    const config = await expectTaskConfiguration(app, ref.taskId, 'ordinary', 'agent');
+    const config = await expectTaskConfiguration(app, ref.taskId, 'ordinary', { agent: 'fast' });
     const hardware = config.locator('.generation-hardware-section');
     await expect(hardware.locator('.generation-gpu-value')).toContainText('E2E GPU 0');
     await expect(hardware.locator('.generation-hardware-states, [role="combobox"]')).toHaveCount(0);

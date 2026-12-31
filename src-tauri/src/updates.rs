@@ -23,6 +23,48 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 struct Manifest {
     schema_version: u32,
     releases: BTreeMap<String, UpdateRelease>,
+    // Unrelated or malformed sharing metadata must not invalidate app updates.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    component_downloads: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ComponentDownload {
+    pub quark: String,
+    pub quark_code: Option<String>,
+}
+
+fn component_download(
+    manifest: &Manifest,
+    platform: &str,
+    catalog_id: &str,
+) -> Option<ComponentDownload> {
+    let raw = manifest
+        .component_downloads
+        .get(platform)?
+        .get(catalog_id)?;
+    let share: ComponentDownload = serde_json::from_value(raw.clone()).ok()?;
+    // Check the original spelling, not a URL normalized by the browser.
+    let token = share.quark.strip_prefix("https://pan.quark.cn/s/")?;
+    let valid = |s: &str, max| {
+        !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_alphanumeric())
+    };
+    if !valid(token, 128)
+        || share.quark_code.as_deref().is_some_and(|s| !valid(s, 16))
+        || manifest
+            .releases
+            .values()
+            .filter_map(|release| release.downloads.quark.as_deref().and_then(safe_https_url))
+            .any(|url| {
+                // The app link can carry a query, fragment or trailing slash.
+                // Never use that same share as the engine folder.
+                url.path().split('/').rfind(|part| !part.is_empty()) == Some(token)
+            })
+    {
+        return None;
+    }
+    Some(share)
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -65,6 +107,8 @@ pub struct UpdateCheckResult {
     pub release: Option<UpdateRelease>,
     pub checked_at: DateTime<Utc>,
     pub from_cache: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) component_download: Option<ComponentDownload>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -234,6 +278,8 @@ fn evaluate(
         release,
         checked_at: cache.checked_at,
         from_cache,
+        component_download: crate::components::catalog_id()
+            .and_then(|id| component_download(&cache.manifest, platform, &id)),
     })
 }
 
@@ -244,6 +290,19 @@ fn cache_is_fresh(cache: &CachedManifest, now: DateTime<Utc>) -> bool {
 }
 
 impl UpdateService {
+    pub(crate) async fn cached_component_download(&self) -> Option<ComponentDownload> {
+        let state = self.state.lock().await;
+        let cache = state.cache.as_ref()?;
+        if !cache_is_fresh(cache, Utc::now()) {
+            return None;
+        }
+        component_download(
+            &cache.manifest,
+            &self.platform,
+            &crate::components::catalog_id()?,
+        )
+    }
+
     pub async fn check(&self, force: bool) -> Result<UpdateCheckResult, UpdateCheckError> {
         #[cfg(feature = "e2e")]
         let offline = crate::testing::enabled();
@@ -257,6 +316,7 @@ impl UpdateService {
                 release: None,
                 checked_at: Utc::now(),
                 from_cache: false,
+                component_download: None,
             });
         }
         // Only this service is serialized. No pipeline, preview, or telemetry lock is held.

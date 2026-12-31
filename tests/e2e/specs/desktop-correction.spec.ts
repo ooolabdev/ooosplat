@@ -26,7 +26,7 @@ const resume = (ref: TaskRef, ...args: string[]) => request('task', 'resume', re
 const create = (ref: TaskRef, mask: string, view: string) =>
   ['artifact', 'create', ...bind(ref), '--mask-artifact', mask, '--view', view];
 const decide = (ref: TaskRef, action: 'adopt' | 'reject', id: string, revision: number) =>
-  request('artifact', action, id, ...bind(ref), '--revision', String(revision));
+  ['artifact', action, id, ...bind(ref), '--revision', String(revision)];
 const list = (app: NativeApp, ref: TaskRef) => cli(app, ['artifact', 'list', '--task-id', ref.taskId]);
 const inspect = (app: NativeApp, ref: TaskRef, id: string) =>
   cli(app, ['artifact', 'inspect', id, '--task-id', ref.taskId]);
@@ -378,6 +378,19 @@ test('04-08 a missing B foreground mask never consumes the waiting run or the ab
   await refused(app, ['--dry-run', ...resume(ref)], 'ARTIFACT_INVALID');
   await refused(app, resume(ref), 'ARTIFACT_INVALID');
   await idle(app);
+  await openTaskHistory(app, ref.taskId);
+  const panel = app.page.locator('.shared-task-detail');
+  await panel.getByRole('button', {name: '继续生成', exact: true}).click();
+  await panel.getByRole('button', {name: '查看可用版本', exact: true}).click();
+  const alternative = panel.locator('[data-candidate-id="' + a.id + '"]');
+  await expect(alternative.locator('details[open] svg')).toBeVisible();
+  await expect(alternative.locator('summary')).toBeFocused();
+  await expect(alternative.locator('.candidate-overview')).toContainText('原始重建');
+  await expect(panel.locator('[data-status="active"] .candidate-overview')).toContainText('修改前景遮罩');
+  await expect(panel.locator('[data-status="active"] .candidate-overview')).toContainText('不可用');
+  await expect(panel.locator('.detail-error')).toContainText('前景遮罩文件缺失');
+  await expect(panel.locator('.candidate-decision')).toHaveCount(0);
+  await idle(app);
   expect((await waiting(app, ref)).state).toEqual(selected.state);
   expect(engines(await app.snapshot())).toEqual(engines(before));
   expect(await cli(app, decide(ref, 'adopt', a.id, 2))).toMatchObject({ revision: 3, status: 'active', id: a.id });
@@ -485,7 +498,7 @@ test('04-06 correction rejects the wrong stage, artifact kind, registered pixels
   expect(other).toMatchObject({ kind: 'extract', status: 'completed', projectId,
     result: { projectId, artifactId: expect.any(String) } });
   await blocked(app, root, create(ref, other.result.artifactId, view), 'INVALID_ARGUMENT');
-  expect(await cli(app, request('artifact', 'reject', artifact.id, '--revision', String(artifact.revision))))
+  expect(await cli(app, ['artifact', 'reject', artifact.id, '--revision', String(artifact.revision)]))
     .toMatchObject({ id: artifact.id, status: 'rejected' });
   expect(await cli(app, ['artifact', 'inspect', artifact.id]))
     .toMatchObject({ valid: true, usable: false, status: 'rejected' });

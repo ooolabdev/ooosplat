@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, realpath, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { DesktopSnapshot } from '../../../src/lib/desktopControl';
@@ -39,6 +39,91 @@ async function refused(app: NativeApp, args: string[], code: string) {
   expect(reply.stdout.trim()).toBe('');
   expect(JSON.parse(reply.stderr).code).toBe(code);
 }
+
+test('CLI session errors stay private and unsupported project flags cannot create a duplicate', async ({ app }) => {
+  const key = randomUUID();
+  for (const command of ['ooosplat-e2e', 'splatstudio-e2e'] as const) {
+    for (const json of [false, true]) {
+      const reply = await app.runCli([...(json ? ['--json'] : []), '--lang', 'zh-CN', 'control', 'heartbeat',
+        '--control-revision', '1', '--agent-session=' + key + ' '], command);
+      expect(reply.code).toBe(2);
+      expect(reply.stdout + reply.stderr).not.toContain(key);
+      expect(reply.stderr).toContain('重新连接');
+    }
+  }
+  for (const lang of ['en', 'zh-CN']) {
+    const r = await app.runCli(['project', 'inspect', randomUUID(), '--lang', lang, '--json'], 'ooosplat-e2e');
+    expect(r.code).toBe(1);
+    expect(JSON.parse(r.stderr)).toMatchObject({ code: 'PROJECT_NOT_FOUND', details: { nextAction: 'project list' },
+      message: expect.stringContaining(lang === 'en' ? 'Project not found' : '未找到项目') });
+  }
+  await refused(app, request('project', 'create', '--name', 'ignored'), 'INVALID_ARGUMENT');
+  expect((await cli(app, ['project', 'list'])).projects).toEqual([]);
+});
+
+test('project inspect distinguishes an invalid ID, missing storage and missing metadata', async ({ app }) => {
+  const malformed = await app.runCli(['--json', 'project', 'inspect', 'typo'], 'ooosplat-e2e');
+  expect(malformed.code).toBe(2);
+  expect(JSON.parse(malformed.stderr)).toMatchObject({
+    code: 'INVALID_ARGUMENT', details: { reason: 'projectIdFormat', nextAction: 'project list' },
+  });
+  const { projectId, projectPath } = await cli(app, ['project', 'create', '--name', '临时项目']);
+  const args = ['project', 'inspect', projectId];
+  expect((await cli(app, args)).project.retraining).toMatchObject({ canRetrain: false, reason: 'STEP_PROJECT' });
+  const relative = path.relative(await realpath(app.root), await realpath(projectPath));
+  expect(relative && !path.isAbsolute(relative) && !relative.startsWith('..')).toBe(true);
+  for (const [file, code] of [
+    [path.join(projectPath, 'project.json'), 'PROJECT_INVALID'], [projectPath, 'PROJECT_UNAVAILABLE'],
+  ] as const) {
+    const parked = path.join(app.root, randomUUID());
+    await rename(file, parked);
+    try {
+      await refused(app, args, code);
+    } finally {
+      await rename(parked, file);
+    }
+    expect((await cli(app, args)).project.id).toBe(projectId);
+  }
+});
+
+test.describe('small photo set consent', () => {
+  test.use({ scenario: { name: 'cli-small-photo-warning', inputs: [{ ...photos, count: 12 }] } });
+
+  test('both entry points explain the count, alternative and explicit confirmation without creating a project', async ({ app }) => {
+    const [input] = (await app.snapshot()).inputs;
+    const generate = runArgs(app, input);
+    const inspection = await cli(app, [...generate, '--inspect']);
+    await refused(app, request(...generate, '--inspect'), 'INVALID_ARGUMENT');
+    expect(inspection.smallPhotoSetConfirmation).toMatchObject({
+      imageCount: 12, recommendedCount: 30, confirmationFlag: '--accept-small-image-warning',
+    });
+    const sfm = ['sfm', '--input', input, '--new-project', '少图预检', '--output', path.join(app.root, 'sfm')];
+    for (const args of [['--dry-run', ...generate], request(...generate), ['--dry-run', ...sfm]]) {
+      for (const lang of ['zh-CN', 'en']) {
+        const reply = await app.runCli(['--json', '--lang', lang, ...args], 'ooosplat-e2e');
+        expect(reply.code).toBe(1);
+        const error = JSON.parse(reply.stderr);
+        expect(error).toMatchObject({ code: 'CONFIRMATION_REQUIRED', details: {
+          reason: 'smallImages', imageCount: 12, recommendedCount: 30,
+          canContinueAfterConfirmation: true, confirmationFlag: '--accept-small-image-warning',
+          vggtMu: { suggested: true, requiresCompatibilityCheck: true },
+        } });
+        expect(error.message).toContain(lang === 'en' ? 'consent' : '用户确认');
+        expect(error.message).toContain('VGGT-μ');
+        // A real submission also identifies the failed operation. It must
+        // not change the confirmation data shared with the read-only paths.
+        const { operationId, ...consent } = error.details;
+        if (args.includes('--dry-run')) expect(operationId).toBeUndefined();
+        else expect(operationId).toMatch(/^[0-9a-f-]{36}$/);
+        expect(consent).toEqual(inspection.smallPhotoSetConfirmation);
+      }
+    }
+    await cli(app, ['--dry-run', ...generate, '--accept-small-image-warning']);
+    expect((await cli(app, ['project', 'list'])).projects).toEqual([]);
+    expect((await cli(app, ['task', 'list'])).operations).toEqual([]);
+    expect(trains(await app.snapshot())).toEqual([]);
+  });
+});
 
 async function reopen(app: NativeApp) {
   await idle(app);
@@ -377,7 +462,7 @@ test('04-08 a modified candidate receipt cannot be inspected or adopted over the
   await writeFile(file, '\n', { flag: 'a' });
   expect(await sha(file)).not.toBe(record.sha256);
   await refused(app, ['artifact', 'inspect', result.id, '--task-id', ref.taskId], 'ARTIFACT_INVALID');
-  await refused(app, request('artifact', 'adopt', result.id, ...bind(ref), '--revision', '1'), 'ARTIFACT_INVALID');
+  await refused(app, ['artifact', 'adopt', result.id, ...bind(ref), '--revision', '1'], 'ARTIFACT_INVALID');
   await idle(app);
   expect(await sha(state)).toBe(saved);
   expect(await sha(camera)).toBe(digest);

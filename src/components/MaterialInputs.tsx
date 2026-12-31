@@ -26,6 +26,8 @@ interface Props {
   dragActive?: boolean;
   readOnly?: boolean;
   colmapBlocked?: boolean;
+  fixedMatching?: boolean;
+  customEngines?: boolean;
   error?: string | null;
   onFiles?: () => void;
   onFolders?: () => void;
@@ -115,12 +117,12 @@ function ImageOrderQuestion({ item, count, disabled, onChange }: {
   </fieldset>;
 }
 
-function MaterialInspector({ id, item, analysis, error, checking, disabled, readOnly, onProjection, onRetry, onImageMatchingStrategy, maskControls }: {
+function MaterialInspector({ id, item, analysis, error, checking, disabled, readOnly, fixedMatching, onProjection, onRetry, onImageMatchingStrategy, maskControls }: {
   id?: string;
   item: MaterialInput;
   analysis?: MaterialAnalysis;
   error?: string | null;
-} & Pick<Props, 'checking' | 'disabled' | 'readOnly' | 'onProjection' | 'onRetry' | 'onImageMatchingStrategy' | 'maskControls'>) {
+} & Pick<Props, 'checking' | 'disabled' | 'readOnly' | 'fixedMatching' | 'onProjection' | 'onRetry' | 'onImageMatchingStrategy' | 'maskControls'>) {
   const { t } = useI18n();
   const images = item.source.kind !== 'video';
   const count = analysis?.imageSequence?.imageCount ?? (item.source.kind === 'images' ? item.source.paths.length : 0);
@@ -157,7 +159,7 @@ function MaterialInspector({ id, item, analysis, error, checking, disabled, read
       onAdd={maskControls.onAdd ? (role, directory, path) => maskControls.onAdd?.(item.id, role, directory, path) : undefined} />
       {retry && <MediaRetryButton disabled={disabled} onRetry={retry} />}
     </div> : mediaStatus}
-    {!readOnly && images && count > 100 && analysis && !error && <ImageOrderQuestion item={item} count={count} disabled={disabled}
+    {!readOnly && !fixedMatching && images && count > 100 && analysis && !error && <ImageOrderQuestion item={item} count={count} disabled={disabled}
       onChange={value => onImageMatchingStrategy?.(item.id, value)} />}
     {item.source.kind === 'images' && <details className="material-members">
       <summary>{t('inputs.count', { count: item.source.paths.length })}</summary>
@@ -217,7 +219,7 @@ function ColmapDiscoveryInspector({ id, discovery, disabled, onColmapModel, onCo
   </div>;
 }
 
-export function MaterialInputs({ inputs, discovery, analyses, errors = {}, checking, disabled, dragActive = false, readOnly = false, colmapBlocked = false, error,
+export function MaterialInputs({ inputs, discovery, analyses, errors = {}, checking, disabled, dragActive = false, readOnly = false, colmapBlocked = false, fixedMatching = false, customEngines = false, error,
   onFiles, onFolders, onRemove, onProjection, onImageMatchingStrategy, onRetry, onColmapField, onColmapModel, onColmapImages, maskControls }: Props) {
   const { locale, t } = useI18n();
   const inspectorId = useId();
@@ -237,9 +239,9 @@ export function MaterialInputs({ inputs, discovery, analyses, errors = {}, check
     return items.find(item => {
       const analysis = analyses[item.id];
       return !!errors[item.id] || !analysis || item.projection === 'auto'
-        || ((analysis.imageSequence?.imageCount ?? 0) > 100 && !item.confirmedImageOrder);
+        || (!fixedMatching && (analysis.imageSequence?.imageCount ?? 0) > 100 && !item.confirmedImageOrder);
     })?.id ?? null;
-  }, [analyses, checking, colmapUnavailable, discovery, error, errors, inputs, items]);
+  }, [analyses, checking, colmapUnavailable, discovery, error, errors, fixedMatching, inputs, items]);
   const [activeId, setActiveId] = useState<string | null>(() => issueId ?? itemIds[0] ?? null);
   const onInspectorChange = maskControls?.onInspectorChange;
   const activate = useCallback((id: string | null) => {
@@ -262,7 +264,7 @@ export function MaterialInputs({ inputs, discovery, analyses, errors = {}, check
   }, [activate, activeId, issueId, itemIds]);
   const unresolvedMaterialCount = items.filter(item => {
     const analysis = analyses[item.id];
-    return !!errors[item.id] || !analysis || item.projection === 'auto' || ((analysis.imageSequence?.imageCount ?? 0) > 100 && !item.confirmedImageOrder);
+    return !!errors[item.id] || !analysis || item.projection === 'auto' || (!fixedMatching && (analysis.imageSequence?.imageCount ?? 0) > 100 && !item.confirmedImageOrder);
   }).length;
   const actionCount = readOnly ? 0
     : discovery ? 1
@@ -323,10 +325,12 @@ export function MaterialInputs({ inputs, discovery, analyses, errors = {}, check
       </div>}
 
       {items.map(item => {
-        const analysis = analyses[item.id];
+        const original = analyses[item.id];
+        const analysis = customEngines && original?.gpsDetected ? { ...original, gpsDetected: false } : original;
+        const allowMasks = !customEngines || !!(item.masks?.foreground || item.masks?.background);
         const itemError = errors[item.id] ?? (!analysis && !checking ? error : null);
         const count = analysis?.imageSequence?.imageCount ?? (item.source.kind === 'images' ? item.source.paths.length : null);
-        const orderMissing = (analysis?.imageSequence?.imageCount ?? 0) > 100 && !item.confirmedImageOrder;
+        const orderMissing = !fixedMatching && (analysis?.imageSequence?.imageCount ?? 0) > 100 && !item.confirmedImageOrder;
         const state = itemError ? 'error' : !analysis && checking ? 'checking' : item.projection === 'auto' || orderMissing ? 'needs-action' : 'ready';
         const ItemIcon = item.source.kind === 'video' ? Clapperboard : Images;
         const path = sourcePath(item.source);
@@ -342,8 +346,8 @@ export function MaterialInputs({ inputs, discovery, analyses, errors = {}, check
           </div>
           {activeId === item.id && <MaterialInspector id={inspectorId} item={item} analysis={analysis} error={itemError} readOnly={readOnly}
             checking={!errors[item.id] && !error && checking} disabled={disabled || !!dragActive} onProjection={onProjection}
-            onRetry={onRetry} onImageMatchingStrategy={onImageMatchingStrategy}
-            maskControls={maskControls && { ...maskControls, solo: inputs?.mode === 'materials' && inputs.items.length === 1 }} />}
+            onRetry={onRetry} fixedMatching={fixedMatching} onImageMatchingStrategy={onImageMatchingStrategy}
+            maskControls={allowMasks && maskControls ? { ...maskControls, solo: inputs?.mode === 'materials' && inputs.items.length === 1 } : undefined} />}
         </div>;
       })}
       </div>}

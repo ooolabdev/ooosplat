@@ -43,6 +43,16 @@ struct Record {
     task_id: Option<Uuid>,
     run_id: Option<Uuid>,
     project_id: Option<Uuid>,
+    // Pin the reason to this run. Looking at the task's latest run on replay
+    // could turn an earlier manual pause into a review, or vice versa.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_checkpoint: Option<Value>,
+    // Only the GUI generation chain publishes immediately. Distinguish it
+    // from old GUI candidates and from deliberate agent/CLI experiments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manual_generation: Option<ManualGeneration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publication_started_at: Option<DateTime<Utc>>,
     result: Option<Value>,
     // Never returned to callers: this is uncommitted until both the artifact
     // index and the public delivery have been independently verified.
@@ -53,9 +63,31 @@ struct Record {
     needs_flush: bool,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManualGeneration {
+    from_artifact: Option<Uuid>,
+}
+
 impl Record {
     fn view(&self) -> Value {
         let result = self.result.as_ref().unwrap_or(&Value::Null);
+        let hardware = result
+            .pointer("/device/hardware")
+            .filter(|plan| {
+                plan["deviceName"].is_string() && plan["selection"]["localDeviceId"].is_string()
+            })
+            .map(|plan| {
+                json!({
+                    "deviceName":plan["deviceName"],"colmapBackend":plan["colmapBackend"],
+                    "brushTotalMemoryMb":plan["brushTotalMemoryMb"],
+                    "selection":{
+                        "localDeviceId":plan["selection"]["localDeviceId"],
+                        "deviceKind":plan["selection"]["deviceKind"],
+                        "selectionConfidence":plan["selection"]["selectionConfidence"]
+                    }
+                })
+            });
         // A decision returns an artifact. Its 'output' is a private snapshot,
         // not a user delivery. Use the original delivery and the same training
         // parameters as the version being selected, never the current project.
@@ -69,15 +101,49 @@ impl Record {
             result.get("path").or_else(|| result.get("output"))
         };
         let training_steps = match self.kind.as_str() {
-            "training" => result.pointer("/actualParameters/steps"),
+            "training" => result
+                .pointer("/actualParameters/steps")
+                .or_else(|| result.pointer("/actualParameters/iterations")),
             "adoptModel" | "rejectModel" => result.pointer("/parameters/actual/steps"),
             _ => None,
         }
         .and_then(Value::as_u64);
+        let mut parameters = crate::components::display_parameters(result);
+        let retraining = self.source == "cli"
+            && self.kind == "training"
+            && matches!(self.summary.as_deref(), Some("brush" | "instantgs"));
+        if (self.manual_generation.is_some() || retraining) && parameters.is_null() {
+            let keys: &[&str] = match (self.kind.as_str(), self.summary.as_deref()) {
+                ("sfm", Some("colmap")) => &["maxFeatures", "maxImageSize"],
+                ("training", Some("brush")) => &["maxResolution", "maxSplats"],
+                _ => &[],
+            };
+            for &key in keys {
+                if let Some(value) = result["actualParameters"][key].as_u64() {
+                    parameters[key] = json!(value);
+                }
+            }
+            if self.kind == "training" && self.summary.as_deref() == Some("brush") {
+                if let Some(limit) = result["requestedMaxResolution"].as_u64() {
+                    parameters["requestedMaxResolution"] = json!(limit);
+                }
+            }
+        }
         json!({
             "operationId":self.operation_id,"source":self.source,"kind":self.kind,
             "summary":self.summary.as_ref().unwrap_or(&self.kind),
             "agentCreated": self.scope.starts_with("agent:"),
+            "manualGeneration":self.manual_generation.is_some(),
+            "retraining":retraining,
+            "fromArtifact":self.manual_generation.as_ref().and_then(|generation| generation.from_artifact),
+            "published":self.manual_generation.is_some() && result["published"]==true,
+            "publicationStartedAt":self.publication_started_at,
+            "engine":result.get("engine"),
+            "resolvedHardware":hardware,
+            "engineParameters":parameters,
+            "trainingQuality":result["actualParameters"]["quality"].as_str()
+                .filter(|q| self.kind == "training" && matches!(*q, "fast" | "balanced" | "high")),
+            "registeredImages":result["registeredImages"].as_u64(),
             "output":output,"trainingSteps":training_steps,
             "frameCount":result.get("frameCount"),"samplingFps":result.get("samplingFps"),
             "imageFormat":result.get("imageFormat"),"splatCount":result.get("splatCount"),
@@ -87,7 +153,8 @@ impl Record {
             "taskId":self.task_id,"runId":self.run_id,"projectId":self.project_id,
             "progress":if self.status=="completed"{Some(100.0)}else{self.progress.map(|(done,total)| (100.0*done as f64/total as f64).min(99.9))},
             "current":self.progress.map(|p|p.0),"total":self.progress.map(|p|p.1),
-            "error":self.failure.as_ref().map(|e|&e.message)
+            "error":self.failure.as_ref().map(|e|&e.message),
+            "errorCode":self.failure.as_ref().map(|e|&e.code)
         })
     }
 
@@ -96,6 +163,9 @@ impl Record {
             return Err(error.clone());
         }
         let mut value = self.view();
+        if let Some(checkpoint) = &self.review_checkpoint {
+            value["review"] = checkpoint.clone();
+        }
         value["result"] = self.result.clone().unwrap_or(Value::Null);
         value["requestId"] = json!(self.request_id);
         Ok(value)
@@ -110,6 +180,14 @@ pub(super) enum Admission {
 /// Only requests that pass project binding are executions. A missing or
 /// mismatched project drops this reservation along with the desktop lease.
 pub(super) struct PendingOperation(Box<Record>);
+
+impl PendingOperation {
+    /// Only project retraining pins a CLI training engine before work starts.
+    /// Standalone training retains its existing, empty summary.
+    pub(super) fn retraining(&mut self, engine: &str) {
+        self.0.summary = Some(engine.to_owned());
+    }
+}
 
 impl Operations {
     pub fn new(root: PathBuf) -> Self {
@@ -217,6 +295,22 @@ impl Operations {
     }
 
     async fn recover_delivery(&self, r: &Record) -> Option<(Value, DateTime<Utc>)> {
+        let current = if r.manual_generation.is_some() && r.kind == "training" {
+            let (_, metadata) = crate::project::catalog::load_registered_project(r.project_id?)
+                .await
+                .ok()?;
+            metadata.adopted_artifact_id()
+        } else {
+            None
+        };
+        self.committed_delivery(r, current).await
+    }
+
+    async fn committed_delivery(
+        &self,
+        r: &Record,
+        current: Option<Uuid>,
+    ) -> Option<(Value, DateTime<Utc>)> {
         let artifact = self.artifacts.registered(r.operation_id).await.ok()??;
         if artifact.project.as_ref().map(|p| p.project_id) != r.project_id {
             return None;
@@ -225,6 +319,18 @@ impl Operations {
             .pending_result
             .clone()
             .unwrap_or_else(|| json!({"output":artifact.source_output,"recovered":true}));
+        if r.manual_generation.is_some() && r.kind == "training" {
+            // The metadata switch is the commit point, not the existence of a
+            // PLY. On a crash between registration and publication do not
+            // select a version or report an unpublished model as successful.
+            if current != Some(artifact.id) {
+                return None;
+            }
+            result["published"] = json!(true);
+            if let Some(from) = r.manual_generation.as_ref().and_then(|m| m.from_artifact) {
+                result["fromArtifact"] = json!(from);
+            }
+        }
         let output = PathBuf::from(result.get("output")?.as_str()?);
         if self.artifacts.find_output(&output).await.ok()?? != artifact.id {
             return None;
@@ -240,6 +346,11 @@ impl Operations {
     pub(super) async fn stage_delivery(&self, id: Uuid, result: &Value) -> Result<()> {
         let mut rows = self.rows.lock().await;
         let record = rows.get_mut(&id).expect("admitted operation");
+        // The trainer has finished and its output has been verified. Delivering
+        // the artifact and switching the project model are one publication step.
+        if record.manual_generation.is_some() && record.kind == "training" {
+            record.publication_started_at.get_or_insert_with(Utc::now);
+        }
         record.pending_result = Some(result.clone());
         self.save(record).await
     }
@@ -331,7 +442,10 @@ impl Operations {
             pending_result: None,
             task_id: None,
             run_id: None,
+            review_checkpoint: None,
             project_id: None,
+            manual_generation: None,
+            publication_started_at: None,
             result: None,
             failure: None,
             needs_flush: false,
@@ -347,6 +461,34 @@ impl Operations {
         kind: &str,
         project_id: Uuid,
         summary: &str,
+    ) -> Result<()> {
+        self.insert_project(permit, source, kind, project_id, summary, None)
+            .await
+    }
+
+    pub(crate) async fn start_project_from(
+        &self,
+        permit: &Permit,
+        source: &str,
+        kind: &str,
+        project_id: Uuid,
+        summary: &str,
+        from_artifact: Option<Uuid>,
+    ) -> Result<()> {
+        let manual =
+            (source == "gui" && !permit.agent()).then_some(ManualGeneration { from_artifact });
+        self.insert_project(permit, source, kind, project_id, summary, manual)
+            .await
+    }
+
+    async fn insert_project(
+        &self,
+        permit: &Permit,
+        source: &str,
+        kind: &str,
+        project_id: Uuid,
+        summary: &str,
+        manual_generation: Option<ManualGeneration>,
     ) -> Result<()> {
         if project_id.is_nil() || source != permit.source() {
             return Err(ServiceError::new(
@@ -380,7 +522,10 @@ impl Operations {
             revision: permit.revision(),
             task_id: None,
             run_id: None,
+            review_checkpoint: None,
             project_id: Some(project_id),
+            manual_generation,
+            publication_started_at: None,
             result: None,
             pending_result: None,
             failure: None,
@@ -429,14 +574,15 @@ impl Operations {
             let ProcessUpdate::Line { line, .. } = update else {
                 return;
             };
-            if !line.contains("Training progress:") {
+            let progress = crate::components::adapter_progress(&line);
+            if progress.is_none() && !line.contains("Training progress:") {
                 return;
             }
             let mut state = tracker
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let now = Instant::now();
-            let Some((done, total)) = state.0.line(&line, now, true) else {
+            let Some((done, total)) = progress.or_else(|| state.0.line(&line, now, true)) else {
                 return;
             };
             if done != total
@@ -558,6 +704,11 @@ impl Record {
         self.task_id = Some(t.task_id);
         self.run_id = t.run_id;
         self.project_id = t.project_id;
+        self.review_checkpoint = if t.status == crate::tasks::TaskStatus::Waiting {
+            t.review.as_deref().map(|review| review.checkpoint())
+        } else {
+            None
+        };
         self.status = if t.status.active() {
             "running".into()
         } else {

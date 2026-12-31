@@ -25,8 +25,30 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-const DATABASE: &str = "database.db";
+mod component;
 
+impl SfmArgs {
+    pub(crate) fn validate_options(&self) -> Result<()> {
+        if Component::requested(self)?.is_some() {
+            crate::components::validate_options(
+                self.engine.as_deref().expect("component engine"),
+                self.engine_args.as_deref(),
+            )?;
+        }
+        Ok(())
+    }
+}
+mod selection;
+#[cfg(test)]
+mod tests;
+
+use component::Component;
+
+const DATABASE: &str = "database.db";
+const PINHOLE: i32 = 1;
+const SIMPLE_RADIAL: i32 = 2;
+
+#[derive(Debug)]
 struct Photos {
     directory: PathBuf,
     names: Vec<String>,
@@ -35,7 +57,11 @@ struct Photos {
 }
 
 impl Photos {
-    fn inspect(args: &SfmArgs, cancel: &CancellationToken) -> Result<Self> {
+    fn inspect(
+        args: &SfmArgs,
+        component: Option<Component>,
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
         use SfmStep::*;
         let new_input = matches!(args.step, None | Some(Features));
         let matching = matches!(args.step, None | Some(Match));
@@ -90,6 +116,15 @@ impl Photos {
             has_video: false,
         };
         count.require_minimum(false)?;
+        if component == Some(Component::Flash) && count.images < 3 {
+            return Err(ServiceError::new(
+                "INSUFFICIENT_IMAGES",
+                "FlashSfM 至少需要 3 张照片",
+            ));
+        }
+        if component == Some(Component::VggtMu) && count.images > 32 {
+            return Err(unsupported("当前 VGGT-μ 配方最多支持 32 张照片"));
+        }
         let analysis = image_projection::analyze_files(&files, String::new(), false)?;
         if !dataset::within_decode_limit(analysis.info.width, analysis.info.height)
             || analysis.info.has_alpha
@@ -103,13 +138,18 @@ impl Photos {
                 "独立 SfM 只接受已校正方向、无 Alpha 的普通透视照片，不支持全景或未确认的 2:1 投影",
             ));
         }
-        if new_input && count.needs_small_warning(false) && !args.accept_small_image_warning {
-            return Err(ServiceError::new(
-                "CONFIRMATION_REQUIRED",
-                "少于 30 张照片，请使用 --accept-small-image-warning 确认",
-            ));
+        if component.is_some() {
+            component::require_rgb(&files, cancel)?;
         }
-        if matching && count.images > 100 && args.matching.is_none() {
+        if new_input && count.needs_small_warning(false) && !args.accept_small_image_warning {
+            return Err(crate::error::SplatError::SmallImageSet {
+                images: count.images,
+                vggt_candidate: component != Some(Component::VggtMu)
+                    && component::require_rgb(&files, cancel).is_ok(),
+            }
+            .into());
+        }
+        if component.is_none() && matching && count.images > 100 && args.matching.is_none() {
             return Err(ServiceError::new(
                 "CONFIRMATION_REQUIRED",
                 "超过 100 张照片，请指定 --matching sequential 或 exhaustive",
@@ -127,13 +167,18 @@ impl Photos {
         })
     }
 
-    fn stage(&self, args: &SfmArgs, scratch: &Path, cancel: &CancellationToken) -> Result<()> {
-        let images = args.output.join("images");
+    fn copy_images(&self, root: &Path, cancel: &CancellationToken) -> Result<()> {
+        let images = root.join("images");
         fs::create_dir(&images)?;
         for name in &self.names {
             let source = required_file(&self.directory, name)?;
             copy_new(&source, &images.join(name), cancel)?;
         }
+        Ok(())
+    }
+
+    fn stage(&self, args: &SfmArgs, scratch: &Path, cancel: &CancellationToken) -> Result<()> {
+        self.copy_images(&args.output, cancel)?;
         if matches!(args.step, Some(SfmStep::Match | SfmStep::Map)) {
             let source = closed_database(&args.input)?;
             copy_new(&source, &scratch.join(DATABASE), cancel)?;
@@ -200,21 +245,23 @@ impl Database {
         cancel: &CancellationToken,
     ) -> Result<Self> {
         let db = direct_input::open_immutable_database(&closed_database(root)?)?;
-        Self::read(db, photos, matched, cancel)
+        Self::read(db, photos, matched, SIMPLE_RADIAL, cancel)
     }
 
     fn read(
         db: rusqlite::Connection,
         photos: &Photos,
         matched: bool,
+        camera_model: i32,
         cancel: &CancellationToken,
     ) -> Result<Self> {
         use direct_input::database_read_error as sql;
         // The pipeline verifies SQLite integrity, both feature matrices,
         // image IDs, raw pair lengths and the two-view observation indices.
         standalone_geometry::validate_sfm_database(&db, cancel)?;
-        // extract_group requests a single SIMPLE_RADIAL camera. The shared
-        // validator hashes calibration blobs but does not interpret them.
+        // The default extractor uses SIMPLE_RADIAL, the VGGT-μ recipe PINHOLE.
+        // Both request a single camera and four parameters. Only PINHOLE
+        // has two focal lengths. The shared validator just hashes the blob.
         let mut cameras = db
             .prepare("SELECT camera_id,model,width,height,params FROM cameras LIMIT 2")
             .map_err(sql)?;
@@ -226,7 +273,7 @@ impl Database {
         let camera_id: u32 = camera.get(0).map_err(sql)?;
         let params: Vec<u8> = camera.get(4).map_err(sql)?;
         if camera_id == 0
-            || camera.get::<_, i32>(1).map_err(sql)? != 2
+            || camera.get::<_, i32>(1).map_err(sql)? != camera_model
             || camera.get::<_, u32>(2).map_err(sql)? != photos.width
             || camera.get::<_, u32>(3).map_err(sql)? != photos.height
             || params.len() != 4 * std::mem::size_of::<f64>()
@@ -237,7 +284,8 @@ impl Database {
                 .enumerate()
                 .any(|(index, bytes)| {
                     let value = f64::from_le_bytes(*bytes);
-                    !value.is_finite() || (index == 0 && value <= 0.)
+                    let focal = index == 0 || (camera_model == PINHOLE && index == 1);
+                    !value.is_finite() || (focal && value <= 0.)
                 })
             || camera_rows.next().map_err(sql)?.is_some()
         {
@@ -300,6 +348,16 @@ impl Database {
         })
     }
 
+    fn rejection_reason(&self, id: u32, rows: u32, fallback: &'static str) -> &'static str {
+        if rows == 0 {
+            "noFeatures"
+        } else if !self.connected.contains(&id) {
+            "noVerifiedMatches"
+        } else {
+            fallback
+        }
+    }
+
     fn publish_model(&self, root: &Path, cancel: &CancellationToken) -> Result<Value> {
         let (selected, report) =
             colmap::select_reconstruction_model(&root.join("mapper"), self.features.len() as u64)?
@@ -320,25 +378,14 @@ impl Database {
             {
                 return Err(unsupported("注册图像与特征库不一致"));
             }
-            let rotation = geometry::quaternion_matrix(pose.qvec)?;
-            let center = geometry::mul(
-                geometry::mat_vec(geometry::transpose(rotation), pose.tvec),
-                -1.0,
-            );
-            registered.push(json!({ "name": pose.name, "imageId": pose.id, "cameraId": pose.camera_id, "center": center }));
+            registered.push(registered_image(image)?);
         }
         let unregistered = self
             .features
             .iter()
             .filter(|(name, _)| !seen.contains(name))
             .map(|(name, &(id, rows))| {
-                let reason = if rows == 0 {
-                    "noFeatures"
-                } else if !self.connected.contains(&id) {
-                    "noVerifiedMatches"
-                } else {
-                    "notRegisteredByMapper"
-                };
+                let reason = self.rejection_reason(id, rows, "notRegisteredByMapper");
                 json!({ "name": name, "imageId": id, "reason": reason })
             })
             .collect::<Vec<_>>();
@@ -356,12 +403,25 @@ impl Database {
     }
 }
 
+fn registered_image(image: &direct_input::ModelImage) -> Result<Value> {
+    let pose = &image.pose;
+    let rotation = geometry::quaternion_matrix(pose.qvec)?;
+    let center = geometry::mul(
+        geometry::mat_vec(geometry::transpose(rotation), pose.tvec),
+        -1.0,
+    );
+    Ok(
+        json!({ "name": pose.name, "imageId": pose.id, "cameraId": pose.camera_id, "center": center }),
+    )
+}
+
 pub(crate) async fn preflight_sfm(engines: &EnginePaths, args: &SfmArgs) -> Result<Value> {
+    let component = Component::requested(args)?;
     let request = args.clone();
     let count = blocking(move || {
         let cancel = CancellationToken::new();
         workspace::check_paths(&request.input, &request.output, true)?;
-        let photos = Photos::inspect(&request, &cancel)?;
+        let photos = Photos::inspect(&request, component, &cancel)?;
         if matches!(request.step, Some(SfmStep::Match | SfmStep::Map)) {
             Database::inspect(
                 &request.input,
@@ -373,6 +433,9 @@ pub(crate) async fn preflight_sfm(engines: &EnginePaths, args: &SfmArgs) -> Resu
         Ok(photos.names.len())
     })
     .await?;
+    if let Some(engine) = component {
+        return Box::pin(engine.preflight(engines, args, count)).await;
+    }
     colmap::require_verified_cli(&engines.colmap)?;
     let (reuse, compute, affected) = match args.step {
         None => (
@@ -398,6 +461,7 @@ pub(crate) async fn preflight_sfm(engines: &EnginePaths, args: &SfmArgs) -> Resu
     };
     Ok(
         json!({ "step": args.stage(), "input": args.input, "output": args.output, "inputImages": count,
+        "maxFeatures":args.max_features, "maxImageSize":args.max_image_size, "matching":args.matching,
         "reuse": reuse, "compute": compute, "affected": affected, "missing": [] }),
     )
 }
@@ -409,20 +473,28 @@ pub(crate) async fn sfm(
 ) -> Result<Value> {
     let token = process.child_token();
     check_cancel(&token)?;
+    let component = Component::requested(&args)?;
     let request = args.clone();
     let cancel = token.clone();
     let (photos, scratch) = blocking(move || {
         workspace::check_paths(&request.input, &request.output, false)?;
-        let photos = Photos::inspect(&request, &cancel)?;
+        let photos = Photos::inspect(&request, component, &cancel)?;
         // COLMAP can leave a persistent journal or committed pages in the
         // WAL. Keep that mutable family separate from the public snapshot.
         let scratch = tempfile::Builder::new()
             .prefix(".sfm-")
             .tempdir_in(&request.output)?;
-        photos.stage(&request, scratch.path(), &cancel)?;
+        if component.is_some() {
+            photos.copy_images(scratch.path(), &cancel)?;
+        } else {
+            photos.stage(&request, scratch.path(), &cancel)?;
+        }
         Ok((photos, scratch))
     })
     .await?;
+    if let Some(engine) = component {
+        return Box::pin(engine.run(engines, process, &args, photos, scratch)).await;
+    }
     let root = &args.output;
     let images = root.join("images");
     let database = scratch.path().join(DATABASE);
@@ -440,7 +512,7 @@ pub(crate) async fn sfm(
         );
         blocking(move || {
             let db = sqlite_recovery::settle_owned(&root, &path, &cancel)?;
-            Database::read(db, &photos, matched, &cancel)
+            Database::read(db, &photos, matched, SIMPLE_RADIAL, &cancel)
         })
     };
     let mut state = if features {
@@ -469,8 +541,8 @@ pub(crate) async fn sfm(
             photos.height,
             false,
         );
-        let max_size = resolution.sfm_max_image_size;
-        let max_features = preset.planned_sfm_max_features;
+        let max_size = args.max_image_size.unwrap_or(resolution.sfm_max_image_size);
+        let max_features = args.max_features.unwrap_or(preset.planned_sfm_max_features);
         actual["maxImageSize"] = json!(max_size);
         actual["maxFeatures"] = json!(max_features);
         colmap::extract_group(

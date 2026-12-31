@@ -19,6 +19,47 @@ const loadProject = (splatCount = 16) => useGaussianTransformStore.getState().lo
 describe("GaussianTransformStore", () => {
   beforeEach(() => useGaussianTransformStore.getState().close());
 
+  it("isolates a raw training snapshot from the current product and ignores late editing actions", () => {
+    loadProject();
+    const state = useGaussianTransformStore.getState;
+    const current = {
+      ...state().descriptor!,
+      transform: { ...IDENTITY_TRANSFORM, scale: 2 },
+      editing: { ...state().editing, revision: 5, deletedCount: 1, cullingThreshold: 3 },
+      culling: { token: "current", defaultThreshold: 2, maximumThreshold: 4 },
+      editMaskAssetPath: "current.bin", editMaskAssetUrl: "asset://current.bin",
+    };
+    state().load(current);
+    state().setInitialDeletedMask(new Uint8Array([1, 0]));
+    state().beginTransaction();
+    state().setTransformLive({ ...IDENTITY_TRANSFORM, scale: 4 });
+    state().commitTransaction();
+    const editor = state();
+    state().load({ ...current, historyArtifactId: "original", splatCount: 8 });
+    const historical = state();
+    expect(historical.descriptor).toMatchObject({ historyArtifactId: "original", culling: null, editMaskAssetUrl: null, editMaskAssetPath: null });
+    expect(historical.transform).toEqual(IDENTITY_TRANSFORM);
+    expect(historical.editing).toEqual({ revision: 0, deletedCount: 0, sourceSplatCount: 8, crop: null });
+    expect(historical.deletedMask).toEqual(new Uint8Array([0]));
+    expect(historical.cullingReady).toBe(true);
+    expect(historical.history).toEqual([]);
+    editor.setTool("rectangle");
+    editor.setSelectionMask(new Uint8Array([1]));
+    editor.deleteSelection();
+    editor.beginTransaction();
+    editor.setTransformLive(current.transform);
+    editor.commitTransaction();
+    editor.applySavedEditing(current.editing, 0);
+    editor.setSaveState("error", "old failure");
+    expect(state()).toBe(historical);
+    state().close();
+    expect(state().descriptor).toBeNull();
+    state().load(current);
+    expect(state().transform.scale).toBe(2);
+    expect(state().editing.revision).toBe(5);
+    expect(state().descriptor?.editMaskAssetUrl).toBe("asset://current.bin");
+  });
+
   it("restores only automatically removed indices and keeps crop, manual edits and chronological history", () => {
     loadProject();
     const state = useGaussianTransformStore.getState;

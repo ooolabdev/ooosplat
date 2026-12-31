@@ -25,7 +25,11 @@ use std::{
 };
 
 pub(crate) use sfm::{preflight_sfm, sfm};
-pub(crate) use training::{geometry, preflight_geometry, preflight_train, train};
+pub(crate) use training::{
+    geometry, inspect_retrain_dataset, preflight_geometry, preflight_train, retrain_image_is_rgb,
+    train,
+};
+pub(crate) use workspace::requested_gpu;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -48,6 +52,14 @@ pub(crate) enum Matching {
 #[derive(clap::Args, Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SfmArgs {
+    /// Reconstruction engine for the complete SfM step.
+    #[arg(long, value_parser = ["colmap", "flashsfm", "vggt-mu"])]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) engine: Option<String>,
+    /// Validated options of the selected optional component, not a shell command.
+    #[arg(long, requires = "engine", allow_hyphen_values = true)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) engine_args: Option<String>,
     #[command(flatten)]
     #[serde(skip)]
     pub(crate) project: super::cli::ProjectArgs,
@@ -64,6 +76,14 @@ pub(crate) struct SfmArgs {
     /// Feature and mapping preset. Defaults to balanced.
     #[arg(long, value_enum)]
     pub(crate) quality: Option<Quality>,
+    /// COLMAP feature extraction only: maximum features per image (1–65536). Higher values cost memory.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=65536))]
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_features: Option<u32>,
+    /// COLMAP feature extraction only: longest edge in pixels (1–16384). Defaults to the plan.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=16384))]
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_image_size: Option<u32>,
     /// Image matching strategy. Required above 100 photos when matching.
     #[arg(long, visible_alias = "image-order", value_enum)]
     pub(crate) matching: Option<Matching>,
@@ -94,6 +114,18 @@ impl SfmArgs {
 #[derive(clap::Args, Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct TrainArgs {
+    /// Brush Splat ceiling (1–100000000). Must cover the sparse model; memory limits still apply.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100000000))]
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_splats: Option<u32>,
+    /// Training engine. Omit to use Brush.
+    #[arg(long, value_parser = ["brush", "instantgs"])]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) engine: Option<String>,
+    /// Validated options of the selected optional component, not a shell command.
+    #[arg(long, requires = "engine", allow_hyphen_values = true)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) engine_args: Option<String>,
     #[command(flatten)]
     #[serde(skip)]
     pub(crate) project: super::cli::ProjectArgs,
@@ -110,6 +142,10 @@ pub(crate) struct TrainArgs {
     /// Override only the number of training iterations (1 to 1000000).
     #[arg(long, value_parser = clap::value_parser!(u32).try_map(checked_steps))]
     pub(crate) steps: Option<NonZeroU32>,
+    /// Brush training edge limit in pixels (1–16384). Does not upscale or resize existing geometry maps.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=16384))]
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_resolution: Option<u32>,
     /// Local device ID from the desktop GPU inventory.
     #[arg(long)]
     pub(crate) gpu: Option<String>,
@@ -161,7 +197,7 @@ fn input_parser() -> impl TypedValueParser<Value = PathBuf> {
 
 // Reject out-of-range CLI overrides before the host reserves a slot. The
 // same check also guards requests constructed directly or deserialized.
-fn checked_steps(steps: u32) -> Result<NonZeroU32, &'static str> {
+pub(super) fn checked_steps(steps: u32) -> Result<NonZeroU32, &'static str> {
     const INVALID: &str = "--steps 超出支持的训练步数范围";
     crate::pipeline::stage_control::StageOverrides {
         training_steps: Some(steps),

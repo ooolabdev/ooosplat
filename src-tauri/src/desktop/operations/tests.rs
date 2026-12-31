@@ -164,6 +164,40 @@ async fn manual_admission_cannot_wait_across_a_control_round_trip() {
 }
 
 #[tokio::test]
+async fn only_manual_training_marks_the_verified_publication_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = TaskService::at(dir.path().to_owned());
+    let store = &service.operations;
+    for kind in ["sfm", "training"] {
+        let lease = service
+            .control
+            .acquire("gui", kind, &Authority::default())
+            .unwrap();
+        let id = lease.id();
+        store
+            .start_project_from(&lease, "gui", kind, Uuid::new_v4(), kind, None)
+            .await
+            .unwrap();
+        assert!(store.get(id).await.unwrap()["publicationStartedAt"].is_null());
+        store.stage_delivery(id, &json!({})).await.unwrap();
+        let staged = store.get(id).await.unwrap();
+        assert_eq!(
+            staged["publicationStartedAt"].is_string(),
+            kind == "training"
+        );
+        assert_eq!(staged["published"], false);
+        let receipt = store
+            .finish(id, Ok(json!({"published":kind == "training"})))
+            .await
+            .unwrap();
+        assert_eq!(
+            receipt["publicationStartedAt"],
+            staged["publicationStartedAt"]
+        );
+    }
+}
+
+#[tokio::test]
 async fn interrupted_delivery_recovers_the_real_public_receipt_only_after_commit() {
     for mode in ["staged", "committed", "changed"] {
         let dir = tempfile::tempdir().unwrap();
@@ -213,6 +247,29 @@ async fn interrupted_delivery_recovers_the_real_public_receipt_only_after_commit
             let published = store.artifacts.publish(pending, delivery).await.unwrap();
             result["revision"] = json!(published.revision);
             result["artifactId"] = json!(published.id);
+            // A CLI delivery is finished at this point. The very same bytes in
+            // a manual GUI run must also be current in project metadata. Read
+            // the pending receipt from disk, without touching the user catalog.
+            let bytes = fs::read(store.root.join(format!("{id}.json"))).unwrap();
+            let mut gui: Record = serde_json::from_slice(&bytes).unwrap();
+            gui.source = "gui".into();
+            let upstream = Uuid::new_v4();
+            gui.manual_generation = Some(ManualGeneration {
+                from_artifact: Some(upstream),
+            });
+            assert!(store.committed_delivery(&gui, None).await.is_none());
+            assert!(store
+                .committed_delivery(&gui, Some(Uuid::new_v4()))
+                .await
+                .is_none());
+            let (recovered, _) = store
+                .committed_delivery(&gui, Some(published.id))
+                .await
+                .unwrap();
+            assert_eq!(recovered["published"], true);
+            assert_eq!(recovered["artifactId"], published.id.to_string());
+            assert_eq!(recovered["fromArtifact"], upstream.to_string());
+            assert_eq!(recovered["finalPly"], result["finalPly"]);
         }
         if mode == "changed" {
             fs::write(path.join("final.ply"), b"changed").unwrap();

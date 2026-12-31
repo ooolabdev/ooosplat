@@ -25,6 +25,7 @@ pub mod publication;
 pub mod reshoot;
 pub mod reshoot_connection;
 pub mod reshoot_snapshot;
+pub(crate) mod retrain;
 pub(crate) mod retry_preparation;
 pub(crate) mod review_render;
 pub mod run_observation;

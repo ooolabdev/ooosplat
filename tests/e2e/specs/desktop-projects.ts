@@ -1,5 +1,11 @@
 import type { Locator } from '@playwright/test';
-import { expect, type NativeApp, type TaskRef } from '../fixtures/native';
+import { expect, type GpuFixture, type NativeApp, type TaskRef } from '../fixtures/native';
+
+export const componentGpu: GpuFixture = {
+  id: 'e2e-gpu-0', name: 'GPU fixture', vendorId: 0x10de, deviceId: 1, driver: '616.92',
+  computeCapability: '8.6', kind: 'discreteGpu', pciBusId: '0000:01:00.0', cudaIndex: 0,
+  brushIndex: 0, recommended: true,
+};
 
 export const projectIdPattern = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 export const projectRow = (app: NativeApp, id: string) =>
@@ -16,18 +22,38 @@ export async function expectControlBar(app: NativeApp) {
   await expect(header).not.toContainText(/\d%/);
   await expect(header.locator('.desktop-activity, .desktop-activity-note, .execution-track, .execution-percent, .desktop-stop, .cancel-action, [role="progressbar"]')).toHaveCount(0);
   await expect(header.getByRole('button', { name: /定位当前执行|停止当前执行|Locate current execution|Stop current execution/ })).toHaveCount(0);
-  const offset = await pair.evaluate(element => {
-    const bar = element.closest('.topbar')!.getBoundingClientRect();
+  await expect(header.locator('.desktop-control + .language-action')).toBeVisible();
+  const layout = await pair.evaluate(element => {
+    const language = element.closest('.topbar')!.querySelector('.language-action')!.getBoundingClientRect();
     const controls = element.getBoundingClientRect();
-    return Math.abs((controls.left + controls.right - bar.left - bar.right) / 2);
+    return {
+      gap: language.left - controls.right,
+      capsule: parseFloat(getComputedStyle(element).borderRadius) >= controls.height / 2,
+      icons: [...element.querySelectorAll('button')].every(button =>
+        !button.textContent?.trim() && !!button.getAttribute('aria-label') && !!button.querySelector('svg')?.getBoundingClientRect().width),
+    };
   });
-  expect(offset, 'Control pair is centered across the full title bar').toBeLessThanOrEqual(1);
+  expect(layout.gap).toBeGreaterThanOrEqual(0);
+  expect(layout.gap).toBeLessThan(26);
+  expect(layout.capsule && layout.icons).toBe(true);
+}
+
+const tiers = { fast: '快速', balanced: '平衡', high: '精细', custom: '自定义' } as const;
+export async function expectLockedQuality(config: Locator, expected: keyof typeof tiers) {
+  const quality = config.locator('.locked-quality-settings').getByRole('radiogroup', { name: '生成质量', exact: true });
+  await expect(quality).toBeVisible();
+  await expect(quality).toHaveAttribute('aria-readonly', 'true');
+  const options = quality.getByRole('radio');
+  await expect(options).toHaveCount(4);
+  await expect(options.locator('strong')).toHaveText(Object.values(tiers));
+  await expect(quality.locator('[role="radio"]:disabled')).toHaveCount(4);
+  await expect(quality.getByRole('radio', { checked: true }).locator('strong')).toHaveText(tiers[expected]);
 }
 
 // These fixtures have a single folder or video. Check its saved location and
-// original preset independently of the current control mode and transport.
+// recorded quality independently of the current control mode and transport.
 export async function expectTaskConfiguration(app: NativeApp, taskId: string, source: string,
-  expected: 'fast' | 'balanced' | 'high' | 'agent') {
+  expected: keyof typeof tiers | { agent: keyof typeof tiers }) {
   const task = app.task(await app.snapshot(), taskId);
   const config = app.page.locator('.project-detail-page > .project-configuration-detail');
   await expect(config).toBeVisible();
@@ -37,16 +63,11 @@ export async function expectTaskConfiguration(app: NativeApp, taskId: string, so
   await expect(config.locator('.path-picker.compact.readonly small')).toHaveText(task.projects_root.replace(/^\\\\\?\\/, ''));
   await expect(app.page.locator('.project-detail-page .project-configuration-detail')).toHaveCount(1);
   const hardware = config.locator('.generation-hardware-section');
-  if (expected === 'agent') {
-    await expect(config.locator('.quality-settings, .quality-list, .more-settings-button, .planner-switch, [role="radio"]')).toHaveCount(0);
+  await expectLockedQuality(config, typeof expected === 'string' ? expected : expected.agent);
+  if (typeof expected !== 'string') {
+    await expect(config.locator('.more-settings-button, .planner-switch, [role="radio"]:enabled, [data-engine-stage], .locked-quality-settings :enabled')).toHaveCount(0);
     await expect(hardware).toBeVisible();
   } else {
-    const quality = config.getByRole('radiogroup', { name: '生成质量' });
-    await expect(quality).toBeVisible();
-    await expect(quality.getByRole('radio')).toHaveCount(3);
-    await expect(quality.locator('[role="radio"]:disabled')).toHaveCount(3);
-    await expect(quality.getByRole('radio', { checked: true }).locator('strong'))
-      .toHaveText({ fast: '快速', balanced: '均衡', high: '精细' }[expected]);
     await expect(config.locator('.planner-switch:not(.geometry-assistance-switch)')).toBeDisabled();
     await expect(config.locator('.quality-settings [role="switch"]:enabled')).toHaveCount(0);
     if (task.status === 'running' || task.status === 'completed') {

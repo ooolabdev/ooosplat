@@ -1,5 +1,11 @@
 # 桌面控制和 ooosplat 命令
 
+本文对应 OOOSplat 0.9.3。请从同一安装目录运行 CLI，以该版本的 `ooosplat capabilities` 和各子命令 `--schema` 为准。
+
+使用可选引擎时，先通过 `ooosplat --json component list` 核对组件、依赖和显卡状态。完整 `sfm` 可选 `--engine flashsfm` 或 `--engine vggt-mu`，`train` 可选 `--engine instantgs`。组件参数不套用其他引擎的档位，详见[可选引擎的安装、参数与调用示例](optional-engines.md)。
+
+0.9.3 的扩展引擎通过夸克网盘下载、本地文件夹导入。`online: false` 表示没有程序内直连下载，并不表示没有网盘分享。`component install`、`update`、`remove` 仅请求定位到桌面设置，返回 `awaitingUser` 时请等待用户完成操作，再通过 `inspect` 或 `verify` 核实。CLI 不接收分享地址、提取码或外部组件索引。
+
 请先启动同一账号下的 OOOSplat 桌面客户端。安装目录中的 `ooosplat` 和兼容名 `splatstudio` 连接同一个客户端，不在终端里启动引擎，也不需要开启 MCP。下文使用 PowerShell；如果安装目录未加入 PATH，请改用该目录下的 `.\ooosplat.exe`。开发版可使用 `cargo run --manifest-path src-tauri/Cargo.toml --bin ooosplat -- <命令>`。
 
 ## Agent 接入
@@ -14,6 +20,8 @@
 
 接入不会自动交出控制权、开启 MCP、下载模型、授权新目录或允许上传图片。用户主动切换顶栏后，外部 Agent 才能建立受托会话。切换项目不会改变全局控制权。接管、断线重连或重启后，先重读状态，不能沿用旧的决定。
 
+仅在需要 MCP 时，由用户在「设置 → Agent 接入 → MCP 设置」中开启服务并核对授权目录。使用本机 CLI 无需开启 MCP。
+
 要确认某款客户端能否在新会话里自行发现并调用命令，请按[四款客户端接入与审核验收清单](agent-acceptance.md)分别验证。
 
 ## 查询能力
@@ -23,6 +31,8 @@
 `capabilities` 只读本机能力、引擎和模型的安装迹象及设备缓存。缓存缺失不等于没有显卡；`unverified` 表示尚未核查文件内容。`--dry-run` 返回本次的 `reuse`、`compute`、`affects`、`missing` 和 `details`，会检查输入及所需的运行条件，但不提交任务。不能将预检或安装状态视为实际推理成功。
 
 `compute` 预计到首个必停点为止，`affects` 包含受影响的后续步骤。比如启用 AI 消除和审核时先计算 `masks`；即使重建正常，成品仍须审核才能执行 `publication`。实际重建异常可能提前暂停。`missing` 含 `agent_session` 时需要先取得受托会话，不能直接提交。
+
+CLI 可用 `--lang zh-CN` 或 `--lang en` 指定常见错误的语言。程序应按 `code` 与 `details` 处理，不解析提示文字。先查目标子命令的 `--help` 或 `--schema`。仅支持计算的命令可使用 `--dry-run`、`--no-wait` 和 `--request-id`；`project create` 不支持重复请求去重，响应丢失时先查 `project list`，不要盲目重发。
 
 ## 按素材选择项目
 
@@ -39,7 +49,9 @@
 - **只运行指定步骤**。为 `extract`（别名 `process`）、`mask`、`sfm`（含 `features`、`match`、`map`）、`geometry` 和 `train` 指明所属项目。每次运行将产物登记到该项目，分步训练完成后仍需明确采用才能更新当前模型。
 - **先比较再决定**。让完整任务在 `reconstruction` 停下，生成另一个重建候选，明确采用后再继续训练。采用本身不启动训练。
 
-桌面按项目展示历史。在顶栏选择「定位当前执行」可找到正在运行的项目。在项目列表里展开项目可查看各次操作。CLI 用 `project list` 查找项目，再把 `projects[].id` 交给 `project inspect <id>`，核对项目、任务、操作和产物。请按 UUID 选择，不能根据名称、最近一次操作或桌面当前选中项推定归属。
+在桌面右侧任务列表选择对应项目，展开左侧流程节点查看参数、进度和日志。CLI 用 `project list` 查找项目，再把 `projects[].id` 交给 `project inspect <id>`，核对项目、任务、操作和产物。请按 UUID 选择，不能根据名称、最近一次操作或桌面当前选中项推定归属。
+
+桌面「生成质量」有四个档位。快速、平衡、精细是三个预设，对应 `generate --quality` 的 `fast`、`balanced`、`high`。自定义可分别配置相机重建和模型训练，不能把 `custom` 传给 `--quality`。桌面自定义面板中的 COLMAP 和 Brush 精调值不作为 `--engine-args` 传入。
 
 桌面全局只有一个执行位。其他入口可以同时读状态，但不能同时开始计算。遇到 `TASK_BUSY` 请等当前操作完全收尾再发起新请求；它不会替你排队。关闭终端或断开 MCP 不会取消桌面已接收的工作。
 
@@ -71,6 +83,10 @@ ooosplat --json task list
 - `task wait` 和 `task watch` 按任务编号等待时绑定首次看到的运行批次。如果两次查询间发生了续跑，会返回 `STALE_RUN_ID`。请用 `task status` 确认当前批次，或按原 `operationId` 找回原操作回执。
 - 可选停点为 `masks`、`reconstruction`、`training`。状态 `waiting` 表示已封存阶段成果并交还执行位。训练停点尚未发布成品。重启后仍须显式继续。
 - 正在执行的独立步骤用 `ooosplat task cancel <operationId>`；完整任务用 `ooosplat task cancel <taskId> --run-id <runId>`。正在取消或发布时不能抢占下一次执行。
+
+`executionState` 是面向调用方的执行状态，不替代原 `status`。异步回执为 `preparing` 且 `projectId` 为空时，按 `nextAction` 用 `task status <taskId>` 查询，**不要重复提交**。`waiting` / `waitingReason: checkpoint` 表示等待继续；`waitingForReview` 表示需要审核；`interrupted` 表示中断。`task list` 保留旧版下划线 ID 字段并提供对应的驼峰字段。
+
+`generate --inspect` 在需要少图确认时返回 `smallPhotoSetConfirmation`，无需确认时为 `null`。这是只读查询，不与 `--request-id`、`--no-wait`、`--dry-run` 或 `--stop-after` 混用。预检或执行返回 `CONFIRMATION_REQUIRED` 时，查看 `details.imageCount`、`recommendedCount`、`canContinueAfterConfirmation`、`confirmationFlag` 与 `vggtMu`。先说明补充照片、重建失败的风险及可选方案，**得到用户明确确认后**才能加 `--accept-small-image-warning`。VGGT-μ 仅是建议，仍须核对素材、组件与硬件，不能代用户切换或安装。
 
 ## 让 Agent 审核指定任务
 
@@ -117,11 +133,15 @@ ooosplat --json task resume $t --run-id $r --steps 12000
 
 已执行过的步骤不能靠 `resume` 暗中重做。在符合条件的照片任务中，停在 `masks` 后可以调整 `--max-features` 和 `--matching`，已提特征后只能改匹配方式。匹配完成后需要新建重建候选。训练参数还受设备、分辨率、点数预算和重试策略约束。
 
+续跑拒绝修改已完成的相机步骤时，`INVALID_STAGE` 的 `details` 包含 `stage`（所在阶段）、`conflicts`（冲突选项）、`allowed`（可尝试的选项）和 `nextAction`。想保留现有重建就移除冲突选项再预检。只有建议 `artifact create` 时才在该任务上创建重建候选，核验后仍需明确采用。如果所选版本的前景遮罩丢失（`ARTIFACT_INVALID` 且 `details.reason=foregroundMaskMissing`），先用 `artifact list --task-id <任务ID>` 查看同任务的其他版本；不要直接重跑或默认切换。
+
+查询项目失败时先看错误码。编号格式不正确（`INVALID_ARGUMENT`，`details.reason=projectIdFormat`）或未登记（`PROJECT_NOT_FOUND`）先核对 `project list`。目录离线（`PROJECT_UNAVAILABLE`）先恢复存储连接，权限不足（`PROJECT_ACCESS_DENIED` 或 `PATH_NOT_AUTHORIZED`）请用户核对访问范围。项目元数据缺失或不一致（`PROJECT_INVALID`）先检查原项目目录，不要用重复创建项目来修复。
+
 ## 在项目内分步执行
 
-桌面的“执行记录”在每个项目的详情中。完整生成、续跑各占一条，展开可查看该轮实际执行的阶段；分步处理、导出和模型采用单独记录。查询和预检不会新增记录。可用 `ooosplat --json project inspect <项目 ID>` 对照该项目的任务、操作和产物。
+桌面在项目详情中按流程节点展示执行历史。展开节点可查看完整生成、续跑或分步操作的详情。导出和模型采用单独记录。查询和预检不会新增记录。可用 `ooosplat --json project inspect <项目 ID>` 对照该项目的任务、操作和产物。
 
-Agent 在项目 A 上操作时，正在查看的项目 B 不会被切走。点击顶栏“定位当前执行”才会打开 A 和当前记录。若 A 已完成，它仍在“已完成”组内，原模型可继续预览；取消、失败或只生成候选都不会替换它。
+Agent 在项目 A 上操作时，正在查看的项目 B 不会被切走。要查看 A 的进度，在右侧任务列表选择 A，再展开左侧对应节点。若 A 已完成，它仍在“已完成”组内，原模型可继续预览；取消、失败或只生成候选都不会替换它。
 
 已有项目可用 `--project-id UUID`。新项目可以先用 `project create --name NAME` 建立并保存返回的 `projectId`，也可以在 `extract`、`mask`、`sfm` 或 `sfm features` 从原始素材起步时直接指定 `--new-project NAME`。两种项目参数互斥。项目名去掉首尾空白后应有 1–128 个字符，不得包含控制字符。
 
@@ -154,7 +174,29 @@ $trained = ooosplat --json train --from-artifact $g.result.artifactId --output "
 
 不指定子步骤的 `sfm` 连续提取、匹配并建图。无需几何辅助时可直接将 `map` 或 `sfm` 的产物交给 `train`。不要用随意拼装的目录冒充上游；桌面校验来源、版本和内容。新目录是交付副本，另有保存到应用数据目录的校验快照，需为两份预留空间。不要手工改写应用快照。
 
+### 在普通项目上再次训练
+
+CLI 的 `project retrain` 直接复用本项目封存的训练图片、相机与稀疏点，不自动重新抽帧、提特征或建图。它不接受素材路径、输出目录、`--from-artifact` 或新项目名。以下示例假设已取得当前操作权限。Agent 应按接入指引随调用传递当前授权，不把会话值写进文件。
+
+```powershell
+$p = ooosplat --json project inspect $projectId | ConvertFrom-Json
+$p.project.retraining
+ooosplat --json project retrain $projectId --dry-run --quality balanced --steps 30000
+$run = ooosplat --json project retrain $projectId --quality balanced --steps 30000 | ConvertFrom-Json
+ooosplat --json artifact inspect $run.result.artifactId
+```
+
+`canRetrain` 和 `trainers` 描述数据集是否适用于重训，不代表显卡与组件已就绪。`--dry-run` 会复查封存数据、成品与所选引擎。首次支持已完成且保留训练数据的普通原生视频、照片项目；不支持补拍、全景、Alpha、遮罩、已生效的 GPS、几何辅助或外部导入。分步项目仍用 `train --from-artifact` 指定同项目的重建结果。`project inspect` 返回的 `project.retraining.reason` 会区分项目未完成、导入、补拍和分步项目；`restriction` 可进一步说明是透明通道或遮罩、全景或双镜头、几何辅助还是 GPS 辅助。预检失败时按错误码检查原数据，不把新项目当作重训替代。
+
+- COLMAP 的 `sfm` 和 `sfm features` 可指定 `--max-image-size`（最长边 1–16384 像素）和 `--max-features`（每图 1–65536）；在实际匹配阶段用 `--matching`。特征越多，时间和内存开销通常越高。
+- Brush 的 `train` 和 `project retrain` 可覆盖 `--steps`（1–1000000 次）、`--max-resolution`（最长边 1–16384 像素）、`--max-splats`（1–100000000，不能低于稀疏点数，也不能突破显存预算）。预设使用 `fast`、`balanced` 或 `high`。已准备的几何图不能隐式改分辨率。
+- 可选组件使用 `--engine` 和一整段 `--engine-args`。例如 `--engine instantgs --engine-args '--iterations 1500'`。不混用 Brush 专属参数，缺件时交给用户处理。
+
+训练成功后得到的是候选。`valid` 表示文件校验，`isCurrent` 表示已选版本，`canAdopt` 表示可申请采用，`canUseAsInput` 表示可作为后续步骤输入，旧 `usable` 仍保留。训练候选不是相机数据。仅在用户同意后按下节采用，原模型可从之前的训练节点预览。
+
 ### 选择项目当前模型
+
+桌面手动生成时，普通预设和自定义档都会在成功后直接发布模型。在可复用相机重建结果的手动项目中，点击当前训练节点旁的「再次训练」也会在成功后直接发布新版本。失败或取消时保留原模型，旧版可从原训练节点只读预览。
 
 `artifact list --project-id UUID` 查看该项目的分步产物。`artifact list --task-id UUID` 查看完整任务停在重建后的候选。两个筛选参数互斥。先核对项目、产物、状态及修订号。
 
@@ -164,9 +206,9 @@ $model = ooosplat --json artifact inspect $trained.result.artifactId | ConvertFr
 $model
 ```
 
-分步 `train` 只产出候选。确认要把这一版设为项目当前模型后，再执行以下命令。若修订号已过期，请重新查看并确认。
+分步 `train` 只产出候选，不会自动切换当前模型。Agent 须先获得用户对这一版的明确采用授权，再执行以下命令。若修订号已过期，请重新查看并确认。
 
-也可以先切回人工接管，在项目的“执行记录”中核对训练步数与输出位置，点击“采用这个版本”并确认。采用会保留旧模型文件。若要切回另一份仍可用的分步训练结果，在对应历史记录中再次明确采用。外部导入项目和未完成的普通生成项目不支持切换模型。
+用户也可以切回人工接管，在右侧任务列表选择项目，展开左侧候选的训练节点，核对训练步数和输出位置后点击「采用这个版本」并确认。采用会保留旧模型文件。若要切回另一份仍可用的分步训练结果，在对应历史记录中再次明确采用。外部导入项目和未完成的普通生成项目不支持切换模型。
 
 ```powershell
 ooosplat --json artifact adopt $model.id --revision $model.revision
@@ -174,6 +216,10 @@ ooosplat --json project inspect $projectId
 ```
 
 ## 导出与全局控制权
+
+- **查找当前原件**时，在右侧任务列表选择已完成项目，展开左侧当前训练节点，点击「预览模型」旁的「定位模型」。右侧的「在文件管理器中显示」打开项目目录。
+- **用脚本读取原件**时，运行 `ooosplat --json project inspect <项目 ID>`，使用 `project.finalPly` 返回的路径。自定义生成或再次训练后，模型可能位于版本子目录。项目根部的 `final.ply` 可能不存在或仍是旧版。若没有已发布的路径，先核对项目状态，勿自行拼接文件名。
+- **导出含编辑的副本**时，打开当前项目的「预览」，选择「导出 → 标准 PLY」。重训期间打开的预览会固定在旧版，待新版本发布后请重新打开预览再导出。
 
 `export` 和 `render` 仍用已完成项目的 `--project-id UUID`。请先确认当前模型。文件放在项目的 `exports` 下，不覆盖已有文件。SPZ 需调整坐标时，先核对提示，再按需显式传 `--accept-spz-adjustment`。
 

@@ -1,10 +1,12 @@
 import type { FramePlan, ImageSequenceInfo, InputType, Quality, ReshootInputInfo, ReshootSourceInfo, RuntimeEstimate, VideoInfo } from "../types/pipeline";
+import { restoreEngineSettings, type EngineSettings } from "./engineSettings";
 
 export const TASK_WORKSPACE_STORAGE_KEY = "ooo-splat-task-workspace-v1";
 
 export type TaskSelection = { kind: "draft" | "project" | "task"; id: string };
 
 export interface TaskDraft {
+  engineSettings?: EngineSettings;
   inputs?: import('../types/inputs').GenerationInputs | null;
   /** A picker/classification in flight is not a persisted or validated choice. */
   maskSelectionPending?: boolean;
@@ -57,7 +59,7 @@ interface PersistedWorkspace {
   schemaVersion: 1;
   nextOrdinal: number;
   selected: TaskSelection;
-  drafts: Array<Pick<TaskDraft, "id" | "ordinal" | "kind" | "inputType" | "inputPath" | "quality" | "sourceProjectId" | "sourceProjectName" | "linkedProjectId" | "running" | "projectionAnswer" | "inputs" | "colmapDiscovery" | "frameSamplingFps" | "geometryAssistanceEnabled" | "gpuSelection"> & { generationPolicyVersion?: TaskDraft['generationPolicyVersion']; autoRetryEnabled?: boolean; frameSamplingRatio?: number | null; plannerEnabled?: boolean; videoProjection?: import("../types/pipeline").VideoProjection }>;
+  drafts: Array<Pick<TaskDraft, "id" | "ordinal" | "kind" | "inputType" | "inputPath" | "quality" | "engineSettings" | "sourceProjectId" | "sourceProjectName" | "linkedProjectId" | "running" | "projectionAnswer" | "inputs" | "colmapDiscovery" | "frameSamplingFps" | "geometryAssistanceEnabled" | "gpuSelection"> & { generationPolicyVersion?: TaskDraft['generationPolicyVersion']; autoRetryEnabled?: boolean; frameSamplingRatio?: number | null; plannerEnabled?: boolean; videoProjection?: import("../types/pipeline").VideoProjection }>;
 }
 
 const newId = () => {
@@ -158,6 +160,7 @@ export function loadTaskWorkspace(): { drafts: TaskDraft[]; selected: TaskSelect
       return ({
       ...createGenerationDraft(Number(draft.ordinal) || 1),
       ...draft,
+      engineSettings: draft.kind === 'generation' ? restoreEngineSettings(draft.engineSettings) : undefined,
       inputPath,
       inputs,
       maskSelectionPending: false,
@@ -216,7 +219,8 @@ export function saveTaskWorkspace(drafts: TaskDraft[], selected: TaskSelection, 
     schemaVersion: 1,
     nextOrdinal,
     selected,
-    drafts: drafts.map(({ id, ordinal, kind, inputType, inputPath, quality, plannerEnabled, plannerDefaultPending, sourceProjectId, sourceProjectName, linkedProjectId, running, videoProjection, projectionAnswer, autoRetryEnabled, geometryAssistanceEnabled, gpuSelection, frameSamplingRatio,inputs,colmapDiscovery,frameSamplingFps,generationPolicyVersion }) => ({
+    drafts: drafts.map(({ id, ordinal, kind, inputType, inputPath, quality, engineSettings, plannerEnabled, plannerDefaultPending, sourceProjectId, sourceProjectName, linkedProjectId, running, videoProjection, projectionAnswer, autoRetryEnabled, geometryAssistanceEnabled, gpuSelection, frameSamplingRatio,inputs,colmapDiscovery,frameSamplingFps,generationPolicyVersion }) => ({
+      engineSettings: kind === 'generation' ? engineSettings : undefined,
       inputs,colmapDiscovery,frameSamplingFps,generationPolicyVersion,
       autoRetryEnabled, geometryAssistanceEnabled, frameSamplingRatio,
       gpuSelection,

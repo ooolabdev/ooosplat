@@ -28,7 +28,7 @@ function issue(code: unknown, zh: boolean) {
     case 'INTEGRATION_REPAIR': return zh ? '接入需要修复。请重新打开本页并选择「修复接入」。'
       : 'Reopen this page and choose “Repair setup”.';
     case 'CLI_UNAVAILABLE': return zh ? '暂时无法接入。请重启 OOOSplat 后重试。' : 'Restart OOOSplat and try again.';
-    case 'CONTROL_CHANGED': return zh ? '请先在顶栏切回「人工接管」，再重试。' : 'Switch to Manual in the top bar and try again.';
+    case 'CONTROL_CHANGED': return zh ? '请先在顶栏切回「人工接管」，再重试。' : 'Switch to Manual control in the top bar and try again.';
     default: return zh ? '无法确认接入状态。请检查是否允许 OOOSplat 更改设置，然后重试。'
       : 'Setup could not be verified. Allow OOOSplat to change settings and try again.';
   }
@@ -49,7 +49,10 @@ function usePopover() {
     const outside = (event: Event) => {
       if (!root.current?.contains(event.target as Node)) setOpen(false);
     };
-    const hide = () => setOpen(false);
+    const hide = () => {
+      if (root.current?.contains(document.activeElement)) close();
+      else setOpen(false);
+    };
     document.addEventListener('pointerdown', outside);
     document.addEventListener('focusin', outside);
     document.addEventListener('scroll', hide, true);
@@ -80,7 +83,7 @@ export function AgentConnectionStatus({ mode }: { mode: AgentMode }) {
     <button className="agent-plain" ref={trigger} aria-expanded={open} aria-controls={open ? id : undefined}
       onClick={() => setOpen(!open)}>
       <span aria-live="polite">{mode !== 'unknown' && <>
-        {mode === 'manual' ? (zh ? '人工接管' : 'Manual') : (zh ? 'Agent 接管' : 'Agent')} · </>}{status}</span>
+        {mode === 'manual' ? (zh ? '人工接管' : 'Manual control') : (zh ? 'Agent 接管' : 'Agent control')} · </>}{status}</span>
       <Info size={14} />
     </button>
     {open && <div id={id} className="agent-pop agent-hint" role="note">
@@ -88,7 +91,7 @@ export function AgentConnectionStatus({ mode }: { mode: AgentMode }) {
       <p>{zh ? '「已接入」表示本机设置已完成。开关控制这个客户端能否发起新连接。'
         : 'Setup configures the app on this computer. The switch allows new connections from this integration.'}</p>
       <p>{zh ? '只有在顶栏选择「Agent 接管」后，Agent 才能操作 OOOSplat。一次只能连接一个会话。'
-        : 'Select Agent in the top bar to grant control. Only one session can connect at a time.'}</p>
+        : 'Select Agent control in the top bar to grant control. Only one session can connect at a time.'}</p>
     </div>}
   </div>;
 }
@@ -117,7 +120,7 @@ function AgentMenu({ client, manual, disabled, locked, onAction }: {
     if (!open) { setOpen(true); return; }
     const items = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:enabled')];
     const current = items.indexOf(document.activeElement as HTMLButtonElement);
-    items[(current + items.length + (e.key === 'ArrowDown' ? 1 : -1)) % items.length]?.focus();
+    items[(current + items.length + (e.key === 'ArrowDown' ? 1 : -1)) % items.length]?.focus({ preventScroll: true });
   }}>
     <button className="agent-plain agent-more" data-agent-action="more" ref={trigger}
       aria-label={label} aria-haspopup="menu" aria-expanded={open} aria-controls={open ? id : undefined}
@@ -175,6 +178,7 @@ export function AgentConnections({ initial, removalLocked = false, mode = 'manua
   const [advanced, setAdvanced] = useState(false);
   const pending = useRef(false);
   const root = useRef<HTMLDivElement>(null);
+  const actionFocus = useRef<{ row: HTMLElement; toggle: boolean } | null>(null);
   const footer = useRef<HTMLDivElement>(null);
   const id = useId();
 
@@ -206,6 +210,25 @@ export function AgentConnections({ initial, removalLocked = false, mode = 'manua
   useLayoutEffect(() => {
     if (advanced) footer.current?.scrollIntoView?.({ block: 'start' });
   }, [advanced]);
+
+  useLayoutEffect(() => {
+    // Disabling a focused button sends focus to the body in WebView2. The row
+    // survives both the pending state and a change of available actions.
+    if (busy && typeof busy === 'object' && busy.action !== 'manual') {
+      const row = root.current?.querySelector<HTMLElement>(`[data-agent-client="${busy.client}"]`);
+      if (row && (document.activeElement === document.body || row.contains(document.activeElement))) {
+        row.focus({ preventScroll: true });
+        actionFocus.current = { row, toggle: busy.action === 'disable' || busy.action === 'enable' };
+      }
+    } else if (!busy && actionFocus.current) {
+      const { row, toggle } = actionFocus.current;
+      actionFocus.current = null;
+      if (document.activeElement !== row) return;
+      const preferred = row.querySelector<HTMLButtonElement>(`[data-agent-action="${toggle ? 'toggle' : 'more'}"]:enabled`);
+      const fallback = row.querySelector<HTMLButtonElement>('.agent-quick:enabled') ?? row.querySelector<HTMLButtonElement>('button:enabled');
+      (preferred ?? fallback)?.focus({ preventScroll: true });
+    }
+  }, [busy]);
 
   const scan = async () => {
     if (pending.current) return;
@@ -317,7 +340,7 @@ export function AgentConnections({ initial, removalLocked = false, mode = 'manua
           : retry ? (zh ? '接入失败' : 'Setup failed') : states[state][lang];
         const color = ready && on ? 'good' : retry ? 'error'
           : state && ['unsupported', 'conflict', 'repair'].includes(state) ? 'warn' : '';
-        return <li key={client} className="agent-row" data-agent-client={client} data-agent-state={state} aria-busy={!!working}>
+        return <li key={client} className="agent-row" tabIndex={-1} data-agent-client={client} data-agent-state={state} aria-busy={!!working}>
           <AgentBrand client={client} />
           <div className="agent-who" id={id + client}>
             <strong>{name}</strong>
@@ -376,8 +399,11 @@ export function AgentConnections({ initial, removalLocked = false, mode = 'manua
         </button>}
     </div>
     <div id={id + '-advanced'} className="agent-advanced" hidden={!advanced}><McpSettingsPanel expanded={advanced} /></div>
-    {feedback && <div className="agent-feedback" role={feedback.error ? 'alert' : 'status'}>
-      {feedback.error ? <CircleAlert size={15} /> : <CircleCheck size={15} />}{feedback.text}
+    <div role="status" aria-atomic="true" className={feedback && !feedback.error ? 'agent-feedback' : undefined}>
+      {feedback && !feedback.error && <><CircleCheck size={15} aria-hidden="true" />{feedback.text}</>}
+    </div>
+    {feedback?.error && <div className="agent-feedback" role="alert">
+      <CircleAlert size={15} aria-hidden="true" />{feedback.text}
     </div>}
     {dialog && <AgentConnectionDialog request={dialog} busy={!!busy} onClose={() => setDialog(undefined)}
       onCheck={client => manage(client, 'manual')} onConfirm={(client, action) => {

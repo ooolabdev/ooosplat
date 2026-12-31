@@ -151,14 +151,16 @@ export function DesktopControlToggle({ control, active, settingsOpen, onAgentSet
     </span>}
     <div className="control-pair workspace-switch" role="group" aria-label={t('control.title')} aria-describedby={descriptionId}
       aria-busy={checking || pending === 'change'}>
-      <button type="button" ref={manual} aria-pressed={snapshot?.agent === false} aria-disabled={blocked}
+      <button type="button" ref={manual} aria-label={t('control.manual')} aria-pressed={snapshot?.agent === false} aria-disabled={blocked}
+        data-hint={t('control.manual')}
         aria-expanded={confirm ? Boolean(open) : undefined} aria-controls={open ? choicesId : undefined}
         aria-haspopup={confirm ? 'dialog' : undefined} onClick={() => void choose(false)}>
-        <MousePointer2 size={14} aria-hidden="true" />{t('control.manual')}
+        <MousePointer2 size={15} aria-hidden="true" />
       </button>
-      <button type="button" ref={agent} aria-pressed={snapshot?.agent === true} aria-disabled={blocked || checking}
+      <button type="button" ref={agent} aria-label={t('control.agent')} aria-pressed={snapshot?.agent === true} aria-disabled={blocked || checking}
+        data-hint={t('control.agent')}
         onClick={() => void choose(true)}>
-        <Bot size={15} aria-hidden="true" />{t('control.agent')}
+        <Bot size={16} aria-hidden="true" />
       </button>
     </div>
     <span id={descriptionId} className="visually-hidden">{syncFailed ? t('control.syncError') : description}</span>

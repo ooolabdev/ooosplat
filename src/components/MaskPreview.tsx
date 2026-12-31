@@ -28,13 +28,14 @@ export async function fetchSelection(material: PreviewSource, session: string, i
   finally { bitmap.close(); }
 }
 
-function mergedValidity(a: MaskPixels, b: MaskPixels): MaskPixels {
+export function mergedValidity(a: MaskPixels, b: MaskPixels): MaskPixels {
   const combine = (x: Uint8Array, y: Uint8Array) => {
     const plane = alignValidity({...b, selected:y}, a.width, a.height);
     return x.map((v,i) => Math.min(v,plane[i]));
   };
-  const eyes: MaskPixels['eyes'] = a.eyes && b.eyes
-    ? [combine(a.eyes[0],b.eyes[0]), combine(a.eyes[1],b.eyes[1])] : undefined;
+  const eyes: MaskPixels['eyes'] = a.eyes || b.eyes
+    ? [combine(a.eyes?.[0] ?? a.selected,b.eyes?.[0] ?? b.selected),
+       combine(a.eyes?.[1] ?? a.selected,b.eyes?.[1] ?? b.selected)] : undefined;
   return {...a, selected:combine(a.selected,b.selected),eyes};
 }
 
@@ -71,8 +72,11 @@ export function MaskLegend({ insv, expanded, toggleView, allowMerge, merged, tog
 }) {
   const { t } = useI18n();
   return <div className="mask-preview-bar">
+    {!custom && allowMerge && <label className="mask-merge" title={t('ai.mergedHint')}>
+      <input type="checkbox" checked={merged} onChange={toggleMerge} />{t('ai.both')}
+    </label>}
     <span className="mask-legend">{t('ai.legend')}</span><span className="mask-spacer"/>
-    {allowMerge && <button type="button" aria-pressed={merged} title={t('ai.mergedHint')} onClick={toggleMerge}>
+    {custom && allowMerge && <button type="button" aria-pressed={merged} title={t('ai.mergedHint')} onClick={toggleMerge}>
       {merged && <Check size={14}/>}{t(merged?'ai.both':custom?'ai.onlyCustom':'ai.onlyAI')}
     </button>}
     {insv && <button type="button" onClick={toggleView}>

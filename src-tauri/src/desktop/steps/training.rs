@@ -15,7 +15,7 @@ use crate::{
     presets::{self, pipeline_optimization_config, Quality, ResolvedBrushTrainingPreset},
     process::ProcessManager,
     project::metadata::BrushTrainingCheckpoint,
-    reconstruction::{geometry::GeometryConfig, splat_transform},
+    reconstruction::{geometry::GeometryConfig, ply::PlyInfo, splat_transform},
     tasks::{Result, ServiceError},
 };
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,44 @@ use serde_json::{json, Value};
 use std::{fs, io::BufReader, path::Path};
 use tokio_util::sync::CancellationToken;
 
+mod instantgs;
+
+pub(crate) use instantgs::retrain_image_is_rgb;
+
+/// The native pipeline supplies a private, sidecar-free snapshot. Use the same
+/// camera, projection and image checks as train without probing either engine.
+pub(crate) fn inspect_retrain_dataset(
+    root: &Path,
+    cancel: &CancellationToken,
+) -> Result<(usize, bool)> {
+    let data = dataset::inspect(root, cancel)?;
+    if data.alpha {
+        return Err(unsupported("暂不支持对带 Alpha 的原项目数据集再次训练"));
+    }
+    Ok((
+        data.views.len(),
+        instantgs::images_are_rgb(root, &data, cancel)?,
+    ))
+}
+
+impl TrainArgs {
+    pub(crate) fn validate_options(&self) -> Result<()> {
+        workspace::check_gpu_id(self.gpu.as_deref())?;
+        if instantgs::requested(self)? {
+            crate::components::validate_options("instantgs", self.engine_args.as_deref())?;
+        }
+        Ok(())
+    }
+}
+
 const GEOMETRY: &str = "geometry.json";
+const GEOMETRY_FILES: [&str; 5] = [
+    DATASET,
+    "depths",
+    "normals",
+    "free-space",
+    "depth-calibration.json",
+];
 
 /// Nothing in this receipt selects a worker, executable or resource path.
 /// Training can consume verified maps even when MoGe is no longer installed.
@@ -239,13 +276,7 @@ impl TrainingInput {
             let root = if geometry.is_some() {
                 child(&input, DATASET)?
             } else {
-                for name in [
-                    DATASET,
-                    "depths",
-                    "normals",
-                    "free-space",
-                    "depth-calibration.json",
-                ] {
+                for name in GEOMETRY_FILES {
                     if child(&input, name)?.try_exists()? {
                         return Err(missing(GEOMETRY));
                     }
@@ -262,6 +293,14 @@ impl TrainingInput {
             .quality
             .or_else(|| geometry.as_ref().map(|g| g.quality))
             .unwrap_or_default();
+        if args
+            .max_splats
+            .is_some_and(|limit| u64::from(limit) < data.points)
+        {
+            return Err(invalid(
+                "--max-splats must not be lower than the number of sparse points",
+            ));
+        }
         brush::require_verified_cli(&engines.brush)?;
         data.require_brush_camera(&engines.brush)?;
         if let Some(g) = &geometry {
@@ -270,6 +309,9 @@ impl TrainingInput {
             }
             if g.quality != quality
                 || g.prepared.max_resolution != data.resolution(quality, None)?.1
+                || args
+                    .max_resolution
+                    .is_some_and(|n| n.min(data.max_edge) != g.prepared.max_resolution)
             {
                 return Err(invalid(
                     "训练分辨率或质量与几何产物不符，请显式生成对应的 geometry 产物",
@@ -315,6 +357,9 @@ impl TrainingInput {
 }
 
 pub(crate) async fn preflight_train(engines: &EnginePaths, args: &TrainArgs) -> Result<Value> {
+    if instantgs::requested(args)? {
+        return instantgs::preflight(engines, args).await;
+    }
     let source = TrainingInput::inspect(engines, args, true, &CancellationToken::new()).await?;
     let reuse = if source.geometry.is_some() {
         vec!["sfm", "geometry"]
@@ -325,7 +370,8 @@ pub(crate) async fn preflight_train(engines: &EnginePaths, args: &TrainArgs) -> 
         json!({ "step": "train", "input": args.input, "output": args.output,
         "reuse": reuse, "compute": ["train"], "affected": ["render", "export"], "missing": [],
         "registeredImages": source.data.views.len(), "points3D": source.data.points,
-        "quality": source.quality, "steps": args.steps, "geometry": source.geometry.is_some() }),
+        "quality": source.quality, "steps": args.steps, "maxResolution":args.max_resolution,
+        "maxSplats":args.max_splats, "geometry": source.geometry.is_some() }),
     )
 }
 
@@ -336,7 +382,13 @@ async fn training_recipe(
     storage: brush::BrushStorage,
     cancel: &CancellationToken,
 ) -> Result<(ResolvedBrushTrainingPreset, BrushTrainingCheckpoint)> {
-    let (resolution, max_resolution) = input.data.resolution(input.quality, memory)?;
+    let (resolution, planned) = input.data.resolution(input.quality, memory)?;
+    // The requested edge is a ceiling, not an upscale. Budget and train
+    // against exactly the same raster, including on a second training run.
+    let max_resolution = args
+        .max_resolution
+        .unwrap_or(planned)
+        .min(input.data.max_edge);
     let dataset = args.output.join(DATASET);
     let budget_input = splat_budget::BudgetInput {
         project: args.output.clone(),
@@ -375,7 +427,7 @@ async fn training_recipe(
         execution_options: Some(Default::default()),
         ..Default::default()
     };
-    let recipe = splat_budget::apply_current_budget(
+    let recipe = splat_budget::apply_current_budget_with_limit(
         &mut checkpoint,
         budget,
         template,
@@ -383,8 +435,33 @@ async fn training_recipe(
         initial,
         true,
         Some(storage),
+        args.max_splats,
     )?;
     Ok((recipe, checkpoint))
+}
+
+/// Validate the complete Gaussian payload before moving it into the artifact root.
+fn publish_training_ply(
+    project: &Path,
+    candidate: &Path,
+    max_splats: Option<u32>,
+    cancel: &CancellationToken,
+) -> Result<(PlyInfo, u32, String)> {
+    let file = candidate
+        .strip_prefix(project)
+        .map_err(|_| invalid("无效的训练输出路径"))?;
+    let candidate = required_file(project, file)?;
+    let (info, degree, sha) = splat_transform::validate_training_ply(&candidate, cancel)?;
+    if max_splats.is_some_and(|limit| info.splat_count > u64::from(limit)) {
+        return Err(unsupported("训练输出超出已核准的点数预算"));
+    }
+    let target = child(project, "final.ply")?;
+    if target.try_exists()? {
+        return Err(ServiceError::new("OUTPUT_NOT_EMPTY", "final.ply 已存在"));
+    }
+    check_cancel(cancel)?;
+    fs::rename(candidate, target)?;
+    Ok((info, degree, sha))
 }
 
 pub(crate) async fn train(
@@ -395,6 +472,9 @@ pub(crate) async fn train(
 ) -> Result<Value> {
     let token = process.child_token();
     check_cancel(&token)?;
+    if instantgs::requested(&args)? {
+        return Box::pin(instantgs::train(engines, process, args, observer, &token)).await;
+    }
     let source = TrainingInput::inspect(engines, &args, false, &token).await?;
     let device = Device::resolve(engines, args.gpu.as_deref()).await?;
     let mut launch =
@@ -458,34 +538,23 @@ pub(crate) async fn train(
     .await?;
     let (project, cancel) = (root.clone(), token.clone());
     let (info, degree, sha) = blocking(move || {
-        let file = candidate
-            .strip_prefix(&project)
-            .map_err(|_| invalid("无效的训练输出路径"))?;
-        let candidate = required_file(&project, file)?;
-        let (info, degree, sha) = splat_transform::validate_training_ply(&candidate, &cancel)?;
-        if recipe
-            .preset
-            .max_splats
-            .is_some_and(|limit| info.splat_count > u64::from(limit))
-        {
-            return Err(unsupported("训练输出超出已核准的点数预算"));
-        }
-        let target = child(&project, "final.ply")?;
-        if target.try_exists()? {
-            return Err(ServiceError::new("OUTPUT_NOT_EMPTY", "final.ply 已存在"));
-        }
-        check_cancel(&cancel)?;
-        fs::rename(candidate, target)?;
-        Ok((info, degree, sha))
+        publish_training_ply(&project, &candidate, recipe.preset.max_splats, &cancel)
     })
     .await?;
     check_cancel(&token)?;
-    Ok(
-        json!({ "step": "train", "input": args.input, "output": root,
+    let mut result = json!({ "step": "train", "input": args.input, "output": root,
         "finalPly": root.join("final.ply"), "splatCount": info.splat_count, "fileSize": info.file_size,
         "sha256": sha, "shDegree": degree, "device": device.receipt(), "datasetSha256": identity,
+        "registeredImages": source.data.views.len(),
         "actualParameters": { "quality": source.quality, "steps": recipe.preset.total_steps,
+            "maxResolution": recipe.preset.max_resolution,
+            "maxSplats": recipe.preset.max_splats,
             "training": recipe, "storage": storage, "budget": checkpoint.fine_splat_budget,
-            "geometry": geometry, "postCullApplied": false } }),
-    )
+            "geometry": geometry, "postCullApplied": false } });
+    // The actual raster may be smaller than the user's limit. Reopening the
+    // editor must not turn the source dimensions into a new explicit ceiling.
+    if let Some(limit) = args.max_resolution {
+        result["requestedMaxResolution"] = json!(limit);
+    }
+    Ok(result)
 }

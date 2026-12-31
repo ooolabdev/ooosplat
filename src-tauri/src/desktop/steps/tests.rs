@@ -39,10 +39,14 @@ fn engines(root: &Path) -> EnginePaths {
 
 fn sfm_args(root: &Path, step: Option<SfmStep>) -> SfmArgs {
     SfmArgs {
+        engine: None,
+        engine_args: None,
         project: Default::default(),
         input: root.join("照片 输入"),
         output: root.join("new output"),
         step,
+        max_features: None,
+        max_image_size: None,
         matching: None,
         gpu: None,
         quality: None,
@@ -367,12 +371,16 @@ async fn train_and_geometry_never_infer_missing_reconstruction_or_ignore_broken_
     let output = temp.path().join("untouched");
     photos(&input, &["a.png", "b.png"]);
     let train = TrainArgs {
+        engine: None,
+        engine_args: None,
         project: Default::default(),
         input: input.clone(),
         output: output.clone(),
         quality: None,
         gpu: None,
         steps: NonZeroU32::new(41),
+        max_splats: None,
+        max_resolution: None,
     };
     let geometry = GeometryArgs {
         project: Default::default(),
@@ -468,12 +476,16 @@ async fn prepared_geometry_is_content_and_resolution_bound_without_running_moge(
     )
     .unwrap();
     let mut args = TrainArgs {
+        engine: None,
+        engine_args: None,
         project: Default::default(),
         input,
         output: temp.path().join("train"),
         quality: None,
         gpu: None,
         steps: None,
+        max_splats: None,
+        max_resolution: None,
     };
     assert_eq!(
         preflight_train(&engines, &args).await.unwrap()["reuse"],

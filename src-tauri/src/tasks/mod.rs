@@ -357,6 +357,15 @@ pub struct ServiceError {
     pub details: Option<Value>,
 }
 impl ServiceError {
+    pub(crate) fn small_image_details(images: u64, vggt_candidate: bool) -> Value {
+        serde_json::json!({
+            "reason":"smallImages", "imageCount": images, "recommendedCount": 30,
+            "canContinueAfterConfirmation": true, "confirmationFlag":"--accept-small-image-warning",
+            "vggtMu": {"suggested":vggt_candidate,"requiresCompatibilityCheck":true,
+                "requirements":"2–32 ordinary 8-bit RGB photos of equal dimensions; check component inspect vggt-mu"}
+        })
+    }
+
     fn path_not_authorized() -> Self {
         Self::new("PATH_NOT_AUTHORIZED", "素材路径不在设置中授权的目录内")
     }
@@ -391,6 +400,50 @@ impl std::fmt::Display for ServiceError {
 impl std::error::Error for ServiceError {}
 impl From<crate::error::SplatError> for ServiceError {
     fn from(e: crate::error::SplatError) -> Self {
+        use crate::error::SplatError;
+        if let SplatError::ProjectNotFound = &e {
+            let mut error = Self::new(
+                "PROJECT_NOT_FOUND",
+                "未找到这个项目，请用 project list 刷新项目列表。",
+            );
+            error.details = Some(serde_json::json!({"nextAction": "project list"}));
+            return error;
+        }
+        if let SplatError::SmallImageSet {
+            images,
+            vggt_candidate,
+        } = &e
+        {
+            let alternative = if *vggt_candidate {
+                "也可先检查 VGGT-μ 对照片和显卡的要求。"
+            } else {
+                ""
+            };
+            let mut error = Self::new("CONFIRMATION_REQUIRED", format!(
+                "当前有 {images} 张图片，少于建议的 30 张，相机重建可能失败。建议补充图片。{alternative}仅在用户确认风险后添加 --accept-small-image-warning。"));
+            error.details = Some(Self::small_image_details(*images, *vggt_candidate));
+            return error;
+        }
+        if let SplatError::LockedStage {
+            stage,
+            conflicts,
+            allowed,
+            can_derive,
+        } = &e
+        {
+            let next = if *can_derive {
+                "artifact create"
+            } else {
+                "task status"
+            };
+            let mut error = Self::new("INVALID_STAGE", format!(
+                "相机处理步骤已完成，不能在续跑中修改 {}。请移除冲突参数，使用 {next} 查看下一步。", conflicts.join(", ")));
+            error.details = Some(serde_json::json!({
+                "stage": stage, "conflicts":conflicts, "allowed":allowed, "nextAction":next,
+                "requiresExplicitAdoption":can_derive
+            }));
+            return error;
+        }
         if matches!(e, crate::error::SplatError::Cancelled) {
             return Self::new("CANCELLED", e.to_string());
         }
@@ -403,6 +456,16 @@ impl From<crate::error::SplatError> for ServiceError {
             return error;
         }
         if let crate::error::SplatError::Process(message) = &e {
+            if message == "ARTIFACT_INVALID: foregroundMaskMissing" {
+                let mut error = Self::new(
+                    "ARTIFACT_INVALID",
+                    "当前版本的前景遮罩文件缺失，无法继续训练。请选择可用的重建版本。",
+                );
+                error.details = Some(
+                    serde_json::json!({"reason":"foregroundMaskMissing","nextAction":"artifact list --task-id"}),
+                );
+                return error;
+            }
             if message.starts_with("PATH_NOT_AUTHORIZED: ") {
                 return Self::path_not_authorized();
             }
@@ -1329,6 +1392,13 @@ impl TaskService {
     /// Match the newest task for each project without cloning the registry's
     /// full histories just to overlay a status on its catalog row.
     pub(crate) async fn project_statuses(&self) -> Result<BTreeMap<Uuid, TaskStatus>> {
+        self.project_task_summary(|task| task.status).await
+    }
+
+    pub(crate) async fn project_task_summary<T>(
+        &self,
+        project: impl Fn(&TaskRecord) -> T,
+    ) -> Result<BTreeMap<Uuid, T>> {
         self.initialize().await?;
         let records = self.records();
         let mut tasks: Vec<_> = records
@@ -1339,8 +1409,8 @@ impl TaskService {
         tasks.sort_by_key(|task| std::cmp::Reverse((task.created_at, task.task_id)));
         let mut statuses = BTreeMap::new();
         for task in tasks {
-            if let Some(project) = task.project_id {
-                statuses.entry(project).or_insert(task.status);
+            if let Some(id) = task.project_id {
+                statuses.entry(id).or_insert_with(|| project(task));
             }
         }
         Ok(statuses)
@@ -2044,8 +2114,21 @@ impl TaskService {
     }
 
     async fn import_project_summaries(&self, projects: Vec<catalog::ProjectSummary>) -> Result<()> {
+        // Common case: most (or all) summaries already have a task. Take a
+        // consistent snapshot once; recheck the misses under the write gate.
+        let known = {
+            let _gate = self.gate.lock().await;
+            self.records()
+                .tasks
+                .values()
+                .filter_map(|task| task.project_id)
+                .collect::<std::collections::HashSet<_>>()
+        };
         for summary in projects {
-            if summary.task_kind == "steps" || summary.adopted_artifact_id.is_some() {
+            if summary.task_kind == "steps"
+                || summary.adopted_artifact_id.is_some()
+                || known.contains(&summary.id)
+            {
                 continue;
             }
             let _gate = self.gate.lock().await;
@@ -2452,9 +2535,7 @@ impl TaskService {
             .await;
         let root = match root {
             Ok(root) => root,
-            Err(crate::error::SplatError::Process(message))
-                if message == "项目索引中不存在该项目" =>
-            {
+            Err(crate::error::SplatError::ProjectNotFound) => {
                 return Err(ServiceError::new("TASK_NOT_FOUND", "项目任务不存在"));
             }
             Err(error) => {
@@ -4034,27 +4115,41 @@ impl TaskService {
         let _gate = self.gate.lock().await;
         self.load_locked().await?;
         let mut changes = Vec::new();
-        for project in projects {
-            if project.status != ProjectStatus::Interrupted
-                || project.task_kind == "steps"
-                || project.adopted_artifact_id.is_some()
-            {
-                continue;
+        // Build a lookup only for projects needing repair. Preserve registry
+        // order if a legacy project has more than one historical binding.
+        let interrupted = projects.iter().filter(|project| {
+            project.status == ProjectStatus::Interrupted
+                && project.task_kind != "steps"
+                && project.adopted_artifact_id.is_none()
+        });
+        let mut candidates: BTreeMap<_, Vec<Uuid>> = interrupted
+            .clone()
+            .map(|project| (project.id, Vec::new()))
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        for task in self.records().tasks.values() {
+            if let Some(ids) = task.project_id.and_then(|id| candidates.get_mut(&id)) {
+                ids.push(task.task_id);
             }
-            let candidate = self
-                .records()
-                .tasks
-                .values()
-                .find(|task| {
-                    task.project_id == Some(project.id)
-                        && task.project_path.as_ref() == Some(&project.project_path)
-                        && project
-                            .workspace_task_id
-                            .is_none_or(|owner| owner == task.task_id)
-                        && task.status == TaskStatus::Completed
-                        && !task.project_deleted
+        }
+        for project in interrupted {
+            let Some(ids) = candidates.get(&project.id) else {
+                continue;
+            };
+            let candidate = {
+                let registry = self.records();
+                ids.iter().copied().find(|id| {
+                    registry.tasks.get(id).is_some_and(|task| {
+                        task.project_id == Some(project.id)
+                            && task.project_path.as_ref() == Some(&project.project_path)
+                            && project.workspace_task_id.is_none_or(|owner| owner == *id)
+                            && task.status == TaskStatus::Completed
+                            && !task.project_deleted
+                    })
                 })
-                .map(|task| task.task_id);
+            };
             let Some(id) = candidate else { continue };
             // The overview is a snapshot taken before acquiring the task
             // gate. An intervening adoption invalidates its warning.

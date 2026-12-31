@@ -47,6 +47,39 @@ fn inference_manifest_bytes(manifest_dir: &std::path::Path) -> (PathBuf, Vec<u8>
     (inference_manifest, bytes)
 }
 
+// The signed-off manifest pins digests, not installed lengths. Record lengths
+// from the same bundle so the UI can spot truncation without hashing DLLs.
+// This table is never used as authorization to load an executable or model.
+fn preview_lengths(manifest: &std::path::Path, bytes: &[u8]) -> Vec<u8> {
+    let mut sizes = std::collections::BTreeMap::new();
+    if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        let root = manifest.parent().expect("inference bundle root");
+        let files = [&doc["worker"], &doc["runtime"], &doc["webgpu"]["plugin"]]
+            .into_iter()
+            .chain(doc["runtimeLibraries"].as_array().into_iter().flatten());
+        for asset in files {
+            let Some(name) = asset["path"].as_str() else {
+                continue;
+            };
+            let path = std::path::Path::new(name);
+            if !path
+                .components()
+                .all(|p| matches!(p, std::path::Component::Normal(_)))
+            {
+                continue;
+            }
+            let path = root.join(path);
+            if let Ok(meta) = path.symlink_metadata() {
+                if meta.is_file() {
+                    println!("cargo:rerun-if-changed={}", path.display());
+                    sizes.insert(name.to_owned(), meta.len());
+                }
+            }
+        }
+    }
+    serde_json::to_vec(&sizes).expect("serialize inference preview lengths")
+}
+
 fn main() {
     // A private profile is bound at compile time for real-engine Windows QA.
     // A runtime environment variable can never redirect an installed client.
@@ -65,7 +98,27 @@ fn main() {
         env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set by Cargo"),
     );
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
+    // Optional native code is trusted by content at build time, never by a
+    // manifest supplied by a running client, a download server or a local zip.
+    const INDEX: &str = "OOOSPLAT_COMPONENT_INDEX";
+    println!("cargo:rerun-if-env-changed={INDEX}");
+    let index = env::var_os(INDEX)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("../config/optional-engines.json"));
+    assert!(
+        index.is_absolute(),
+        "component index must be an absolute path"
+    );
+    println!("cargo:rerun-if-changed={}", index.display());
+    let bytes = fs::read(index).expect("failed to read optional component index");
+    assert!(bytes.len() <= 128 * 1024, "component index too large");
+    fs::write(out.join("optional-engines.json"), bytes).expect("embed component index");
     let (manifest_path, manifest) = inference_manifest_bytes(&manifest_dir);
+    fs::write(
+        out.join("inference-preview-lengths.json"),
+        preview_lengths(&manifest_path, &manifest),
+    )
+    .expect("failed to embed inference preview lengths");
     fs::write(out.join("bundled-inference-manifest.json"), manifest)
         .expect("failed to embed inference manifest");
     if matches!(

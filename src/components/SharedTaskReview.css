@@ -21,7 +21,12 @@
 .agent-review .review-goal { color: var(--ink); margin: 6px 0 0; font-size: 13px; user-select: text; white-space: pre-line; }
 .review-terms { color: var(--text-secondary, #515b6d); margin-top: 6px; }
 .review-terms span:first-child:not(:only-child) { border-right: 1px solid var(--line-dark); padding-right: 8px; line-height: 1.1; }
-.review-terms time { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.review-terms time, .review-notice [role="timer"] { font-variant-numeric: tabular-nums; }
+.review-notice { margin-top: 5px; color: var(--text-secondary, #515b6d); }
+.review-notice strong { font-weight: 600; color: var(--ink); margin-right: 4px; }
+.review-notice .review-urgent { color: #a64508; }
+:root[data-theme="dark"] .review-notice .review-urgent { color: #ffb474; }
+.review-notice code { font-size: 11.5px; user-select: text; }
 .agent-review dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; margin: 6px 0 0; }
 .agent-review dt { color: var(--muted); }
 .agent-review dd { margin: 0; user-select: text; }

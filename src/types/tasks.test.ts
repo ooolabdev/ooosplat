@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { mergeTask, taskCanContinue, type SharedTask, type TaskStatus } from './tasks';
+import { mergeTask, mergeTaskSnapshot, taskCanContinue, type SharedTask, type TaskStatus } from './tasks';
 import type { PipelineEvent } from './pipeline';
 
 const task = (task_id: string, run_id: string, revision: number, estimated_progress: number | null, status = 'running') =>
@@ -21,6 +21,17 @@ it('retains display progress per task/run across snapshots and selection, withou
   expect(tasks.a.display_progress).toBe(99.9);
   tasks = mergeTask(tasks, task('a', 'run2', 6, null, 'completed'));
   expect(tasks.a.display_progress).toBe(100);
+});
+
+it('applies large and out-of-order snapshots without touching unchanged records', () => {
+  const snapshot = Array.from({ length: 1000 }, (_, i) => task(String(i), 'start', 1, 30));
+  const index = mergeTaskSnapshot({}, snapshot);
+  expect(Object.keys(index)).toHaveLength(1000);
+  expect(mergeTaskSnapshot(index, snapshot)).toBe(index);
+  const updated = mergeTaskSnapshot(index, [task('42', 'retry', 3, 12), task('42', 'start', 2, 90), ...snapshot]);
+  expect(updated[42]).toMatchObject({ run_id: 'retry', revision: 3, display_progress: 12 });
+  expect(index[42].revision).toBe(1);
+  expect(updated[41]).toBe(index[41]);
 });
 
 it('never turns invalid progress into NaN or an unknown display value', () => {

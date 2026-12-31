@@ -571,14 +571,20 @@ fn questions(p: &Preflight, answers: Option<&Answers>) -> Vec<Value> {
         let count = GenerationInputCount::from_analyses(&p.materials);
         if count.needs_small_warning(p.source.is_some()) && !small_images_confirmed(items, answers)
         {
-            questions.push(question(
+            let mut warning = question(
                 "",
                 "small_images",
                 "dialog.smallSequenceTitle",
                 Some("dialog.smallSequence"),
                 &[("accepted", "preflight.acceptWarning")],
                 count.images,
-            ));
+            );
+            warning["image_count"] = json!(count.images);
+            warning["recommended_count"] = json!(30);
+            warning["requires_user_confirmation"] = json!(true);
+            warning["vggt_mu_candidate"] =
+                json!(crate::pipeline::inputs::vggt_candidate(items, &p.materials));
+            questions.push(warning);
         }
     }
     questions
@@ -966,6 +972,12 @@ mod tests {
                 assert_eq!(p["questions"].as_array().unwrap().len(), 1);
                 assert_eq!(p["questions"][0]["key"], "small_images");
                 assert_eq!(p["questions"][0]["source_id"], "");
+                let warning = &p["questions"][0];
+                assert_eq!(warning["image_count"], left + right);
+                assert_eq!(warning["recommended_count"], 30);
+                assert_eq!(warning["requires_user_confirmation"], true);
+                // A combined count isn't sufficient for a one-folder engine.
+                assert_eq!(warning["vggt_mu_candidate"], false);
                 assert!(p["questions"][0]["description"]["en"]
                     .as_str()
                     .unwrap()

@@ -570,6 +570,7 @@ fn bounded_launch_limit(
     normal_launch_limit(requested.min(user.unwrap_or(u32::MAX)), hardware, initial)
 }
 
+#[cfg(test)]
 pub(crate) fn apply_current_budget(
     train: &mut BrushTrainingCheckpoint,
     budget: FineSplatBudget,

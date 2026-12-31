@@ -22,12 +22,9 @@ const device = (id: string, index: number): GpuDeviceOption => ({
   selectionConfidence:"uniqueModel",duplicateModel:false,
 });
 const devices = [device("gpu0",0),device("gpu1",1)];
-const healthy: GeometryModelHealth = { state: "ready", path: "E:/models/moge2.onnx", detail: "" };
+const healthy: GeometryModelHealth = { state: "ready", path: "E:/models/moge2.onnx", detail: "", provider: "gpu", gpuCompute: true };
 const ready: GeometryCapabilityViews = {
   full: {state:"gpu",reason:null}, normalsOnly: {state:"gpu",reason:null},
-};
-const unavailable: GeometryCapabilityViews = {
-  full: {state:"unavailable",reason:"device"}, normalsOnly: {state:"unavailable",reason:"device"},
 };
 function useStartupHardware(...args: Parameters<typeof useGenerationHardware>) {
   const hardware = useGenerationHardware(...args);
@@ -40,7 +37,7 @@ beforeEach(() => {
   mocks.checkEngines.mockReset().mockResolvedValue([]);
   mocks.checkGeometryModel.mockReset().mockResolvedValue(healthy);
   mocks.checkGeometryCapability.mockReset().mockResolvedValue(ready.normalsOnly);
-  mocks.getGpuSettings.mockReset().mockResolvedValue({settings:{defaultGpu:null,askOnMultipleGpus:true},inventory:{devices,recommendedDeviceId:"gpu0"}});
+  mocks.getGpuSettings.mockReset().mockResolvedValue({settings:{defaultGpu:null,askOnMultipleGpus:true},inventory:{devices,recommendedDeviceId:"gpu0"},geometryTargets:{gpu0:"gpu",gpu1:"inferenceOnly"}});
   mocks.checkGeometryCapabilities.mockReset().mockResolvedValue(ready);
   mocks.getProjectTaskDetail.mockReset();
   mocks.cancelGeometryCapability.mockReset().mockResolvedValue(undefined);
@@ -79,7 +76,7 @@ it("returns core status while model health is pending and ignores a superseded s
   await act(async () => root.render(<Harness />));
   await act(async () => { expect(await hardware.initialize()).toEqual([]); });
   expect(hardware.model.state).toBe("checking");
-  expect(hardware.selectedCapability).toMatchObject({ modelState: "checking", checking: false, views: null });
+  expect(hardware.selectedCapability).toMatchObject({ modelState: "checking", checking: true, views: null });
   expect(hardware.selectionFor(draft)).toEqual(deviceSelection(devices[0]));
   expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
   await act(async () => { hardware.refresh(); hardware.refresh(); });
@@ -92,7 +89,7 @@ it("returns core status while model health is pending and ignores a superseded s
   expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
   await act(async () => hardware.refresh());
   expect(hardware.model).toEqual(healthy);
-  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledExactlyOnceWith(deviceSelection(devices[0]), true);
+  expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
 });
 
 it.each(["notConfigured", "invalid", "incomplete"] as const)("does not run optional calculations or poll when resources are %s", async state => {
@@ -109,32 +106,25 @@ it.each(["notConfigured", "invalid", "incomplete"] as const)("does not run optio
   expect(mocks.checkGeometryCapability).not.toHaveBeenCalled();
   expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
   await act(async () => harness.current.refresh());
-  expect(mocks.checkGeometryCapability).toHaveBeenCalledExactlyOnceWith(deviceSelection(devices[0]), true, true);
+  expect(mocks.checkGeometryCapability).not.toHaveBeenCalled();
 });
 
 it("holds a refreshed card until both resource health and inventory arrive and rejects the old capability", async () => {
-  const old = deferred<GeometryCapabilityViews>();
   const inventory = deferred<HardwareSettingsView>();
   const model = deferred<GeometryModelHealth>();
-  mocks.checkGeometryCapabilities.mockReturnValueOnce(old.promise);
   const harness = hardwareHarness();
   const draft = createGenerationDraft(1);
   await harness.show(draft);
   mocks.getGpuSettings.mockReturnValueOnce(inventory.promise);
   mocks.checkGeometryModel.mockReturnValueOnce(model.promise);
   await act(async () => harness.current.refresh());
-  expect(mocks.cancelGeometryCapability).toHaveBeenCalledOnce();
-  await act(async () => old.resolve(ready));
   await act(async () => model.resolve(healthy));
   expect(harness.current.readyFor(draft, deviceSelection(devices[0]))).toBe(false);
-  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledOnce();
   const second = { ...draft, gpuSelection: deviceSelection(devices[1]) };
   await harness.show(second);
-  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledOnce();
   await act(async () => inventory.resolve(harness.current.hardware!));
-  expect(mocks.checkGeometryCapabilities.mock.calls).toEqual([[deviceSelection(devices[0]), false], [second.gpuSelection, false]]);
   expect(harness.current.readyFor(second, second.gpuSelection)).toBe(true);
-  expect(harness.current.readyFor(draft, deviceSelection(devices[0]))).toBe(false);
+  expect(harness.current.readyFor(draft, deviceSelection(devices[0]))).toBe(true);
 });
 
 it("invalidates stale receipts on failed model verification and recovers only by rechecking", async () => {
@@ -151,9 +141,9 @@ it("invalidates stale receipts on failed model verification and recovers only by
   await act(async () => model.resolve({ ...healthy, state: "invalid" }));
   await harness.show(first);
   expect(harness.current.capability).toBeNull();
-  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(2);
+  expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
   await act(async () => harness.current.refresh());
-  expect(harness.current.readyFor(second, second.gpuSelection)).toBe(false);
+  expect(harness.current.readyFor(second, second.gpuSelection)).toBe(true);
   expect(harness.current.readyFor(first, first.gpuSelection)).toBe(true);
 });
 
@@ -166,31 +156,14 @@ it("checks full geometry for ignored foreground and only inference for a transpa
     items: [{ ...source, masks: { foreground: { kind: "sourceAlpha" }, background: null } }] } };
   const cleared: TaskDraft = { ...masked, inputs: { mode: "materials", items: [{ ...source, masks: { foreground: null, background: null } }] } };
   const harness = hardwareHarness();
-  const normals = deferred<GeometryCapabilityViews["normalsOnly"]>();
-  mocks.checkGeometryCapability.mockReturnValueOnce(normals.promise);
-  await harness.show(masked);
-  await harness.show({ ...masked, id: "another-draft" });
-  expect(mocks.checkGeometryCapability).toHaveBeenCalledExactlyOnceWith(gpu, true, false);
+
+  for (const item of [masked, foreground, cleared, masked]) {
+    await harness.show({ ...item, gpuSelection: deviceSelection(devices[1]) });
+    expect(harness.current.onlyNormals).toBe(item === masked);
+    expect(harness.current.capability?.state).toBe(item === masked ? "expectedGpu" : "runtime");
+  }
   expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
-  await act(async () => normals.resolve(ready.normalsOnly));
-  expect(harness.current.selectedCapability?.views).toEqual({ normalsOnly: ready.normalsOnly });
-  expect(harness.current.readyFor(masked, gpu)).toBe(true);
-  expect(harness.current.readyFor(cleared, gpu)).toBe(false);
-  expect(harness.current.readyFor(foreground, gpu)).toBe(false);
-  const full = deferred<GeometryCapabilityViews>();
-  mocks.checkGeometryCapabilities.mockReturnValueOnce(full.promise);
-  await harness.show(foreground);
-  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledExactlyOnceWith(gpu, false);
-  expect(harness.current.capability).toBeNull();
-  expect(harness.current.selectedCapability?.checking).toBe(true);
-  await act(async () => full.resolve(ready));
-  expect(harness.current.readyFor(foreground, gpu)).toBe(true);
-  await harness.show(cleared);
-  expect(harness.current.readyFor(cleared, gpu)).toBe(true);
-  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledOnce();
-  await harness.show(masked);
-  expect(mocks.checkGeometryCapability).toHaveBeenCalledOnce();
-  expect(harness.current.capability).toEqual(ready.normalsOnly);
+  expect(mocks.checkGeometryCapability).not.toHaveBeenCalled();
 });
 
 it("applies the same foreground and background distinction to imported COLMAP views", () => {
@@ -202,30 +175,6 @@ it("applies the same foreground and background distinction to imported COLMAP vi
   }
 });
 
-it("interrupts a full check on switching to alpha and never caches a cancelled normals check", async () => {
-  const draft = createGenerationDraft(1);
-  const alpha = { ...draft, imageSequence: { hasAlpha: true, width: 100, height: 80, imageCount: 30, requiresLargeSequenceConfirmation: false } };
-  const full = deferred<GeometryCapabilityViews>();
-  const normals = deferred<GeometryCapabilityViews["normalsOnly"]>();
-  mocks.checkGeometryCapabilities.mockReturnValueOnce(full.promise);
-  mocks.checkGeometryCapability.mockReturnValueOnce(normals.promise);
-  const harness = hardwareHarness();
-  await harness.show(draft);
-  await harness.show(alpha);
-  expect(mocks.cancelGeometryCapability).toHaveBeenCalledOnce();
-  await act(async () => full.resolve(ready));
-  expect(harness.current.selectedCapability?.views).toBeNull();
-  expect(mocks.checkGeometryCapability).toHaveBeenCalledOnce();
-  await harness.show(alpha, false);
-  expect(mocks.cancelGeometryCapability).toHaveBeenCalledTimes(2);
-  await act(async () => normals.resolve(unavailable.normalsOnly));
-  expect(harness.current.selectedCapability?.views).toBeNull();
-  await harness.show(alpha);
-  expect(mocks.checkGeometryCapability).toHaveBeenCalledTimes(2);
-  expect(harness.current.readyFor(draft, deviceSelection(devices[0]))).toBe(false);
-  expect(harness.current.readyFor(alpha, deviceSelection(devices[0]))).toBe(true);
-});
-
 it("discards both late model reads and late device checks on unmount", async () => {
   const draft = createGenerationDraft(1);
   const model = deferred<GeometryModelHealth>();
@@ -235,62 +184,105 @@ it("discards both late model reads and late device checks on unmount", async () 
   await act(async () => root.render(null));
   await act(async () => model.resolve(healthy));
   expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
-  const late = deferred<GeometryCapabilityViews>();
-  mocks.checkGeometryCapabilities.mockReturnValueOnce(late.promise);
-  await harness.show(draft);
-  await act(async () => root.render(null));
-  await act(async () => late.resolve(ready));
-  expect(mocks.cancelGeometryCapability).toHaveBeenCalledOnce();
-  expect(harness.current.readyFor(draft, deviceSelection(devices[0]))).toBe(false);
+  expect(mocks.cancelGeometryCapability).not.toHaveBeenCalled();
 });
 
-it("holds transport failures until retry, shares an active refresh and keeps inference evidence separate", async () => {
-  const gpu = deviceSelection(devices[0]);
+it("returns a runtime hint within the display budget and ignores late data", async () => {
+  vi.useFakeTimers();
+  try {
+    const slow = deferred<GeometryModelHealth>();
+    mocks.checkGeometryModel.mockReturnValueOnce(slow.promise);
+    const draft = createGenerationDraft(1);
+    const harness = hardwareHarness();
+    await harness.show(draft);
+    expect(harness.current.capability).toBeNull();
+    await act(async () => { vi.advanceTimersByTime(280); });
+    expect(harness.current.capability?.state).toBe("runtime");
+    expect(harness.current.readyFor(draft, deviceSelection(devices[0]))).toBe(true);
+    await act(async () => harness.current.selectedCapability?.check?.retry?.());
+    await act(async () => slow.resolve({ ...healthy, state: "invalid" }));
+    expect(harness.current.capability?.state).toBe("expectedGpu");
+    expect(mocks.getGpuSettings).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("never launches inference on startup, assistance toggles, settings, or card changes", async () => {
   const draft = createGenerationDraft(1);
-  const alpha = { ...draft, imageSequence: { hasAlpha: true, width: 100, height: 80, imageCount: 30, requiresLargeSequenceConfirmation: false } };
   const harness = hardwareHarness();
-  const retry = deferred<GeometryCapabilityViews>();
-  mocks.checkGeometryCapabilities.mockRejectedValueOnce(new Error("ipc")).mockReturnValueOnce(retry.promise);
-  await harness.show(alpha);
   await harness.show(draft);
+  expect(harness.current.capability?.state).toBe("expectedGpu");
+  await harness.show({ ...draft, geometryAssistanceEnabled: true });
+  await harness.show({ ...draft, gpuSelection: deviceSelection(devices[1]) });
+  expect(harness.current.capability?.state).toBe("runtime");
   await harness.show(draft, false);
   await harness.show(draft);
-  expect(harness.current.capability).toEqual({ state: "unavailable", reason: null });
-  expect(harness.current.readyFor(alpha, gpu)).toBe(true);
-  expect(harness.current.readyFor(draft, gpu)).toBe(false);
-  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledOnce();
-  await act(async () => harness.current.refresh());
-  await act(async () => harness.current.refresh());
-  expect(mocks.checkGeometryModel.mock.calls).toEqual([[false], [true]]);
-  expect(mocks.checkGeometryCapabilities.mock.calls).toEqual([[gpu, false], [gpu, true]]);
+  expect(harness.current.capability?.state).toBe("expectedGpu");
+  expect(mocks.checkGeometryModel).toHaveBeenCalledOnce();
+  expect(mocks.getGpuSettings).toHaveBeenCalledOnce();
+  expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
+  expect(mocks.checkGeometryCapability).not.toHaveBeenCalled();
   expect(mocks.cancelGeometryCapability).not.toHaveBeenCalled();
-  await act(async () => retry.resolve(ready));
-  expect(harness.current.readyFor(draft, gpu)).toBe(true);
 });
 
-it("does not let a late result from an old adapter enable the selected adapter",async()=>{
-  let oldResult!: (value:GeometryCapabilityViews)=>void;
-  let selectedResult!: (value:GeometryCapabilityViews)=>void;
-  mocks.checkGeometryCapabilities.mockImplementation((selection:{localDeviceId:string})=>new Promise<GeometryCapabilityViews>(resolve=>{
-    if(selection.localDeviceId==="gpu0")oldResult=resolve;else selectedResult=resolve;
-  }));
-  const draft=createGenerationDraft(1);
-  function Harness({index,active=true}:{index:number;active?:boolean}){
-    const h=useStartupHardware({...draft,gpuSelection:deviceSelection(devices[index])},active,false);
-    return <output>{h.selection?.localDeviceId}:{h.capability?.state??"checking"}</output>;
-  }
-  await act(async()=>root.render(<Harness index={0}/>));
-  expect(container.textContent).toBe("gpu0:checking");
-  await act(async()=>root.render(<Harness index={1}/>));
-  expect(mocks.cancelGeometryCapability).toHaveBeenCalledTimes(1);
-  expect(container.textContent).toBe("gpu1:checking");
-  // The old native request is cancelled/reaped before another is launched.
-  await act(async()=>oldResult(ready));
-  expect(container.textContent).toBe("gpu1:checking");
-  await act(async()=>selectedResult(unavailable));
-  expect(container.textContent).toBe("gpu1:unavailable");
-  await act(async()=>root.render(<Harness index={1} active={false}/>));
-  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(2);
+it.each([
+  ["cpu", false, "expectedCpu", "expectedCpu"],
+  ["runtime", false, "runtime", "runtime"],
+  ["gpu", false, "runtime", "expectedGpu"],
+  ["gpu", true, "expectedGpu", "expectedGpu"],
+] as const)("keeps %s pack and compute=%s independent of COLMAP acceleration", async (provider, gpuCompute, full, normals) => {
+  mocks.checkGeometryModel.mockResolvedValueOnce({ ...healthy, provider, gpuCompute });
+  const harness = hardwareHarness();
+  await harness.show(createGenerationDraft(1));
+  expect(harness.current.selectedCapability?.views).toMatchObject({
+    full: { state: full }, normalsOnly: { state: normals },
+  });
+  expect(harness.current.capability?.inference).toBeUndefined();
+  expect(harness.current.capability?.compute).toBeUndefined();
+});
+
+it("preserves real admission failures only for their device and mode until a local retry", async () => {
+  const draft = createGenerationDraft(1);
+  const gpu = deviceSelection(devices[0]);
+  const harness = hardwareHarness();
+  await harness.show(draft);
+  await act(async () => harness.current.admissionFailed(draft, gpu));
+  expect(harness.current.capability?.state).toBe("unavailable");
+  expect(harness.current.selectedCapability?.views?.normalsOnly?.state).toBe("expectedGpu");
+  const stale = harness.current.selectedCapability?.check?.retry;
+  await harness.show({ ...draft, imageSequence: {
+    hasAlpha: true, width: 100, height: 50, imageCount: 30, requiresLargeSequenceConfirmation: false,
+  } });
+  await act(async () => stale?.());
+  expect(harness.current.capability?.state).toBe("expectedGpu");
+  expect(harness.current.readyFor(draft, gpu)).toBe(false);
+  await harness.show(draft, false);
+  await act(async () => stale?.());
+  expect(harness.current.readyFor(draft, gpu)).toBe(false);
+  await harness.show({ ...draft, gpuSelection: deviceSelection(devices[1]) });
+  await act(async () => stale?.());
+  expect(mocks.checkGeometryModel).toHaveBeenCalledOnce();
+  expect(harness.current.capability?.state).toBe("runtime");
+  await harness.show(draft);
+  expect(harness.current.readyFor(draft, gpu)).toBe(false);
+  await act(async () => harness.current.selectedCapability?.check?.retry?.());
+  expect(harness.current.readyFor(draft, gpu)).toBe(true);
+  expect(mocks.checkGeometryModel.mock.calls).toEqual([[false], [true]]);
+  expect(mocks.getGpuSettings).toHaveBeenCalledOnce();
+});
+
+it("treats an ambiguous binding and an older inventory as runtime-only, not CPU or proven GPU", async () => {
+  const draft = createGenerationDraft(1);
+  const harness = hardwareHarness();
+  await harness.show(draft);
+  const view = harness.current.hardware!;
+  await act(async () => harness.current.adoptHardware({ ...view, geometryTargets: undefined }));
+  expect(harness.current.capability?.state).toBe("runtime");
+  await act(async () => harness.current.adoptHardware({ ...view, inventory: {
+    ...view.inventory, devices: [{ ...devices[0], selectionConfidence: "ordered" }],
+  } }));
+  expect(harness.current.capability?.state).toBe("runtime");
 });
 
 it("adopts a saved default immediately for new drafts without overwriting a chosen device", async () => {
@@ -304,115 +296,6 @@ it("adopts a saved default immediately for new drafts without overwriting a chos
   await act(async()=>current.adoptHardware({settings:{defaultGpu:deviceSelection(devices[1]),askOnMultipleGpus:true},inventory:{devices,recommendedDeviceId:"gpu0"}}));
   expect(current.selectionFor(createGenerationDraft(2))).toEqual(deviceSelection(devices[1]));
   expect(current.selectionFor({...draft,gpuSelection:deviceSelection(devices[0])})).toEqual(deviceSelection(devices[0]));
-});
-
-it("qualifies once at application startup without a draft and reuses both source modes", async () => {
-  const draft = createGenerationDraft(1);
-  const alphaDraft = {...draft, imageSequence:{imageCount:30,width:100,height:80,hasAlpha:true,requiresLargeSequenceConfirmation:false}};
-  const paired: GeometryCapabilityViews = {
-    full:{state:"timeout",reason:"timeout"},
-    normalsOnly:{state:"cpu",reason:null},
-  };
-  mocks.checkGeometryCapabilities.mockResolvedValue(paired);
-  let current!: ReturnType<typeof useGenerationHardware>;
-  function Harness({selected, idle=true}:{selected: Parameters<typeof useGenerationHardware>[0]; idle?:boolean}) {
-    current=useStartupHardware(selected,idle,false);
-    return <output>{current.capability?.state}</output>;
-  }
-  await act(async()=>root.render(<Harness selected={null}/>));
-  expect(mocks.checkEngines).toHaveBeenCalledTimes(1);
-  expect(mocks.getGpuSettings).toHaveBeenCalledTimes(1);
-  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(1);
-  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledWith(deviceSelection(devices[0]),false);
-  expect(current.checkingDevice?.views).toEqual(paired);
-  await act(async()=>root.render(<Harness selected={draft}/>));
-  expect(container.textContent).toBe("timeout");
-  expect(current.readyFor(draft,deviceSelection(devices[0]))).toBe(false);
-  await act(async()=>root.render(<Harness selected={alphaDraft}/>));
-  expect(container.textContent).toBe("cpu");
-  expect(current.readyFor(alphaDraft,deviceSelection(devices[0]))).toBe(true);
-  // Preview/operation exclusion and switching sources do not evict a receipt.
-  await act(async()=>root.render(<Harness selected={alphaDraft} idle={false}/>));
-  await act(async()=>root.render(<Harness selected={draft}/>));
-  expect(container.textContent).toBe("timeout");
-  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(1);
-});
-
-it("defers optional qualification during an existing run, caches a second adapter, and refreshes explicitly", async () => {
-  const draft = createGenerationDraft(1);
-  let current!: ReturnType<typeof useGenerationHardware>;
-  function Harness({idle,index}:{idle:boolean;index:number}) {
-    current=useStartupHardware({...draft,gpuSelection:deviceSelection(devices[index])},idle,false);
-    return <output>{current.capability?.state}</output>;
-  }
-  await act(async()=>root.render(<Harness idle={false} index={0}/>));
-  expect(mocks.checkEngines).toHaveBeenCalledTimes(1);
-  expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
-  await act(async()=>root.render(<Harness idle index={0}/>));
-  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(1);
-  await act(async()=>root.render(<Harness idle index={1}/>));
-  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(2);
-  await act(async()=>root.render(<Harness idle index={0}/>));
-  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(2);
-  expect(container.textContent).toBe("gpu");
-  await act(async()=>current.refresh());
-  expect(mocks.getGpuSettings).toHaveBeenLastCalledWith(true);
-  expect(mocks.checkGeometryCapabilities).toHaveBeenLastCalledWith(deviceSelection(devices[0]),true);
-  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(3);
-  await act(async()=>root.render(<Harness idle index={1}/>));
-  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(3);
-  expect(container.textContent).toBe("gpu");
-});
-
-it.each(["unavailable", "timeout"] as const)("keeps the %s result across busy and idle until explicit recheck", async state => {
-  const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
-  try {
-    const timeout = { state: "timeout", reason: "timeout" } as const;
-    const failure = state === "timeout" ? { full: timeout, normalsOnly: timeout } : unavailable;
-    mocks.checkGeometryCapabilities.mockResolvedValueOnce(failure).mockResolvedValueOnce(failure);
-    const draft = createGenerationDraft(1);
-    let current!: ReturnType<typeof useGenerationHardware>;
-    function Harness({ idle }: { idle: boolean }) {
-      current = useStartupHardware(draft, idle, false);
-      return <output>{current.capability?.state}</output>;
-    }
-    const show = (idle: boolean) => act(async () => root.render(<Harness idle={idle} />));
-    await show(true);
-    await show(false);
-    now.mockReturnValue(32_000);
-    await show(true);
-    expect(container.textContent).toBe(state);
-    expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(1);
-    // The user may retry immediately, even inside the new failure's cooldown.
-    await act(async () => current.refresh());
-    expect(container.textContent).toBe(state);
-    await act(async () => current.refresh());
-    expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(3);
-    expect(mocks.checkGeometryCapabilities).toHaveBeenLastCalledWith(deviceSelection(devices[0]), true);
-    expect(container.textContent).toBe("gpu");
-  } finally { now.mockRestore(); }
-});
-
-it.each([["unavailable", 1_000], ["timeout", 30_000]] as const)("retries %s on switching back after the cooldown without polling or flushing the other card", async (state, delay) => {
-  const now=vi.spyOn(Date,"now").mockReturnValue(1_000);
-  try {
-    const timeout={state:"timeout",reason:"timeout"} as const;
-    mocks.checkGeometryCapabilities.mockResolvedValueOnce(state === "timeout" ? {full:timeout,normalsOnly:timeout} : unavailable);
-    const draft=createGenerationDraft(1);
-    function Harness({index}:{index:number}) {
-      const h=useStartupHardware({...draft,gpuSelection:deviceSelection(devices[index])},true,false);
-      return <output>{h.capability?.state}</output>;
-    }
-    const show=async(index:number)=>act(async()=>root.render(<Harness index={index}/>));
-    await show(0); await show(1); await show(0);
-    expect(container.textContent).toBe(state);
-    now.mockReturnValue(1_001 + delay);
-    expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(2);
-    await show(1); await show(0);
-    expect(container.textContent).toBe("gpu");
-    expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(3);
-    expect(mocks.checkGeometryCapabilities).toHaveBeenLastCalledWith(deviceSelection(devices[0]),false);
-  } finally { now.mockRestore(); }
 });
 
 it("labels each mixed route and permits a CPU recheck",async()=>{
@@ -451,28 +334,10 @@ it("allows retry after inventory failure and never substitutes a missing default
   await act(async()=>root.render(<Harness history/>));
   expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
   await act(async()=>current.refresh());
-  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledWith(deviceSelection(devices[1]),true);
+  expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
 });
 
-it("uses the continuation device during startup and does not publish an interrupted result", async () => {
-  let current!: ReturnType<typeof useGenerationHardware>;
-  let finish!: (value: GeometryCapabilityViews)=>void;
-  mocks.checkGeometryCapabilities.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}));
-  function Harness({idle}:{idle:boolean}) {
-    current=useStartupHardware(null,idle,false,[deviceSelection(devices[1])]);
-    return <output>{current.checkingDevice?.views?.full?.state}</output>;
-  }
-  await act(async()=>root.render(<Harness idle/>));
-  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledWith(deviceSelection(devices[1]),false);
-  await act(async()=>root.render(<Harness idle={false}/>));
-  await act(async()=>finish(unavailable));
-  expect(current.capabilityFor(deviceSelection(devices[1]))?.views).toBeNull();
-  await act(async()=>root.render(<Harness idle/>));
-  expect(mocks.checkGeometryCapabilities).toHaveBeenCalledTimes(2);
-  expect(container.textContent).toBe("gpu");
-});
-
-it("uses the saved alpha checkpoint to qualify only inference on the continuation GPU", async () => {
+it("uses the saved alpha checkpoint to estimate inference on the continuation GPU", async () => {
   const selection = deviceSelection(devices[1]);
   const saved: SharedTask = {
     task_id: "saved-task", run_id: "saved-run", project_id: "saved-project", project_path: "E:/qa/saved-project",
@@ -501,15 +366,15 @@ it("uses the saved alpha checkpoint to qualify only inference on the continuatio
   expect(current.onlyNormals).toBe(true);
   expect(mocks.checkGeometryCapability).not.toHaveBeenCalled();
   await act(async () => inventory.resolve({
-    settings: { defaultGpu: null, askOnMultipleGpus: true }, inventory: { devices, recommendedDeviceId: "gpu0" },
+    settings: { defaultGpu: null, askOnMultipleGpus: true }, inventory: { devices, recommendedDeviceId: "gpu0" }, geometryTargets: { gpu1: "inferenceOnly" },
   }));
-  expect(mocks.checkGeometryCapability).toHaveBeenCalledWith(selection, true, false);
-  expect(current.capabilityFor(selection)?.views).toEqual({ normalsOnly: ready.normalsOnly });
+  expect(mocks.checkGeometryCapability).not.toHaveBeenCalled();
+  expect(current.capabilityFor(selection)?.views).toMatchObject({ full: { state: "runtime" }, normalsOnly: { state: "expectedGpu" } });
 
   await act(async () => root.render(<History task={{ ...saved, revision: 2, elapsed_ms: 2000 }} />));
   expect(mocks.getProjectTaskDetail).toHaveBeenCalledWith("saved-project");
   expect(mocks.getProjectTaskDetail).toHaveBeenCalledTimes(1);
-  expect(mocks.checkGeometryCapability).toHaveBeenCalledTimes(1);
+  expect(mocks.checkGeometryCapability).not.toHaveBeenCalled();
   expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
-  expect(current.capabilityFor(selection)?.views).toEqual({ normalsOnly: ready.normalsOnly });
+  expect(current.capabilityFor(selection)?.views).toMatchObject({ full: { state: "runtime" }, normalsOnly: { state: "expectedGpu" } });
 });

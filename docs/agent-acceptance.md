@@ -55,4 +55,6 @@
 
 ## 自动化覆盖范围
 
+本轮问题复核、端到端覆盖清单与复现命令见 [0.9.3 开发版 Agent 与 CLI 回归验收](agent-cli-093-verification.md)。
+
 Windows 原生桌面套件位于 tests/e2e/specs/agent-*.spec.ts 和 desktop-*.spec.ts。使用真实桌面、同包两种 CLI、回环 MCP，以及隔离目录、可控引擎和模拟的第三方安装环境。它验证协议、排他执行、文件保护、恢复和审核门禁，不能证明上表中的第三方自动发现、理解能力或视觉质量。

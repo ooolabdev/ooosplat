@@ -12,7 +12,7 @@ pub(super) struct CudaDevice {
     pub luid: Option<u64>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Topology {
     pub display: Vec<PhysicalAdapter>,
     pub cuda: Vec<CudaDevice>,
@@ -82,6 +82,12 @@ impl Topology {
 type Flight<T> = (Deadline, watch::Receiver<Vec<T>>);
 struct DriverProbe<T>(std::sync::Mutex<Option<Flight<T>>>);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DriverError {
+    Timeout,
+    Unavailable,
+}
+
 impl<T: Clone + Send + Sync + 'static> DriverProbe<T> {
     const fn new() -> Self {
         Self(std::sync::Mutex::new(None))
@@ -97,44 +103,60 @@ impl<T: Clone + Send + Sync + 'static> DriverProbe<T> {
         std::thread::Builder::new()
             .name("gpu-identity".into())
             .spawn(move || {
-                let _ = tx.send(probe().unwrap_or_default());
+                if let Some(devices) = probe() {
+                    let _ = tx.send(devices);
+                }
             })
             .ok()?;
         *active = Some(flight.clone());
         Some(flight)
     }
 
-    async fn bounded(&self, probe: fn() -> Option<Vec<T>>) -> Vec<T> {
-        let Some((deadline, mut rx)) = self.subscribe(probe) else {
-            return Vec::new();
-        };
+    async fn bounded(
+        &self,
+        probe: fn() -> Option<Vec<T>>,
+    ) -> std::result::Result<Vec<T>, DriverError> {
+        let (deadline, mut rx) = self.subscribe(probe).ok_or(DriverError::Unavailable)?;
+        if deadline <= Deadline::now() {
+            return Err(DriverError::Timeout);
+        }
         match tokio::time::timeout_at(deadline, rx.changed()).await {
-            Ok(Ok(())) => rx.borrow().clone(),
-            _ => Vec::new(),
+            Ok(Ok(())) => Ok(rx.borrow().clone()),
+            Ok(Err(_)) => Err(DriverError::Unavailable),
+            Err(_) => Err(DriverError::Timeout),
         }
     }
 }
 
-pub(super) async fn auxiliary_inventory() -> Vec<PhysicalAdapter> {
+#[cfg(not(windows))]
+pub(super) async fn system_devices() -> std::result::Result<Vec<PhysicalAdapter>, DriverError> {
     static AUXILIARY: DriverProbe<PhysicalAdapter> = DriverProbe::new();
     if NativePlatform::current().is_some() {
         AUXILIARY
             .bounded(ooo_splat_inference::native_adapter::inventory)
             .await
     } else {
-        Vec::new()
+        Ok(Vec::new())
     }
 }
 
 #[cfg(windows)]
-pub(super) async fn detect() -> Option<Topology> {
+pub(super) async fn system_devices() -> std::result::Result<Vec<PhysicalAdapter>, DriverError> {
     static DISPLAY: DriverProbe<PhysicalAdapter> = DriverProbe::new();
+    DISPLAY
+        .bounded(ooo_splat_inference::windows_adapter::enumerate_for_selection)
+        .await
+}
+
+#[cfg(windows)]
+pub(super) async fn cuda_inventory() -> std::result::Result<Vec<CudaDevice>, DriverError> {
     static CUDA: DriverProbe<CudaDevice> = DriverProbe::new();
-    let (display, cuda) = tokio::join!(
-        DISPLAY.bounded(ooo_splat_inference::windows_adapter::enumerate_for_selection),
-        CUDA.bounded(cuda_devices)
-    );
-    Some(Topology { display, cuda })
+    CUDA.bounded(cuda_devices).await
+}
+
+#[cfg(not(windows))]
+pub(super) async fn cuda_inventory() -> std::result::Result<Vec<CudaDevice>, DriverError> {
+    Ok(Vec::new())
 }
 
 #[cfg(windows)]
@@ -253,7 +275,22 @@ mod tests {
         assert_eq!(&*parallel.borrow(), &[17]);
         // Wait for the real sender to close before requesting a new generation.
         assert!(remaining.changed().await.is_err());
-        assert_eq!(probe.bounded(|| Some(vec![55])).await, vec![55]);
+        assert_eq!(probe.bounded(|| Some(vec![55])).await, Ok(vec![55]));
+    }
+
+    #[tokio::test]
+    async fn distinguishes_absence_from_a_failed_or_expired_driver_call() {
+        let probe = DriverProbe::<u32>::new();
+        assert_eq!(probe.bounded(|| None).await, Err(DriverError::Unavailable));
+        assert_eq!(probe.bounded(|| Some(vec![])).await, Ok(vec![]));
+        let (sender, receiver) = watch::channel(vec![]);
+        *probe.0.lock().unwrap() = Some((Deadline::now(), receiver));
+        assert_eq!(
+            probe.bounded(|| Some(vec![9])).await,
+            Err(DriverError::Timeout)
+        );
+        drop(sender);
+        assert_eq!(probe.bounded(|| Some(vec![7])).await, Ok(vec![7]));
     }
 
     #[test]

@@ -22,6 +22,79 @@ const props = { sourcePath: 'E:/input.mov', projectsRoot: 'E:/Projects', inputTy
   video, estimatedFrames: 251, estimate: { estimatedMs: 120000, lowerBoundMs: 90000, upperBoundMs: 150000,
     confidence: 'low' as const, sampleCount: 0, basis: '' } };
 
+it.each([
+  { agentInvolved: false, retrained: false, customTraining: false, quality: 'fast', expected: '快速', hardware: false },
+  { agentInvolved: true, retrained: false, customTraining: false, quality: 'balanced', expected: '平衡', hardware: true },
+  { agentInvolved: false, retrained: true, customTraining: false, quality: 'high', expected: '精细', hardware: true },
+  { agentInvolved: false, retrained: false, customTraining: true, quality: 'balanced', expected: '自定义', hardware: true },
+  { agentInvolved: false, retrained: true, customTraining: true, quality: 'fast', expected: '自定义', hardware: true },
+] as const)('shows four frozen tiers with $expected selected and hardware=$hardware', async ({ expected, hardware, ...overrides }) => {
+  const engineSummary = overrides.customTraining ? 'FlashSfM → Brush' : undefined;
+  await act(async () => root.render(<LanguageProvider>
+    <TaskConfiguration {...props} {...overrides} engineSummary={engineSummary} completed />
+  </LanguageProvider>));
+  const sections = [...host.querySelectorAll('.project-configuration-detail > .form-section')];
+  expect(sections.map(section => section.querySelector('.field-label')?.textContent))
+    .toEqual([expect.any(String), expect.any(String), '生成档位', ...(hardware ? ['硬件'] : [])]);
+  expect(sections[0].querySelector('.source-input-card')).not.toBeNull();
+  expect(sections[1].querySelector('.path-picker')?.textContent).toContain('E:/Projects');
+  const list = sections[2].querySelector('[role="radiogroup"][aria-readonly=true]')!;
+  expect([...list.querySelectorAll('[role="radio"]:disabled')].map(item => item.textContent)).toEqual(['快速', '平衡', '精细', '自定义']);
+  expect([...list.querySelectorAll('[aria-checked=true]')].map(item => item.textContent)).toEqual([expected]);
+  expect(host.querySelector('.project-tier-method')?.textContent).toBe(engineSummary);
+  expect(host.querySelectorAll('.generation-hardware-section')).toHaveLength(hardware ? 1 : 0);
+});
+
+it('keeps each recorded rate and saved parameters available on a custom retraining', async () => {
+  const inputs: SavedInputs = {
+    request: { mode: 'materials', items: ['one', 'two'].map(id => ({
+      id, source: { kind: 'video', path: `E:/${id}.mov` }, projection: 'perspective', imageMatchingStrategy: 'sequential',
+    })) },
+    sources: ['one', 'two'].map((id, index) => ({
+      id, identity: id, projection: 'perspective', names: [`${id}.mov`], video, adopted: 1,
+      frames: { retentionRatio: .2 + index * .1, samplingFps: 6 + index * 3, estimatedFrames: 252 + index * 126 },
+    })), importedReconstruction: false, unused: [],
+  };
+  await act(async () => root.render(<LanguageProvider>
+    <TaskConfiguration {...props} inputs={inputs} retrained customTraining
+      generationPolicy={{ version: 9, autoRetryEnabled: false, frameSamplingRatio: null, geometryAssistanceEnabled: true }} />
+  </LanguageProvider>));
+  const toggle = host.querySelector<HTMLButtonElement>('.more-settings-button')!;
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  await act(async () => toggle.click());
+  expect(toggle.getAttribute('aria-expanded')).toBe('true');
+  expect([...host.querySelectorAll('.project-tier-source')].map(item => item.textContent)).toEqual(['one.mov', 'two.mov']);
+  expect([...host.querySelectorAll('.frame-sampling-control.disabled output')].map(item => item.textContent)).toEqual(['6 FPS', '9 FPS']);
+  expect([...host.querySelectorAll('[role=switch]:disabled')].map(item => item.getAttribute('aria-checked'))).toEqual(['false', 'true']);
+  await act(async () => toggle.click());
+  expect(host.querySelector('.frame-sampling-control')).toBeNull();
+  expect(host.querySelector('[role=radio][aria-checked=true]')?.textContent).toBe('自定义');
+});
+
+it('keeps the original sampling ratio available on older single-video Agent tasks', async () => {
+  await act(async () => root.render(<LanguageProvider>
+    <TaskConfiguration {...props} agentInvolved customTraining
+      generationPolicy={{ version: 1, autoRetryEnabled: false, frameSamplingRatio: .125 }} />
+  </LanguageProvider>));
+  await act(async () => host.querySelector<HTMLButtonElement>('.more-settings-button')!.click());
+  expect(host.querySelector('.frame-sampling-control output')?.textContent).toBe('12.5%');
+  expect(host.querySelector('.frame-sampling-control input:disabled')?.getAttribute('aria-valuetext')).toBe('12.5%');
+});
+
+it('localizes the locked group and uses a saved FPS target without selecting a different preset', async () => {
+  localStorage.setItem('ooo-splat-language', 'en');
+  await act(async () => root.render(<LanguageProvider>
+    <TaskConfiguration {...props} agentInvolved quality="high"
+      generationPolicy={{ version: 6, autoRetryEnabled: true, frameSamplingRatio: null, frameSamplingFps: 6 }} />
+  </LanguageProvider>));
+  const group = host.querySelector('[role=radiogroup][aria-label="Generation quality"]')!;
+  expect([...group.querySelectorAll('[role=radio]:disabled')].map(item => item.textContent))
+    .toEqual(['Fast', 'Balanced', 'Detailed', 'Custom']);
+  await act(async () => host.querySelector<HTMLButtonElement>('.more-settings-button')!.click());
+  expect(host.querySelector('.frame-sampling-control output')?.textContent).toBe('20.0%');
+  expect(group.querySelector('[aria-checked=true]')?.textContent).toBe('Detailed');
+});
+
 it.each([true,false])('marks the frame-rate label as readonly in completed and unfinished details (%s)', async completed => {
   const inputs: SavedInputs = { request:{mode:'materials',items:[{ id:'clip', source:{kind:'video',path:'E:/input.mov'}, projection:'perspective',imageMatchingStrategy:'sequential' }]},
     sources:[{id:'clip',identity:'clip-v1',projection:'perspective',names:['input.mov'],video,adopted:1,frames:{retentionRatio:.2,samplingFps:6,estimatedFrames:252}}],importedReconstruction:false,unused:[] };
@@ -137,7 +210,8 @@ it('shows the saved device in one hardware section and hides capability states o
   const render = async (completed: boolean) => act(async () => root.render(<LanguageProvider><TaskConfiguration {...props} agentInvolved completed={completed} resolvedHardware={resolved} geometryObservation={observation}/></LanguageProvider>));
   await render(true);
   expect(host.querySelectorAll('.generation-hardware-section')).toHaveLength(1);
-  expect(host.querySelector('.quality-list, .planner-switch')).toBeNull();
+  expect(host.querySelectorAll('.quality-list .quality-option:disabled')).toHaveLength(4);
+  expect(host.querySelector('.planner-switch')).toBeNull();
   expect(host.querySelector('.generation-gpu-icon')).not.toBeNull();
   expect(host.querySelector('.generation-gpu-value')?.textContent).toBe('Saved GPU');
   expect(host.querySelector('.generation-hardware-states')).toBeNull();

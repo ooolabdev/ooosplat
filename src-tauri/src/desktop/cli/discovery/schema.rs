@@ -18,6 +18,101 @@ fn navigation(cmd: Command) -> Command {
         .mut_subcommands(navigation)
 }
 
+// Build first: Clap copies globals into each child. Hide switches only on
+// that child's help page. The root only advertises universal options.
+fn help_tree(cmd: Command, path: &str, sfm_step: Option<&str>) -> Command {
+    let stage = (path == "sfm").then_some(sfm_step).flatten();
+    cmd.mut_args(|arg| {
+        if rules::unavailable(path, stage, &key(&arg)).is_some() {
+            arg.hide(true)
+        } else {
+            arg
+        }
+    })
+    .mut_subcommands(|sub| {
+        let name = if path.is_empty() || sub.get_name() == "help" {
+            sub.get_name().to_owned()
+        } else {
+            format!("{path} {}", sub.get_name())
+        };
+        help_tree(sub, &name, sfm_step)
+    })
+}
+
+pub(in crate::desktop::cli) fn parse_request(
+    args: &[String],
+) -> Result<(Cli, Option<ServiceError>), clap::Error> {
+    use clap::{error::ErrorKind, parser::ValueSource, FromArgMatches};
+    let words = || std::iter::once("ooosplat").chain(args.iter().map(String::as_str));
+    let mut tree = Cli::command();
+    let matches = match tree.try_get_matches_from_mut(words()) {
+        Err(e) if e.kind() == ErrorKind::DisplayHelp => {
+            // "sfm features" is a positional, not a subcommand. Resolve it
+            // with Clap, not by searching for a word inside an input path.
+            let nav = navigation(Cli::command_for_update().disable_help_subcommand(true))
+                .try_get_matches_from(words().filter(|s| !matches!(*s, "--help" | "-h")))
+                .ok();
+            let step = nav
+                .as_ref()
+                .and_then(|m| m.subcommand_matches("sfm"))
+                .and_then(|m| m.get_raw("step")?.next()?.to_str());
+            let mut help = Cli::command();
+            help.build();
+            return Err(help_tree(help, "", step)
+                .try_get_matches_from(words())
+                .err()
+                .unwrap_or(e));
+        }
+        result => result?,
+    };
+    let mut selected = &matches;
+    let mut cmd = &tree;
+    let mut names = Vec::new();
+    while let Some((name, next)) = selected.subcommand() {
+        cmd = cmd.find_subcommand(name).expect("parsed subcommand");
+        names.push(cmd.get_name());
+        selected = next;
+    }
+    let name = names.join(" ");
+    let stage = if name == "sfm" {
+        selected
+            .get_raw("step")
+            .and_then(|mut v| v.next()?.to_str())
+    } else {
+        None
+    };
+    let invalid_option = cmd.get_arguments().find_map(|arg| {
+        if selected.value_source(arg.get_id().as_str()) != Some(ValueSource::CommandLine) {
+            return None;
+        }
+        let id = key(arg);
+        let inspecting = name == "generate" && selected.get_flag("inspect");
+        let reason = if inspecting && rules::SUBMISSION_ONLY.contains(&id.as_str()) {
+            "submissionOnly"
+        } else {
+            rules::unavailable(&name, stage, &id)?
+        };
+        // Preserve the specific import-disabled error from input admission.
+        if reason == "colmap_disabled" {
+            return None;
+        }
+        let path = if inspecting && reason == "submissionOnly" {
+            format!("{name} --inspect")
+        } else {
+            stage.map_or_else(|| name.clone(), |step| format!("{name} {step}"))
+        };
+        let mut error = invalid(format!(
+            "--{id} is not supported by {path}. Remove it and see {path} --schema."
+        ));
+        error.details = Some(
+            json!({"command":path,"option":format!("--{id}"),"reason":reason,
+            "nextAction":format!("{path} --schema")}),
+        );
+        Some(error)
+    });
+    Ok((Cli::from_arg_matches(&matches)?, invalid_option))
+}
+
 pub(super) fn request(args: &[String]) -> ServiceResult<Value> {
     // Clap's update parser accepts missing required inputs. Only use it to
     // identify the command. Reflect the original, fully built parser below.

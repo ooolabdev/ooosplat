@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getSharedTasks, onTaskUpdate } from '../lib/backend';
-import { mergeTask, taskIsActive, type SharedTask } from '../types/tasks';
+import { mergeTask, mergeTaskSnapshot, taskIsActive, type SharedTask } from '../types/tasks';
 import { useAppStore } from '../stores/appStore';
 import type { PipelineEvent } from '../types/pipeline';
 import { mergeActivityEvents } from '../lib/taskActivity';
@@ -59,7 +59,7 @@ export function useSharedTasks() {
           const snapshot = await getSharedTasks();
           if (disposed) return null;
           const before = cache;
-          for (const task of snapshot) cache = mergeTask(cache, task);
+          cache = mergeTaskSnapshot(cache, snapshot);
           if (before !== cache) setTasks(cache);
           const active = Object.values(cache).find(taskIsActive);
           if (active) {

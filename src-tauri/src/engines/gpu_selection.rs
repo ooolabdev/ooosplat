@@ -2,11 +2,11 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::OnceLock,
     time::{Duration, Instant},
 };
 
+use ooo_splat_inference::PhysicalAdapter;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -25,6 +25,7 @@ use super::{
 
 mod auxiliary;
 mod native;
+pub(crate) mod startup;
 pub(crate) use auxiliary::NativePlatform;
 
 const INVENTORY_TTL: Duration = Duration::from_secs(10 * 60);
@@ -267,11 +268,15 @@ struct AdapterRecord {
     empty_pci_record: Option<String>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct InventoryKey {
     brush: PathBuf,
     brush_stamp: Option<FileProbeStamp>,
     colmap: ColmapHealthKey,
+    cuda_visibility: Option<OsString>,
+    cuda_order: Option<OsString>,
+    #[cfg(windows)]
+    driver: Option<FileProbeStamp>,
 }
 
 fn inventory_key(paths: &EnginePaths) -> InventoryKey {
@@ -279,6 +284,11 @@ fn inventory_key(paths: &EnginePaths) -> InventoryKey {
         brush: paths.brush.clone(),
         brush_stamp: file_probe_stamp(&paths.brush),
         colmap: colmap_health_key(&paths.colmap, &paths.root),
+        cuda_visibility: std::env::var_os("CUDA_VISIBLE_DEVICES"),
+        cuda_order: std::env::var_os("CUDA_DEVICE_ORDER"),
+        #[cfg(windows)]
+        driver: std::env::var_os("SystemRoot")
+            .and_then(|root| file_probe_stamp(&PathBuf::from(root).join("System32/nvcuda.dll"))),
     }
 }
 
@@ -293,6 +303,9 @@ enum InventoryQuery {
 #[derive(Default)]
 struct InventoryCache {
     ready: Option<(Instant, InventoryKey, GpuInventory)>,
+    // Raw observations are short-lived and only used to retry a failed
+    // display probe. No execution or discovery path reads this snapshot.
+    retry: Option<startup::RetrySnapshot>,
     // A transient failure throttles status polling only. An explicit
     // refresh or a real task must always get a fresh attempt.
     #[cfg(windows)]
@@ -313,6 +326,9 @@ impl InventoryCache {
             if let Some(value) = self.fresh(key) {
                 return Ok(Some(value));
             }
+        }
+        if query == InventoryQuery::Refresh {
+            self.retry = None;
         }
         #[cfg(windows)]
         {
@@ -344,6 +360,15 @@ impl InventoryCache {
                 Ok(value)
             }
         });
+        // A read-only verifier can run while the user is looking at a failed
+        // display check. Never join its replacement board to the old snapshot.
+        if self.retry.as_ref().is_some_and(|previous| {
+            !value
+                .as_ref()
+                .is_ok_and(|actual| previous.same_devices(&key, actual))
+        }) {
+            self.retry = None;
+        }
         #[cfg(windows)]
         if value.is_err() {
             self.failed = Some((Instant::now(), key));
@@ -406,20 +431,11 @@ async fn inventory_with_verified_acceleration(
     if let Some(value) = guard.begin(&key, query)? {
         return Ok(value);
     }
-    let (adapters, (nvidia, nvidia_identities), topology, auxiliary, automatic) = tokio::join!(
+    let (adapters, nvidia, system, cuda, automatic) = tokio::join!(
         probe_brush_adapters(&paths.brush),
         gpu_inventory_snapshot(),
-        async {
-            #[cfg(windows)]
-            {
-                native::detect().await
-            }
-            #[cfg(not(windows))]
-            {
-                None
-            }
-        },
-        native::auxiliary_inventory(),
+        native::system_devices(),
+        native::cuda_inventory(),
         async {
             match verified {
                 Some(status) => status.clone(),
@@ -430,32 +446,64 @@ async fn inventory_with_verified_acceleration(
     );
     let adapters = match adapters {
         Ok(adapters) => adapters,
-        Err(error) => return guard.finish(paths, key, Err(error)),
+        Err(error) => return guard.finish(paths, key, Err(error.into())),
     };
-    let mut value = join_inventory(
+    let devices = DeviceSnapshot {
         adapters,
         nvidia,
-        nvidia_identities,
-        &automatic,
-        topology.as_ref(),
-    );
-    if let Some(platform) = NativePlatform::current() {
-        platform.bind_inventory(&mut value, &auxiliary);
-        if platform == NativePlatform::Apple {
-            if let Some((_, _, previous)) = guard.ready.as_ref() {
-                for old in &previous.devices {
-                    let current = value.find(&old.selection());
-                    if current.and_then(|d| d.physical.as_ref()) != old.physical.as_ref() {
-                        crate::pipeline::geometry_supervision::capability::cancel_preview();
-                        crate::pipeline::geometry_supervision::capability::invalidate(
-                            &old.selection(),
-                        );
-                    }
+        system: system.unwrap_or_default(),
+        cuda: cuda.unwrap_or_default(),
+    };
+    let value = devices.inventory(Some(&automatic));
+    guard.invalidate_changed_bindings(&value);
+    guard.finish(paths, key, Ok(value))
+}
+
+#[derive(Clone, Default)]
+struct DeviceSnapshot {
+    adapters: Vec<AdapterRecord>,
+    system: Vec<PhysicalAdapter>,
+    cuda: Vec<native::CudaDevice>,
+    nvidia: (Vec<GpuDeviceInfo>, Vec<LocalGpuIdentity>),
+}
+
+impl DeviceSnapshot {
+    fn inventory(&self, acceleration: Option<&ColmapAccelerationStatus>) -> GpuInventory {
+        // Always require the Windows join, even when the driver call failed.
+        // Absence of evidence cannot turn this into the non-Windows path.
+        let topology = cfg!(windows).then(|| native::Topology {
+            display: self.system.clone(),
+            cuda: self.cuda.clone(),
+        });
+        let mut inventory = join_observations(
+            self.adapters.clone(),
+            self.nvidia.0.clone(),
+            self.nvidia.1.clone(),
+            acceleration,
+            topology.as_ref(),
+        );
+        if let Some(platform) = NativePlatform::current() {
+            platform.bind_inventory(&mut inventory, &self.system);
+        }
+        inventory
+    }
+}
+
+impl InventoryCache {
+    fn invalidate_changed_bindings(&self, value: &GpuInventory) {
+        if NativePlatform::current() != Some(NativePlatform::Apple) {
+            return;
+        }
+        if let Some((_, _, previous)) = self.ready.as_ref() {
+            for old in &previous.devices {
+                let current = value.find(&old.selection());
+                if current.and_then(|d| d.physical.as_ref()) != old.physical.as_ref() {
+                    crate::pipeline::geometry_supervision::capability::cancel_preview();
+                    crate::pipeline::geometry_supervision::capability::invalidate(&old.selection());
                 }
             }
         }
     }
-    guard.finish(paths, key, Ok(value))
 }
 
 #[cfg(test)]
@@ -529,13 +577,20 @@ pub(crate) async fn preview_accelerations(
     inventory: &GpuInventory,
 ) -> std::collections::BTreeMap<String, ColmapAccelerationStatus> {
     let automatic = check_colmap_acceleration_cached(paths).await;
+    accelerations_for_inventory(inventory, &automatic)
+}
+
+fn accelerations_for_inventory(
+    inventory: &GpuInventory,
+    automatic: &ColmapAccelerationStatus,
+) -> std::collections::BTreeMap<String, ColmapAccelerationStatus> {
     inventory
         .devices
         .iter()
         .map(|selected| {
             (
                 selected.local_device_id.clone(),
-                selected_hardware(selected, &automatic).1,
+                selected_hardware(selected, automatic).1,
             )
         })
         .collect()
@@ -618,42 +673,82 @@ fn plan_for_selection(selected: &GpuDeviceOption) -> ResolvedHardwarePlan {
     }
 }
 
-async fn probe_brush_adapters(executable: &Path) -> Result<Vec<AdapterRecord>> {
+#[derive(Debug)]
+enum BrushError {
+    Empty,
+    Unsupported,
+    Timeout,
+    Failed(SplatError),
+}
+
+impl From<BrushError> for SplatError {
+    fn from(error: BrushError) -> Self {
+        match error {
+            BrushError::Failed(error) => error,
+            BrushError::Timeout => SplatError::Process("GPU adapter detection timed out".into()),
+            BrushError::Empty | BrushError::Unsupported => SplatError::Process(
+                "No Brush-compatible hardware graphics device was detected".into(),
+            ),
+        }
+    }
+}
+
+async fn probe_brush_adapters(
+    executable: &Path,
+) -> std::result::Result<Vec<AdapterRecord>, BrushError> {
+    use crate::process::{ProcessManager, ProcessSpec};
     if !executable.is_file() {
-        return Err(SplatError::EngineMissing(executable.display().to_string()));
+        return Err(BrushError::Failed(SplatError::EngineMissing(
+            executable.display().to_string(),
+        )));
     }
     let missing = std::env::temp_dir().join(format!(
         "ooosplat-gpu-probe-missing-{}",
         uuid::Uuid::new_v4()
     ));
-    let mut command = tokio::process::Command::new(executable);
-    command.kill_on_drop(true);
-    command
-        .arg(&missing)
-        .env("CUBECL_WGPU_DEFAULT_DEVICE", PROBE_DEVICE)
-        .env(
-            "RUST_LOG",
-            "brush_cli=info,brush_process=info,cubecl_wgpu=info,burn_wgpu=info",
-        )
-        .env("RUST_BACKTRACE", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.as_std_mut().creation_flags(0x0800_0000);
-    }
-    let output = tokio::time::timeout(PROBE_TIMEOUT, command.output())
-        .await
-        .map_err(|_| SplatError::Process("GPU adapter detection timed out".into()))??;
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&output.stderr));
-    let adapters = parse_adapter_records(&text);
+    let manager = ProcessManager::new().short_probe();
+    let environment = [
+        ("CUBECL_WGPU_DEFAULT_DEVICE".into(), PROBE_DEVICE.into()),
+        (
+            "RUST_LOG".into(),
+            "brush_cli=info,brush_process=info,cubecl_wgpu=info,burn_wgpu=info".into(),
+        ),
+        ("RUST_BACKTRACE".into(), "0".into()),
+    ];
+    let run = manager.run_with_environment(
+        ProcessSpec {
+            executable: executable.to_owned(),
+            args: vec![missing.into_os_string()],
+            working_directory: None,
+            log_path: None,
+            observer: None,
+        },
+        &environment,
+    );
+    tokio::pin!(run);
+    let output = match tokio::time::timeout(PROBE_TIMEOUT, &mut run).await {
+        Ok(output) => output.map_err(BrushError::Failed)?,
+        Err(_) => {
+            manager.cancel();
+            // Job/group guards also close inherited pipes if the direct
+            // child has already exited or ignores the cancellation signal.
+            let _ = tokio::time::timeout(Duration::from_millis(400), run).await;
+            return Err(BrushError::Timeout);
+        }
+    };
+    parse_brush_probe(&format!("{}{}", output.stdout, output.stderr))
+}
+
+fn parse_brush_probe(text: &str) -> std::result::Result<Vec<AdapterRecord>, BrushError> {
+    let adapters = parse_adapter_records(text);
     if adapters.is_empty() {
-        return Err(SplatError::Process(
-            "No Brush-compatible hardware graphics device was detected".into(),
-        ));
+        return Err(match text.split_once("adapters [") {
+            Some((_, list)) if list.trim_start().starts_with(']') => BrushError::Empty,
+            Some((_, list)) if list.contains("AdapterInfo {") && list.contains(']') => {
+                BrushError::Unsupported
+            }
+            _ => BrushError::Failed(SplatError::Process("GPU adapter detection failed".into())),
+        });
     }
     Ok(adapters)
 }
@@ -780,11 +875,28 @@ fn redundant_windows_row(
         && topology.find(adapter).is_some()
 }
 
+#[cfg(test)]
 fn join_inventory(
     adapters: Vec<AdapterRecord>,
     nvidia: Vec<GpuDeviceInfo>,
     nvidia_identities: Vec<LocalGpuIdentity>,
     automatic: &ColmapAccelerationStatus,
+    topology: Option<&native::Topology>,
+) -> GpuInventory {
+    join_observations(
+        adapters,
+        nvidia,
+        nvidia_identities,
+        Some(automatic),
+        topology,
+    )
+}
+
+fn join_observations(
+    adapters: Vec<AdapterRecord>,
+    nvidia: Vec<GpuDeviceInfo>,
+    nvidia_identities: Vec<LocalGpuIdentity>,
+    acceleration: Option<&ColmapAccelerationStatus>,
     topology: Option<&native::Topology>,
 ) -> GpuInventory {
     // Only remove proven aliases. Unmatched/ambiguous rows must continue
@@ -898,23 +1010,25 @@ fn join_inventory(
                 .and_then(|(gpu, row)| t.ordinal(gpu, row)),
             None => mapped_nvidia.as_ref().map(|device| device.index),
         };
-        let compatible = cuda_index.is_some()
-            && (topology.is_none()
-                || !matches!(
-                    automatic.reason_code,
-                    AccelerationReasonCode::ColmapUnavailable
-                        | AccelerationReasonCode::ColmapCudaUnavailable
-                        | AccelerationReasonCode::RequirementsUnavailable
-                ))
-            && mapped_nvidia.as_ref().is_some_and(|device| {
-                version_at_least(
-                    &device.driver_version,
-                    &automatic.requirements.minimum_driver_version,
-                ) && version_at_least(
-                    &device.compute_capability,
-                    &automatic.requirements.minimum_compute_capability,
-                )
-            });
+        let compatible = acceleration.is_some_and(|automatic| {
+            cuda_index.is_some()
+                && (topology.is_none()
+                    || !matches!(
+                        automatic.reason_code,
+                        AccelerationReasonCode::ColmapUnavailable
+                            | AccelerationReasonCode::ColmapCudaUnavailable
+                            | AccelerationReasonCode::RequirementsUnavailable
+                    ))
+                && mapped_nvidia.as_ref().is_some_and(|device| {
+                    version_at_least(
+                        &device.driver_version,
+                        &automatic.requirements.minimum_driver_version,
+                    ) && version_at_least(
+                        &device.compute_capability,
+                        &automatic.requirements.minimum_compute_capability,
+                    )
+                })
+        });
         let confidence = if physical.is_some()
             || (adapter.pci_bus_id.is_some() && pci_identity.is_some() && mapped_nvidia.is_some())
         {
@@ -949,9 +1063,8 @@ fn join_inventory(
         let local_device_id = local_device_id(&identity, stable_uuid);
         if compatible
             && adapter.kind == BrushDeviceKind::DiscreteGpu
-            && automatic
-                .device
-                .as_ref()
+            && acceleration
+                .and_then(|automatic| automatic.device.as_ref())
                 .zip(mapped_nvidia.as_ref())
                 .is_some_and(|(a, b)| a.index == b.index)
         {

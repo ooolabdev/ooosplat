@@ -3,6 +3,7 @@
 //! The selection, edit state and visible output switch in one project.json
 //! replacement. The original publication and generation state stay untouched.
 use std::{
+    collections::HashSet,
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -19,7 +20,7 @@ use super::{
 };
 use crate::{
     error::{Result, SplatError},
-    pipeline::geometry_supervision,
+    pipeline::{geometry_supervision, publication},
     reconstruction::{
         edit_mask::mask_path,
         ply::{inspect_gaussian_ply, PlyInfo},
@@ -100,6 +101,27 @@ impl ProjectMetadata {
 
     pub fn adopted_artifact_id(&self) -> Option<Uuid> {
         self.adopted_model().map(|model| model.artifact_id)
+    }
+
+    /// A damaged publication cannot be previewed. Resolve its registered
+    /// directory without guessing a replacement PLY or following saved paths.
+    pub(crate) fn output_directory(&self, root: &Path) -> Result<PathBuf> {
+        if self.imported.is_some() {
+            return Err(SplatError::Process("外部源文件没有生成目录".into()));
+        }
+        let relative = if let Some(model) = self.adopted_model() {
+            format!("model-{}", model.version_id)
+        } else if self.output_path.as_deref() == Some(&root.join("output/final.ply")) {
+            "output".to_owned()
+        } else {
+            return Ok(root.to_owned());
+        };
+        let directory = geometry_supervision::owned(root, Path::new(&relative))?;
+        Ok(if directory.is_dir() {
+            directory
+        } else {
+            root.to_owned()
+        })
     }
 
     pub(super) fn adopted_model(&self) -> Option<&AdoptedModel> {
@@ -265,8 +287,7 @@ fn check_cancel(cancel: &CancellationToken) -> Result<()> {
     Ok(())
 }
 
-fn copy_new(source: &Path, target: &Path, cancel: &CancellationToken) -> Result<()> {
-    check_cancel(cancel)?;
+fn open_regular_file(source: &Path) -> Result<File> {
     check_path(source)?;
     if !fs::symlink_metadata(source)?.is_file() {
         return Err(SplatError::InvalidPath(source.to_owned()));
@@ -283,7 +304,7 @@ fn copy_new(source: &Path, target: &Path, cancel: &CancellationToken) -> Result<
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let mut input = options.open(source)?;
+    let input = options.open(source)?;
     let before = input.metadata()?;
     if !before.is_file() {
         return Err(SplatError::InvalidPath(source.to_owned()));
@@ -298,6 +319,13 @@ fn copy_new(source: &Path, target: &Path, cancel: &CancellationToken) -> Result<
             return Err(SplatError::InvalidPath(source.to_owned()));
         }
     }
+    Ok(input)
+}
+
+fn copy_new(source: &Path, target: &Path, cancel: &CancellationToken) -> Result<()> {
+    check_cancel(cancel)?;
+    let mut input = open_regular_file(source)?;
+    let before = input.metadata()?;
     check_path(target)?;
     let mut output = File::create_new(target)?;
     let mut buffer = vec![0; 1024 * 1024];
@@ -325,6 +353,287 @@ fn copy_new(source: &Path, target: &Path, cancel: &CancellationToken) -> Result<
 
 const PREVIOUS_METADATA: &str = "previous-project.json";
 const PREVIOUS_MASK: &str = "previous.mask";
+
+fn history_unavailable() -> SplatError {
+    SplatError::Process("此项目的历史模型不存在或未通过发布校验".into())
+}
+
+/// Only the current selection and its predecessor snapshots prove publication.
+/// In particular, a model-* directory left by a failed adoption proves nothing.
+struct PreviewHistory<'a> {
+    owner: &'a ProjectMetadata,
+    next_version: Option<Uuid>,
+    versions: HashSet<Uuid>,
+    artifacts: HashSet<Uuid>,
+}
+
+impl<'a> PreviewHistory<'a> {
+    fn new(root: &Path, owner: &'a ProjectMetadata) -> Result<Self> {
+        let current = owner.adopted_model().ok_or_else(history_unavailable)?;
+        validate_owner(root, owner)?;
+        if current.version_id.is_nil() || current.artifact_id.is_nil() {
+            return Err(history_unavailable());
+        }
+        Ok(Self {
+            owner,
+            next_version: Some(current.version_id),
+            versions: HashSet::from([current.version_id]),
+            artifacts: HashSet::from([current.artifact_id]),
+        })
+    }
+
+    async fn next(&mut self) -> Result<Option<ProjectMetadata>> {
+        let root = &self.owner.project_path;
+        while let Some(version) = self.next_version.take() {
+            let path = root
+                .join(format!("model-{version}"))
+                .join(PREVIOUS_METADATA);
+            let previous: ProjectMetadata = geometry_supervision::blocking(move || {
+                let file = open_regular_file(&path)?;
+                Ok(serde_json::from_reader(std::io::BufReader::new(file))?)
+            })
+            .await?;
+            validate_owner(root, &previous)?;
+            if previous.id != self.owner.id
+                || previous.is_steps_project() != self.owner.is_steps_project()
+            {
+                return Err(history_unavailable());
+            }
+            if let Some(model) = previous.adopted_model() {
+                if model.version_id.is_nil()
+                    || model.artifact_id.is_nil()
+                    || !self.versions.insert(model.version_id)
+                {
+                    return Err(history_unavailable());
+                }
+                self.next_version = Some(model.version_id);
+                // Re-adopting an artifact creates a new version of the same
+                // bytes. Offer it once and never shadow the current selection.
+                if !self.artifacts.insert(model.artifact_id) {
+                    continue;
+                }
+            } else if previous.steps.is_some()
+                || previous.status != ProjectStatus::Completed
+                || previous.model != "final.ply"
+            {
+                // A standalone project's initial snapshot has no publication.
+                return Ok(None);
+            }
+            return Ok(Some(previous));
+        }
+        Ok(None)
+    }
+}
+
+struct HistorySource {
+    path: PathBuf,
+    expected: Option<PlyInfo>,
+    sha256: Option<String>,
+}
+
+pub(crate) struct HistoryPly {
+    pub path: PathBuf,
+    pub file: File,
+    pub info: PlyInfo,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+impl HistorySource {
+    async fn resolve(root: &Path, snapshot: &ProjectMetadata) -> Result<Self> {
+        if let Some(model) = snapshot.adopted_model() {
+            if model.sha256.len() != 64 || !model.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(history_unavailable());
+            }
+            return Ok(Self {
+                path: model.path(root)?,
+                expected: Some(PlyInfo {
+                    file_size: model.file_size,
+                    splat_count: model.splat_count,
+                }),
+                sha256: Some(model.sha256.clone()),
+            });
+        }
+
+        // A stored path can corroborate the layout, never authorize a path.
+        let direct = Path::new("final.ply");
+        let legacy = Path::new("output/final.ply");
+        let transaction_path = geometry_supervision::owned(
+            root,
+            &Path::new("work").join(publication::TRANSACTION_FILE_NAME),
+        )?;
+        let (relative, output, sha256) = if transaction_path.try_exists()? {
+            let transaction = publication::load_transaction(root, &transaction_path)
+                .await?
+                .ok_or_else(history_unavailable)?;
+            if !matches!(
+                transaction.phase,
+                publication::PublicationPhase::Committed
+                    | publication::PublicationPhase::ProjectViewsReconciled
+                    | publication::PublicationPhase::Reconciled
+            ) || (transaction.destination_relative_path != direct
+                && transaction.destination_relative_path != legacy)
+            {
+                return Err(history_unavailable());
+            }
+            let digest = transaction.output_sha256.ok_or_else(history_unavailable)?;
+            (
+                transaction.destination_relative_path,
+                Some(transaction.output),
+                Some(digest),
+            )
+        } else {
+            // Some old generations have no transaction or stored filename.
+            // If two files remain, do not guess which one was published.
+            let recorded = [
+                snapshot.output_path.as_deref(),
+                snapshot.output.as_ref().map(|out| out.final_ply.as_path()),
+            ];
+            let mut selected = None;
+            for layout in [direct, legacy] {
+                let candidate = root.join(layout);
+                if recorded.iter().flatten().any(|path| {
+                    !path.as_os_str().is_empty() && *path != layout && *path != candidate.as_path()
+                }) {
+                    continue;
+                }
+                if geometry_supervision::owned(root, layout)?.is_file()
+                    && selected.replace(layout).is_some()
+                {
+                    return Err(history_unavailable());
+                }
+            }
+            (
+                selected.ok_or_else(history_unavailable)?.to_owned(),
+                snapshot.output.clone(),
+                None,
+            )
+        };
+        Ok(Self {
+            path: geometry_supervision::owned(root, &relative)?,
+            expected: output.map(|output| PlyInfo {
+                file_size: output.file_size,
+                splat_count: output.splat_count,
+            }),
+            sha256,
+        })
+    }
+
+    fn available(&self) -> bool {
+        self.path.metadata().is_ok_and(|file| {
+            file.is_file()
+                && file.len() > 0
+                && self
+                    .expected
+                    .as_ref()
+                    .is_none_or(|info| info.file_size == file.len() && info.splat_count > 0)
+        })
+    }
+
+    /// Hash the same open file used by the IPC reader. Replacing a path after
+    /// verification must not make a token refer to a different file.
+    fn open(self) -> Result<HistoryPly> {
+        use sha2::{Digest, Sha256};
+
+        let mut file = open_regular_file(&self.path)?;
+        let before = file.metadata()?;
+        let modified = before.modified().ok();
+        let info = inspect_gaussian_ply(&self.path)?;
+        if info.file_size != before.len() || self.expected.is_some_and(|expected| expected != info)
+        {
+            return Err(history_unavailable());
+        }
+        if let Some(expected) = self.sha256 {
+            let mut hash = Sha256::new();
+            let mut input = std::io::BufReader::with_capacity(1024 * 1024, &mut file);
+            if std::io::copy(&mut input, &mut hash)? != info.file_size
+                || format!("{:x}", hash.finalize()) != expected
+            {
+                return Err(history_unavailable());
+            }
+        }
+        let after = file.metadata()?;
+        if after.len() != info.file_size || after.modified().ok() != modified {
+            return Err(history_unavailable());
+        }
+        Ok(HistoryPly {
+            path: self.path,
+            file,
+            info,
+            modified,
+        })
+    }
+}
+
+/// Lazy step details only. Do not hash every large PLY on a library refresh.
+pub(crate) async fn preview_history_artifact_ids(
+    root: &Path,
+    metadata: &ProjectMetadata,
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    let Ok(mut history) = PreviewHistory::new(root, metadata) else {
+        return ids;
+    };
+    while let Ok(Some(snapshot)) = history.next().await {
+        if HistorySource::resolve(root, &snapshot)
+            .await
+            .is_ok_and(|source| source.available())
+        {
+            ids.push(
+                snapshot
+                    .adopted_artifact_id()
+                    .map_or_else(|| "original".to_owned(), |id| id.to_string()),
+            );
+        }
+    }
+    ids
+}
+
+pub(crate) async fn registered_history_ply(project_id: Uuid, selector: &str) -> Result<HistoryPly> {
+    registered_history_ply_from(&catalog::index_path()?, project_id, selector).await
+}
+
+pub(super) async fn registered_history_ply_from(
+    index: &Path,
+    project_id: Uuid,
+    selector: &str,
+) -> Result<HistoryPly> {
+    // During manual retraining the old model can still be the current
+    // publication. Pin its identity instead of opening an editable session:
+    // if the metadata switch wins the race, follow the same ID in history.
+    let pinned = selector.strip_prefix("pinned:");
+    let target = match pinned.unwrap_or(selector) {
+        "original" => None,
+        value => {
+            let id = Uuid::parse_str(value).map_err(|_| history_unavailable())?;
+            if id.is_nil() {
+                return Err(history_unavailable());
+            }
+            Some(id)
+        }
+    };
+    check_path(index)?;
+    let root = catalog::registered_project_path_from(index, project_id).await?;
+    check_path(&root.join("project.json"))?;
+    let metadata = catalog::read_project_metadata_at(&root, project_id).await?;
+    if pinned.is_some() && metadata.adopted_artifact_id() == target {
+        validate_owner(&root, &metadata)?;
+        if metadata.status != ProjectStatus::Completed
+            || (metadata.is_steps_project() && target.is_none())
+        {
+            return Err(history_unavailable());
+        }
+        let source = HistorySource::resolve(&root, &metadata).await?;
+        return geometry_supervision::blocking(move || source.open()).await;
+    }
+    let mut history = PreviewHistory::new(&root, &metadata)?;
+    while let Some(snapshot) = history.next().await? {
+        if snapshot.adopted_artifact_id() == target {
+            let source = HistorySource::resolve(&root, &snapshot).await?;
+            return geometry_supervision::blocking(move || source.open()).await;
+        }
+    }
+    Err(history_unavailable())
+}
 
 /// The caller authenticates the artifact and holds the project mutation permit
 /// until this returns, including through the final metadata replacement.

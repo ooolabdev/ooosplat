@@ -1,0 +1,58 @@
+.project-tier-section .field-label-row,
+.project-tier-section .quality-header-actions {
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+.project-tier-section .field-label { margin: 0; font: 650 13px/1.45 var(--font-sans); }
+.project-tier-section .quality-header-actions { min-width: 0; margin-left: auto; }
+.project-tier-section .locked-setting { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.project-tier-method { color: var(--muted); font-size: 11.5px; overflow-wrap: anywhere; }
+.project-tier-source { margin: 12px 16px 0; font-size: 12px; color: var(--ink); overflow-wrap: anywhere; }
+/* Editable quality cards stack in small panes. Frozen tiers stay in a compact row. */
+.project-tier-section .locked-quality-settings .project-tier-list.quality-list {
+  grid-template-columns: repeat(var(--tier-columns, 4), minmax(0, 1fr));
+}
+.project-tier-section .project-tier-list.quality-list .quality-option:disabled {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 37px;
+  padding: 5px 1px;
+  cursor: default;
+}
+.project-tier-list .quality-option:disabled { border-bottom: 0; color: var(--muted); }
+.project-tier-list .quality-option:not(:last-child) { border-right: 1px solid var(--line); }
+.project-tier-list .quality-option.selected:disabled {
+  background: var(--control-fill, #e4e8ee);
+  color: var(--ink);
+  box-shadow: inset 0 -2px var(--blue);
+}
+.project-tier-list .quality-option strong { font-size: 12px; }
+.project-tier-list .quality-option .radio-mark { flex: none; margin: 0; }
+.project-tier-list .quality-option.selected:disabled .radio-mark { border-color: var(--blue); }
+.project-tier-list .quality-option.selected:disabled .radio-mark span { background: var(--blue); }
+.project-tier-list + .planner-switch { border-top: 1px solid var(--line); }
+
+.project-tier-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  color: var(--muted);
+  font: 500 11px/1.45 var(--font-sans);
+  white-space: nowrap;
+}
+.project-tier-line b { color: var(--text-secondary, #515d71); font-weight: 650; }
+.projects-pane .draft-row .project-activity { flex-wrap: wrap; }
+.projects-pane .draft-row .project-activity .row-percent { margin-left: 0; }
+
+@container task-panel (max-width: 316px) {
+  .project-tier-list .quality-option .radio-mark { display: none; }
+  .project-tier-list .quality-option strong { font-size: 11px; }
+}
+@container task-panel (max-width: 212px) {
+  .project-tier-list { --tier-columns: 2; }
+  .project-tier-list .quality-option:nth-child(even) { border-right: 0; }
+  .project-tier-list .quality-option:nth-child(-n+2) { border-bottom: 1px solid var(--line); }
+}

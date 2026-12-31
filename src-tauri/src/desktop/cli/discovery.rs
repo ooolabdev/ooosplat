@@ -1,6 +1,6 @@
 //! Read-only discovery. Schema queries are answered by the CLI binary itself.
 //! The desktop supplies capabilities from its control state and passive observations.
-use super::{invalid, Cli};
+use super::{invalid, Cli, ServiceError};
 use crate::{
     engines::{gpu_selection, EnginePaths},
     pipeline::{generation_policy, geometry_supervision, input_admission},
@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 mod schema;
+pub(super) use schema::parse_request;
 #[cfg(test)]
 mod tests;
 
@@ -90,6 +91,7 @@ fn supports_work(command: &str) -> bool {
             | "sfm"
             | "geometry"
             | "train"
+            | "project retrain"
             | "render"
             | "export"
             | "task resume"
@@ -125,7 +127,7 @@ fn availability(state: &str) -> Option<bool> {
     matches!(state, "missing" | "invalid" | "notConfigured").then_some(false)
 }
 
-fn engine_status(engines: &EnginePaths) -> Value {
+pub(crate) fn engine_status(engines: &EnginePaths) -> Value {
     let engines = [
         ("ffmpeg", &engines.ffmpeg),
         ("ffprobe", &engines.ffprobe),
@@ -143,7 +145,7 @@ fn engine_status(engines: &EnginePaths) -> Value {
     Value::Array(statuses.collect())
 }
 
-fn model_status(engines: &EnginePaths) -> Value {
+pub(crate) fn model_status(engines: &EnginePaths) -> Value {
     // A normal unit test must never inspect the developer's profile. An E2E
     // binary without an initialized harness likewise has no fallback profile.
     #[cfg(feature = "e2e")]
@@ -257,6 +259,7 @@ pub(crate) fn capabilities(service: &TaskService, engines: &EnginePaths) -> Valu
     let dry_run: Vec<_> = actions.iter().filter(|cmd| supports_work(cmd)).collect();
     json!({
         "version": env!("CARGO_PKG_VERSION"), "requiresDesktop": true,
+        "components":crate::components::discovery(),
         "commands": commands, "aliases": aliases, "actions": actions, "stopAfter": options(&tree, "stop_after"),
         "protocolVersion": PROTOCOL_VERSION, "generationPolicyVersion": generation_policy::VERSION,
         "schema": {"version": SCHEMA_VERSION, "dialect": DIALECT, "flag": "--schema", "requiresDesktop": false},

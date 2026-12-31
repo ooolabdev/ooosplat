@@ -1,54 +1,65 @@
 .topbar { container: title-bar / inline-size; position: relative; }
 .desktop-control {
-  position: absolute;
+  position: relative;
   z-index: 23;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
   display: flex;
   align-items: center;
+  gap: 12px;
+  margin-inline-end: 6px;
   user-select: none;
 }
 
-/* Anchor only the switch to the window center. Connection notices and
-   native titlebar buttons have different widths across platforms. */
 .control-pair {
   display: grid;
   position: relative;
-  grid-template-columns: 1fr 1fr;
-  min-width: 182px;
+  grid-template-columns: repeat(2, 36px);
   padding: 2px;
   border-radius: 999px;
-  border: 1px solid var(--border-control, var(--line));
-  background: color-mix(in srgb, var(--ink) 7%, var(--control-surface));
-  box-shadow: inset 0 1px 2px rgb(18 31 51 / 8%);
+  border: 1px solid light-dark(#d4d7dc, #414750);
+  background: light-dark(#ebedf0, #272b31);
 }
 .control-pair::before {
   content: ""; position: absolute; inset: 2px auto 2px 2px;
   width: calc(50% - 2px); border-radius: inherit;
-  background: var(--accent-fill); box-shadow: 0 2px 6px rgb(23 92 220 / 23%);
+  background: light-dark(#fafbfc, #484e58);
+  box-shadow: 0 1px 3px light-dark(#151e3030, #080b1055), inset 0 0 0 1px light-dark(#d6d9de, #5c626d);
+  pointer-events: none;
   transition: transform 180ms cubic-bezier(.2,.8,.2,1);
 }
 .control-pair:not(:has([aria-pressed=true]))::before { display: none; }
 .control-pair:has(button:last-child[aria-pressed=true])::before { transform: translateX(100%); }
 .control-pair button {
   position: relative;
-  height: 24px;
+  height: 25px;
   display: inline-flex;
-  gap: 5px;
   align-items: center;
   justify-content: center;
   border: 0;
   border-radius: inherit;
-  padding: 0 9px;
+  padding: 0;
   font: 600 11.5px/1.25 var(--font-sans);
   white-space: nowrap;
   cursor: pointer;
   background: transparent;
-  color: var(--text-secondary, #515b6d);
+  color: light-dark(#646b73, #b3b6bc);
 }
 .control-pair button:hover:not([aria-disabled=true]):not([aria-pressed=true]) { color: var(--ink); }
-.control-pair button[aria-pressed=true] { color: white; }
+.control-pair button[aria-pressed=true] { color: light-dark(#25292e, #fafbfc); }
+.control-pair:not(:has([aria-expanded=true])) button:is(:hover,:focus-visible)::after {
+  content: attr(data-hint);
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 5px 9px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--control-surface);
+  box-shadow: 0 3px 12px #0002;
+  color: var(--ink);
+  font: 12px/1.45 var(--font-sans);
+  pointer-events: none;
+}
 .control-pair button[aria-disabled=true] { cursor: default; }
 .control-pair svg { stroke-width: 1.8; flex: none; }
 @media (prefers-reduced-motion: reduce) {
@@ -59,9 +70,6 @@
   .desktop-control .desktop-agent-connection { font-size: 11px; }
 }
 @container title-bar (max-width: 760px) {
-  .control-pair { min-width: 146px; }
-  .control-pair button { padding-inline: 6px; }
-  .control-pair svg { display: none; }
   .topbar .window-control { width: 34px; }
 }
 @container title-bar (max-width: 665px) {
@@ -69,8 +77,6 @@
   .topbar-actions > .settings-action, .topbar-actions .engine-summary { width: 26px; }
 }
 .desktop-agent-connection {
-  position: absolute;
-  right: calc(100% + 12px);
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -99,8 +105,7 @@
   position: absolute;
   z-index: 26;
   top: calc(100% + 8px);
-  left: 50%;
-  transform: translateX(-50%);
+  right: 0;
   width: 284px;
   display: grid;
   grid-template-columns: minmax(0,1fr) auto;

@@ -68,12 +68,13 @@ it('shows the original path, four labelled metrics and direct actions on the sel
     project: { ...completed, projectPath: '\\\\?\\' + project.projectPath }, alias: 'Garden', rename,
   });
   const row = container.querySelector('.project-row.selected[data-project-id="project-1"][aria-pressed="true"]')!;
-  expect(row.querySelector('.project-title-line > .project-status.completed:first-child')).not.toBeNull();
+  expect(row.querySelector('.project-title-line > .project-status')).toBeNull();
+  expect(row.querySelector('.status-copy[role=status][aria-label="已完成"] .project-status.completed svg')).not.toBeNull();
   expect(row.querySelector('.project-select')?.textContent).toBe('Garden');
   expect(row.querySelector('.project-path')?.textContent).toBe(project.projectPath);
   expect(row.querySelector('.project-path')?.getAttribute('title')).toBe(project.projectPath);
   expect(texts('.project-row > .project-stats dt')).toEqual(['PLY', '生成日期', '耗时', '档位']);
-  expect(texts('.project-stats dd')).toEqual(['1.0 MB', expect.stringContaining('2026'), '1 秒', '均衡']);
+  expect(texts('.project-stats dd')).toEqual(['1.0 MB', expect.stringContaining('2026'), '1 秒', '平衡']);
   expect(texts('.project-actions button')).toEqual(['预览', '补拍', '在文件管理器中显示', '删除']);
   await act(async () => row.querySelector<HTMLButtonElement>('.preview-link')!.click());
   expect(onSelect).toHaveBeenCalledOnce();
@@ -83,11 +84,42 @@ it('shows the original path, four labelled metrics and direct actions on the sel
 });
 
 it('keeps unavailable import metrics visible and respects reshoot eligibility', async () => {
-  await renderRow({ project: { ...completed, taskKind: 'import', reshootEligible: false, registeredRatio: .2 } });
+  await renderRow({ project: { ...completed, taskKind: 'import', reshootEligible: false, registeredRatio: .2 }, customTraining: true });
   expect(texts('.project-stats dd')).toEqual(['1.0 MB', expect.any(String), '/', '/']);
   expect(container.querySelector('.project-quality-warning')).toBeNull();
   expect(container.querySelector('.reshoot-link:disabled')).not.toBeNull();
   expect(container.querySelector('.preview-link:enabled')).not.toBeNull();
+});
+
+it('reports only recorded custom training and does not reuse the original tier for an adopted model', async () => {
+  const grade = () => texts('.project-stats dd').at(-1);
+  const agent = { ...task, quality: 'high' as const, agent_created: true };
+  await renderRow({ task: agent });
+  expect(grade()).toBe('精细');
+  await renderRow({ task: { ...agent, custom_training: true } });
+  expect(grade()).toBe('自定义');
+  await renderRow({ project: completed, customTraining: true });
+  expect(grade()).toBe('自定义');
+  await renderRow({ project: { ...completed, quality: null } });
+  expect(grade()).toBe('—');
+  const adopted = { ...completed, adoptedArtifactId: 'separate-training' };
+  await renderRow({ project: adopted, task: { ...agent, custom_training: true } });
+  expect(grade()).toBe('—');
+  await renderRow({ project: adopted, customTraining: true });
+  expect(grade()).toBe('自定义');
+  await renderRow({ project: { ...completed, taskKind: 'steps' }, customTraining: true });
+  expect(grade()).toBe('自定义');
+});
+
+it('keeps the training phase and progress on an active standalone operation', async () => {
+  await renderRow({
+    project: { ...project, taskKind: 'steps', status: 'running' }, customTraining: true,
+    activity: { ...operation, kind: 'training', status: 'running', progress: 68, endedAt: null },
+  });
+  expect(container.querySelector('.status-copy .ring-value')?.getAttribute('stroke-dasharray')).toBe('68 100');
+  expect(container.querySelector('.project-activity')?.textContent).toContain('Splat 训练');
+  expect(container.querySelector('.project-tier-line b')?.textContent).toBe('自定义');
+  expect(texts('.project-stats dt').at(-1)).toBe('格式');
 });
 
 it('keeps a saved result readable during a separate Agent operation and locks changes', async () => {
@@ -107,6 +139,24 @@ it('keeps a saved result readable during a separate Agent operation and locks ch
   expect(container.querySelector('.reshoot-link:disabled')).not.toBeNull();
   expect(container.querySelector('.danger-link:disabled')).not.toBeNull();
   expect(container.textContent).not.toMatch(/CLI|MCP|续跑|private-|task-1|run-1|project-1/);
+});
+
+it('uses the matching manual operation for status and progress while the previous model remains previewable', async () => {
+  const props = { project: completed, customTraining: true, task: { ...task, status: 'completed' as const, display_progress: 100 } };
+  const activity = { ...operation, kind: 'training', source: 'gui' as const, status: 'running' as const,
+    manualGeneration: true, progress: 34.5, endedAt: null };
+  await renderRow({ ...props, activity });
+  expect(container.querySelector('.status-copy')?.textContent).toBe('运行中');
+  expect(container.querySelector('.status-copy .ring-value')?.getAttribute('stroke-dasharray')).toBe('34.5 100');
+  expect(container.querySelector('.preview-link:enabled')).not.toBeNull();
+  expect(container.querySelector('.danger-link:disabled')).not.toBeNull();
+  await renderRow({ ...props, activity: { ...activity, status: 'cancelling', progress: null } });
+  expect(container.querySelector('.status-copy')?.textContent).toBe('正在取消');
+  expect(container.querySelector('.status-copy .ring-value')?.getAttribute('stroke-dasharray')).toBe('4 100');
+  await renderRow({ ...props, activity: { ...activity, projectId: 'other-project' } });
+  expect(container.querySelector('.status-copy')?.textContent).toBe('已完成');
+  expect(container.querySelector('.project-activity, .status-copy .progress-ring')).toBeNull();
+  expect(container.querySelector('.danger-link:enabled')).not.toBeNull();
 });
 
 it('uses only the adopted model facts, including when the selected version becomes unavailable', async () => {
@@ -133,6 +183,7 @@ it('shows actual extraction metadata and never promotes standalone steps to mode
   expect(texts('.project-actions button')).toEqual(['在文件管理器中显示', '删除']);
   await renderRow({ project: steps, activity: { ...operation, kind: 'training', fileSize: 123456, artifactId: 'candidate-id' } });
   expect(container.querySelector('.status-copy')?.textContent).toBe('待采用');
+  expect(container.querySelector('.status-copy .state-glyph.waiting svg')).not.toBeNull();
   expect(texts('.project-stats dd')).toEqual(['Splat 训练', expect.any(String), '12 秒', '—']);
   expect(container.textContent).not.toMatch(/PLY|CLI|MCP|Agent|private-|candidate-id/);
   expect(container.querySelector('.preview-link, .reshoot-link, .resume-link')).toBeNull();

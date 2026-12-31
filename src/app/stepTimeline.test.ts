@@ -90,7 +90,8 @@ describe('project step timeline', () => {
       ['probingVideo', false], ['reconstructing', false], ['trainingSplats', false],
       ['trainingSplats', true], ['exporting', true], ['extract', false],
     ]);
-    expect(rows[2].status).toBe('waiting');
+    expect(rows[2].status).toBe('completed');
+    expect(rows[2].record?.status).toBe('waiting');
     expect(rows[3].status).toBe('completed');
     expect(steps(extract).map(row => row.stage)).toEqual(['extract']);
   });

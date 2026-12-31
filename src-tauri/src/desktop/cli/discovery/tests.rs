@@ -21,6 +21,28 @@ fn accepted(args: &[&str]) -> bool {
 }
 
 #[test]
+fn optional_components_require_explicit_engines_and_whole_sfm() {
+    let sfm = query(&["sfm"]);
+    assert!(has(&sfm["properties"]["engine"]["enum"], "flashsfm"));
+    assert_eq!(
+        sfm["constraints"]["optionalEngines"]["vggt-mu"]["maximumImages"],
+        32
+    );
+    for cmd in ["sfm", "train"] {
+        let doc = query(&[cmd]);
+        assert!(has(&doc["dependentRequired"]["engine-args"], "engine"));
+        assert_eq!(doc["properties"]["engine-args"]["maxLength"], 2048);
+    }
+    let sub = query(&["sfm", "map"]);
+    assert_eq!(sub["properties"]["engine"]["enum"], json!(["colmap"]));
+    assert!(sub["properties"].get("engine-args").is_none());
+    assert_eq!(
+        query(&["component", "install"])["constraints"]["startsTransfer"],
+        false
+    );
+}
+
+#[test]
 fn every_command_and_group_can_be_discovered_before_supplying_inputs() {
     fn visit(cmd: &Command, path: &mut Vec<String>) {
         let parts = path.iter().map(String::as_str).collect::<Vec<_>>();
@@ -36,6 +58,12 @@ fn every_command_and_group_can_be_discovered_before_supplying_inputs() {
                 "{parts:?} {key}"
             );
             assert!(prop["type"].is_string(), "{parts:?} {key}");
+            assert!(
+                prop["description"]
+                    .as_str()
+                    .is_some_and(|v| !v.trim().is_empty()),
+                "missing parameter description: {parts:?} {key}"
+            );
             assert!(
                 prop["position"].is_number() ^ prop["flag"].is_string(),
                 "{parts:?} {key}"
@@ -113,7 +141,9 @@ fn generation_reports_supported_inputs_only_and_preserves_cli_defaults() {
     assert_eq!(p["geometry-assistance"]["takesValue"], true);
     assert_eq!(p["inspect"]["takesValue"], false);
     assert_eq!(p["inspect"]["default"], false);
-    assert!(has(&p["inspect"]["conflictsWith"], "dry-run"));
+    for option in ["dry-run", "request-id", "no-wait", "stop-after"] {
+        assert!(has(&p["inspect"]["conflictsWith"], option));
+    }
     assert!(p.get("from-artifact").is_none());
     assert!(p.get("project-id").is_none());
     assert!(p.get("new-project").is_none());
@@ -633,4 +663,40 @@ fn capabilities_are_passive_redacted_and_keep_legacy_fields() {
         "session":"private-session","operations":[{"summary":"private-path"}]}));
     assert_eq!(status["busy"], true);
     assert!(!status.to_string().contains("private"));
+}
+#[test]
+fn help_and_execution_share_schema_global_restrictions() {
+    for (path, arg) in [
+        ("control status", "--dry-run"),
+        ("task list", "--stop-after"),
+        ("project create", "--request-id"),
+        ("sfm features", "--matching"),
+        ("sfm map", "--engine-args"),
+        ("artifact create", "--max-splats"),
+    ] {
+        let mut words = path
+            .split_whitespace()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        words.push("--help".into());
+        let help = parse_request(&words).unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert!(!help.to_string().contains(arg), "{path} advertised {arg}");
+    }
+    for words in [
+        "--request-id once project create --name x",
+        "project create --name x --request-id once",
+        "task list --stop-after reconstruction",
+        "--dry-run control status",
+        "project list --no-wait",
+    ] {
+        let (_, error) = parse_request(
+            &words
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(error.unwrap().code, "INVALID_ARGUMENT", "{words}");
+    }
 }

@@ -13,6 +13,7 @@ export interface Media {
   probeTimestampOverrides?: Record<number, { kind: 'unavailable' | 'missing' } | { kind: 'seconds'; seconds: number }>;
 }
 export interface GpuFixture {
+  driver?: string; computeCapability?: string;
   id: string; name: string; vendorId: number; deviceId: number; pciBusId?: string; luid?: number;
   kind?: 'discreteGpu' | 'integratedGpu'; brushIndex?: number; cudaIndex?: number;
   dawnIndex?: number; dawnPciBusId?: string; preferredDawnIndex?: number; recommended?: boolean;
@@ -84,24 +85,12 @@ export function expectBrushHelp(call: Call) {
   expect(call.inputLists).toEqual({});
 }
 
-export function expectCapabilitySequence(snapshot: Snapshot, outcomes: ('success' | 'cancelled' | 'failed')[]) {
-  const recheck = brushRecheck(snapshot);
-  const expected = outcomes.flatMap((outcome, i) => [
-    ...(i === 0 ? ['brush:help'] : recheck), 'inference:check-predict',
-    ...(outcome === 'success' ? ['geometry:check-pair'] : []),
-  ]);
-  expect(snapshot.calls.map(c => `${c.engine}:${c.operation}`)).toEqual(expected);
-  expect(snapshot.calls.filter(c => c.operation === 'check-predict').map(c => c.outcome)).toEqual(outcomes);
-  for (const call of snapshot.calls) {
-    expect(call.scope).toMatchObject({ taskId: null, runId: null });
-    if (call.engine === 'brush') expectBrushHelp(call);
-    if (call.engine === 'geometry') expect(call.outcome).toBe('success');
-  }
+export function expectNoAssistanceWork(snapshot: Snapshot) {
+  expect(snapshot.calls.filter(c => c.engine === 'inference' || c.engine === 'geometry')).toEqual([]);
 }
 
-/** A new process qualifies the device even when it restores a historical task.
- * Permit only the exact synthetic startup operations, never a task restart. */
-export function expectStartupCapabilityChecks(before: Snapshot, restarted: Snapshot, expected: string[]) {
+/** Reopening the workspace must not start any synthetic device tests. */
+export function expectStartupCapabilityChecks(before: Snapshot, restarted: Snapshot) {
   const old = before.calls.filter(c => c.engine !== 'publication');
   const current = restarted.calls.filter(c => c.engine !== 'publication');
   // The harness marks an invocation still running at the previous snapshot
@@ -110,8 +99,7 @@ export function expectStartupCapabilityChecks(before: Snapshot, restarted: Snaps
     call.outcome === 'running' && ['cancelled', 'interrupted'].includes(current[index]?.outcome)
       ? { ...call, outcome: current[index].outcome } : call));
   const added = current.slice(old.length);
-  expect(added.map(c => `${c.engine}:${c.operation}`)).toEqual(expected);
-  expect(added.every(c => c.scope?.taskId == null && c.scope?.runId == null && c.outcome === 'success')).toBe(true);
+  expect(added).toEqual([]);
 }
 const operations = [
   'colmap:help',
@@ -133,6 +121,8 @@ async function freePort() {
   return port;
 }
 export class NativeApp {
+  /** Wall-clock anchor immediately before the isolated GUI process is requested. */
+  launchRequestedAt = 0;
   taskId = '';
   readonly ancestors = new Map<string,Record<string,string>>();
   process: ChildProcess | null = null;
@@ -166,6 +156,7 @@ export class NativeApp {
   }
   async start(waitForAssistance = true) {
     const port = await freePort();
+    this.launchRequestedAt = Date.now();
     this.process = spawn(e2eExecutable('ooo-splat-e2e'), [], {
       cwd: workspace, windowsHide: true, env: {
         ...process.env, OOOSPLAT_E2E_ROOT: this.root, OOOSPLAT_E2E_TOKEN: this.token,
@@ -190,7 +181,7 @@ export class NativeApp {
     this.page = this.browser.contexts()[0].pages()[0];
     await this.page.waitForURL('http://127.0.0.1:1429/**');
     await this.page.waitForLoadState('domcontentloaded');
-    await expect(this.page.locator('.quality-option')).toHaveCount(3);
+    await expect(this.page.locator('.quality-option')).toHaveCount(4);
     const initialLocale = await this.page.evaluate(() => {
       try {
         const saved = localStorage.getItem('ooo-splat-language');
@@ -205,11 +196,9 @@ export class NativeApp {
     await expect(html).toHaveAttribute('lang', 'zh-CN');
     await expect(this.page.locator('.engine-summary[data-engines-ready="true"]')).toBeVisible();
     await expect(this.page.locator('.workspace[data-history-ready="true"]')).toBeVisible();
-    // Core-engine readiness no longer waits for the optional calculation.
-    // Scenarios which verify actual assisted generation explicitly wait for
-    // its independent hardware card, except the intentional stalled probe.
+    // This is the metadata/adapter hint, not proof of a running worker.
     if (waitForAssistance && this.geometryAvailable) {
-      await expect(this.page.locator('.generation-hardware').first()).toContainText(/深度与法线辅助(?:可用|不可用|检测超时)/, {timeout:30_000});
+      await expect(this.page.locator('.generation-hardware').first()).toContainText(/深度与法线辅助(?:预计支持 GPU 加速|CPU 可用|运行时确认|模型资源不完整|可用|不可用)/);
     }
     await this.installDialogBridge();
   }
@@ -232,7 +221,7 @@ export class NativeApp {
     const id = await draft.getAttribute('data-draft-id');
     const control = this.page.getByRole('switch', { name: '深度与法线辅助', exact: true });
     await expect.poll(async () => await control.isEnabled()
-      || /深度与法线辅助(?:不可用|检测超时)/.test(await this.page.locator('.generation-hardware').first().innerText()),
+      || /模型资源不完整|深度与法线辅助不可用/.test(await this.page.locator('.generation-hardware').first().innerText()),
       { timeout: 15_000 }).toBe(true);
     if (enabled) await expect(control).toBeEnabled({timeout: 15_000});
     if (await control.getAttribute('aria-checked') !== String(enabled)) {
@@ -272,8 +261,10 @@ export class NativeApp {
     }
     if (configureAssistance) await this.configureAssistance();
   }
-  async quality(value: 'fast' | 'balanced' | 'high') {
-    await this.page.getByRole('radio',{name:new RegExp(`^${{fast:'快速',balanced:'均衡',high:'精细'}[value]}`)}).click();
+  async quality(value: 'fast' | 'balanced' | 'high' | 'custom') {
+    const label = { fast: '快速', balanced: '平衡', high: '精细', custom: '自定义' }[value];
+    await this.page.getByRole('radiogroup', { name: '生成质量', exact: true })
+      .getByRole('radio', { name: new RegExp('^' + label) }).click();
   }
   gpuSelector() {
     return this.page.getByRole('combobox', { name: '使用显卡', exact: true });

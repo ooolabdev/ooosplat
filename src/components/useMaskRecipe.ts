@@ -56,6 +56,10 @@ export function useMaskRecipe(initial:MaskRecipe|null, foreground:boolean, panor
       overrides:initial?.overrides?.map(v=>({ frame:v.frame, ...targetOf(v,panorama) })) };
   });
   const history=useRef(new Map<number,History>());
+  function clear() {
+    history.current.clear();
+    setRecipe({version:1,strokes:[],...presetTarget(foreground?'shadow':'subject',foreground,panorama)});
+  }
   const stack=history.current.get(frame) ?? {past:[],future:[]};
   const current=snapshot(recipe,frame);
   function edit(patch:Patch, direction:'edit'|'undo'|'redo'='edit') {
@@ -93,5 +97,5 @@ export function useMaskRecipe(initial:MaskRecipe|null, foreground:boolean, panor
     if(overrides.length>1024)return invalid();
     setRecipe({...recipe,...targetOf(prompt,panorama),overrides:overrides.sort((a,b)=>a.frame-b.frame)});
   }
-  return { recipe, current, edit, step, group, canUndo:!!stack.past.length, canRedo:!!stack.future.length };
+  return { recipe, current, edit, step, group, clear, canUndo:!!stack.past.length, canRedo:!!stack.future.length };
 }

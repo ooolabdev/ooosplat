@@ -1,5 +1,6 @@
 import { Bot, Cpu, Monitor, Package, RefreshCw, Search, ShieldCheck, X } from "lucide-react";
 import { ComponentsPanel, findComponent, type ComponentHealth, type ComponentKind } from "./ComponentsPanel";
+import type { OptionalComponentId } from "../lib/optionalComponents";
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useI18n } from "../i18n";
 import type { TelemetryPreferences } from "../types/telemetry";
@@ -18,11 +19,13 @@ const icons = { interface: Monitor, hardware: Cpu, components: Package, updates:
 
 export interface SettingsStart {
   initialSection?: SettingsSection;
+  initialComponent?: ComponentKind;
+  initialEngine?: OptionalComponentId;
   /** Set only when the topbar opened setup. Null indicates a failed status read. */
   agentOnboarding?: AgentIntegrations | null;
 }
 
-export function SettingsDialog({ initialSection = "interface", agentOnboarding, agentRemovalLocked, agentMode = "manual", engines, model, appearance, preferences, telemetryBusy, showRuntimePanel, onTelemetryChange, onRuntimePanelChange, onClose, updatePanel, onHardwareSaved }: ComponentHealth & SettingsStart & {
+export function SettingsDialog({ initialSection = "interface", initialComponent, initialEngine, componentDownload, agentOnboarding, agentRemovalLocked, agentMode = "manual", engines, model, appearance, preferences, telemetryBusy, showRuntimePanel, onTelemetryChange, onRuntimePanelChange, onClose, updatePanel, onHardwareSaved }: ComponentHealth & SettingsStart & {
   agentRemovalLocked?: boolean;
   agentMode?: AgentMode;
   appearance: AppearanceControl;
@@ -41,9 +44,9 @@ export function SettingsDialog({ initialSection = "interface", agentOnboarding, 
   const [agentSearch, setAgentSearch] = useState<{ query: string }>();
   const [query, setQuery] = useState("");
   const search = useRef<HTMLInputElement>(null);
-  const [component, setComponent] = useState<ComponentKind>("sam");
+  const [component, setComponent] = useState<ComponentKind>(initialComponent ?? "sam");
   const labels = { interface: t("settings.interface"), hardware: t("settings.hardware"), components: t("parts.title"),
-    updates: t("update.settingsTitle"), privacy: t("settings.privacy"), mcp: locale === "zh-CN" ? "Agent 接入" : "Agent connections" };
+    updates: t("update.settingsTitle"), privacy: t("settings.privacy"), mcp: locale === "zh-CN" ? "Agent 接入" : "Agent integration" };
   const [hardware, setHardware] = useState<HardwareSettingsView | null>(null);
   const [hardwareBusy, setHardwareBusy] = useState(false);
   const [hardwareError, setHardwareError] = useState<string | null>(null);
@@ -155,7 +158,8 @@ export function SettingsDialog({ initialSection = "interface", agentOnboarding, 
           <button type="button" aria-label={t("settings.closeAria")} onClick={onClose}><X size={16} /></button>
         </header>
         <div key={section} className={section === "components" ? "settings-content settings-components" : "settings-content"}>
-          {section === "components" && <ComponentsPanel engines={engines} model={model} selected={component} onSelect={setComponent} />}
+          {section === "components" && <ComponentsPanel engines={engines} model={model} selected={component} onSelect={setComponent}
+            componentDownload={componentDownload} target={initialComponent === component ? initialEngine : undefined} />}
           {section === "interface" && <section id="settings-panel-interface" role="tabpanel" aria-labelledby="settings-tab-interface">
             <div className="settings-section-heading"><h3>{t("settings.interface")}</h3><p>{t("settings.interfaceHint")}</p></div>
             <div className="settings-row settings-appearance-row">

@@ -499,6 +499,25 @@ impl ProcessManager {
         spec: ProcessSpec,
         environment: &[(OsString, OsString)],
     ) -> Result<ProcessOutput> {
+        self.run_configured(spec, environment, false).await
+    }
+
+    /// A portable extension must not discover system Python packages, user
+    /// environment overrides or an unrelated CUDA installation.
+    pub(crate) async fn run_isolated(
+        &self,
+        spec: ProcessSpec,
+        environment: &[(OsString, OsString)],
+    ) -> Result<ProcessOutput> {
+        self.run_configured(spec, environment, true).await
+    }
+
+    async fn run_configured(
+        &self,
+        spec: ProcessSpec,
+        environment: &[(OsString, OsString)],
+        isolated: bool,
+    ) -> Result<ProcessOutput> {
         if self.cancellation.is_cancelled() {
             return Err(SplatError::Cancelled);
         }
@@ -530,6 +549,9 @@ impl ProcessManager {
             SplatError::Process(format!("无法创建 Windows Job Object：{error}"))
         })?;
         let mut command = Command::new(&spec.executable);
+        if isolated {
+            command.env_clear().stdin(Stdio::null());
+        }
         command
             .args(&spec.args)
             .envs(environment.iter().map(|(key, value)| (key, value)))

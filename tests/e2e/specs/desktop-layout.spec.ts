@@ -26,6 +26,68 @@ async function compactLayout({ page }: NativeApp) {
   await page.locator('.zoom-trigger').click();
 }
 
+test('custom controls and both mask layers fit a compact enlarged desktop', async ({ app }, info) => {
+  await app.start();
+  const { page } = app;
+  await app.chooseInputs();
+  await app.quality('custom');
+  const panel = page.locator('.engine-panel');
+  await panel.scrollIntoViewIfNeeded();
+  await capture(app, info, 'custom-presets');
+  const toggles = panel.locator('.engine-fine-toggle');
+  for (const toggle of await toggles.all()) await toggle.click();
+  await expect(panel.locator('.engine-number')).toHaveCount(4);
+  const checkBounds = async () => {
+    const layout = await panel.evaluate(el => {
+      const surface = getComputedStyle(el.closest('.control-pane')!).backgroundColor;
+      const controls = [...el.querySelectorAll('.engine-levels, input[type=number], select')];
+      return {
+        colorsMatch: controls.every(input => getComputedStyle(input).backgroundColor === surface),
+        overflow: el.scrollWidth - el.clientWidth,
+      };
+    });
+    expect(layout.colorsMatch).toBe(true);
+    expect(layout.overflow).toBeLessThanOrEqual(1);
+  };
+  await checkBounds();
+  await capture(app, info, 'custom-details');
+  await compactLayout(app);
+  await page.locator('.language-action').click();
+  await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+  await panel.locator('input[data-option="--steps"]').scrollIntoViewIfNeeded();
+  await checkBounds();
+  await capture(app, info, 'custom-compact');
+  await page.getByRole('radiogroup', { name: 'Generation quality', exact: true })
+    .getByRole('radio', { name: /^Balanced/ }).click();
+  const maskEntry = page.locator('.material-inspector .mask-ai-entry');
+  await expect(maskEntry).toBeEnabled();
+  await maskEntry.click();
+  const editor = page.locator('dialog.ai-mask-editor');
+  await expect(editor).toBeVisible();
+  await editor.locator('[data-mask-preset="custom"]').click();
+  await expect(editor.locator('.mask-query')).toBeVisible();
+  const bounds = await editor.evaluate(el => ({
+    overflow: el.scrollWidth - el.clientWidth,
+    viewWidth: el.getBoundingClientRect().width - window.innerWidth,
+    imageHeight: el.querySelector('.mask-stage')!.getBoundingClientRect().height,
+    layerDescriptions: [...el.querySelectorAll('[data-mask-role]')].map(button => {
+      const title = button.querySelector('strong')!.getBoundingClientRect();
+      const status = button.querySelector('span')!.getBoundingClientRect();
+      const hint = button.querySelector('small')!.getBoundingClientRect();
+      return hint.top >= Math.max(title.bottom, status.bottom);
+    }),
+  }));
+  expect(bounds.layerDescriptions).toEqual([true, true]);
+  expect(bounds.viewWidth).toBeLessThanOrEqual(1);
+  expect(bounds.overflow).toBeLessThanOrEqual(1);
+  expect(bounds.imageHeight).toBeGreaterThan(50);
+  await capture(app, info, 'mask-compact');
+  await editor.locator('[data-mask-role="background"]').click();
+  await expect(editor.locator('[data-mask-preset]')).toHaveCount(1);
+  await editor.locator('.mask-cancel').click();
+  await expect(editor).toHaveCount(0);
+});
+
 test('setup, mode and task list share the desktop layout in both themes', async ({ app }, info) => {
   for (const dir of ['.codex', '.claude']) await mkdir(path.join(app.root, 'agent-home', dir), { recursive: true });
   await app.start();
@@ -38,6 +100,12 @@ test('setup, mode and task list share the desktop layout in both themes', async 
   const groups = projects.locator('.group-heading .group-toggle > span');
   await expect(draft).toBeVisible();
   await expectControlBar(app);
+  for (const [control, hint] of [['人工接管', '人工接管'], ['Agent 接管', 'Agent 接管']]) {
+    const item = button(control);
+    await item.hover();
+    await expect.poll(() => item.evaluate(el => getComputedStyle(el, '::after').content)).toContain(hint);
+  }
+  await page.mouse.move(0, 0);
   const draftId = await draft.getAttribute('data-draft-id');
   const materialId = await page.locator('.material-item[data-material-id]').getAttribute('data-material-id');
   const summary = projects.locator('.archive-summary.task-summary');
@@ -70,14 +138,27 @@ test('setup, mode and task list share the desktop layout in both themes', async 
   const setup = settings.locator('[data-agent-client="claude"] [data-agent-action="manual"]');
   await setup.click();
   const prompt = settings.locator('dialog[open]');
-  const field = prompt.locator('textarea');
+  const field = prompt.locator('textarea[readonly]');
   await expect(field).toHaveValue(/不要接管或启动任务/);
-  expect(await field.inputValue()).not.toContain('SETUP.md');
-  expect(await field.evaluate(el => el.scrollHeight <= el.clientHeight + 1)).toBe(true);
+  const guide = await page.evaluate(() => (window as any).__TAURI_INTERNALS__
+    .invoke('agent_connection_guide', { client: 'claude' }));
+  expect(guide).toMatch(/SETUP\.md$/);
+  expect(await field.inputValue()).toContain(guide);
+  await expect(prompt.locator('[data-agent-action="path"]')).toHaveCount(0);
+  // The complete, directly copyable path can exceed the dialog's 236px
+  // auto-size limit in a deep worktree. Only that case may scroll.
+  expect(await field.evaluate(el => {
+    if (el.scrollWidth > el.clientWidth + 1) return false;
+    if (el.scrollHeight <= el.clientHeight + 1) return true;
+    if (el.clientHeight !== 236 || !['auto', 'scroll'].includes(getComputedStyle(el).overflowY)) return false;
+    el.scrollTop = el.scrollHeight;
+    const reachedEnd = el.scrollTop + el.clientHeight >= el.scrollHeight - 1;
+    el.scrollTop = 0;
+    return reachedEnd;
+  })).toBe(true);
+  await expect(prompt.locator('[data-agent-action="copy"]')).toBeInViewport({ ratio: .99 });
   await expect(prompt.locator('[data-agent-action="check"]')).toBeInViewport({ ratio: .99 });
   await capture(app, info, 'manual-setup');
-  await prompt.locator('[data-agent-action="path"]').click();
-  await expect(field).toHaveValue(/SETUP\.md/);
   await page.keyboard.press('Escape');
   await expect(prompt).toHaveCount(0);
   await expect(setup).toBeFocused();
@@ -194,7 +275,7 @@ test.describe('long-running Agent task', () => {
     const activity = projectRow(app, projectId).locator('.project-activity');
     await expect(activity.locator('.task-origin')).toHaveText('Agent');
     await expect(activity).toContainText('Splat 训练');
-    const config = await expectTaskConfiguration(app, receipt.taskId, '静物环拍_白色陶瓷花瓶', 'agent');
+    const config = await expectTaskConfiguration(app, receipt.taskId, '静物环拍_白色陶瓷花瓶', { agent: 'fast' });
     await expect(config.locator('.generation-gpu-value')).toContainText('E2E GPU 0');
     await expect(config.locator('.generation-hardware-section').getByRole('combobox')).toHaveCount(0);
     const history = stepTimeline(app);
@@ -299,7 +380,7 @@ test.describe('long-running Agent task', () => {
     await expect(waiting).toHaveAttribute('data-status', 'waiting');
     await expect(history.locator('.execution-row.active')).toHaveCount(0);
     await expect(stopAction(app)).toHaveCount(0);
-    await expectTaskConfiguration(app, receipt.taskId, '静物环拍_白色陶瓷花瓶', 'agent');
+    await expectTaskConfiguration(app, receipt.taskId, '静物环拍_白色陶瓷花瓶', { agent: 'fast' });
     await expect(history.locator('li.execution-row[data-status="waiting"]')).toHaveCount(1);
     const review = await expandStep(waiting);
     await expect(review.locator('.execution-status')).toHaveText('等待 Agent 审核');

@@ -3,6 +3,7 @@ import { useI18n } from '../i18n';
 import { displayPath } from '../lib/displayPath';
 import { taskFormatBytes } from '../app/taskPresentation';
 import type { ProjectSummary, ProjectTaskDetail } from '../types/pipeline';
+import { ProjectTierLine } from './ProjectTier';
 
 export function ProjectResultStats({ project, detail, inputImages, registeredImages, customTraining }: {
   project: ProjectSummary; detail?: ProjectTaskDetail | null; inputImages?: number | null;
@@ -17,6 +18,7 @@ export function ProjectResultStats({ project, detail, inputImages, registeredIma
       <Box size={18} aria-hidden="true" /><strong>{t('history.currentModel')}</strong>
       <span>PLY · {taskFormatBytes(project.fileSize, locale)}</span>
       {project.splatCount != null && <span>{t('result.splats')} {formatNumber(project.splatCount)}</span>}
+      {customTraining && project.taskKind !== 'import' && <ProjectTierLine quality="custom" />}
     </div>;
   }
   if (project.taskKind === 'import') return <dl className="project-detail-stats">

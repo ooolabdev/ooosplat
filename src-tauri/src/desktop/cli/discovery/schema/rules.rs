@@ -3,6 +3,10 @@
 use super::*;
 use crate::{presets::Quality, project::ImageMatchingStrategy};
 
+// --inspect makes generate a read-only query. Submission-only options
+// must not look like a request which can later be replayed.
+pub(super) const SUBMISSION_ONLY: [&str; 4] = ["dry-run", "no-wait", "request-id", "stop-after"];
+
 pub(super) fn unavailable(command: &str, stage: Option<&str>, key: &str) -> Option<&'static str> {
     Some(match (command, key) {
         (_, "dry-run" | "request-id" | "no-wait") if !supports_work(command) => "computeOnly",
@@ -17,6 +21,10 @@ pub(super) fn unavailable(command: &str, stage: Option<&str>, key: &str) -> Opti
         }
         ("artifact create", "steps" | "max-resolution" | "max-splats") => "trainingOnly",
         ("sfm", "matching") if matches!(stage, Some("features" | "map")) => "matchingOnly",
+        ("sfm", "max-features" | "max-image-size") if matches!(stage, Some("match" | "map")) => {
+            "featureExtractionOnly"
+        }
+        ("sfm", "engine-args") if stage.is_some() => "wholeSfmOnly",
         ("sfm", "accept-small-image-warning") if matches!(stage, Some("match" | "map")) => {
             "newImagesOnly"
         }
@@ -38,7 +46,7 @@ pub(super) fn required(command: &str, key: &str) -> bool {
 pub(super) fn annotate(command: &str, key: &str, p: &mut Value) {
     let bounds = match key {
         "steps" => Some((1, MAX_STEPS)),
-        "max-resolution" => Some((1, MAX_RESOLUTION)),
+        "max-resolution" | "max-image-size" => Some((1, MAX_RESOLUTION)),
         "max-splats" => Some((1, MAX_SPLATS)),
         "max-features" => Some((1, MAX_FEATURES)),
         "width" | "height" if command == "render" => Some((1, 4096)),
@@ -143,7 +151,14 @@ pub(super) fn annotate(command: &str, key: &str, p: &mut Value) {
             };
         }
         ("sfm", "step") => p["whenOmitted"] = json!(["features", "match", "map"]),
-        ("sfm", "quality") => p["default"] = json!(Quality::default()),
+        ("sfm", "engine") => p["default"] = json!("colmap"),
+        ("train" | "project retrain", "engine") => p["default"] = json!("brush"),
+        ("sfm" | "train" | "project retrain", "engine-args") => {
+            p["maxLength"] = json!(2048);
+            p["format"] = json!("component-options");
+            p["parametersFrom"] = json!("capabilities.components.items[].parameters");
+        }
+        ("sfm" | "project retrain", "quality") => p["default"] = json!(Quality::default()),
         ("sfm", "matching") => {
             p["default"] = json!(ImageMatchingStrategy::default());
             p["requiredAboveImageCount"] = json!(100);
@@ -256,7 +271,9 @@ pub(super) fn apply(
             for arg in ["matching", "max-features"] {
                 conflicts.insert([arg.into(), "source-project".into()]);
             }
-            conflicts.insert(["dry-run".into(), "inspect".into()]);
+            for flag in SUBMISSION_ONLY {
+                conflicts.insert([flag.into(), "inspect".into()]);
+            }
             push(
                 doc,
                 "allOf",
@@ -293,9 +310,41 @@ pub(super) fn apply(
                 "requiresAgentSession": true, "authorizesExport": false});
         }
         "sfm" => {
+            if stage.is_some() {
+                doc["properties"]["engine"]["enum"] = json!(["colmap"]);
+            } else {
+                requires(doc, "engine-args", "engine");
+                push(
+                    doc,
+                    "allOf",
+                    json!({
+                        "if":{"required":["engine-args"]},
+                        "then":{"properties":{"engine":{"enum":["flashsfm","vggt-mu"]}}}
+                    }),
+                );
+                push(
+                    doc,
+                    "allOf",
+                    json!({
+                        "if":{"required":["engine"],"properties":{"engine":{"enum":["flashsfm","vggt-mu"]}}},
+                        "then":{"not":{"anyOf":[{"required":["step"]},{"required":["quality"]},
+                            {"required":["max-features"]},{"required":["max-image-size"]}]},"properties":{"matching":{"const":"exhaustive"}}}
+                    }),
+                );
+                push(
+                    doc,
+                    "allOf",
+                    json!({
+                        "if":{"required":["engine"],"properties":{"engine":{"const":"flashsfm"}}},
+                        "then":{"not":{"required":["matching"]}}
+                    }),
+                );
+            }
             if stage.is_none() {
                 for (arg, excluded) in [
                     ("matching", ["features", "map"]),
+                    ("max-features", ["match", "map"]),
+                    ("max-image-size", ["match", "map"]),
                     ("accept-small-image-warning", ["match", "map"]),
                     ("new-project", ["match", "map"]),
                 ] {
@@ -320,16 +369,43 @@ pub(super) fn apply(
                 "smallPhotoSetConfirmation": {"minimum":2,"maximum":29,"steps":["sfm","features"]},
                 "imageOrderConfirmationAbove": 100, "imageOrderSteps":["sfm","match"]
             });
+            if stage.is_none() {
+                doc["constraints"]["optionalEngines"] = json!({
+                    "wholeStepOnly":true,"flatRgbOnly":true,
+                    "flashsfm":{"minimumImages":3},
+                    "vggt-mu":{"minimumImages":2,"maximumImages":32,"matching":"exhaustive","colmapGpu":true}
+                });
+            }
         }
-        "train" | "geometry" => {
+        "train" | "geometry" | "project retrain" => {
             let mut upstream = vec!["sfm", "map", "reconstruction"];
             if command == "train" {
                 upstream.push("geometry");
             }
             doc["constraints"] = json!({"registeredOutputRequired":true, "upstream":upstream});
-            if command == "train" {
-                doc["constraints"]["requiresAdoptionForCurrentModel"] = json!(true);
+            if command == "project retrain" {
+                doc["constraints"] = json!({"registeredProjectRequired":true, "reuses":"sealedTrainingDataset",
+                    "compute":["training"],"autoPublish":false,"inspectFirst":"project inspect"});
             }
+            if matches!(command, "train" | "project retrain") {
+                doc["constraints"]["requiresAdoptionForCurrentModel"] = json!(true);
+                doc["constraints"]["instantgs"] =
+                    json!({"flatRgbOnly":true,"geometry":false,"undistortWhenNeeded":true});
+                requires(doc, "engine-args", "engine");
+                push(
+                    doc,
+                    "allOf",
+                    json!({
+                        "if":{"required":["engine"],"properties":{"engine":{"const":"instantgs"}}},
+                        "then":{"not":{"anyOf":[{"required":["steps"]},{"required":["quality"]},
+                            {"required":["max-resolution"]},{"required":["max-splats"]}]}},
+                        "else":{"not":{"required":["engine-args"]}}
+                    }),
+                );
+            }
+        }
+        "component install" | "component update" | "component remove" => {
+            doc["constraints"] = json!({"requiresDesktopConfirmation":true,"settingsOnly":true,"startsTransfer":false});
         }
         "mask" => {
             for flag in ["panorama", "shadows"] {

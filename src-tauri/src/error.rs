@@ -42,6 +42,17 @@ impl InputAdmissionReason {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SplatError {
+    #[error("项目索引中不存在该项目")]
+    ProjectNotFound,
+    #[error("CONFIRMATION_REQUIRED: 当前有 {images} 张图片，少于建议的 30 张，相机重建可能失败。请补充图片或确认后继续。")]
+    SmallImageSet { images: u64, vggt_candidate: bool },
+    #[error("INVALID_STAGE: 当前步骤已完成，不能直接修改已执行阶段的参数")]
+    LockedStage {
+        stage: &'static str,
+        conflicts: Vec<&'static str>,
+        allowed: Vec<&'static str>,
+        can_derive: bool,
+    },
     #[error("{0}")]
     InputAdmission(InputAdmissionReason),
     #[error("深度与法线辅助暂不可用，请关闭该选项后再生成。")]

@@ -64,10 +64,25 @@ export function alignValidity(other: MaskPixels, width: number, height: number) 
   return out;
 }
 
+/** Make an immutable validity plane for the other AI layer. Its local
+ * strokes must not be painted onto the active layer or the raw cache. */
+export function layerValidity(mask: MaskPixels, remove: boolean, strokes: MaskStroke[], frame: number): MaskPixels {
+  const lines = strokes.filter(line => line.frame === frame);
+  if (!remove && !lines.length) return mask;
+  function render(raw: Uint8Array) {
+    const values = remove ? raw.map(n => 255 - n) : raw.slice();
+    for (const line of lines) paint(values, mask.width, mask.height, line);
+    return values;
+  }
+  return { ...mask, selected: render(mask.selected),
+    eyes: mask.eyes && [render(mask.eyes[0]), render(mask.eyes[1])] };
+}
+
 export class RedOverlay {
   private readonly keep: Uint8Array;
   private readonly rear?: Uint8Array;
   private readonly locked?: Uint8Array;
+  private readonly lockedRear?: Uint8Array;
   private readonly lookup?: Int32Array;
   private readonly tint: ImageData;
   private readonly context: CanvasRenderingContext2D;
@@ -83,7 +98,11 @@ export class RedOverlay {
     const eyes = projection && mask.eyes;
     this.keep = copy(eyes?.[0] ?? mask.selected);
     this.rear = eyes && copy(eyes[1]);
-    this.locked = locked && alignValidity(locked, mask.width, mask.height);
+    const paired = projection && locked?.eyes;
+    this.locked = locked && alignValidity(paired ? { ...locked, selected: paired[0] } : locked, mask.width, mask.height);
+    if (locked && paired) {
+      this.lockedRear = alignValidity({ ...locked, selected: paired[1] }, mask.width, mask.height);
+    }
     this.tint = this.context.createImageData(width, height);
     const data = this.tint.data;
     for (let i = 0; i < data.length; i += 4) {
@@ -108,8 +127,10 @@ export class RedOverlay {
         this.mask.width === this.tint.width && this.mask.height === this.tint.height ? i :
         Math.floor((Math.floor(i / this.tint.width) + .5) * this.mask.height / this.tint.height) * this.mask.width
         + Math.floor((x + .5) * this.mask.width / this.tint.width);
-      const keep = this.rear && x >= this.tint.width / 2 ? this.rear : this.keep;
-      data[j] = src < 0 ? 0 : Math.round((255 - Math.min(keep[src], this.locked?.[src] ?? 255)) * .56);
+      const right = x >= this.tint.width / 2;
+      const keep = this.rear && right ? this.rear : this.keep;
+      const limit = this.lockedRear && right ? this.lockedRear : this.locked;
+      data[j] = src < 0 ? 0 : Math.round((255 - Math.min(keep[src], limit?.[src] ?? 255)) * .56);
     }
     this.context.putImageData(this.tint, 0, 0);
   }

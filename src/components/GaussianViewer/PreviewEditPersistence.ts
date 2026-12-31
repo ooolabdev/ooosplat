@@ -5,11 +5,12 @@ import { cloneCrop, useGaussianTransformStore } from "../../stores/gaussianTrans
 const effectiveThreshold = (state: ReturnType<typeof useGaussianTransformStore.getState>) =>
   state.editing.cullingThreshold ?? state.descriptor?.culling?.defaultThreshold;
 
-/** One project-scoped writer for autosave, explicit save and export/exit barriers.
+/** One preview-scoped writer for autosave, explicit save and export/exit barriers.
  * Subscribing to committed revisions avoids waiting for React effects to enqueue
  * the final input edit. Retrying never fetches the old on-disk deletion mask.
  */
 export class PreviewEditPersistence {
+  private readonly descriptor = useGaussianTransformStore.getState().descriptor;
   private queue: Promise<void> = Promise.resolve();
   private handledRevision = 0;
   private savedEditSerial = 0;
@@ -22,8 +23,8 @@ export class PreviewEditPersistence {
     const initial = this.current();
     this.queuedThreshold = initial ? effectiveThreshold(initial) : undefined;
     this.unsubscribe = useGaussianTransformStore.subscribe((state, previous) => {
-      if (state.revision <= previous.revision || state.descriptor?.projectId !== projectId) return;
-      const cullingChanged = Boolean(state.descriptor.culling) && state.automaticMask !== previous.automaticMask;
+      if (state.revision <= previous.revision || !this.current()) return;
+      const cullingChanged = Boolean(state.descriptor?.culling) && state.automaticMask !== previous.automaticMask;
       // Slider commits and their undo/redo replace only the automatic bitmap.
       // Reset All explicitly resets both bitmaps and keeps its existing autosave.
       if (cullingChanged && state.deletedMask === previous.deletedMask) {
@@ -36,7 +37,8 @@ export class PreviewEditPersistence {
 
   private current() {
     const state = useGaussianTransformStore.getState();
-    return !this.disposed && state.descriptor?.projectId === this.projectId ? state : null;
+    return !this.disposed && state.descriptor === this.descriptor && state.descriptor?.projectId === this.projectId
+      && state.descriptor.historyArtifactId == null ? state : null;
   }
 
   private enqueue(force = false, saveCulling = false) {
@@ -65,6 +67,7 @@ export class PreviewEditPersistence {
           const reservation = cullingThreshold == null
             ? await beginGaussianEditSave(this.projectId, crop, current.editing.revision)
             : await beginGaussianEditSave(this.projectId, crop, current.editing.revision, cullingThreshold);
+          if (!this.current()) return;
           if (reservation.expectedMaskBytes !== mask.byteLength) throw new Error(translate(getCurrentLocale(), "viewer.maskLength"));
           const editing = await commitGaussianEditSave(reservation.editId, mask);
           this.savedEditSerial = serial;

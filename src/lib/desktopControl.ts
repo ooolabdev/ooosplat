@@ -4,11 +4,22 @@ import type { TaskSource, TaskStatus } from '../types/tasks';
 
 export interface DesktopOperation {
   operationId: string;
+  engine?: string | null;
+  engineParameters?: Record<string, number | boolean> | null;
   agentCreated?: boolean;
   format?: string | null;
   output?: string | null;
   artifactId?: string | null;
+  manualGeneration?: boolean;
+  /** Reused this project's sealed training set; an Agent result still requires adoption. */
+  retraining?: boolean;
+  resolvedHardware?: import('../types/pipeline').ResolvedHardwareSummary | null;
+  fromArtifact?: string | null;
+  published?: boolean;
+  publicationStartedAt?: string | null;
   trainingSteps?: number | null;
+  trainingQuality?: import('../types/pipeline').Quality | null;
+  registeredImages?: number | null;
   frameCount?: number | null;
   samplingFps?: number | null;
   imageFormat?: string | null;
@@ -25,6 +36,7 @@ export interface DesktopOperation {
   projectId: string | null;
   summary: string;
   error: string | null;
+  errorCode?: string | null;
   progress: number | null;
   current?: number | null;
   total?: number | null;
@@ -45,12 +57,22 @@ export interface DesktopSnapshot {
 
 export interface StepResult {
   id: string; operationId: string; stage: string;
+  dependencies?: string[];
   status: 'candidate' | 'adopted' | 'superseded' | 'rejected' | 'invalidated';
   revision: number; bytes: number; files: number; output: string;
 }
 
+export interface ProjectVersions {
+  projectId: string;
+  activeModel: string | null;
+  results: StepResult[];
+  previewHistoryArtifactIds?: string[];
+  canRetrainOriginal?: boolean;
+  originalInstantgs?: boolean;
+}
+
 export function projectStepResults(projectId: string) {
-  return invoke<{ projectId: string; activeModel: string | null; results: StepResult[] }>('project_step_results', { projectId });
+  return invoke<ProjectVersions>('project_step_results', { projectId });
 }
 
 export function decideProjectStep(request: {
@@ -73,6 +95,9 @@ export interface ReconstructionCandidate {
   inputImages: number;
   registeredImages: number;
   points3D: number;
+  correction?: { foreground: boolean; preparedView: string; view: string };
+  sourceNames?: Record<string, string>;
+  unavailableReason?: 'foregroundMaskMissing';
   registered?: { name: string; cameraId: number; center: number[] }[];
   unregistered?: string[];
 }

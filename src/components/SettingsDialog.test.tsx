@@ -115,9 +115,8 @@ describe("SettingsDialog", () => {
     expect(container.querySelector('[role="tabpanel"] .part-choice[aria-pressed=true]')?.textContent).toContain("智能抠图");
     const media = container.querySelectorAll<HTMLButtonElement>('.part-choice')[2];
     await act(async () => media.click());
-    const fixed = container.querySelector<HTMLButtonElement>('.parts-detail [role="switch"]')!;
-    expect(fixed.disabled).toBe(true);
-    expect(fixed.getAttribute("aria-checked")).toBe("true");
+    expect(container.querySelector('.parts-detail [role="switch"]')).toBeNull();
+    expect(container.querySelector('.parts-detail .part-state')).not.toBeNull();
     expect(container.querySelector('.parts-detail .part-remove')).toBeNull();
     await act(async () => tabs[2].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
     expect(tabs[3].getAttribute("aria-selected")).toBe("true");
@@ -155,7 +154,7 @@ describe("SettingsDialog", () => {
     expect(container.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
   });
 
-  it("finds Agent connections by client name or alias and jumps to MCP settings on an exact MCP search", async () => {
+  it("finds Agent integration by client name or alias and jumps to MCP settings on an exact MCP search", async () => {
     window.localStorage.setItem("ooo-splat-language", "en");
     const container = document.createElement("div");
     document.body.appendChild(container);
@@ -172,13 +171,13 @@ describe("SettingsDialog", () => {
           Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, query);
           input.dispatchEvent(new Event("input", { bubbles: true }));
         });
-        expect(container.querySelector('[role="tab"]')?.textContent).toBe("Agent connections");
+        expect(container.querySelector('[role="tab"]')?.textContent).toBe("Agent integration");
       }
       expect(read).not.toHaveBeenCalled();
       await act(async () => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
       expect(read).toHaveBeenCalledOnce();
       expect(document.activeElement?.id).toBe("settings-tab-mcp");
-      expect(container.querySelector(".settings-heading")?.textContent).toContain("Agent connections");
+      expect(container.querySelector(".settings-heading")?.textContent).toContain("Agent integration");
       expect(container.querySelector('[data-agent-action="advanced"]')?.getAttribute("aria-expanded")).toBe("true");
       expect(container.querySelector(".mcp-settings")).not.toBeNull();
       expect(container.querySelector('[data-agent-action="dismiss"]')).toBeNull();

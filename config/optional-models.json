@@ -1,0 +1,22 @@
+[
+  {
+    "id": "sam",
+    "version": "e0218acf80c8609ba2c7e53ef9666927653193fa",
+    "bytes": 170148136,
+    "installedBytes": 184126614,
+    "sha256": "91262fb0e158d0e74d5e06905bdd8abed1e9a8d2cd1e7602d7768c5e2320aa63",
+    "indexSha256": "889bc7d3d3f2e7bac149c3b09f0ea6d49051787cb7a772b788ac875a90fcaf44",
+    "payloadSha256": "0a9d87740b187fa66e49a1016a3d7c14f93cb7fe86cd0c8d3d7355c325e3df55",
+    "url": ""
+  },
+  {
+    "id": "dino",
+    "version": "ff690b0a8050566c290287545bd059350f3e9096",
+    "bytes": 639692532,
+    "installedBytes": 719004460,
+    "sha256": "ebbab7844d5e7a2aa174fd6131e6b97130605b00a0b9de862d0ca301e9f8aa22",
+    "indexSha256": "844e3a5d515406d8323dd9ab25a0f4e097451cfe6c05e9b1fe3c0d55e6f8eea7",
+    "payloadSha256": "9982a09fa09f1ac3b9ce116847fade7d9f9afcd69d99c24e395f282547ae096b",
+    "url": ""
+  }
+]

@@ -67,9 +67,14 @@ pub(super) async fn command(
             task_id: Some(task),
         } => {
             let (_, root) = project(service, task, None).await?;
-            Ok(serde_json::to_value(
-                stage_control::inspect_candidate(&root, id).await?,
-            )?)
+            let checked = stage_control::inspect_candidate(&root, id).await?;
+            let mut details = serde_json::to_value(&checked)?;
+            // Only a full inspection can distinguish an empty list from an
+            // abbreviated catalog entry whose view names were never loaded.
+            if checked.input_images == checked.registered_images {
+                details["unregistered"] = json!([]);
+            }
+            Ok(details)
         }
         choice => {
             let adopt = matches!(choice, ArtifactAction::Adopt(_));

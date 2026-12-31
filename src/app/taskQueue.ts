@@ -1,12 +1,21 @@
 import type { TaskDraft } from "./taskWorkspace";
 import { insufficientImageGeneration, resolvedProjection } from './generationPreflight';
 import { maskSelectionReady } from '../lib/materialMasks';
+import { customRecipeIssue, engineInputIssue } from './engineProject';
+import { customEngines } from './engineSettings';
+
+export const engineControlsMatching = (draft: TaskDraft) =>
+  customEngines(draft.engineSettings) && draft.engineSettings?.sfm !== 'colmap';
+
+const invalidEngineDraft = (draft: TaskDraft) => !!draft.engineSettings
+  && (!!engineInputIssue(draft) || customRecipeIssue(draft.engineSettings));
 
 export type DraftDisplayStatus = "standby" | "preparing" | "queued" | "running";
 
 export function draftIsRunnable(draft: TaskDraft): boolean {
   if (draft.running || draft.inputChecking || draft.inputRejection || draft.error || !draft.inputPath) return false;
   if (!draftProjectionReady(draft)) return false;
+  if (invalidEngineDraft(draft)) return false;
   if (insufficientImageGeneration(draft)) return false;
   if (draft.kind === "generation") return Boolean(draft.plan);
   return Boolean(draft.sourceProjectId && draft.reshootSource?.eligible && draft.reshootPlan?.compatible);
@@ -22,7 +31,7 @@ export function draftProjectionReady(draft: TaskDraft): boolean {
   if (draft.inputs?.mode === 'materials') {
     return draft.inputs.items.length > 0 && draft.inputs.items.every(item => {
       const analysis = draft.inputAnalyses?.[item.id];
-      const orderReady = (analysis?.imageSequence?.imageCount ?? 0) <= 100 || !!item.confirmedImageOrder;
+      const orderReady = engineControlsMatching(draft) || (analysis?.imageSequence?.imageCount ?? 0) <= 100 || !!item.confirmedImageOrder;
       return !!analysis && !!item.identity && item.identity === analysis.identity
         && maskSelectionReady(item.masks, analysis.masks) && item.projection !== 'auto'
         && (item.projection !== 'equirectangular' || analysis.projectionDetection.supportedErp) && orderReady;
@@ -35,14 +44,15 @@ export function draftProjectionReady(draft: TaskDraft): boolean {
   return projection !== 'auto' || !draft.projectionDetection?.requiresChoice;
 }
 
-export function firstQueueInputIssue(drafts: TaskDraft[]): { draft: TaskDraft; reason: 'checking' | 'analysis' | 'projection' | 'imageOrder' | 'colmap' | 'insufficientImages' } | null {
+export function firstQueueInputIssue(drafts: TaskDraft[], enginesAvailable?: (draft: TaskDraft) => boolean): { draft: TaskDraft; reason: 'checking' | 'analysis' | 'projection' | 'imageOrder' | 'colmap' | 'insufficientImages' | 'engine' } | null {
   for (const draft of drafts) {
     if (draft.running || !draft.inputPath) continue;
     if(draft.inputRejection)return {draft,reason:draft.inputRejection==='colmap_disabled'?'colmap':'analysis'};
     if(draft.colmapDiscovery)return {draft,reason:'colmap'};
     if (draft.inputChecking || draft.needsValidation || draft.maskSelectionPending) return { draft, reason: 'checking' };
+    if (invalidEngineDraft(draft) || enginesAvailable?.(draft) === false) return { draft, reason: 'engine' };
     if (draft.inputError || draft.error || (draft.kind === 'reshoot' ? !draft.reshootPlan?.compatible : !draft.plan)) return { draft, reason: 'analysis' };
-    if(draft.inputs?.mode==='materials'&&draft.inputs.items.some(item=>(draft.inputAnalyses?.[item.id]?.imageSequence?.imageCount??0)>100&&!item.confirmedImageOrder))return {draft,reason:'imageOrder'};
+    if(!engineControlsMatching(draft)&&draft.inputs?.mode==='materials'&&draft.inputs.items.some(item=>(draft.inputAnalyses?.[item.id]?.imageSequence?.imageCount??0)>100&&!item.confirmedImageOrder))return {draft,reason:'imageOrder'};
     if (!draftProjectionReady(draft)) return { draft, reason: 'projection' };
     if (insufficientImageGeneration(draft)) return { draft, reason: 'insufficientImages' };
   }
@@ -54,6 +64,7 @@ export function queuedDraftIds(
   activeDraftId: string | null,
   enabled: boolean,
   prerequisitesReady = true,
+  enginesAvailable?: (draft: TaskDraft) => boolean,
 ): Set<string> {
   const queued = new Set<string>();
   if (!enabled || !activeDraftId || !prerequisitesReady) return queued;
@@ -61,7 +72,7 @@ export function queuedDraftIds(
   if (activeIndex < 0) return queued;
   for (let index = activeIndex + 1; index < drafts.length; index += 1) {
     const draft = drafts[index];
-    if (!draftIsRunnable(draft)) break;
+    if (!draftIsRunnable(draft) || enginesAvailable?.(draft) === false) break;
     queued.add(draft.id);
   }
   return queued;

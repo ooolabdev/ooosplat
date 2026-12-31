@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { lstat, readFile, readdir, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import ts from 'typescript';
-import { test, expect, brushRecheck, expectBrushHelp, expectCapabilitySequence, type Call, type GpuFixture, type NativeApp, type Scenario, type Snapshot } from '../fixtures/native';
+import { test, expect, brushRecheck, expectBrushHelp, expectNoAssistanceWork, type Call, type GpuFixture, type NativeApp, type Scenario, type Snapshot } from '../fixtures/native';
 import { flags } from '../expected/recipes';
 import { omitRequestField } from '../fixtures/checkpoint';
 import { connectNativeMcp } from '../fixtures/mcp';
@@ -154,10 +154,13 @@ test.describe('bundled single physical GPU', () => {
   test('qualifies the sole physically verified GPU with one model request and reuses that proof', async ({ app }) => {
     await app.chooseInputs([0], false);
     await expect(app.gpuSelector()).toHaveAttribute('data-device-id', 'qa-rtx-single');
-    await expect(hardware(app)).toContainText('深度与法线辅助可用');
-    const before = await app.snapshot();
-    const inference = before.calls.filter(call => call.engine === 'inference');
-    expect(inference.map(call => [call.operation, call.outcome])).toEqual([['check-predict', 'success']]);
+    await expect(hardware(app)).toContainText('预计支持 GPU 加速');
+    await app.setGeometryAssistance(true); await app.quality('fast');
+    expectNoAssistanceWork(await app.snapshot());
+    await app.generate(false);
+    const done = await app.waitTerminal();
+    const inference = done.calls.filter(call => call.operation === 'check-predict');
+    expect(inference.map(call => call.outcome)).toEqual(['success']);
     const check = inference[0];
     expect(check.args[0]).toBe('--request');
     expect(check.scope).toMatchObject({ taskId: null, runId: null });
@@ -165,13 +168,9 @@ test.describe('bundled single physical GPU', () => {
       expectedAdapter: 'RTX Fixture Single', webgpuBinding: { adapterIndex: 0, pciBusId: '0000:09:00.0', vendorId: 4318, deviceId: 9353 } });
     expect(proof(check, 'backendVerified')).toMatchObject({ provider: 'WebGPU', index: 0,
       adapter: 'RTX Fixture Single', adapterPciBusId: '0000:09:00.0', bindingEvidence: 'processNode', gpuComputeNodes: 1 });
-    const compute = before.calls.filter(call => call.operation === 'check-pair');
+    const compute = done.calls.filter(call => call.operation === 'check-pair');
     expect(compute).toHaveLength(1);
     expect(compute[0].gpuProof?.map(item => item.adapterPciBusId)).toEqual(['0000:09:00.0', '0000:09:00.0']);
-    expectCapabilitySequence(before, ['success']);
-
-    await app.setGeometryAssistance(true); await app.quality('fast'); await app.generate(false);
-    const done = await app.waitTerminal();
     const calls = done.calls.filter(call => call.engine === 'inference');
     expect(calls.map(call => [call.operation, call.outcome])).toEqual([['check-predict', 'success'], ['predict', 'success']]);
     const maps = forTask(done, app.taskId, 'predict');
@@ -185,10 +184,8 @@ test.describe('bundled single physical GPU', () => {
     expect(flags(train[0].args)['--geometry-supervision']).toBe('on');
     expect(app.project(done).state.brushTraining.geometry).toMatchObject({ device: { kind: 'webgpu', index: 0 }, computeBackend: 'webgpu' });
     expect(done.calls.filter(call => call.operation === 'check-pair')).toEqual(compute);
-    expect(done.brushChangeIdentityAvailable).toBe(before.brushChangeIdentityAvailable);
-    expect(done.calls.slice(0, before.calls.length)).toEqual(before.calls);
-    const execution = done.calls.slice(before.calls.length).filter(c => c.engine === 'brush' || c.engine === 'inference');
-    expect(execution.map(c => `${c.engine}:${c.operation}`)).toEqual([...brushRecheck(before), 'inference:predict', 'brush:train']);
+    const execution = forTask(done, app.taskId).filter(c => c.engine === 'brush' || c.engine === 'inference');
+    expect(execution.map(c => `${c.engine}:${c.operation}`)).toEqual([...brushRecheck(done), 'inference:predict', 'brush:train']);
     for (const call of execution) {
       expect(call.scope).toMatchObject({ taskId: app.taskId, runId: app.task(done).run_id });
       if (call.operation === 'help') expectBrushHelp(call);
@@ -207,17 +204,19 @@ test.describe('bundled CPU recovery after an unconfirmed adapter', () => {
 
   test('rejects the wrong physical GPU and admits a CPU preflight taking more than twenty seconds', async ({ app }, info) => {
     await app.chooseInputs([0], false);
+    await expect(hardware(app)).toContainText('预计支持 GPU 加速');
+    await app.setGeometryAssistance(true); await app.quality('fast');
+    expectNoAssistanceWork(await app.snapshot());
+    await app.generate(false);
     await expect.poll(async () => (await app.snapshot()).calls
       .find(call => call.operation === 'check-predict' && call.capabilityRequest.device.kind === 'cpu')?.outcome).toBe('running');
-    await expect(hardware(app)).toContainText('正在检测辅助能力');
-    await expect(assist(app)).toBeDisabled();
-    await expect(assist(app)).toHaveAttribute('aria-checked', 'false');
-    await expect(assist(app)).toBeEnabled({ timeout: 37_000 });
-    await expect(assist(app)).toHaveAttribute('aria-checked', 'false');
-    await expect(hardware(app)).toContainText('辅助计算将使用 CPU');
-
     const before = await app.snapshot();
-    const preflight = before.calls.filter(call => call.operation.startsWith('check-'));
+    expect(before.tasks).toHaveLength(0);
+    expect(before.calls.filter(call => call.operation === 'predict' || call.operation === 'train')).toHaveLength(0);
+    await expect.poll(async () => (await app.snapshot()).calls
+      .find(call => call.operation === 'check-predict' && call.capabilityRequest.device.kind === 'cpu')?.outcome, {timeout:37_000}).toBe('success');
+    const ref = await app.reference(); const done = await app.waitTerminal('completed', ref.taskId);
+    const preflight = done.calls.filter(call => call.operation.startsWith('check-'));
     const candidates = preflight.filter(call => call.operation === 'check-probe');
     expect(candidates.map(call => call.capabilityRequest.webgpuBinding)).toEqual([
       expect.objectContaining({ adapterIndex: 0, pciBusId: '0000:09:00.0' }),
@@ -235,8 +234,6 @@ test.describe('bundled CPU recovery after an unconfirmed adapter', () => {
     expect(inference[1].finishedAtMs! - inference[1].startedAtMs!).toBeGreaterThan(20_000);
     expect(preflight.filter(call => call.operation === 'check-pair').map(call => call.outcome)).toEqual(['failed']);
     expect(preflight.every(call => call.scope?.taskId === null && call.scope?.runId === null)).toBe(true);
-    expect(before.tasks).toHaveLength(0);
-    expect(before.calls.filter(call => call.operation === 'predict' || call.operation === 'train')).toHaveLength(0);
 
     const logFile = path.join(app.root, 'app-data', 'logs', 'geometry-probe-latest.log');
     await expect.poll(async () => await readFile(logFile, 'utf8').catch(() => ''))
@@ -251,9 +248,7 @@ test.describe('bundled CPU recovery after an unconfirmed adapter', () => {
     expect(timings.find(item => item.stage === 'inference' && item.result === 'verified')?.elapsedMs).toBeGreaterThan(20_000);
     await info.attach('geometry-probe-timings', { body: log, contentType: 'text/plain' });
 
-    await app.setGeometryAssistance(true); await app.quality('fast'); await app.generate(false);
-    const ref = await app.reference(); const done = await app.waitTerminal('completed', ref.taskId);
-    expect(done.calls.filter(call => call.operation.startsWith('check-'))).toEqual(preflight);
+    expect(preflight.every(call => call.sequence < forTask(done, ref.taskId, 'predict')[0].sequence)).toBe(true);
     const predict = forTask(done, ref.taskId, 'predict');
     expect(predict).toHaveLength(1);
     expect(await gpuRequest(predict[0])).toMatchObject({ device: { kind: 'cpu' } });
@@ -482,40 +477,37 @@ test.describe('historical work order without a saved GPU', () => {
   });
 });
 
-test.describe('preflight switch and explicit refresh', () => {
+test.describe('switch and explicit resource refresh', () => {
   test.use({ scenario: { name: 'gpu-preflight-switch', inputs: [photos], gpuAdapters: topology,
-    geometry: true, geometryCompute: true, startupWhileChecking: true, faults: [
-      { operation: 'inference:check-predict', occurrence: 1, outcome: 'success', gate: 'initial-check' },
-      { operation: 'inference:check-predict', occurrence: 2, outcome: 'crash' },
+    geometry: true, geometryCompute: true, faults: [
+      { operation: 'inference:check-predict', occurrence: 1, outcome: 'crash' },
     ] } });
-  test('cancels an old card check and refreshes only the newly selected card', async ({ app }) => {
+  test('does not run checks on switch and qualifies only the submitted card after local retry', async ({ app }) => {
     await app.chooseInputs([0], false);
-    await expect.poll(async () => (await app.snapshot()).pending).toContain('initial-check');
     await expect(app.gpuSelector()).toHaveAttribute('data-device-id', 'qa-rtx-b');
     await app.selectGpu('qa-intel');
+    await expect(hardware(app)).toContainText('CPU 可用');
+    await app.setGeometryAssistance(true);
+    await app.quality('fast');
+    expectNoAssistanceWork(await app.snapshot());
+    await app.generate(false);
     await expect(hardware(app)).toContainText('深度与法线辅助不可用');
-    await expect(assist(app)).toBeDisabled();
+    await expect(assist(app)).toHaveAttribute('aria-checked', 'true');
     const rejected = await app.snapshot();
-    expect(rejected.pending).not.toContain('initial-check');
-    expectCapabilitySequence(rejected, ['cancelled', 'failed']);
+    expect(rejected.tasks).toHaveLength(0);
+    expect(rejected.calls.filter(c => c.operation === 'check-predict').map(c => c.outcome)).toEqual(['failed']);
     await hardware(app).getByRole('button', { name: '重新检测', exact: true }).click();
-    await expect(assist(app)).toBeEnabled();
-    await expect(app.gpuSelector()).toHaveAttribute('data-device-id', 'qa-intel');
-    const refreshed = await app.snapshot();
-    expectCapabilitySequence(refreshed, ['cancelled', 'failed', 'success']);
-    const refreshedPairs = refreshed.calls.filter(c => c.operation === 'check-pair');
-    expect(refreshedPairs.map(c => c.gpuProof?.map(item => item.adapterPciBusId))).toEqual([['0000:00:02.0', '0000:00:02.0']]);
+    await expect(hardware(app)).toContainText('CPU 可用');
     await app.selectGpu('qa-rtx-b');
     await expect(assist(app)).toBeEnabled();
-    const replayed = await app.snapshot();
-    expectCapabilitySequence(replayed, ['cancelled', 'failed', 'success', 'success']);
-    expect(replayed.calls.filter(c => c.operation === 'check-pair').map(c => c.gpuProof?.map(item => item.adapterPciBusId)))
-      .toEqual([['0000:00:02.0', '0000:00:02.0'], ['0000:09:00.0', '0000:09:00.0']]);
     await app.selectGpu('qa-intel');
-    await expect(assist(app)).toBeEnabled();
-    expect((await app.snapshot()).calls).toEqual(replayed.calls);
-    await app.setGeometryAssistance(true); await app.quality('fast'); await app.generate(false);
+    await expect(assist(app)).toHaveAttribute('aria-checked', 'true');
+    expect((await app.snapshot()).calls).toEqual(rejected.calls);
+    await app.generate(false);
     const done = await app.waitTerminal();
+    expect(done.calls.filter(c => c.operation === 'check-predict').map(c => c.outcome)).toEqual(['failed', 'success']);
+    expect(done.calls.filter(c => c.operation === 'check-pair').map(c => c.gpuProof?.map(item => item.adapterPciBusId)))
+      .toEqual([['0000:00:02.0', '0000:00:02.0']]);
     const train = forTask(done, app.taskId, 'train');
     expect(train).toHaveLength(1);
     expectBrush(train[0], 'IntegratedGpu(0)', '0000:00:02.0');
@@ -526,7 +518,6 @@ test.describe('preflight switch and explicit refresh', () => {
 test.describe('automatic queue with per-draft GPU choices', () => {
   test.use({ scenario: { name: 'gpu-auto-queue', inputs: [photos, { ...photos, name: 'queued-photos' }],
     gpuAdapters: topology, geometry: true, geometryCompute: true,
-    faults: [{ operation: 'inference:check-predict', occurrence: 3, outcome: 'success', gate: 'queued-refresh' }],
     barriers: [{ id: 'first-brush', operation: 'brush:train', boundary: 'entered', task: 1 }] } });
   test('keeps the queued cards and requested assistance independent', async ({ app }) => {
     const draft = app.page.locator('.project-row[data-draft-id][aria-pressed="true"]');
@@ -537,19 +528,18 @@ test.describe('automatic queue with per-draft GPU choices', () => {
     await app.setGeometryAssistance(true);
     const second = (await draft.getAttribute('data-draft-id'))!;
     expect(second).not.toBe(first);
-    expect((await app.snapshot()).calls.filter(c => c.operation === 'check-predict').map(c => c.outcome)).toEqual(['success', 'success']);
+    expectNoAssistanceWork(await app.snapshot());
     await hardware(app).getByRole('button', { name: '重新检测', exact: true }).click();
-    await expect.poll(async () => (await app.snapshot()).pending).toContain('queued-refresh');
+    await expect(hardware(app)).toContainText('CPU 可用');
     await expect(assist(app)).toHaveAttribute('aria-checked', 'true');
-    await expect(app.page.getByRole('button', { name: '开始生成', exact: true })).toBeDisabled();
+    await expect(app.page.getByRole('button', { name: '开始生成', exact: true })).toBeEnabled();
     expect(forTask(await app.snapshot(), second)).toHaveLength(0);
     await app.page.getByRole('switch', { name: '自动执行下一个任务', exact: true }).click();
     await app.selectTask(first); await app.generate(false);
     const started = await app.waitHit('first-brush');
     expect(started.scope.taskId).toBe(first);
     const predecessor = await app.snapshot();
-    expect(predecessor.pending).not.toContain('queued-refresh');
-    expect(predecessor.calls.filter(c => c.operation === 'check-predict').map(c => c.outcome)).toEqual(['success', 'success', 'cancelled']);
+    expectNoAssistanceWork(predecessor);
     expect(forTask(predecessor, second)).toHaveLength(0);
     await app.releaseHit(started);
     await app.waitTerminal('completed', first);

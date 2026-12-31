@@ -214,8 +214,8 @@ fn authorize_insv(tools: &McpTools, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn inspect(tools: &McpTools, request: InspectRequest) -> Result<Inspection> {
-    let path = authorize_input(Path::new(&request.input_path), &tools.settings.input_roots)?;
+pub(super) fn authorize_new_input(tools: &McpTools, input: &Path) -> Result<PathBuf> {
+    let path = authorize_input(input, &tools.settings.input_roots)?;
     crate::pipeline::input_admission::ensure_new_paths_supported(std::slice::from_ref(&path))?;
     if path.is_dir() {
         // A directory authorization does not authorize symlink targets outside it.
@@ -229,6 +229,11 @@ pub(super) async fn inspect(tools: &McpTools, request: InspectRequest) -> Result
         }
     }
     authorize_insv(tools, &path)?;
+    Ok(path)
+}
+
+pub(super) async fn inspect(tools: &McpTools, request: InspectRequest) -> Result<Inspection> {
+    let path = authorize_new_input(tools, Path::new(&request.input_path))?;
     let identity = source_identity(&path)?;
     let policy = request.generation_policy.unwrap_or_default().validate()?;
     let policy = policy.for_new_task();

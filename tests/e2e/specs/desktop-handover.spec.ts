@@ -189,15 +189,15 @@ test('03-13/15 one grant spans projects and standalone work, survives refresh bu
     const state = await settled(app, task, 'completed');
     expect(app.task(state, task.taskId)).toMatchObject({ source: 'cli', agent_created: true });
     await app.selectTask(task.taskId);
-    const config = await expectTaskConfiguration(app, task.taskId, inputs[index].name, 'agent');
+    const config = await expectTaskConfiguration(app, task.taskId, inputs[index].name, { agent: 'fast' });
     await expect(config.locator('.generation-gpu-value')).toContainText('E2E GPU 0');
     await expect(config.locator('.generation-hardware-states, .generation-hardware-section [role="combobox"]')).toHaveCount(0);
     await selected(app, true, revision);
   }
   await app.page.locator('.language-action').click();
   const english = app.page.locator('.topbar-actions').getByRole('group', { name: 'App control' });
-  await expect(english.getByRole('button', { name: 'Agent', exact: true })).toHaveAttribute('aria-pressed', 'true');
-  await expect(english.getByRole('button', { name: 'Manual', exact: true })).toBeVisible();
+  await expect(english.getByRole('button', { name: 'Agent control', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(english.getByRole('button', { name: 'Manual control', exact: true })).toBeVisible();
   await app.page.locator('.language-action').click();
   await selected(app, true, revision);
 
@@ -353,7 +353,7 @@ test.describe('03-07/15 global takeover during a partial training write', () => 
         expect(await snapshot(app)).toMatchObject({ active: a.taskId, activeRunId: a.runId, settling: true });
         await expect(top(app)).toHaveAccessibleDescription(/正在完成当前步骤/);
         rejected(await cli(app, write(denied)), 'TASK_BUSY');
-        rejected(await cli(app, write(command('cancel', a), lease)), 'CONTROL_CHANGED');
+        rejected(await cli(app, [...auth(lease), ...command('cancel', a)]), 'CONTROL_CHANGED');
         await app.releaseHit(hit);
       }
       const end = await settled(app, a, stop ? 'cancelled' : 'waiting');
@@ -370,16 +370,16 @@ test.describe('03-07/15 global takeover during a partial training write', () => 
       rejected(await cli(app, write(command('resume', a), lease)), 'CONTROL_CHANGED');
       rejected(await cli(app, write(command('resume', b), lease), true), 'CONTROL_CHANGED');
       // A stale caller must fail authorization even before candidate lookup.
-      rejected(await cli(app, write(['artifact', 'adopt', randomUUID(), '--revision', '1',
-        '--task-id', b.taskId, '--run-id', b.runId], lease)), 'CONTROL_CHANGED');
+      rejected(await cli(app, [...auth(lease), 'artifact', 'adopt', randomUUID(), '--revision', '1',
+        '--task-id', b.taskId, '--run-id', b.runId]), 'CONTROL_CHANGED');
       rejected(await cli(app, write(denied, lease)), 'CONTROL_CHANGED');
       expect(await readdir(app.root)).not.toContain('denied');
       expect((await app.snapshot()).calls).toEqual(end.calls);
 
       const c = await generate(app, 2);
       await atTrain(app, c);
-      rejected(await cli(app, write(command('cancel', a), lease)), 'CONTROL_CHANGED');
-      rejected(await cli(app, write(command('cancel', c), lease)), 'CONTROL_CHANGED');
+      rejected(await cli(app, [...auth(lease), ...command('cancel', a)]), 'CONTROL_CHANGED');
+      rejected(await cli(app, [...auth(lease), ...command('cancel', c)]), 'CONTROL_CHANGED');
       expect(await snapshot(app)).toMatchObject({ active: c.taskId, activeRunId: c.runId, settling: false });
       await app.release(trainGate.gate);
       const final = await settled(app, c, 'completed');
@@ -423,7 +423,11 @@ test.describe('03-08 automatic GUI queue with external work and takeover', () =>
       await expect(app.page.locator('.project-row[data-draft-id="' + ids[0] + '"]')).toHaveAttribute('aria-pressed', 'true');
       expect((await app.snapshot()).tasks).toHaveLength(1);
       if (action === 'cancel') {
-        const reply = await cli(app, write(command('cancel', task)));
+        // Only computations accept submission flags. A rejected cancel must
+        // leave this exact run active until the synchronous command succeeds.
+        rejected(await cli(app, write(command('cancel', task))), 'INVALID_ARGUMENT');
+        expect(await snapshot(app)).toMatchObject({ active: task.taskId, activeRunId: task.runId });
+        const reply = await cli(app, command('cancel', task));
         expect(reply.code, reply.stderr).toBe(0);
       } else {
         await app.release(trainGate.gate);

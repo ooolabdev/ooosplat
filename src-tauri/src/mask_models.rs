@@ -1,6 +1,6 @@
 //! Optional mask assets. Only the compiled allowlist can contribute a URL,
 //! relative name, revision or digest. Reading status never downloads anything.
-use crate::project::catalog::app_data_root;
+use crate::{components::hardware, project::catalog::app_data_root};
 use ooo_splat_inference::{mask::MaskModels, Asset};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -35,6 +35,12 @@ fn models() -> &'static [Model] {
 fn model(id: &str) -> Result<&'static Model> {
     models().iter().find(|m| m.id == id).ok_or("unknown")
 }
+pub(crate) fn model_bytes(id: &str) -> Option<u64> {
+    model(id).ok().map(Model::bytes)
+}
+pub(crate) fn model_revision(id: &str) -> Option<&'static str> {
+    model(id).ok().map(|m| m.version.as_str())
+}
 // Inference takes a shared lease for all frames in a batch. Never queue a
 // removal behind a running generation, or block the UI waiting for a worker.
 static ACTIVE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
@@ -48,7 +54,7 @@ pub(crate) fn revisions(text: bool) -> Vec<&'static Model> {
         .filter(|m| m.id == "sam" || (text && m.id == "dino"))
         .collect()
 }
-fn root() -> Result<PathBuf> {
+pub(crate) fn root() -> Result<PathBuf> {
     Ok(app_data_root().map_err(|_| "storage")?.join("mask-models"))
 }
 fn is_link(meta: &fs::Metadata) -> bool {
@@ -194,7 +200,7 @@ pub(crate) fn assets(text: bool) -> Result<MaskModels> {
 
 #[derive(Default)]
 pub(crate) struct Transfers(Mutex<Option<(String, CancellationToken)>>);
-struct Lease<'a>(&'a Transfers);
+pub(crate) struct Lease<'a>(&'a Transfers);
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
         if let Ok(mut v) = self.0 .0.lock() {
@@ -203,7 +209,7 @@ impl Drop for Lease<'_> {
     }
 }
 impl Transfers {
-    fn reserve(&self, id: &str) -> Result<(Lease<'_>, CancellationToken)> {
+    pub(crate) fn reserve(&self, id: &str) -> Result<(Lease<'_>, CancellationToken)> {
         let mut state = self.0.lock().map_err(|_| "busy")?;
         if state.is_some() {
             return Err("busy");
@@ -314,39 +320,49 @@ async fn verify(f: &'static FileSpec, path: PathBuf) -> Result<()> {
 }
 mod download;
 
-#[cfg(windows)]
-fn available(dir: &Path) -> Result<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    let path: Vec<_> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut n = 0;
-    // SAFETY: NUL terminated buffer and valid output for the duration of the call.
-    let ok = unsafe {
-        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
-            path.as_ptr(),
-            &mut n,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        Err("storage")
-    } else {
-        Ok(n)
-    }
+pub(crate) const SPACE_RESERVE: u64 = 64 * 1024 * 1024;
+
+fn write_budget(path: &Path) -> Result<u64> {
+    hardware::disk(path)
+        .map(|bytes| bytes.saturating_sub(SPACE_RESERVE))
+        .ok_or("storage")
 }
-#[cfg(unix)]
-fn available(dir: &Path) -> Result<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| "storage")?;
-    let mut out = std::mem::MaybeUninit::uninit();
-    // SAFETY: statvfs initialises the buffer precisely on success.
-    let fs = unsafe {
-        if libc::statvfs(path.as_ptr(), out.as_mut_ptr()) != 0 {
-            return Err("storage");
+
+async fn check_transfer_space(
+    m: &'static Model,
+    stage: &Path,
+    budget: u64,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    // A repair keeps the installed copy live. Both import and HTTP resume
+    // write a new inode (including any prefix); a part can have other hard
+    // links. Credit only complete, verified members in this exact stage.
+    if cancel.is_cancelled() {
+        return Err("paused");
+    }
+    let mut needed = m.bytes();
+    if needed <= budget {
+        return Ok(());
+    }
+    if inspect(stage, true)?.is_some() {
+        for f in &m.files {
+            if cancel.is_cancelled() {
+                return Err("paused");
+            }
+            let path = stage.join(f.name());
+            if inspect(&path, false)? == Some(f.bytes) {
+                match verify(f, path).await {
+                    Ok(()) => needed -= f.bytes,
+                    Err("invalid") => {}
+                    Err(error) => return Err(error),
+                }
+                if needed <= budget {
+                    return Ok(());
+                }
+            }
         }
-        out.assume_init()
-    };
-    Ok((fs.f_bavail as u128 * fs.f_frsize as u128).min(u64::MAX as u128) as u64)
+    }
+    Err("space")
 }
 
 async fn install(
@@ -356,6 +372,10 @@ async fn install(
     notify: impl Fn(Progress),
     cancel: &CancellationToken,
 ) -> Result<()> {
+    // Every path (new download, repair, resume and offline import) enters
+    // here. Model installation needs only the CPU path, never a GPU probe.
+    hardware::admit_model(m.bytes())?;
+    let root_exists = inspect(root, true)?.is_some();
     let dir = m.dir(root);
     let repair = inspect(&dir, true)?.is_some();
     if repair {
@@ -371,11 +391,19 @@ async fn install(
         }
     }
     let stage = staging(m, root, offline.is_some());
-    create(&stage)?;
-    let mut http = if let Some(source) = offline {
+    if let Some(source) = offline {
         if !source.is_absolute() || inspect(source, true)?.is_none() {
             return Err("invalid");
         }
+    }
+    inspect(&stage, true)?;
+    check_transfer_space(m, &stage, write_budget(&stage)?, cancel).await?;
+    if !root_exists {
+        fs::create_dir_all(root.parent().ok_or("storage")?).map_err(storage)?;
+        create(root)?;
+    }
+    create(&stage)?;
+    let mut http = if offline.is_some() {
         None
     } else {
         Some(download::Download::new()?)
@@ -404,7 +432,7 @@ async fn install(
                 Err(error) => return Err(error),
             }
         }
-        if available(&stage)? < f.bytes + 64 * 1024 * 1024 {
+        if write_budget(&stage)? < f.bytes {
             return Err("space");
         }
         if let Some(from) = offline {
@@ -446,6 +474,9 @@ async fn install(
             let from = stage.join(f.name());
             let to = clean.path().join(f.name());
             if fs::hard_link(&from, &to).is_err() {
+                if write_budget(clean.path())? < f.bytes {
+                    return Err("space");
+                }
                 tokio::fs::copy(from, &to).await.map_err(storage)?;
             }
             verify(f, to).await?;
@@ -458,6 +489,50 @@ async fn install(
         let _ = discard_parts(m, &stage);
     }
     let _ = discard_parts(m, &staging(m, root, offline.is_none()));
+    Ok(())
+}
+
+pub(crate) async fn installed_at(root: &Path, id: &str) -> Result<bool> {
+    let m = model(id)?;
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || {
+        inspect(&root, true)?;
+        match m.check(&m.dir(&root)) {
+            Ok(()) => Ok(true),
+            Err("missing" | "invalid") => Ok(false),
+            Err(error) => Err(error),
+        }
+    })
+    .await
+    .map_err(|_| "storage")?
+}
+
+/// Only a private staging directory below the mask root may be published.
+/// The archive manifest is not a replacement for the inference lock.
+pub(crate) fn publish_archive(
+    root: &Path,
+    id: &str,
+    revision: &str,
+    candidate: &Path,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let m = model(id)?;
+    if revision != m.version || !candidate.starts_with(root) {
+        return Err("invalid");
+    }
+    hardware::admit_model(m.bytes())?;
+    m.check(candidate)?;
+    if fs::read_dir(candidate).map_err(storage)?.count() != m.files.len() {
+        return Err("invalid");
+    }
+    let repair = inspect(&m.dir(root), true)?.is_some();
+    if cancel.is_cancelled() {
+        return Err("paused");
+    }
+    publish(m, root, candidate, repair)?;
+    for offline in [true, false] {
+        let _ = discard_parts(m, &staging(m, root, offline));
+    }
     Ok(())
 }
 
@@ -536,8 +611,23 @@ pub(crate) async fn install_mask_model(
     }
     let (_lease, cancel) = transfers.reserve(&id)?;
     let root = root()?;
-    fs::create_dir_all(root.parent().ok_or("storage")?).map_err(storage)?;
-    create(&root)?;
+    if let Some(source) = offline.as_deref() {
+        hardware::admit_model(m.bytes())?;
+        if crate::components::import_mask_archive(&root, &id, source, &cancel, |received, total| {
+            if on_progress.send(Progress { received, total }).is_err() {
+                cancel.cancel();
+            }
+        })
+        .await?
+        {
+            return Ok(());
+        }
+        // Older offline downloads contained the original, flat model files.
+        // Only take this path if no matching archive was present.
+        if !m.files.iter().any(|f| source.join(f.name()).is_file()) {
+            return Err("missingPackage");
+        }
+    }
     tokio::select! {
         biased;
         _=cancel.cancelled()=>Err("paused"),
@@ -564,3 +654,79 @@ pub(crate) fn remove_mask_model(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::sync::LazyLock;
+
+    static SAMPLE: LazyLock<Model> = LazyLock::new(|| {
+        let mut m = serde_json::from_str::<Vec<Model>>(LOCK).unwrap().remove(0);
+        m.files.truncate(2);
+        for f in &mut m.files {
+            f.bytes = 3;
+            f.sha256 = format!("{:x}", Sha256::digest(b"abc"));
+        }
+        m
+    });
+
+    #[tokio::test]
+    async fn admission_counts_the_whole_transfer_and_only_credits_verified_stage_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = &*SAMPLE;
+        let stage = staging(m, tmp.path(), false);
+        let cancel = CancellationToken::new();
+        let check = |bytes| check_transfer_space(m, &stage, bytes, &cancel);
+        assert_eq!(check(5).await, Err("space"));
+        assert_eq!(check(6).await, Ok(()));
+        assert!(!stage.exists());
+        fs::create_dir(&stage).unwrap();
+        let file = stage.join(m.files[0].name());
+        for invalid in [b"ab".as_slice(), b"bad", b"abcd"] {
+            fs::write(&file, invalid).unwrap();
+            assert_eq!(check(5).await, Err("space"));
+            assert_eq!(fs::read(&file).unwrap(), invalid);
+        }
+        fs::write(&file, b"abc").unwrap();
+        assert_eq!(check(2).await, Err("space"));
+        assert_eq!(check(3).await, Ok(()));
+        let import = staging(m, tmp.path(), true);
+        assert_eq!(
+            check_transfer_space(m, &import, 3, &cancel).await,
+            Err("space")
+        );
+        cancel.cancel();
+        assert_eq!(check(3).await, Err("paused"));
+    }
+
+    #[tokio::test]
+    async fn ram_rejection_precedes_writes_and_preserves_repair_and_resume_data() {
+        static HUGE: LazyLock<Model> = LazyLock::new(|| {
+            let mut m = serde_json::from_str::<Vec<Model>>(LOCK).unwrap().remove(0);
+            m.files.truncate(1);
+            m.files[0].bytes = u64::MAX;
+            m
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("models");
+        let m = &*HUGE;
+        let cancel = CancellationToken::new();
+        let run = |source| install(&root, m, source, |_| panic!("unexpected write"), &cancel);
+        assert_eq!(run(None).await, Err("COMPONENT_RAM_INSUFFICIENT"));
+        assert!(!root.exists());
+        let dir = m.dir(&root);
+        fs::create_dir_all(&dir).unwrap();
+        let current = dir.join(m.files[0].name());
+        fs::write(&current, b"current").unwrap();
+        for source in [None, Some(tmp.path())] {
+            let stage = staging(m, &root, source.is_some());
+            fs::create_dir(&stage).unwrap();
+            let part = stage.join(m.files[0].name());
+            fs::write(&part, b"partial").unwrap();
+            assert_eq!(run(source).await, Err("COMPONENT_RAM_INSUFFICIENT"));
+            assert_eq!(fs::read(&part).unwrap(), b"partial");
+            assert_eq!(fs::read(&current).unwrap(), b"current");
+        }
+    }
+}

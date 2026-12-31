@@ -31,6 +31,22 @@ pub enum ComputeBackend {
     Webgpu,
 }
 
+/// Optional desktop feedback only. A stage is neither device proof nor a
+/// heartbeat for the worker's inactivity watchdog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CheckStage {
+    Resources,
+    Brush,
+    Adapter,
+    InferenceWebgpu,
+    InferenceCpu,
+    ComputeWebgpu,
+    ComputeCpu,
+}
+
+type StageChannel = tauri::ipc::Channel<CheckStage>;
+
 /// Only the small public status projection is sent to the desktop. Native
 /// adapter identities and resource paths remain local.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,8 +80,8 @@ pub struct View {
     pub compute: Option<ComputeBackend>,
 }
 
-/// One startup qualification supplies both material modes. The actual route
-/// stays in the same device/resource-bound cache used by generation admission.
+/// An explicit diagnostic can qualify both material modes. Display-only
+/// startup estimates never populate the generation admission cache.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Views {
@@ -412,6 +428,36 @@ pub(crate) fn invalidate(selection: &GpuSelection) {
         .retain(|entry| !entry.selected.matches_selection(selection));
 }
 
+// A manual retry of failed geometry need not repeat successful inference.
+// Pack::cached still requires the freshly verified resource identity. A full
+// refresh of a working route, a changed device or a resource failure starts over.
+fn reset_preview(entries: &mut Vec<Entry>, key: &GpuDeviceOption, normals_only: bool) -> bool {
+    let selection = key.selection();
+    let mut retry_compute = false;
+    entries.retain_mut(|entry| {
+        if !entry.selected.matches_selection(&selection) {
+            return true;
+        }
+        if !normals_only
+            && entry.selected == *key
+            && matches!(entry.report.inference, Some(Ok(_)))
+            && matches!(
+                entry.report.compute,
+                Some(Err(Issue::Timeout
+                    | Issue::Device
+                    | Issue::Capacity
+                    | Issue::Output))
+            )
+        {
+            entry.report.compute = None;
+            retry_compute = true;
+            return true;
+        }
+        false
+    });
+    retry_compute
+}
+
 // Only a preview (not the owner of an admitted generation) needs this lock.
 fn preview_lock(path: &Path) -> std::io::Result<fs::File> {
     fs::create_dir_all(
@@ -445,6 +491,7 @@ pub(crate) async fn check_selection(
         execution_lock_path,
         preview,
         caller_cancel,
+        None,
     ))
     .await?
     .route(normals_only)?;
@@ -453,11 +500,35 @@ pub(crate) async fn check_selection(
     Ok(route)
 }
 
+pub(crate) async fn check_selection_view(
+    engines: &EnginePaths,
+    selection: &GpuSelection,
+    normals_only: bool,
+    refresh: bool,
+    execution_lock_path: &Path,
+    on_progress: Option<StageChannel>,
+) -> View {
+    let result = Box::pin(check_selection_report(
+        engines,
+        selection,
+        normals_only,
+        refresh,
+        Some(execution_lock_path),
+        true,
+        None,
+        on_progress,
+    ))
+    .await
+    .and_then(|receipt| receipt.route(normals_only));
+    View::from_result(&result)
+}
+
 pub(crate) async fn check_selection_views(
     engines: &EnginePaths,
     selection: &GpuSelection,
     refresh: bool,
     execution_lock_path: &Path,
+    on_progress: Option<StageChannel>,
 ) -> Views {
     match Box::pin(check_selection_report(
         engines,
@@ -467,6 +538,7 @@ pub(crate) async fn check_selection_views(
         Some(execution_lock_path),
         true,
         None,
+        on_progress,
     ))
     .await
     {
@@ -475,6 +547,7 @@ pub(crate) async fn check_selection_views(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn check_selection_report(
     engines: &EnginePaths,
     selection: &GpuSelection,
@@ -483,6 +556,7 @@ async fn check_selection_report(
     execution_lock_path: Option<&Path>,
     preview: bool,
     caller_cancel: Option<&CancellationToken>,
+    on_progress: Option<StageChannel>,
 ) -> std::result::Result<CheckedReport, Issue> {
     if caller_cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(Issue::Start);
@@ -507,6 +581,7 @@ async fn check_selection_report(
             &process,
             &root,
             inventory.single_physical(selected),
+            on_progress,
         ))
         .await
     };
@@ -679,10 +754,20 @@ impl Pack {
 struct NativeLane<'a> {
     path: Option<&'a Path>,
     cancel: CancellationToken,
+    progress: Option<StageChannel>,
     guards: Option<(Option<fs::File>, tokio::sync::OwnedMutexGuard<()>)>,
 }
 
 impl NativeLane<'_> {
+    fn stage(&self, stage: CheckStage) {
+        if let Some(channel) = &self.progress {
+            if !self.cancel.is_cancelled() {
+                // A closed webview must not affect admission or CPU recovery.
+                let _ = channel.send(stage);
+            }
+        }
+    }
+
     async fn acquire(&mut self, pack: &Pack) -> std::result::Result<(), Issue> {
         // After a queue wait, release the reservation before rechecking the
         // files. Never launch from a stale pre-wait snapshot.
@@ -708,6 +793,7 @@ impl NativeLane<'_> {
     async fn recheck(&mut self, pack: &Pack) -> std::result::Result<(), Issue> {
         // Never block normal generation or the viewer on a retry's disk I/O.
         self.guards = None;
+        self.stage(CheckStage::Resources);
         let started = Instant::now();
         let result = waiting(
             &self.cancel,
@@ -742,27 +828,32 @@ async fn check_report(
     process: &ProcessManager,
     temp_root: &Path,
     single_physical: bool,
+    progress: Option<StageChannel>,
 ) -> std::result::Result<CheckedReport, Issue> {
     let started = Instant::now();
     let since = PUBLISHED.load(Ordering::Acquire);
     let cancel = process.child_token();
+    let key = cache_device(selected);
+    let mut retry_compute = false;
     if refresh {
         let _checks = checks();
         if cancel.is_cancelled() {
             return Err(Issue::Start);
         }
-        invalidate(&selected.selection());
+        let mut entries = cache().lock().unwrap_or_else(|e| e.into_inner());
+        retry_compute = reset_preview(&mut entries, &key, normals_only);
     }
-    let brush = engines.brush.as_path();
-    let pack = waiting(&cancel, Pack::ready(brush, refresh)).await??;
-    timing("resource verification", started);
-    let key = cache_device(selected);
     let mut lane = NativeLane {
         path: execution_lock_path,
         cancel: cancel.clone(),
+        progress,
         guards: None,
     };
-    let mut report = if refresh {
+    lane.stage(CheckStage::Resources);
+    let brush = engines.brush.as_path();
+    let pack = waiting(&cancel, Pack::ready(brush, refresh)).await??;
+    timing("resource verification", started);
+    let mut report = if refresh && !retry_compute {
         Report::default()
     } else {
         pack.cached(&key, since)
@@ -802,7 +893,7 @@ async fn check_report(
                     guard
                 }
             };
-            if compute || !refresh {
+            if compute || !refresh || retry_compute {
                 report = pack.cached(&key, since);
             }
             if report.complete(normals_only) {
@@ -848,6 +939,7 @@ async fn check_report(
             if cancel.is_cancelled() {
                 return Err(Issue::Start);
             }
+            lane.stage(CheckStage::Resources);
             pack.unchanged(&cancel).await?;
             pack.publish(&key, &report, &cancel)?;
         }
@@ -911,12 +1003,14 @@ async fn check_inference(
 ) -> std::result::Result<InferenceRoute, Issue> {
     let started = Instant::now();
     let cli = process.short_probe();
+    lane.stage(CheckStage::Brush);
     preflight::Progress::new("brush_help")
         .run(&cli, verify_geometry_cli(brush, &cli, None))
         .await?
         .map_err(|_| Issue::Resources)?;
     timing("Brush verification", started);
     lane.guards = None;
+    lane.stage(CheckStage::Resources);
     pack.confirm_worker(&lane.cancel).await?;
     lane.acquire(pack).await?;
     let started = Instant::now();
@@ -961,6 +1055,7 @@ async fn check_inference(
                 selected,
             ) {
                 let direct = route(index);
+                lane.stage(CheckStage::InferenceWebgpu);
                 let result = run_image(pack, &direct, selected, root, &process.short_probe()).await;
                 crate::auxiliary_log::record(
                     "direct_request",
@@ -980,6 +1075,7 @@ async fn check_inference(
                 }
             }
             if cpu_reason.is_none() {
+                lane.stage(CheckStage::Adapter);
                 let (result, recheck) = probe_adapters(
                     &pack.identity.manifest,
                     resources,
@@ -1021,6 +1117,7 @@ async fn check_inference(
     }
     timing("adapter qualification", started);
     if let Some(gpu) = gpu {
+        lane.stage(CheckStage::InferenceWebgpu);
         match run_image(pack, &gpu, selected, root, &process.short_probe()).await {
             Ok(()) => return Ok(gpu),
             Err(Issue::Resources) => return Err(Issue::Resources),
@@ -1041,6 +1138,7 @@ async fn check_inference(
         expected_adapter: None,
         reason: cpu_reason,
     };
+    lane.stage(CheckStage::InferenceCpu);
     run_image(pack, &cpu, selected, root, &process.short_probe()).await?;
     Ok(cpu)
 }
@@ -1265,6 +1363,7 @@ async fn check_compute(
     };
     if let Some(adapter) = adapter {
         let child = process.short_probe();
+        lane.stage(CheckStage::ComputeWebgpu);
         match run_compute(
             manifest, resources, sha, &fixture, &views, &votes, adapter, true, &child,
         )
@@ -1302,6 +1401,7 @@ async fn check_compute(
         registry_id: None,
     };
     let child = process.short_probe();
+    lane.stage(CheckStage::ComputeCpu);
     run_compute(
         manifest, resources, sha, &fixture, &views, &votes, cpu, false, &child,
     )
@@ -1561,6 +1661,40 @@ async fn run_compute(
 mod tests {
     use super::*;
 
+    #[test]
+    fn preview_stages_are_request_local_and_never_control_the_worker() {
+        let cancel = CancellationToken::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let lane = NativeLane {
+            path: None,
+            cancel: cancel.clone(),
+            progress: Some(StageChannel::new(move |body| {
+                let tauri::ipc::InvokeResponseBody::Json(stage) = body else {
+                    panic!("expected only a stage name")
+                };
+                tx.send(stage).unwrap();
+                Err(std::io::Error::other("closed webview").into())
+            })),
+            guards: None,
+        };
+        for (stage, name) in [
+            (CheckStage::Resources, "resources"),
+            (CheckStage::Brush, "brush"),
+            (CheckStage::Adapter, "adapter"),
+            (CheckStage::InferenceWebgpu, "inferenceWebgpu"),
+            (CheckStage::InferenceCpu, "inferenceCpu"),
+            (CheckStage::ComputeWebgpu, "computeWebgpu"),
+            (CheckStage::ComputeCpu, "computeCpu"),
+        ] {
+            lane.stage(stage);
+            assert_eq!(rx.try_recv().unwrap(), serde_json::json!(name).to_string());
+            assert!(!cancel.is_cancelled());
+        }
+        cancel.cancel();
+        lane.stage(CheckStage::InferenceCpu);
+        assert!(rx.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn gui_cancel_drains_only_its_own_admission_and_does_not_start_cpu_rescue() {
         let mut checks = Checks::default();
@@ -1584,6 +1718,7 @@ mod tests {
             let mut lane = NativeLane {
                 path: None,
                 cancel: request.child_token(),
+                progress: None,
                 guards: None,
             };
             lane.acquire(&fixture_pack(Path::new("unused"))).await?;
@@ -1640,6 +1775,7 @@ mod tests {
         let mut lane = NativeLane {
             path: None,
             cancel: explicit.child_token(),
+            progress: None,
             guards: None,
         };
         assert_eq!(
@@ -1678,6 +1814,48 @@ mod tests {
                     .complete(true),
                 issue == Issue::Timeout
             );
+        }
+    }
+
+    #[test]
+    fn manual_compute_retry_keeps_only_matching_verified_inference() {
+        let pack = fixture_pack(Path::new("unused"));
+        let selected = fixture_device();
+        let mut other = selected.clone();
+        other.local_device_id = "other".into();
+        let entry = |device: &GpuDeviceOption, compute| Entry {
+            at: Instant::now(),
+            revision: 1,
+            selected: device.clone(),
+            identity: pack.identity.clone(),
+            report: Report {
+                inference: Some(Ok(InferenceRoute {
+                    device: Device::Cpu,
+                    expected_adapter: None,
+                    reason: None,
+                })),
+                compute: Some(compute),
+            },
+        };
+        let failed = || entry(&selected, Err(Issue::Timeout));
+        let mut entries = vec![failed(), entry(&other, Ok(ComputeBackend::Webgpu))];
+        assert!(reset_preview(&mut entries, &selected, false));
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].report.complete(true));
+        assert!(!entries[0].report.complete(false));
+        assert!(entries[1].report.complete(false));
+
+        let mut changed = selected.clone();
+        changed.driver = Some("new".into());
+        for (key, saved, normals) in [
+            (&selected, failed(), true),
+            (&changed, failed(), false),
+            (&selected, entry(&selected, Err(Issue::Resources)), false),
+            (&selected, entry(&selected, Ok(ComputeBackend::Cpu)), false),
+        ] {
+            let mut entries = vec![saved];
+            assert!(!reset_preview(&mut entries, key, normals));
+            assert!(entries.is_empty());
         }
     }
 
@@ -1880,6 +2058,7 @@ mod tests {
         let mut lane = NativeLane {
             path: Some(&lock),
             cancel: cancel.clone(),
+            progress: None,
             guards: None,
         };
         lane.acquire(&pack).await.unwrap();
@@ -2048,6 +2227,7 @@ mod tests {
             &process,
             &root,
             single_physical,
+            None,
         )
         .await
         .and_then(|receipt| receipt.route(false));
@@ -2069,6 +2249,7 @@ mod tests {
             &process,
             &root,
             single_physical,
+            None,
         )
         .await
         .and_then(|receipt| receipt.route(false))
@@ -2087,6 +2268,7 @@ mod tests {
             &process,
             &root,
             single_physical,
+            None,
         )
         .await
         .unwrap()
@@ -2110,6 +2292,7 @@ mod tests {
             &process,
             &root,
             false,
+            None,
         )
         .await
         .and_then(|receipt| receipt.route(false));

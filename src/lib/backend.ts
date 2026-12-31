@@ -125,17 +125,24 @@ export async function probeAndPlan(path: string, quality: Quality, plannerEnable
 }
 export async function estimateProjectRuntime(projectId: string): Promise<RuntimeEstimate> { return invoke("estimate_project_runtime", { projectId }); }
 export async function getProjectOverview(): Promise<ProjectOverview> { return invoke("get_project_overview"); }
+export async function getStartupProjects(selected?: string): Promise<ProjectSummary[]> {
+  return inTauri() ? invoke('get_startup_projects', { selected }) : [];
+}
 export async function getProjectTaskDetail(projectId: string): Promise<ProjectTaskDetail> { return invoke("get_project_task_detail", { projectId }); }
 export async function getAppRuntimeStatus(): Promise<AppRuntimeStatus> { return invoke("get_app_runtime_status"); }
 export async function setProjectsRoot(projectsRoot: string): Promise<AppSettings> { return invoke("set_projects_root", { projectsRoot }); }
 export async function setPlannerEnabled(enabled: boolean): Promise<AppSettings> { return invoke("set_planner_enabled", { enabled }); }
-export async function getGpuSettings(refresh = false): Promise<HardwareSettingsView> { return invoke("get_gpu_settings", { refresh }); }
-export async function setGpuSettings(hardware: HardwareSettings): Promise<HardwareSettingsView> { return invoke("set_gpu_settings", { hardware }); }
-export async function checkGeometryCapability(selection: GpuSelection, normalsOnly: boolean, refresh = false): Promise<import("../types/pipeline").GeometryCapabilityStatus> {
-  return invoke("check_geometry_capability", { selection, normalsOnly, refresh });
+export function getGpuSettings(refresh: boolean, request: import("./gpuProbe").GpuProbeRequest): Promise<import("./gpuProbe").GpuProbeReply>;
+export function getGpuSettings(refresh?: boolean): Promise<HardwareSettingsView>;
+export function getGpuSettings(refresh = false, request?: import("./gpuProbe").GpuProbeRequest): Promise<import("./gpuProbe").GpuProbeReply> {
+  return invoke("get_gpu_settings", { refresh, ...request });
 }
-export async function checkGeometryCapabilities(selection: GpuSelection, refresh = false): Promise<import("../types/pipeline").GeometryCapabilityViews> {
-  return invoke("check_geometry_capabilities", { selection, refresh });
+export async function setGpuSettings(hardware: HardwareSettings): Promise<HardwareSettingsView> { return invoke("set_gpu_settings", { hardware }); }
+export async function checkGeometryCapability(selection: GpuSelection, normalsOnly: boolean, refresh = false, onProgress?: import("./geometryCheck").GeometryCheckChannel): Promise<import("../types/pipeline").GeometryCapabilityStatus> {
+  return invoke("check_geometry_capability", { selection, normalsOnly, refresh, onProgress });
+}
+export async function checkGeometryCapabilities(selection: GpuSelection, refresh = false, onProgress?: import("./geometryCheck").GeometryCheckChannel): Promise<import("../types/pipeline").GeometryCapabilityViews> {
+  return invoke("check_geometry_capabilities", { selection, refresh, onProgress });
 }
 export async function cancelGeometryCapability(): Promise<void> { return invoke("cancel_geometry_capability"); }
 export async function classifyDroppedInput(path: string): Promise<{ inputType: InputType }> { return invoke("classify_dropped_input", { path }); }
@@ -186,10 +193,17 @@ export async function onPipelineEvent(handler: (event: PipelineEvent) => void): 
 export async function initializeTelemetry(): Promise<TelemetryPreferences> { return invoke("initialize_telemetry"); }
 export async function setTelemetryConsent(enabled: boolean): Promise<TelemetryPreferences> { return invoke("set_telemetry_consent", { enabled }); }
 
-export async function prepareGaussianPreview(projectId: string, readOnly = false): Promise<GaussianPreviewDescriptor & { assetUrl: string; editMaskAssetUrl: string | null }> {
+/** A string selects a read-only snapshot. The existing boolean only suppresses current-edit recovery. */
+export async function prepareGaussianPreview(
+  projectId: string,
+  historyArtifactIdOrReadOnly?: string | boolean,
+): Promise<GaussianPreviewDescriptor & { assetUrl: string; editMaskAssetUrl: string | null }> {
+  const historyArtifactId = typeof historyArtifactIdOrReadOnly === "string" ? historyArtifactIdOrReadOnly : undefined;
+  const readOnly = historyArtifactId !== undefined || historyArtifactIdOrReadOnly === true;
   let descriptor: GaussianPreviewDescriptor;
   try {
-    descriptor = await invoke<GaussianPreviewDescriptor>("prepare_gaussian_preview", { projectId });
+    descriptor = await invoke<GaussianPreviewDescriptor>("prepare_gaussian_preview",
+      historyArtifactId === undefined ? { projectId } : { projectId, historyArtifactId });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const damagedEditState = message.includes("编辑") && (message.includes("位图") || message.includes("损坏") || message.includes("校验") || message.includes("数量不匹配"));
@@ -205,10 +219,16 @@ export async function prepareGaussianPreview(projectId: string, readOnly = false
     await resetGaussianEdits(projectId);
     descriptor = await invoke<GaussianPreviewDescriptor>("prepare_gaussian_preview", { projectId });
   }
+  // An older backend may ignore the optional argument and return the current model.
+  if ((descriptor.historyArtifactId ?? undefined) !== historyArtifactId
+    || (historyArtifactId !== undefined && descriptor.projectId !== projectId)) {
+    await releaseGaussianPreview(projectId).catch(() => undefined);
+    throw new Error(translate(getCurrentLocale(), "viewer.unavailable"));
+  }
   return {
     ...descriptor,
     assetUrl: descriptor.readToken ? `ooosplat-import-${descriptor.readToken}.ply` : previewAssetUrl(convertFileSrc(descriptor.assetPath), "previewSession", crypto.randomUUID()),
-    editMaskAssetUrl: descriptor.editMaskAssetPath
+    editMaskAssetUrl: historyArtifactId === undefined && descriptor.editMaskAssetPath
       ? previewAssetUrl(convertFileSrc(descriptor.editMaskAssetPath), "editSession", crypto.randomUUID())
       : null,
   };
@@ -250,7 +270,12 @@ export async function revealProject(project: ProjectSummary): Promise<void> {
   await invoke("open_project_location", { projectId: project.id, location: "project" });
 }
 
+export async function revealCurrentModel(projectId: string): Promise<void> {
+  await invoke("open_project_location", { projectId, location: "model" });
+}
+
 export async function revealProjectLogs(projectId: string): Promise<void> { await invoke("open_project_location", { projectId, location: "logs" }); }
+export async function checkProjectOutput(projectId: string): Promise<void> { await invoke("open_project_location", { projectId, location: "output" }); }
 export async function revealImportedSource(projectId: string): Promise<void> { await invoke("open_project_location", { projectId, location: "source" }); }
 
 export async function revealFile(path: string): Promise<void> {

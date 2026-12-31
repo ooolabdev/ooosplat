@@ -808,7 +808,8 @@ async fn adopting_b_changes_the_actual_training_inputs_without_starting_or_rebui
     });
     assert!(
         matches!(late.apply_waiting_overrides(&reopened.paths, &mut reopened.state).await,
-        Err(SplatError::Process(code)) if code == "INVALID_STAGE")
+        Err(SplatError::LockedStage { stage: "reconstruction", conflicts, allowed, can_derive: true })
+            if conflicts == ["--matching"] && allowed.contains(&"--steps"))
     );
 }
 

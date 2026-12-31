@@ -1,10 +1,10 @@
 # OOOSplat MCP v1
 
-MCP v1 lets a **local** AI Agent operate the running OOOSplat desktop app. It uses the same Rust TaskService and artifact-driven processing flow as first generation, reshoot and Continue generation in the GUI. The work order stays in the existing project state file; there is no additional Ticket file. Submitted tasks belong to the backend; unsubmitted drafts remain in the frontend workspace. MCP does not create a separate training runner, automatic Agent retry, public listener, arbitrary file reader or shell tool. The existing diagnostic CLI is separate; independent CLI lifecycle commands are deferred.
+MCP v1 lets a **local** AI Agent operate the running OOOSplat desktop app. It uses the same Rust TaskService and artifact-driven processing flow as first generation, reshoot and Continue generation in the GUI. The work order stays in the existing project state file; there is no additional Ticket file. Submitted tasks belong to the backend; unsubmitted drafts remain in the frontend workspace. MCP does not create a separate training runner, automatic Agent retry, public listener, arbitrary file reader or shell tool. The bundled CLI is a separate interface to the same desktop. Its `project retrain` command is not an MCP tool. Check `tools/list` against the running build before using any optional capabilities.
 
 ## Enable and connect
 
-1. Open **Settings → Agent connections → Advanced settings** in the desktop app. MCP is off by default. The [bundled CLI integration](desktop-cli.md) works without it.
+1. Open **Settings → Agent integration → MCP settings** in the desktop app. MCP is off by default. The [bundled CLI integration](desktop-cli.md) works without it.
 2. The app automatically authorizes `<projects root>/Inputs`. Enabling MCP creates this empty default directory; put local videos or image folders there. The settings page shows its path and provides a copy button. Add other input directories if needed. User-added scopes remain separate from the built-in scope. Image symlinks must stay inside the selected input directory; redirected default input folders are rejected.
 3. Keep port `39877`, or select another available local port, save the settings and enable MCP. A bind failure is shown in settings; the app does not silently choose a different port.
 4. Copy the client configuration. Local connections do not require a token:
@@ -38,13 +38,16 @@ Only `127.0.0.1` is bound. A cloud Agent cannot directly access the user's compu
 
 ## Tools
 
-The desktop-control interface has 21 tools. `get_app_status.desktop_capabilities` shares the CLI discovery format. Installation hints and cached devices are not evidence of successful inference.
+The desktop-control interface has 24 tools. `get_app_status.desktop_capabilities` shares the CLI discovery format. Installation hints and cached devices are not evidence of successful inference.
 
-All tools have input/output JSON Schemas and structured results. MCP fields use snake_case (existing nested application requests retain camelCase). `quality` is `fast`, `balanced` or `high`. UUIDs are strings. Unknown progress, ETA, engine version and failure evidence are null. In `get_app_status.engines`, `cpu_only` is `true`, `false` or `null` (unknown/not applicable); the nullable output contract fixes [#95](https://github.com/ooolabdev/ooosplat/issues/95).
+All tools have input/output JSON Schemas and structured results. MCP fields generally use snake_case. Nested application requests, component project settings and native operation receipts retain camelCase. `quality` is `fast`, `balanced` or `high`. UUIDs are strings. Unknown progress, ETA, engine version and failure evidence are null. In `get_app_status.engines`, `cpu_only` is `true`, `false` or `null` (unknown/not applicable); the nullable output contract fixes [#95](https://github.com/ooolabdev/ooosplat/issues/95).
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
 | `get_app_status` | `{}` or `{"capabilities_only":true}` | Full status by default. Opt into passive discovery or heartbeat to return only the app version, public control state and CLI-equivalent capabilities without probing engines or reading tasks. |
+| `list_engine_components` | `{}` | Read-only component catalogue with local installation state, compatibility, dependencies and supported parameters |
+| `start_component_project` | Required `input`, `name`, `sfm`, `trainer`, `quality` plus optional component settings | Start a new step-by-step project. Returns `accepted`, `projectId` and the first `operationId`. |
+| `get_component_project_status` | Exactly one of `project_id` or `operation_id` | Authorized MCP steps, active operation ID, progress and recorded training candidate metadata |
 | `inspect_generation_input` | `input_path` **or** ordered `inputs`, plus `quality`; optional `generation_policy`, `source_project_id` | Cached per-source analysis, identities, estimated plans, estimated geometry mode, GPS summary, concrete GPU options and bilingual source-bound questions |
 | `inspect_reshoot_input` | Required `source_project_id`, authorized `input_path`, `quality`; optional `generation_policy` | Read-only source/input analysis, projection, identities, warm-start availability and estimated geometry mode |
 | `create_generation_task` | Required `input_path` **or** `inputs`, `quality`, `client_request_id`; optional preflight identity, answers, policy, reshoot source and concrete `gpu_selection`; legacy `reshoot_options` retained | Persisted task only after all required answers; generation has not started |
@@ -65,7 +68,7 @@ All tools have input/output JSON Schemas and structured results. MCP fields use 
 | `confirm_model_export` | Required `export_id`, `confirmation_id`, `accepted` | Approve the exact pending adjustment after asking the user; false cancels |
 | `cancel_model_export` | Required `export_id` | Cancel this export and remove only its owned temporary file |
 
-`input_path` names an existing MP4/MOV video or an image directory. Output uses the remembered project root; the Agent cannot override engine commands or output destinations. `client_request_id` must be 1–256 bytes. Reusing a key with the same explicit parameters returns the original task, even if global settings have subsequently changed; different parameters return `IDEMPOTENCY_CONFLICT`.
+For ordinary generation, `input_path` names an existing MP4/MOV video or an image directory. Output uses the remembered project root; the Agent cannot override engine commands or output destinations. `client_request_id` must be 1–256 bytes. Reusing a key with the same explicit parameters returns the original task, even if global settings have subsequently changed; different parameters return `IDEMPOTENCY_CONFLICT`.
 
 Task identity is stable across MCP connections. A run identity belongs to one execution. Project identity becomes available after project creation. Existing `workspace_task_id` values are reused. Imported old projects with unknown origin return `source: null`; a missing historical parameter snapshot is marked `configuration_inferred: true`. New GUI/MCP tasks record their actual origin and freeze settings at submission.
 
@@ -102,6 +105,39 @@ After the user selects Agent in the top bar, the local agent connects with `ooos
 Review is opt-in. In a live delegated MCP session, add `"review":{"goal":"Keep the product and remove the background","maxRetries":2,"timeoutMinutes":30,"output":"ply"}` to `create_generation_task` for a new material task. Only `goal` is mandatory. The client request ID binds the plan. Creation does not start training. An output preference is not permission to export. Existing ordinary generation and reshoot requests require no review fields.
 
 When `review.pending` is non-null, use the two review tools, not ordinary resume. Inspect AI masks (`masks`), anomalous registration (`reconstruction`) and the final post-processed candidate (`delivery`). Authorization of the input roots is checked again. Each inspection replaces the previous ticket. Images are temporary local files, not upload grants. Only set `visual:true` after examining the images. If the agent cannot examine them, it must not approve visual stages. For edits and retries use `patch` or `overrides` as documented by the input schema. If a reconstruction retry produced another candidate, compare and adopt it explicitly, then inspect again. The [CLI review guide](desktop-cli.md) describes the shared limits, pixel coordinates, expiry and decision semantics.
+
+## Optional engines / 可选引擎
+
+Use `get_app_status({"capabilities_only":true})` for passive discovery. Its `desktop_capabilities.components` describes supported combinations and parameter definitions. Call `list_engine_components` for local state. Each item identifies a component, its dependencies, `parameters` and `compatibility` with `state`, `reason`, `requirements` and local `compatibleGpus`. The catalogue omits installation paths. `available` describes package availability in this build, `online` indicates a configured download source and `installed` describes the local installation. The desktop checks the selected GPU and engine again before execution. A cached or unknown result cannot establish successful inference.
+
+**Only the user manages components in the desktop.** If a component or its GPU runtime is missing, invalid or incompatible, explain the reported reason. For `COMPONENT_MISSING`, `COMPONENT_INVALID` or `COMPONENT_UNAVAILABLE`, the start error includes `details.requires_desktop_confirmation:true`. Ask the user to confirm any installation, update, repair or removal in the desktop, then refresh the catalogue. MCP performs no downloads. A request to inspect components ends after discovery.
+
+In 0.9.3, optional engines use manual Quark Drive downloads and local folder imports. `online: false` means there is no in-app direct transfer; it does not indicate whether a Quark share is available. The share link and extraction code are not exposed by MCP. Ask the user to open Settings → Components, import the matching files and check again. Never request their cloud account credentials.
+
+For a user-requested optional engine run, use the same control revision and, in Agent mode, the same MCP session as other writes. Pass the following application fields directly in `start_component_project` arguments. Keep `control_revision` and `agent_session` in snake_case.
+
+| Field | Meaning |
+| --- | --- |
+| `input`, `name` | An absolute path within the current authorized roots and a display name for a new project. Supply one flat folder of ordinary perspective RGB photos or one ordinary MP4/MOV. Panoramas, INSV, alpha, masks, loose image lists and imported reconstructions are unsupported. |
+| `sfm`, `trainer` | Choose `colmap`, `flashsfm` or `vggt-mu` for reconstruction and `brush` or `instantgs` for training. At least one engine must be optional. Use ordinary generation for COLMAP with Brush. |
+| `quality` | Required. Choose `fast`, `balanced` or `high`. |
+| `sfmArgs`, `trainerArgs` | Optional strings for the selected third-party engines. Use the flags and limits from the catalogue. Omit for bundled engines. No executables, paths, environment settings or arbitrary flags. |
+| `gpu`, `matching` | Optional local device ID and COLMAP matching strategy (`sequential` or `exhaustive`). Omit matching for FlashSfM. VGGT-μ uses only exhaustive matching. Ask for the user's choice when needed. |
+| `acceptSmallImageWarning`, `frameSamplingFps` | Only set the warning flag to true after the user confirms. The optional video sampling rate is at least 0.1 FPS. |
+
+An example with one authorized photo directory and the desktop already in manual mode follows. Delegated clients supply their current credentials separately in the same argument object.
+
+```json
+{"name":"start_component_project","arguments":{"input":"E:/Inputs/orbit","name":"Orbit preview","sfm":"flashsfm","trainer":"brush","quality":"balanced"}}
+```
+
+The desktop allocates all output under a new registered project. No existing project, upstream artifact, output directory, review, reshoot or adoption selector is accepted. A submission creates a new project and has no idempotency key. If a response is lost, check the desktop and the active operation before considering another submission. Never submit a fresh project to work around a pending Agent review.
+
+Use `get_component_project_status` every 15–30 seconds with the returned `projectId` as `project_id` or any step's `operationId` as `operation_id`. For a standalone operation, `get_app_status.control.active` holds the operation ID and `activeRunId` is null. The query checks the registered project's original input against **current** grants and returns only its MCP steps. It never exposes another project's active slot. Each step has its own ID and observed progress, which can be null. Video extraction precedes reconstruction and training. The slot may briefly be empty between steps. If the chain stops on cancellation, handover or a failed check, preserve the last recorded step and inspect the desktop before acting.
+
+Only completed training with a recorded artifact produces `result`. It contains the training operation, artifact ID, recorded revision and available counts. `isCurrentModel` reflects the saved project selection. The candidate stays separate until explicitly adopted. Status performs no model validation, adoption or export. Use the desktop to review and explicitly select a candidate. Do not use `resume_task`, `cancel_task` or reconstruction review tools with operation IDs.
+
+中文：先用 `list_engine_components` 查看本机组件、兼容性和参数范围。安装、更新、修复或移除都交给用户在桌面确认。只有用户明确选用可选引擎时，才用 `start_component_project` 在当前授权范围内新建分步项目。按 `project_id` 或任一步的 `operation_id` 查询进度。抽帧和重建成功后仍须等待训练候选。核对 `result` 和 `isCurrentModel`，不可自动采用、导出或借此跳过待处理的 Agent 审核。响应丢失时先查桌面记录，避免重复创建项目。
 
 ## Input preflight and answers / 素材预检与回答
 

@@ -5,7 +5,7 @@ import { useI18n } from '../i18n';
 import type { InputSource, MaskRole, MaskSource, MaterialMasks } from '../types/inputs';
 import { sourcePath } from '../types/inputs';
 import { CustomMaskPreview } from './MaskPreview';
-import { aiLayer, customLayer, assignAiMask, assignMaterialMask, effectiveMaterialMasks, maskSourceKey } from '../lib/materialMasks';
+import { aiLayer, customLayer, assignMaterialMask, effectiveMaterialMasks, maskSourceKey } from '../lib/materialMasks';
 import { useViewportDropdown } from './useViewportDropdown';
 import { MaskEditor, type PreviewSource } from './MaskEditor';
 export { assignMaterialMask, effectiveMaterialMasks, maskSourceKey } from '../lib/materialMasks';
@@ -120,15 +120,10 @@ function MaskDropdown({ id, label, hint, value, valueLabel, title, options, disa
 export function MaterialMaskSelectors(props: Props) {
   const { saved, sourceHasAlpha, disabled, readOnly, onChange, material } = props;
   const { t } = useI18n();
-  const [panel, setPanel] = useState<{ kind: 'ai' | 'custom'; identity?: string; draft?: MaterialMasks; editing?: MaskRole }>();
+  const [panel, setPanel] = useState<{ kind: 'ai' | 'custom'; identity?: string }>();
   const selection = effectiveMaterialMasks(saved, sourceHasAlpha);
   const ai = !!(aiLayer(selection?.foreground) || aiLayer(selection?.background));
   const custom = !!(customLayer(selection?.foreground) || customLayer(selection?.background));
-  const draft = panel?.draft ?? selection;
-  const role = panel?.editing ?? (aiLayer(draft?.background) ? 'background' :
-    aiLayer(draft?.foreground) || material?.panorama ? 'foreground' : 'background');
-  // Old projects may have independently edited AI recipes in both roles.
-  const bothAI = aiLayer(draft?.background) && aiLayer(draft?.foreground);
   const close = () => setPanel(undefined);
   const save = (next: MaterialMasks) => { close(); onChange?.(next); };
   const open = !!panel && !!selection && panel?.identity === material?.identity && !disabled && !readOnly;
@@ -143,11 +138,8 @@ export function MaterialMaskSelectors(props: Props) {
       aria-haspopup="dialog" onClick={() => setPanel({ kind:'custom', identity:material?.identity })}>
       <Layers size={15}/><span>{t('ai.masks')}</span>{custom && <Check size={14} aria-label={t('ai.applied')}/>}
     </button>
-    {open && panel?.kind === 'ai' && material && draft &&
-      <MaskEditor key={material.identity + ':' + role} material={material} role={role} source={draft[role]} selection={draft}
-        onSwitch={bothAI ? recipe => setPanel({ ...panel, draft:assignAiMask(draft, role, recipe),
-          editing:role === 'background' ? 'foreground' : 'background' }) : undefined}
-        onClose={close} onSave={recipe => save(assignAiMask(draft, role, recipe))} />}
+    {open && panel?.kind === 'ai' && material && selection &&
+      <MaskEditor key={material.identity} material={material} selection={selection} onClose={close} onSave={save} />}
     {open && panel?.kind === 'custom' && selection &&
       <CustomEditor {...props} selection={selection} onClose={close} onSave={save}/>}
   </div>;

@@ -204,7 +204,7 @@ test.describe('geometry publication interruption', () => {
     await app.release('geometry-publish'); await app.waitTerminal('failed');
     await app.stop(); await app.start();
     const restarted = await app.snapshot();
-    expectStartupCapabilityChecks(before,restarted,['brush:help','inference:check-predict']);
+    expectStartupCapabilityChecks(before,restarted);
     let after = restarted;
     if (app.task(after).status !== 'completed') { await app.continueTask(); after = await app.waitTerminal(); }
     expect(after.calls.filter(c => c.engine !== 'publication')).toEqual(restarted.calls.filter(c => c.engine !== 'publication'));
@@ -224,7 +224,7 @@ test.describe('geometry postprocessing interruption', () => {
     expect(hash).toBe(raw.sha256);
     await app.crash(); await app.start();
     const restarted = await app.snapshot();
-    expectStartupCapabilityChecks(before,restarted,['brush:help','inference:check-predict']);
+    expectStartupCapabilityChecks(before,restarted);
     await app.continueTask();
     const after = await app.waitTerminal();
     expect(after.calls.filter(c => c.engine !== 'publication')).toEqual(restarted.calls.filter(c => c.engine !== 'publication'));

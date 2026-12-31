@@ -67,7 +67,44 @@ impl PipelineRunner {
             || (state.matching_complete && next.matching != previous.matching)
         {
             // A different reconstruction has to be built and adopted separately.
-            return Err(invalid());
+            let mut conflicts = Vec::new();
+            let mut allowed = Vec::new();
+            for (name, complete, changed) in [
+                (
+                    "--max-features",
+                    state.features_complete,
+                    next.max_features != previous.max_features,
+                ),
+                (
+                    "--matching",
+                    state.matching_complete,
+                    next.matching != previous.matching,
+                ),
+            ] {
+                if complete && changed {
+                    conflicts.push(name);
+                }
+                if !complete {
+                    allowed.push(name);
+                }
+            }
+            if state.brush_training.resolved.is_none() || state.reshoot.is_none() {
+                allowed.push("--steps");
+                if !state.brush_training.oom_retry_used
+                    && !state.brush_training.geometry.as_ref().is_some_and(|g| {
+                        g.active() || g.rgb_fallback.is_some() || g.bundle_upgrade.is_some()
+                    })
+                {
+                    allowed.extend(["--max-resolution", "--max-splats"]);
+                }
+            }
+            return Err(SplatError::LockedStage {
+                stage: waiting.name(),
+                conflicts,
+                allowed,
+                can_derive: waiting == CompletedStep::Reconstruction
+                    && stage_control::candidates::supports_alternatives(state),
+            });
         }
         let change_budget = next.max_resolution != previous.max_resolution
             || next.max_splats != previous.max_splats;

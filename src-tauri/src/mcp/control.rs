@@ -117,6 +117,11 @@ impl McpTools {
             return Err(denied());
         }
         let review_tool = matches!(name, "inspect_agent_review" | "decide_agent_review");
+        let component_read = matches!(
+            name,
+            "list_engine_components" | "get_component_project_status"
+        );
+        let pinned_read = component_read && authority.revision.is_some();
         let review_request =
             review_tool || (name == "create_generation_task" && args.get("review").is_some());
         if review_request && authority.session.is_none() {
@@ -128,6 +133,7 @@ impl McpTools {
         let write = matches!(
             name,
             "start_task"
+                | "start_component_project"
                 | "resume_task"
                 | "cancel_task"
                 | "create_generation_task"
@@ -138,7 +144,7 @@ impl McpTools {
                 | "reject_candidate"
                 | "decide_agent_review"
         );
-        if write || authority.session.is_some() {
+        if write || authority.session.is_some() || pinned_read {
             authority.revision = Some(control.check("mcp", &authority)?);
         }
         if name == "disconnect_agent" {
@@ -188,12 +194,22 @@ impl McpTools {
         }
         let mut caller = self.clone();
         caller.tasks = self.tasks.as_actor("mcp", authority.clone());
-        if review_tool {
+        if review_tool || name == "start_component_project" {
             caller.tasks = caller
                 .tasks
                 .with_invocation_access(InvocationAccess::restricted(
                     self.settings.input_roots.clone(),
                 ));
+            if name == "start_component_project" {
+                // The shared composer acquires the desktop slot. Pass the same
+                // authenticated revision, session and listener through admission.
+                return crate::desktop::MCP_AUTHORITY
+                    .scope(
+                        authority.clone(),
+                        Box::pin(component_projects::start(&caller, args, authority)),
+                    )
+                    .await;
+            }
             return crate::desktop::MCP_AUTHORITY
                 .scope(
                     authority.clone(),
@@ -283,7 +299,15 @@ impl McpTools {
                 Box::pin(caller.dispatch_inner(name, args)),
             )
             .await?;
-        if review_request {
+        if component_read
+            && authority
+                .listener
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(denied());
+        }
+        if review_request || pinned_read {
             control.check("mcp", &authority)?;
         }
         Ok(result)

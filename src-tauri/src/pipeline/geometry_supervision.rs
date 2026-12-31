@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) mod capability;
 mod native_failure;
 pub(super) mod preflight;
+pub(crate) mod preview;
 use native_failure::Evidence;
 pub(super) use native_failure::ProbeResult;
 pub use native_failure::{MogeFailure, MogeFailureKind};

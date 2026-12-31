@@ -93,5 +93,9 @@ export function useMaskBatch(material: PreviewSource, session: string, recipe: M
       }
     }
   }
-  return { running, start, pause, label, complete: completed===count, marked:plan.marked };
+  function reset() {
+    cache.current.clear();
+    bump(n=>n+1);
+  }
+  return { running, start, pause, reset, label, complete: completed===count, marked:plan.marked };
 }

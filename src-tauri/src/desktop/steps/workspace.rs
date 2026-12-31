@@ -185,20 +185,24 @@ pub(super) struct Device {
     pub acceleration: ColmapAccelerationStatus,
 }
 
+pub(crate) async fn requested_gpu(
+    engines: &EnginePaths,
+    gpu: Option<&str>,
+) -> Result<Option<gpu_selection::GpuSelection>> {
+    let Some(id) = gpu else { return Ok(None) };
+    let inventory = gpu_selection::inventory(engines, false).await?;
+    let selection = inventory
+        .devices
+        .iter()
+        .find(|device| device.local_device_id == id)
+        .ok_or_else(|| ServiceError::new("GPU_SELECTION_UNAVAILABLE", "所选设备不可用"))?
+        .selection();
+    Ok(Some(selection))
+}
+
 impl Device {
     pub async fn resolve(engines: &EnginePaths, gpu: Option<&str>) -> Result<Self> {
-        let requested = if let Some(id) = gpu {
-            let inventory = gpu_selection::inventory(engines, false).await?;
-            let selection = inventory
-                .devices
-                .iter()
-                .find(|device| device.local_device_id == id)
-                .ok_or_else(|| ServiceError::new("GPU_SELECTION_UNAVAILABLE", "所选设备不可用"))?
-                .selection();
-            Some(selection)
-        } else {
-            None
-        };
+        let requested = requested_gpu(engines, gpu).await?;
         let automatic = health::check_colmap_acceleration(engines).await;
         let (plan, acceleration) =
             gpu_selection::resolve(engines, requested.as_ref(), automatic).await?;

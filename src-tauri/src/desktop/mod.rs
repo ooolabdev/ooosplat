@@ -1,6 +1,6 @@
 //! Process-wide desktop host. The two console binaries are RPC clients only.
 pub(crate) mod artifacts;
-mod cli;
+pub(crate) mod cli;
 mod control;
 pub(crate) mod delivery;
 mod operations;
@@ -91,7 +91,17 @@ pub(crate) async fn project_step_results(
     state: tauri::State<'_, TaskService>,
     project_id: Uuid,
 ) -> Result<Value> {
-    let (_, metadata) = crate::project::catalog::load_registered_project(project_id).await?;
+    let (root, metadata) = crate::project::catalog::load_registered_project(project_id).await?;
+    let history = crate::project::steps::preview_history_artifact_ids(&root, &metadata).await;
+    // Only selected projects pay for this check. An unavailable training
+    // dataset must not prevent a user from inspecting older results.
+    let original = if metadata.is_steps_project() {
+        None
+    } else {
+        crate::pipeline::retrain::available(project_id)
+            .await
+            .unwrap_or_default()
+    };
     let list = state.operations.artifacts.list(Some(project_id)).await?;
     let results = list["artifacts"]
         .as_array()
@@ -100,11 +110,12 @@ pub(crate) async fn project_step_results(
         .map(|a| {
             serde_json::json!({"id":a["id"],"operationId":a["operationId"],"stage":a["stage"],
             "status":a["status"],"revision":a["revision"],"bytes":a["content"]["bytes"],
-            "files":a["content"]["files"],"output":a["sourceOutput"]})
+            "files":a["content"]["files"],"output":a["sourceOutput"],"dependencies":a["dependencies"]})
         })
         .collect::<Vec<_>>();
     Ok(
-        serde_json::json!({"projectId":project_id,"activeModel":metadata.adopted_artifact_id(),"results":results}),
+        serde_json::json!({"projectId":project_id,"activeModel":metadata.adopted_artifact_id(),"results":results,
+            "previewHistoryArtifactIds":history,"canRetrainOriginal":original.is_some(),"originalInstantgs":original}),
     )
 }
 

@@ -19,6 +19,8 @@ pub(super) struct Adapter {
     kind: Option<BrushDeviceKind>,
     brush_index: Option<usize>,
     pub(super) cuda_index: Option<u32>,
+    driver: Option<String>,
+    compute_capability: Option<String>,
     pub(super) dawn_index: Option<u32>,
     // The worker can observe a different PCI identity than the host inventory.
     dawn_pci_bus_id: Option<String>,
@@ -89,8 +91,12 @@ impl Adapter {
                 .as_ref()
                 .and_then(|memory| memory.get(index).copied())
                 .unwrap_or(Some(8192)),
-            driver: Some("600.00".into()),
-            compute_capability: Some("8.6".into()),
+            driver: Some(self.driver.clone().unwrap_or_else(|| "600.00".into())),
+            compute_capability: Some(
+                self.compute_capability
+                    .clone()
+                    .unwrap_or_else(|| "8.6".into()),
+            ),
             colmap_compatible: self.cuda_index.is_some(),
             colmap_gpu_index: self.cuda_index,
             recommended: self.recommended,
@@ -162,6 +168,8 @@ pub(super) fn adapters(scenario: &Scenario, resumed: bool) -> Result<Vec<Adapter
             kind: Some(BrushDeviceKind::DiscreteGpu),
             brush_index: Some(index),
             cuda_index: (!scenario.cpu_colmap).then_some(index as u32),
+            driver: None,
+            compute_capability: None,
             dawn_index: if scenario.geometry_bundled {
                 Some(index as u32)
             } else if scenario.geometry_webgpu && index == 0 {

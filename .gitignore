@@ -24,7 +24,9 @@ src-tauri/gen/
 /docs/*
 !/docs/AI_MASKS.md
 !/docs/desktop-cli.md
+!/docs/optional-engines.md
 !/docs/agent-acceptance.md
+!/docs/agent-cli-093-verification.md
 
 # Native engines are restored from engines/manifest.json by npm run setup:engines.
 engines/ffmpeg/**

@@ -78,6 +78,7 @@ import type {
   GaussianCrop,
   GaussianEditorTool,
   GaussianOrthographicView,
+  GaussianPreviewDescriptor,
   GaussianTransform,
   GaussianVideoExportResult,
   GaussianVideoExportSession,
@@ -85,7 +86,6 @@ import type {
   GaussianHtmlExportResult,
   GaussianHtmlExportProgress,
   VideoOrientation,
-  TrainingReferenceView,
 } from "../../types/pipeline";
 import { PLY_TO_ENGINE_ROTATION } from "./CoordinateSystem";
 import {
@@ -129,7 +129,7 @@ import { PreviewExportMenu, PreviewOrientationControl } from "./PreviewExportCon
 import { EDITABLE_SPLAT_ASSET_OPTIONS, splatTextureCapacityError } from "./SplatLoadPolicy";
 import { createSplatRangeSource, shouldUseSplatRange } from "./SplatRangeSource";
 import { ViewerControls, type ViewerCameraState } from "./ViewerControls";
-import { applyOpeningPreviewView, readPreviewView, savePreviewView, type PreviewViewSession } from "./PreviewViewState";
+import { applyOpeningPreviewView, PreviewViewSession } from "./PreviewViewState";
 import { trainingReferenceInWorld } from "./TrainingReferenceView";
 import { invertSelectionShortcutLabel, isInvertSelectionShortcut } from "./SelectionShortcuts";
 import { InvertSelectionIcon } from "./InvertSelectionIcon";
@@ -239,13 +239,9 @@ const PreviewCamera = memo(forwardRef<PcEntity>(function PreviewCamera(_props, r
 }));
 
 interface SplatSceneProps {
-  projectId: string;
+  descriptor: GaussianPreviewDescriptor;
   assetUrl: string;
-  fileSize: number;
-  readToken?: string | null;
-  referenceView?: TrainingReferenceView | null;
   viewSession: PreviewViewSession;
-  splatCount: number;
   transform: GaussianTransform;
   mode: ViewerMode;
   tool: GaussianEditorTool;
@@ -262,7 +258,9 @@ interface SplatSceneProps {
   onAnimationStatus: (status: AnimationStatus) => void;
 }
 
-const LoadedSplatScene = forwardRef<SplatSceneApi, SplatSceneProps>(function LoadedSplatScene({ projectId, assetUrl, fileSize, readToken, referenceView, viewSession, transform, mode, tool, crop, deletedMask, selectionMask, editorMasksReady, gizmoMode, roamSpeed, interactionBlocked, onGizmoDragging, onOrthographicViewChange, onStatus, onAnimationStatus }, ref) {
+const LoadedSplatScene = forwardRef<SplatSceneApi, SplatSceneProps>(function LoadedSplatScene({ descriptor, assetUrl, viewSession, transform, mode, tool, crop, deletedMask, selectionMask, editorMasksReady, gizmoMode, roamSpeed, interactionBlocked, onGizmoDragging, onOrthographicViewChange, onStatus, onAnimationStatus }, ref) {
+  const { fileSize, readToken, referenceView } = descriptor;
+  const isHistory = descriptor.historyArtifactId != null;
   const { t } = useI18n();
   const app = useApp();
   const cameraRef = useRef<PcEntity>(null);
@@ -646,8 +644,7 @@ const LoadedSplatScene = forwardRef<SplatSceneApi, SplatSceneProps>(function Loa
     sceneReadyRef.current = false;
     const persistView = () => {
       if (ready && !exportingRef.current && !contextLostRef.current) {
-        viewSession.lastView = controls.snapshot();
-        savePreviewView(projectId, viewSession.lastView);
+        viewSession.remember(controls.snapshot());
       }
     };
     const controls = new ViewerControls(app.graphicsDevice.canvas, cameraRef.current, onOrthographicViewChange, t("viewer.cameraUnavailable"), persistView, () => { requestPreviewRender(app); });
@@ -698,9 +695,9 @@ const LoadedSplatScene = forwardRef<SplatSceneApi, SplatSceneProps>(function Loa
     const pivot = modelPivotFromPly(robustLocalBoundsRef.current!.center);
     const currentEditor = () => {
       const state = useGaussianTransformStore.getState();
-      return !appDestroyedRef.current && state.descriptor?.projectId === projectId ? state : null;
+      return !appDestroyedRef.current && state.descriptor === descriptor ? state : null;
     };
-    const gizmo = new ModelTransformGizmo(app, cameraRef.current.camera!, pivot, {
+    const gizmo = isHistory ? null : new ModelTransformGizmo(app, cameraRef.current.camera!, pivot, {
       current: () => currentEditor()?.transform ?? null,
       beforeStart: () => {
         if (!currentEditor()) return;
@@ -733,7 +730,7 @@ const LoadedSplatScene = forwardRef<SplatSceneApi, SplatSceneProps>(function Loa
       const editor = currentEditor();
       const bounds = transformedEffectBounds();
       const reference = referenceView && editor ? trainingReferenceInWorld(referenceView, editor.transform) : null;
-      applyOpeningPreviewView(controls, viewSession, reference, bounds, readPreviewView(projectId));
+      applyOpeningPreviewView(controls, viewSession, reference, bounds, viewSession.readSaved());
       cameraRef.current!.camera!.enabled = true;
       await sortCoordinatorRef.current!.waitForFrame(cameraRef.current!.camera!, initialization.signal, t("video.sortTimeout"));
       initialization.signal.throwIfAborted();
@@ -756,7 +753,7 @@ const LoadedSplatScene = forwardRef<SplatSceneApi, SplatSceneProps>(function Loa
       initialization.abort();
       sceneReadyRef.current = false;
       renderSchedulerRef.current?.setAnimating(false);
-      gizmo.destroy();
+      gizmo?.destroy();
       if (gizmoRef.current === gizmo) gizmoRef.current = null;
       updateHandle.off();
       persistView();
@@ -793,7 +790,7 @@ const LoadedSplatScene = forwardRef<SplatSceneApi, SplatSceneProps>(function Loa
       animationEffectActiveRef.current = false;
       robustLocalBoundsRef.current = null;
     };
-  }, [app, applyEditorUniforms, configureGizmo, editorMasksReady, fit, onGizmoDragging, onOrthographicViewChange, onStatus, preparedAsset, projectId, referenceView, renderer, replay, reportAnimation, setAnimationUniforms, syncSceneBounds, transformedEffectBounds, viewSession]);
+  }, [app, applyEditorUniforms, configureGizmo, descriptor, editorMasksReady, fit, isHistory, onGizmoDragging, onOrthographicViewChange, onStatus, preparedAsset, referenceView, renderer, replay, reportAnimation, setAnimationUniforms, syncSceneBounds, transformedEffectBounds, viewSession]);
 
   const exportVideo = useCallback(async ({
     signal,
@@ -1006,9 +1003,8 @@ const LoadedSplatScene = forwardRef<SplatSceneApi, SplatSceneProps>(function Loa
   const saveView = useCallback(() => {
     const controls = controlsRef.current;
     if (!controls || exportingRef.current || contextLostRef.current) return false;
-    viewSession.lastView = controls.snapshot();
-    return savePreviewView(projectId, viewSession.lastView);
-  }, [projectId, viewSession]);
+    return viewSession.remember(controls.snapshot());
+  }, [viewSession]);
   const modelPivot = useCallback(() => robustLocalBoundsRef.current ? modelPivotFromPly(robustLocalBoundsRef.current.center) : null, []);
   const finishGizmo = useCallback((cancel = false) => gizmoRef.current?.finish(cancel), []);
   const stopNavigation = useCallback(() => controlsRef.current?.stopNavigation(), []);
@@ -1036,7 +1032,7 @@ const SplatScene = forwardRef<SplatSceneApi, SplatSceneProps>(function SplatScen
   const app = useApp();
   const maximumTextureSide = app.graphicsDevice.maxTextureSize;
   const renderer = `${app.graphicsDevice.deviceType.toUpperCase()} / UNIFIED GSPLAT`;
-  const capacityError = splatTextureCapacityError(props.splatCount, maximumTextureSide, locale);
+  const capacityError = splatTextureCapacityError(props.descriptor.splatCount, maximumTextureSide, locale);
 
   useEffect(() => {
     if (!capacityError) return;
@@ -1065,7 +1061,7 @@ const phaseLabelKeys: Record<PreviewAnimationPhase, TranslationKey> = {
   orbit: "animation.orbit",
 };
 
-export function GaussianViewer({ previewSessionId, displayName, onExit, onDisposed, pipelineRunning, readOnly = false, controlRevision }: {
+interface GaussianViewerProps {
   previewSessionId: number;
   displayName?: string;
   onExit: () => void | Promise<void>;
@@ -1073,11 +1069,27 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
   pipelineRunning: boolean;
   readOnly?: boolean;
   controlRevision?: number;
+}
+
+export function GaussianViewer(props: GaussianViewerProps) {
+  const store = useGaussianTransformStore();
+  const { descriptor } = store;
+  if (!descriptor) return null;
+  // A project can be reopened at a different version. Never carry its scene, dialogs or export results across.
+  const sessionKey = `${props.previewSessionId}:${descriptor.projectId}:${descriptor.historyArtifactId ?? ""}`;
+  return <GaussianViewerSession key={sessionKey} {...props} store={store} />;
+}
+
+function GaussianViewerSession({ previewSessionId, displayName, onExit, onDisposed, pipelineRunning, readOnly: desktopReadOnly = false, controlRevision, store }: GaussianViewerProps & {
+  store: ReturnType<typeof useGaussianTransformStore.getState>;
 }) {
   const { locale, t, formatNumber } = useI18n();
   const exportError = (error: unknown) => localizePipelineMessage(locale, pipelineErrorMessage(error) ?? t("error.generic"));
-  const store = useGaussianTransformStore();
-  const viewSession = useMemo<PreviewViewSession>(() => ({ presented: false, lastView: null }), [previewSessionId, store.descriptor?.projectId]);
+  const { descriptor } = store;
+  const isHistory = descriptor?.historyArtifactId != null;
+  const readOnly = isHistory || desktopReadOnly;
+  const isCurrentPreview = useCallback(() => useGaussianTransformStore.getState().descriptor === descriptor, [descriptor]);
+  const viewSession = useMemo(() => descriptor && new PreviewViewSession(descriptor), [descriptor]);
   const effectiveDeletedMask = useMemo(() => {
     return combinedDeletionMask(store.deletedMask, store.cullingPreviewMask ?? store.automaticMask);
   }, [store.deletedMask, store.automaticMask, store.cullingPreviewMask]);
@@ -1150,7 +1162,7 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
   const mcpExporting = useMcpExportActivity(state => state.projectId !== null && state.projectId === store.descriptor?.projectId);
   const localOperationBusy = savingEdits || navigationSaving || pendingNavigation !== null || htmlBusy || htmlConfirm || cropFreezing || gaussianExporting || !["idle", "completed", "error"].includes(videoPhase);
   const cullingBusy = Boolean(store.cullingBusyToken && store.cullingBusyToken === store.descriptor?.culling?.token);
-  const editorBusy = localOperationBusy || gizmoDragging || selectionBusy || selectionDrag !== null || cullingBusy || !store.cullingReady;
+  const editorBusy = isHistory || localOperationBusy || gizmoDragging || selectionBusy || selectionDrag !== null || cullingBusy || !store.cullingReady;
   useEffect(() => {
     const projectId = store.descriptor?.projectId ?? null;
     useMcpExportActivity.setState({ editorProjectId: projectId, editorBusy });
@@ -1180,102 +1192,94 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
 
   useEffect(() => {
     const projectId = store.descriptor?.projectId;
-    if (!projectId) return;
+    if (isHistory || !projectId) return;
     const persistence = new PreviewEditPersistence(projectId);
     persistenceRef.current = persistence;
-    setGaussianExportResult(null);
-    setSelectionBusy(false);
-    setSelectionDrag(null);
-    selectionQueue.current = Promise.resolve();
-    rectangleFocusRef.current = null;
-    gizmoFocusRef.current = null;
-    setGaussianExportDialog({ phase: "closed" });
-    setPendingNavigation(null);
-    setSaveNotice(null);
     return () => {
       modelAttemptRef.current += 1;
       void modelOperationRef.current?.cancel().catch(() => undefined);
       modelOperationRef.current = null;
       persistence.destroy(); if (persistenceRef.current === persistence) persistenceRef.current = null;
     };
-  }, [store.descriptor?.projectId]);
+  }, [isHistory, store.descriptor]);
   useEffect(() => { setSaveNotice(null); }, [store.revision]);
 
   useEffect(() => {
+    if (isHistory) return;
     let active = true;
     setVideoCapability(INITIAL_VIDEO_CAPABILITY);
     void checkGaussianVideoCapability(orientation).then((capability) => {
       if (active) setVideoCapability({ ...capability, checking: false });
     });
     return () => { active = false; };
-  }, [locale, orientation]);
+  }, [isHistory, locale, orientation]);
 
   useEffect(() => {
     const element = viewportElementRef.current;
-    if (!element) return;
+    if (isHistory || !element) return;
     const update = () => setGuideSize(captureGuideSize(element.clientWidth, element.clientHeight, orientation));
     update();
     const observer = new ResizeObserver(update);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [orientation]);
+  }, [isHistory, orientation]);
 
   useEffect(() => {
+    if (isHistory) return;
     let disposed = false;
     let unlisten: undefined | (() => void);
     void onGaussianHtmlExportProgress((event) => {
       if (event.exportId === htmlSessionRef.current?.exportId) setHtmlProgress(event);
     }).then(fn => { if (disposed) fn(); else unlisten = fn; });
     return () => { disposed = true; unlisten?.(); };
-  }, []);
+  }, [isHistory]);
 
   useEffect(() => {
-    const descriptor = store.descriptor;
-    if (!descriptor) return;
+    if (isHistory || !descriptor) return;
     const maskKey = descriptor.editMaskAssetUrl ? `${descriptor.projectId}:${descriptor.editMaskAssetUrl}` : descriptor.projectId;
     if (loadedMaskKey === maskKey) return;
-    let active = true;
     if (!descriptor.editMaskAssetUrl) {
       store.setInitialDeletedMask(new Uint8Array(store.deletedMask.length));
       setLoadedMaskKey(descriptor.projectId);
       return;
     }
-    void fetch(descriptor.editMaskAssetUrl)
+    const request = new AbortController();
+    void fetch(descriptor.editMaskAssetUrl, { signal: request.signal })
       .then((response) => {
         if (!response.ok) throw new Error(t("viewer.maskRead", { status: response.status }));
         return response.arrayBuffer();
       })
       .then((buffer) => {
-        if (active) {
+        if (!request.signal.aborted && isCurrentPreview()) {
           const current = useGaussianTransformStore.getState();
           current.setInitialDeletedMask(new Uint8Array(buffer));
           current.setSaveState("saved");
-          setLoadedMaskKey(`${descriptor.projectId}:${descriptor.editMaskAssetUrl}`);
+          setLoadedMaskKey(maskKey);
         }
       })
       .catch((error: unknown) => {
-        if (active) {
+        if (!request.signal.aborted && isCurrentPreview()) {
           const message = error instanceof Error ? error.message : String(error);
           useGaussianTransformStore.getState().setSaveState("error", message);
           setViewport(current => ({ ...current, phase: "error", error: message }));
         }
       });
-    return () => { active = false; };
-  }, [loadedMaskKey, rendererRevision, store.descriptor?.editMaskAssetUrl, store.descriptor?.projectId]);
+    return () => request.abort();
+  }, [descriptor, isCurrentPreview, isHistory, loadedMaskKey, rendererRevision]);
   useEffect(() => {
-    const descriptor = useGaussianTransformStore.getState().descriptor;
-    if (!descriptor?.culling || useGaussianTransformStore.getState().cullingReady) return;
+    if (isHistory || !descriptor?.culling || useGaussianTransformStore.getState().cullingReady) return;
     const { token, defaultThreshold } = descriptor.culling;
     let disposed = false;
     const threshold = descriptor.editing.cullingThreshold ?? defaultThreshold;
     void readGaussianCullingMask(descriptor.projectId, token, threshold).then(async mask => {
+      if (disposed || !isCurrentPreview()) return;
       const baseline = threshold === defaultThreshold ? mask : await readGaussianCullingMask(descriptor.projectId, token, defaultThreshold);
-      if (!disposed && useGaussianTransformStore.getState().descriptor?.culling?.token === token) useGaussianTransformStore.getState().setInitialCulling(token, mask, baseline);
+      if (!disposed && isCurrentPreview()) useGaussianTransformStore.getState().setInitialCulling(token, mask, baseline);
     }).catch((error: unknown) => {
-      if (!disposed && useGaussianTransformStore.getState().descriptor?.culling?.token === token) setViewport(current => ({ ...current, phase: "error", error: String(error) }));
+      if (!disposed && isCurrentPreview()) setViewport(current => ({ ...current, phase: "error", error: String(error) }));
     });
     return () => { disposed = true; };
-  }, [store.descriptor?.culling?.token, rendererRevision]);
+  }, [descriptor, isCurrentPreview, isHistory, rendererRevision]);
   useEffect(() => {
     if (!saveNotice) return;
     const timeout = window.setTimeout(() => setSaveNotice(null), 4_000);
@@ -1309,25 +1313,25 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
   }, [onDisposed, previewSessionId, store.descriptor?.projectId]);
 
   const flushEdits = async (retry = false, notify = true) => {
+    if (isHistory || !isCurrentPreview()) throw new Error(t("viewer.editsUnsaved"));
     sceneApiRef.current?.finishGizmo();
-    const projectId = useGaussianTransformStore.getState().descriptor?.projectId;
     if (document.activeElement instanceof HTMLInputElement) document.activeElement.blur();
     await selectionQueue.current;
+    if (!isCurrentPreview() || !persistenceRef.current) throw new Error(t("viewer.editsUnsaved"));
     const current = useGaussianTransformStore.getState();
     current.commitTransaction(); current.commitCropTransaction();
-    if (!persistenceRef.current) throw new Error(t("viewer.editsUnsaved"));
     await persistenceRef.current.flush(retry);
-    if (useGaussianTransformStore.getState().descriptor?.projectId !== projectId) throw new Error(t("viewer.editsUnsaved"));
+    if (!isCurrentPreview()) throw new Error(t("viewer.editsUnsaved"));
     const viewSaved = sceneApiRef.current?.saveView() ?? false;
     if (notify) setSaveNotice(viewSaved ? "saved" : "viewFailed");
   };
   const saveEdits = async (retry = false) => {
-    if (busy || exportBusyRef.current || viewport.phase !== "ready") return;
+    if (isHistory || busy || exportBusyRef.current || viewport.phase !== "ready") return;
     const focus = beginFocusReturn();
     exportBusyRef.current = true;
     setSavingEdits(true); setSaveNotice(null);
     try { await flushEdits(retry); focus(); }
-    catch (error) { useGaussianTransformStore.getState().setSaveState("error", error instanceof Error ? error.message : String(error)); }
+    catch (error) { if (isCurrentPreview()) store.setSaveState("error", error instanceof Error ? error.message : String(error)); }
     finally { exportBusyRef.current = false; setSavingEdits(false); }
   };
   const exportGaussian = async (format: ModelFormat, retry = false) => {
@@ -1516,6 +1520,11 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
   };
   const requestNavigation = async (target: "preview" | "exit", retry = false) => {
     if (exportBusyRef.current) return;
+    if (isHistory) {
+      if (target === "preview") setMode("preview");
+      else await onExit();
+      return;
+    }
     exportBusyRef.current = true;
     setNavigationSaving(true);
     try {
@@ -1530,7 +1539,8 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
       if (target === "preview") { setMode("preview"); setVideoError(null); setVideoPhase("idle"); }
       else await onExit();
     } catch (error) {
-      useGaussianTransformStore.getState().setSaveState("error", error instanceof Error ? error.message : String(error));
+      if (!isCurrentPreview()) return;
+      store.setSaveState("error", error instanceof Error ? error.message : String(error));
       setPendingNavigation(target);
     } finally { exportBusyRef.current = false; setNavigationSaving(false); }
   };
@@ -1579,6 +1589,7 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
       setCropFreezing(true);
       try {
         const deletedMask = await sceneApiRef.current.freezeCrop(crop, latest.deletedMask);
+        if (!isCurrentPreview()) return;
         useGaussianTransformStore.getState().commitCropFreeze(crop, deletedMask);
         sceneApiRef.current.deactivateCrop();
         activateTool(tool);
@@ -1631,10 +1642,9 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
       return;
     }
     const api = sceneApiRef.current;
-    const projectId = store.descriptor?.projectId;
     if (!api || store.tool !== "rectangle") return;
     const owner = editFocusRef.current;
-    const samePreview = () => editFocusRef.current === owner && useGaussianTransformStore.getState().descriptor?.projectId === projectId;
+    const samePreview = () => editFocusRef.current === owner && isCurrentPreview();
     setSelectionBusy(true);
     selectionQueue.current = selectionQueue.current.catch(() => undefined).then(async () => {
       if (!samePreview()) return;
@@ -1644,7 +1654,7 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
       focus();
     }).catch((error: unknown) => { if (samePreview()) setViewport((current) => ({ ...current, error: error instanceof Error ? error.message : String(error) })); })
       .finally(() => { if (samePreview()) setSelectionBusy(false); });
-  }, [beginFocusReturn, busy, navigationSaving, pendingNavigation, viewport.phase, store.tool, store.descriptor?.projectId]);
+  }, [beginFocusReturn, busy, isCurrentPreview, navigationSaving, pendingNavigation, viewport.phase, store.tool]);
 
   useEffect(() => {
     const mouseLookEscape = (event: KeyboardEvent) => {
@@ -1728,9 +1738,8 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
     const padX = clicking ? 4 / Math.max(bounds.width, 1) : 0;
     const padY = clicking ? 4 / Math.max(bounds.height, 1) : 0;
     const rectangle = { minX: Math.max(-1, Math.min(x1, x2) - padX), minY: Math.max(-1, Math.min(y1, y2) - padY), maxX: Math.min(1, Math.max(x1, x2) + padX), maxY: Math.min(1, Math.max(y1, y2) + padY) };
-    const projectId = store.descriptor?.projectId;
     const owner = editFocusRef.current;
-    const samePreview = () => editFocusRef.current === owner && useGaussianTransformStore.getState().descriptor?.projectId === projectId;
+    const samePreview = () => editFocusRef.current === owner && isCurrentPreview();
     setSelectionBusy(true);
     selectionQueue.current = selectionQueue.current
       .catch(() => undefined)
@@ -1745,7 +1754,7 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
       .finally(() => { if (samePreview()) setSelectionBusy(false); });
   };
 
-  if (!store.descriptor) return null;
+  if (!store.descriptor || !viewSession) return null;
 
   const loadingLabel = viewport.phase === "initializing"
     ? t("viewer.initializing")
@@ -1791,10 +1800,10 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
       </div>
       <div className="preview-mode-control">
         <div className={`preview-mode-toggle mode-${mode}`} role="group" aria-label={t("viewer.modeAria")}>
-          <button type="button" className={mode === "adjust" ? "active" : ""} aria-pressed={mode === "adjust"} disabled={busy} onClick={() => switchMode("adjust")}>{t("viewer.adjust")}</button>
+          <button type="button" className={mode === "adjust" ? "active" : ""} aria-pressed={mode === "adjust"} disabled={busy} onClick={() => switchMode("adjust")}>{t(isHistory ? "viewer.heading" : "viewer.adjust")}</button>
           <button type="button" className={mode === "preview" ? "active" : ""} aria-pressed={mode === "preview"} disabled={busy} onClick={() => switchMode("preview")}>{t("viewer.animation")}</button>
         </div>
-        <p>{mode === "adjust" ? t("viewer.adjustHint") : t("viewer.animationHint")}</p>
+        {!isHistory && <p>{mode === "adjust" ? t("viewer.adjustHint") : t("viewer.animationHint")}</p>}
       </div>
       <div className="preview-input-hints" aria-label={t("viewer.inputAria")}>
         <span><Orbit size={15} /><kbd>{mode === "adjust" && store.tool === "rectangle" ? t("viewer.middle") : t("viewer.left")}</kbd>{t("viewer.rotate")}</span>
@@ -1820,13 +1829,16 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
     </header>
     <div className="preview-commandbar">
       <div className="preview-commandbar-left">
-        {readOnly && <span className="preview-control-note">{t("control.readOnly")}</span>}
+        {isHistory
+          ? <strong className="preview-control-note" role="status">{t(store.descriptor.historyArtifactId?.startsWith("pinned:")
+            ? "preview.pinnedReadOnly" : store.descriptor.historyArtifactId === "original" ? "preview.originalReadOnly" : "preview.historyReadOnly")}</strong>
+          : desktopReadOnly && <span className="preview-control-note">{t("control.readOnly")}</span>}
         {!readOnly && mode === "adjust" && <div className="preview-editor-tools" role="toolbar" aria-label={t("viewer.toolsAria")}>
           {toolItems.map(({ id, label, icon: Icon }) => <button key={id} type="button" className={store.tool === id ? "active" : ""} aria-pressed={store.tool === id} disabled={busy || viewport.phase !== "ready"} onClick={() => void switchTool(id)}><Icon size={14} />{label}</button>)}
         </div>}
       </div>
       <div className="preview-commandbar-center">
-        {mode === "preview" && <PreviewOrientationControl orientation={orientation} disabled={busy} onChange={setOrientation} />}
+        {!isHistory && mode === "preview" && <PreviewOrientationControl orientation={orientation} disabled={busy} onChange={setOrientation} />}
         {mode === "adjust" && <div className="preview-view-control" role="group" aria-label={t("viewer.viewsAria")}>
           {(["side", "front", "top"] as const).map((view) => { const viewLabel = view === "side" ? t("viewer.side") : view === "front" ? t("viewer.front") : t("viewer.top"); return <button key={view} type="button" className={orthographicView === view ? "active" : ""} aria-pressed={orthographicView === view} disabled={busy || viewport.phase !== "ready"} title={t("viewer.switchView", { view: viewLabel })} onClick={() => alignView(view)}>{viewLabel}</button>; })}
           <button type="button" disabled={busy || viewport.phase !== "ready" || !store.descriptor.referenceView}
@@ -1846,26 +1858,31 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
         </>}
         {videoBusy ? <button type="button" className="video-cancel" onClick={cancelVideo}><X size={14} />{t("viewer.cancelExport")}</button>
           : htmlBusy ? <button type="button" className="video-cancel" onClick={cancelHtml}><X size={14} />{t("viewer.cancelExport")}</button>
-          : <PreviewExportMenu mode={mode} disabled={readOnly || pipelineRunning || busy || viewport.phase !== "ready"} videoSupported={videoCapability.supported} videoReason={videoCapability.reason} onModel={format => void exportGaussian(format)} onVideo={() => void exportVideo()} onHtml={() => setHtmlConfirm(true)} />}
+          : !isHistory && <PreviewExportMenu mode={mode} disabled={readOnly || pipelineRunning || busy || viewport.phase !== "ready"} videoSupported={videoCapability.supported} videoReason={videoCapability.reason} onModel={format => void exportGaussian(format)} onVideo={() => void exportVideo()} onHtml={() => setHtmlConfirm(true)} />}
       </div>
     </div>
     {pipelineRunning && <div className="preview-resource-note">{t("viewer.resourceNote")}</div>}
     <div className="preview-editor">
       <div ref={viewportElementRef} inert={operationBusy} className={`gaussian-viewport tool-${store.tool}`} onPointerDownCapture={rectanglePointerDown} onPointerMoveCapture={rectanglePointerMove} onPointerUpCapture={rectanglePointerEnd} onPointerCancelCapture={rectanglePointerEnd}>
         <Application key={`${store.descriptor.projectId}-${rendererRevision}`} autoRender={false} className="gaussian-canvas" deviceTypes={previewDeviceTypes()} graphicsDeviceOptions={{ antialias: false, alpha: false, preserveDrawingBuffer: true, powerPreference: "high-performance" }}>
-          <SplatScene ref={sceneApiRef} projectId={store.descriptor.projectId} assetUrl={previewAssetUrl} fileSize={store.descriptor.fileSize} readToken={store.descriptor.readToken} referenceView={store.descriptor.referenceView} viewSession={viewSession} splatCount={store.descriptor.splatCount} transform={store.transform} mode={mode} tool={store.tool} crop={store.editing.crop} deletedMask={effectiveDeletedMask} selectionMask={store.selectionMask} editorMasksReady={store.cullingReady && (!store.descriptor.editMaskAssetUrl || loadedMaskKey === `${store.descriptor.projectId}:${store.descriptor.editMaskAssetUrl}`)} gizmoMode={gizmoMode} roamSpeed={roamSpeed} interactionBlocked={interactionBlocked || selectionDrag !== null} onGizmoDragging={onGizmoDragging} onOrthographicViewChange={onViewDirectionChange} onStatus={onStatus} onAnimationStatus={onAnimationStatus} />
+          <SplatScene ref={sceneApiRef} descriptor={store.descriptor} assetUrl={previewAssetUrl} viewSession={viewSession}
+            transform={store.transform} mode={mode} tool={store.tool} crop={store.editing.crop}
+            deletedMask={effectiveDeletedMask} selectionMask={store.selectionMask}
+            editorMasksReady={store.cullingReady && (!store.descriptor.editMaskAssetUrl || loadedMaskKey === `${store.descriptor.projectId}:${store.descriptor.editMaskAssetUrl}`)}
+            gizmoMode={gizmoMode} roamSpeed={roamSpeed} interactionBlocked={interactionBlocked || selectionDrag !== null}
+            onGizmoDragging={onGizmoDragging} onOrthographicViewChange={onViewDirectionChange} onStatus={onStatus} onAnimationStatus={onAnimationStatus} />
         </Application>
-        {mode === "preview" && <div ref={captureGuideRef} className={`portrait-capture-guide orientation-${orientation}`} style={guideSize} aria-hidden="true">
+        {!isHistory && mode === "preview" && <div ref={captureGuideRef} className={`portrait-capture-guide orientation-${orientation}`} style={guideSize} aria-hidden="true">
           <div className="portrait-frame-label"><span>{gaussianVideoDimensions(orientation).width} × {gaussianVideoDimensions(orientation).height}</span><span>30 FPS</span></div>
           <div className="preview-watermark"><img src={appLogo} alt="" /><strong>OOOSplat</strong></div>
         </div>}
-        {mode === "preview" && <div className="portrait-matte" style={guideSize} aria-hidden="true" />}
+        {!isHistory && mode === "preview" && <div className="portrait-matte" style={guideSize} aria-hidden="true" />}
         {viewport.phase !== "ready" && viewport.phase !== "error" && <div className="viewport-overlay"><LoaderCircle className="spin" size={22} /><strong>{loadingLabel}</strong>{viewport.phase === "loading" && <span>{(viewport.progress * 100).toFixed(0)}%</span>}</div>}
         {viewport.phase === "error" && <div className="viewport-overlay error"><strong>{t("viewer.unavailable")}</strong><p>{viewport.error}</p><div className="viewport-error-actions"><button type="button" onClick={retry}>{t("viewer.reload")}</button><button type="button" onClick={() => requestNavigation("exit")}>{t("viewer.back")}</button></div></div>}
         {cropFreezing && <div className="viewport-overlay"><LoaderCircle className="spin" size={22} /><strong>{t("viewer.freezing")}</strong><span>{t("viewer.wait")}</span></div>}
         {cropFreezeError && !cropFreezing && <div className="viewport-overlay error"><strong>{t("viewer.freezeFailed")}</strong><p>{cropFreezeError}</p><div className="viewport-error-actions"><button type="button" onClick={() => setCropFreezeError(null)}>{t("viewer.backToEdit")}</button></div></div>}
         {selectionDrag && <div className={`rectangle-selection-box mode-${selectionDrag.selectionMode}`} style={selectionRectStyle} aria-hidden="true" />}
-        {mode === "adjust" && store.tool === "transform" && <TransformPanel transform={store.transform} onBegin={store.beginTransaction} onChange={store.setTransformLive} onCommit={store.commitTransaction} onFocusCanvas={returnCanvasFocus} onRotationChange={changeRotation} gizmoMode={gizmoMode} onGizmoModeChange={changeGizmoMode} disabled={readOnly || busy || viewport.phase !== "ready"}>
+        {!isHistory && mode === "adjust" && store.tool === "transform" && <TransformPanel transform={store.transform} onBegin={store.beginTransaction} onChange={store.setTransformLive} onCommit={store.commitTransaction} onFocusCanvas={returnCanvasFocus} onRotationChange={changeRotation} gizmoMode={gizmoMode} onGizmoModeChange={changeGizmoMode} disabled={readOnly || busy || viewport.phase !== "ready"}>
           <CullingControl disabled={readOnly || operationBusy || gizmoDragging || selectionBusy || selectionDrag !== null || viewport.phase !== "ready"} onFocusCanvas={returnCanvasFocus} onError={error => setViewport(current => ({ ...current, phase: "error", error: String(error) }))} />
         </TransformPanel>}
         {!readOnly && mode === "adjust" && (store.tool === "sphere" || store.tool === "box") && <SelectionPanel crop={store.editing.crop} kind={store.tool} onBegin={store.beginCropTransaction} onChange={store.setCropLive} onCommit={store.commitCropTransaction} onFocusCanvas={returnCanvasFocus} onEnable={() => { const tool = useGaussianTransformStore.getState().tool; if (tool === "sphere" || tool === "box") enableCrop(tool); }}>
@@ -1895,22 +1912,22 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
         : <span><b>{t("viewer.timeline")}</b>{t("viewer.timelineValue")}</span>}
       <span><b>{t("viewer.renderer")}</b>{viewport.renderer}</span>
       <span><b>{t("viewer.status")}</b>{phaseLabel}</span>
-      {mode === "adjust" && <span className={`save-state ${store.saveState}`}><b>{t("viewer.project")}</b>{store.saveState === "saving" ? t("viewer.stateSaving") : store.saveState === "error" ? t("viewer.stateFailed") : store.saveState === "dirty" ? t("viewer.stateDirty") : t("viewer.stateSaved")}</span>}
+      {!isHistory && mode === "adjust" && <span className={`save-state ${store.saveState}`}><b>{t("viewer.project")}</b>{store.saveState === "saving" ? t("viewer.stateSaving") : store.saveState === "error" ? t("viewer.stateFailed") : store.saveState === "dirty" ? t("viewer.stateDirty") : t("viewer.stateSaved")}</span>}
       {gaussianExportResult && <button className="statusbar-file-action" type="button" title={gaussianExportResult} onClick={() => void revealGaussianExport(gaussianExportResult, false)}><FolderOpen size={12} /><b>{t("viewer.exported")}</b>{gaussianExportResult.split(/[\\/]/).at(-1)}</button>}
-      {mode === "preview" && <span><b>{t("viewer.videoEncoding")}</b>{videoCapability.checking ? t("viewer.checking") : videoCapability.supported ? t("viewer.h264Ready") : t("common.unavailable")}</span>}
+      {!isHistory && mode === "preview" && <span><b>{t("viewer.videoEncoding")}</b>{videoCapability.checking ? t("viewer.checking") : videoCapability.supported ? t("viewer.h264Ready") : t("common.unavailable")}</span>}
       {videoResult && mode === "preview" && <button className="statusbar-file-action" type="button" title={videoResult.path} onClick={() => void revealFile(videoResult.path)}><FolderOpen size={12} /><b>{t("viewer.exported")}</b>{videoResult.path.split(/[\\/]/).at(-1)} · {formatBytes(videoResult.fileSize, locale)}</button>}
       {htmlResult && <button className="statusbar-file-action" type="button" title={htmlResult.path} onClick={() => void revealFile(htmlResult.path).catch((error: unknown) => setHtmlError(String(error)))}><FolderOpen size={12} /><b>{t("viewer.exported")}</b>{htmlResult.path.split(/[\\/]/).at(-1)} · {formatBytes(htmlResult.fileSize, locale)}</button>}
       </div>
       {mode === "adjust" && <RoamSpeedControl value={roamSpeed} disabled={busy || interactionBlocked || selectionDrag !== null || orthographicProjection}
-        onChange={setRoamSpeed} onCommit={saveRoamSpeed} onFocusCanvas={returnCanvasFocus} />}
+        onChange={setRoamSpeed} onCommit={isHistory ? setRoamSpeed : saveRoamSpeed} onFocusCanvas={returnCanvasFocus} />}
     </footer>
-    {store.saveError && mode === "adjust" && <div className="preview-save-error"><span>{store.saveError}</span><button type="button" onClick={retrySave}>{t("viewer.retrySave")}</button></div>}
+    {!isHistory && store.saveError && mode === "adjust" && <div className="preview-save-error"><span>{store.saveError}</span><button type="button" onClick={retrySave}>{t("viewer.retrySave")}</button></div>}
     {saveNotice && <div className={`preview-video-message ${saveNotice === "viewFailed" ? "warning" : ""}`} role="status">{t(saveNotice === "viewFailed" ? "viewer.viewSaveFailed" : "viewer.editsSaved")}</div>}
     {mode === "preview" && !videoCapability.checking && !videoCapability.supported && <div className="preview-video-message warning">{videoCapability.reason}</div>}
     {mode === "preview" && videoError && <div className="preview-video-message error">{t("viewer.exportFailed", { detail: videoError })}</div>}
     {htmlError && <div className="preview-video-message error">{t("export.failed", {detail:htmlError})}</div>}
     {htmlBusy && <div className="html-export-progress" role="status"><LoaderCircle className="spin" size={18} /><span>{t(htmlProgress?.phase === "packing" ? "export.packing" : htmlProgress?.phase === "completed" ? "export.completed" : "export.preparing")}</span><progress max="100" value={htmlProgress?.progress ?? 0} /><span>{Math.floor(htmlProgress?.progress ?? 0)}%</span><button type="button" onClick={cancelHtml}>{t("common.cancel")}</button></div>}
-    <PlyExportDialog
+    {!isHistory && <PlyExportDialog
       state={gaussianExportDialog}
       progress={gaussianExportProgress}
       onClose={closeGaussianExportDialog}
@@ -1919,7 +1936,7 @@ export function GaussianViewer({ previewSessionId, displayName, onExit, onDispos
       onCancel={() => void cancelModelExport()}
       onConfirmAdjustment={(exportId, confirmationId) => modelOperationRef.current?.confirmAdjustment(exportId, confirmationId)}
       format={modelFormat}
-    />
+    />}
     {htmlConfirm && <div className="gaussian-save-backdrop" role="dialog" aria-modal="true" aria-labelledby="html-export-title" aria-describedby="html-export-description" onKeyDown={event => { if(event.key === "Escape")setHtmlConfirm(false); }}>
       <div className="gaussian-save-dialog"><div className="gaussian-save-symbol"><FileCode2 size={19} /></div><div><h2 id="html-export-title">{t("export.html")}</h2><p id="html-export-description">{t("export.htmlWarning", {size:formatBytes(Math.ceil(store.descriptor.fileSize*4/3),locale)})}</p></div><div className="gaussian-save-actions"><button autoFocus type="button" className="secondary" onClick={() => setHtmlConfirm(false)}>{t("common.cancel")}</button><button type="button" className="primary" disabled={readOnly || pipelineRunning} onClick={() => void exportHtml()}><Download size={14} />{t("export.label")}</button></div></div>
     </div>}

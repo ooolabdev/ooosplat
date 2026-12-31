@@ -37,20 +37,21 @@ interface Props {
   canContinue?: boolean;
   controlRevision?: number;
   canDecide?: boolean;
-  onCandidatesChanged?: () => void;
+  onCandidatesChanged?: (adopted: boolean) => void;
   onStop?: (() => Promise<void> | void) | null;
   projectDetail?: ReturnType<typeof useTaskProjectDetail>;
   onBeforeStart?: () => boolean | void;
   onAfterStart?: () => void;
   onBeforeContinue?: () => void;
   externalError?: string | null;
+  externalErrorCode?: string;
   gpuSelection?: GpuSelection;
   hardwareSelector?: ReactNode;
   geometryCapability?: DeviceGeometryCapability | null;
   onGeometryRefresh?: () => void;
 }
 
-export function SharedTaskDetail({ task, history, project: metadata, projectDetail, acceleration = null, onResume, showRuntimePanel = true, canStart = true, canContinue = canStart, controlRevision, canDecide = canContinue, onCandidatesChanged, onStop, onBeforeStart, onAfterStart, onBeforeContinue, externalError, gpuSelection, hardwareSelector, geometryCapability, onGeometryRefresh }: Props) {
+export function SharedTaskDetail({ task, history, project: metadata, projectDetail, acceleration = null, onResume, showRuntimePanel = true, canStart = true, canContinue = canStart, controlRevision, canDecide = canContinue, onCandidatesChanged, onStop, onBeforeStart, onAfterStart, onBeforeContinue, externalError, externalErrorCode, gpuSelection, hardwareSelector, geometryCapability, onGeometryRefresh }: Props) {
   const { locale, t } = useI18n();
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -66,6 +67,10 @@ export function SharedTaskDetail({ task, history, project: metadata, projectDeta
       item => item.source.kind !== 'video' && item.projection === 'perspective')));
   const project = taskProjectSummary(task, metadata ?? detail?.project);
   const active = taskIsActive(task);
+  // The desktop operation has its own progress and stop target. The original
+  // task keeps its completed status and must not start polling its old run.
+  const manualRun = !!task.project_id && history?.active?.projectId === task.project_id && history.active.manualGeneration === true;
+  const completed = task.status === 'completed' && !manualRun;
   const elapsedMs = useTaskElapsed(task);
   const events = useTaskSnapshotEvents(task);
   const activity = useTaskActivityLog(task.task_id, task.run_id, active, events, locale);
@@ -91,7 +96,7 @@ export function SharedTaskDetail({ task, history, project: metadata, projectDeta
   const stage = task.error?.failed_stage ?? (['failed', 'cancelled', 'interrupted'].includes(task.status) && !phase(task.stage)
     ? [...events].reverse().find(event => isProgressEvent(event) && phase(event.stage))?.stage ?? detail?.stage
     : task.stage) ?? null;
-  const continuable = taskCanContinue(task) && !project?.adoptedArtifactId;
+  const continuable = !manualRun && taskCanContinue(task) && !project?.adoptedArtifactId;
   const reviewLocked = reviewBlocksContinuation(task.review);
   const currentRun = task.runs?.find(run => run.run_id === task.run_id);
   const inheritedRun = currentRun?.kind;
@@ -102,22 +107,31 @@ export function SharedTaskDetail({ task, history, project: metadata, projectDeta
     ?? savedPolicy?.geometryAssistanceEnabled ?? task.generation_policy?.geometryAssistanceEnabled;
   const error = actionError ?? externalError ?? task.error?.message;
   const errorBanner = error ? <div className="inline-error detail-error" role="alert"><CircleAlert size={16} /><CompactError message={error} context={!actionError && !externalError ? taskFailureContext(task.error) : undefined} /></div> : null;
+  const recoveryCode = actionError ? undefined : externalError ? externalErrorCode : task.error?.code;
+  const checkOutput = !task.project_deleted && history?.onCheckOutput
+    && (recoveryCode === 'ARTIFACT_UNAVAILABLE' || recoveryCode === 'MODEL_UNAVAILABLE' || (metadata?.adoptedArtifactId && !metadata.finalPly))
+    ? <button type="button" className="recovery-action" onClick={history.onCheckOutput}>{t('history.checkOutput')}</button> : null;
   const mapperHintRun = !actionError && !externalError && task.status === 'failed' && task.error?.classification === 'mapper_source' ? task.run_id : null;
   const recordedAcceleration = [...events].reverse().find(event => event.acceleration)?.acceleration
     ?? [...(detail?.activityEvents ?? [])].reverse().find(event => event.acceleration && event.runId === task.run_id)?.acceleration ?? null;
   const message = useProgressMessage(task.status, stage, events, runtime, { current: task.current, total: task.total, substage: task.substage, unit: task.unit });
   const config: TaskConfigurationProps = {
     agentInvolved: agentParticipated(history?.records ?? [], task),
+    customTraining: history?.customTraining || task.custom_training,
+    retrained: history?.retrained || manualRun,
+    engineSummary: history?.engineSummary,
     inputs: savedInputs, gpsAssistance: task.gps_assistance ?? detail?.inputs?.gpsAssistance,
     generationPolicy: savedPolicy, geometryAssistanceEffective: actualAssistance,
     automaticallyRetried: task.automatically_retried ?? detail?.automaticallyRetried,
-    active, reshootRecipe: detail?.reshootRecipe, sourcePath: task.input_path, projectsRoot: task.projects_root,
+    active: active || manualRun, reshootRecipe: detail?.reshootRecipe, sourcePath: task.input_path, projectsRoot: task.projects_root,
     inputType: task.input_type ?? detail?.inputType ?? (/\.(mp4|mov|insv)$/i.test(task.input_path) ? 'video' : 'images'),
-    quality: task.quality, plannerEnabled: task.planner_enabled, completed: task.status === 'completed',
+    quality: task.quality, plannerEnabled: task.planner_enabled, completed,
     inheritedFrom: task.task_kind === 'reshoot' ? 'reshoot' : inheritedRun && ['continue', 'resume', 'retry'].includes(inheritedRun) ? 'resume' : null,
-    acceleration: recordedAcceleration, resolvedHardware: task.resolved_hardware ?? detail?.resolvedHardware,
+    acceleration: recordedAcceleration, resolvedHardware: history?.records.find(item =>
+      item.kind === 'training' && item.published && item.resolvedHardware)?.resolvedHardware
+      ?? task.resolved_hardware ?? detail?.resolvedHardware,
     savedSelection: task.gpu_selection ?? detail?.gpuSelection, geometryObservation, geometryCapability, onGeometryRefresh,
-    hardwareSelector: reviewLocked ? undefined : hardwareSelector, selectionAcceleration: acceleration,
+    hardwareSelector: reviewLocked || manualRun ? undefined : hardwareSelector, selectionAcceleration: acceleration,
     videoProjection: detail?.videoProjection, inputProjection: detail?.inputProjection,
     video: detail?.video, imageSequence: detail?.imageSequence, estimatedFrames: detail?.estimatedFrames,
   };
@@ -145,14 +159,16 @@ export function SharedTaskDetail({ task, history, project: metadata, projectDeta
       {errorBanner}
       {mapperHintRun && <MapperConnectionHint key={`${task.task_id}:${mapperHintRun}`} taskId={task.task_id} runId={mapperHintRun} />}
     </div>}
+    {task.status !== 'completed' && checkOutput}
     {showCandidates && task.run_id && controlRevision != null && <ReconstructionCandidates
       key={`${task.task_id}:${task.run_id}`} taskId={task.task_id} runId={task.run_id} controlRevision={controlRevision}
-      canDecide={canDecide && !reviewLocked} onBusy={setBusy} onRefresh={onCandidatesChanged} />}
-    {task.status === 'completed' && project && <ProjectResultStats project={project} detail={detail}
-      customTraining={task.custom_training} inputImages={task.result?.inputImages} registeredImages={task.result?.registeredImages} />}
+      recovery={recoveryCode === 'ARTIFACT_INVALID'} canDecide={canDecide && !reviewLocked} onBusy={setBusy} onRefresh={onCandidatesChanged} />}
+    {completed && project && <ProjectResultStats project={project} detail={detail}
+      customTraining={project.adoptedArtifactId || project.taskKind === 'steps' ? history?.customTraining : config.customTraining}
+      inputImages={task.result?.inputImages} registeredImages={task.result?.registeredImages} />}
     <TaskConfiguration {...config} />
     {!project?.adoptedArtifactId && notices}
-    {task.status === 'completed' && errorBanner}
+    {task.status === 'completed' && <>{errorBanner}{checkOutput}</>}
     {task.status === 'created' && !reviewLocked && <button className="primary-action" type="button" disabled={busy || !canStart} onClick={() => void action(() => startDirect())}>{busy ? <LoaderCircle className="spin" size={16} /> : <Play size={16} fill="currentColor" />}{t('generate.start')}</button>}
     {continuable && !task.project_id && task.run_id && <button className="primary-action" type="button" disabled={busy || !canContinue} onClick={() => void action(() => startDirect(task.run_id!))}>{busy ? <LoaderCircle className="spin" size={16} /> : <Play size={16} fill="currentColor" />}{t('project.continue')}</button>}
     {continuable && project && onResume && task.run_id && <button className="primary-action" type="button" disabled={busy || !canContinue} onClick={() => { onBeforeContinue?.(); void action(() => onResume(project, task.run_id!)); }}>{busy ? <LoaderCircle className="spin" size={16} /> : <Play size={16} fill="currentColor" />}{t('project.continue')}</button>}

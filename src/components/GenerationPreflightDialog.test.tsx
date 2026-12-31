@@ -21,6 +21,48 @@ it('submits the remaining small-image warning once', async () => {
   expect(finish).toHaveBeenCalledTimes(1);
   expect(finish.mock.calls[0][0]).toEqual({ [`${draft.id}:smallImages`]: 'accepted' });
 });
+it.each(['input', 'device', 'checking', 'missing', 'ready'] as const)('offers changing the draft only when VGGT eligibility is ready: %s', async eligibility => {
+  const change = vi.fn();
+  const manage = vi.fn();
+  const questions = collectPreflightQuestions([draft]);
+  await act(async () => root.render(<LanguageProvider><GenerationPreflightDialog
+    session={{ questions, finalLabel: '开始生成', resolve: finish }} onFinish={finish}
+    eligibility={() => ({ state: eligibility, reason: '含透明通道' })} onSelectVggt={change} onManageVggt={manage} /></LanguageProvider>));
+  const switchEngine = container.querySelector<HTMLButtonElement>('.use-vggt');
+  expect(container.textContent).toContain('VGGT-μ');
+  expect(button().disabled).toBe(true);
+  if (eligibility === 'ready') {
+    expect(container.querySelectorAll('.preflight-vggt li')).toHaveLength(3);
+    expect(container.textContent).toContain('重建质量选「平衡」');
+    await act(async () => switchEngine!.click());
+    expect(finish).toHaveBeenCalledWith(null);
+    expect(change).toHaveBeenCalledWith(questions[0]);
+  } else {
+    expect(switchEngine).toBeNull();
+    expect(container.querySelectorAll('.preflight-vggt li')).toHaveLength(0);
+    if (eligibility === 'input') expect(container.textContent).toContain('含透明通道');
+    expect(change).not.toHaveBeenCalled();
+    expect(finish).not.toHaveBeenCalled();
+    const open = container.querySelector<HTMLButtonElement>('.manage-vggt');
+    if (eligibility === 'missing') {
+      await act(async () => open!.click());
+      expect(finish).toHaveBeenCalledWith(null);
+      expect(manage).toHaveBeenCalledOnce();
+      expect(change).not.toHaveBeenCalled();
+    } else expect(open).toBeNull();
+  }
+});
+
+it('does not suggest switching again or skip confirmation when VGGT is already selected', async () => {
+  const next = { ...draft, engineSettings: { custom: true, sfm: 'vggt-mu' as const, trainer: 'brush' as const, args: {} } };
+  await act(async () => root.render(<LanguageProvider><GenerationPreflightDialog
+    session={{ questions: collectPreflightQuestions([next]), finalLabel: '开始生成', resolve: finish }} onFinish={finish}
+    eligibility={() => ({ state: 'ready' })} onSelectVggt={vi.fn()} /></LanguageProvider>));
+  expect(container.textContent).toContain('已选择 VGGT-μ');
+  expect(container.querySelector('.use-vggt')).toBeNull();
+  expect(button().disabled).toBe(true);
+});
+
 it('Esc cancels without submitting any partial answer and traps keyboard focus', async () => {
   await render();
   const dialog = container.querySelector<HTMLElement>('[role="dialog"]')!;

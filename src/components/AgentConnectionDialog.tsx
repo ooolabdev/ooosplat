@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Bot, Check, Copy, LoaderCircle, X } from 'lucide-react';
 import codex from '../../assets/agents/codex.svg';
 import claude from '../../assets/agents/claude-code';
@@ -47,6 +47,31 @@ async function copyText(field: HTMLTextAreaElement) {
   }
 }
 
+const collapsedHeight = 236;
+
+function scrollPrompt(event: KeyboardEvent<HTMLTextAreaElement>, expanded: boolean) {
+  const { key, currentTarget: field } = event;
+  if (event.altKey || event.shiftKey || event.nativeEvent.isComposing) return;
+  const jump = (event.ctrlKey || event.metaKey) && (key === 'Home' || key === 'End');
+  if (!jump && key !== 'PageDown' && key !== 'PageUp') return;
+
+  // Read-only textareas in WebView2 may move the caret without scrolling.
+  // Once expanded, the dialog is the only remaining scroll container.
+  const scroller = !expanded && field.scrollHeight > field.clientHeight
+    ? field : field.closest('dialog') ?? field;
+  const max = scroller.scrollHeight - scroller.clientHeight;
+  if (!jump && max <= 0) return;
+  event.preventDefault();
+  if (jump) {
+    const position = key === 'End' ? field.value.length : 0;
+    field.setSelectionRange(position, position);
+    scroller.scrollTop = key === 'End' ? max : 0;
+  } else {
+    const page = Math.max(1, scroller.clientHeight - 24);
+    scroller.scrollTop = Math.min(max, Math.max(0, scroller.scrollTop + (key === 'PageDown' ? page : -page)));
+  }
+}
+
 function Prompt({ client, onCheck, onClose, busy }: {
   client: Target; onCheck: (client: AgentClient) => Promise<string | null>; onClose: () => void; busy: boolean;
 }) {
@@ -55,6 +80,9 @@ function Prompt({ client, onCheck, onClose, busy }: {
   const [retry, setRetry] = useState(0);
   const [copy, setCopy] = useState<'idle' | 'ok' | 'select'>('idle');
   const [checked, setChecked] = useState<string | null>();
+  const [overflow, setOverflow] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const fieldId = useId();
   const field = useRef<HTMLTextAreaElement>(null);
   const other = client === 'other';
   useEffect(() => {
@@ -71,10 +99,49 @@ function Prompt({ client, onCheck, onClose, busy }: {
   useLayoutEffect(() => {
     const el = field.current;
     if (!el) return;
-    el.style.height = '0px';
-    el.style.height = Math.min(236, el.scrollHeight + 1) + 'px';
-    if (copy === 'select') { el.focus(); el.select(); }
-  }, [guide, zh, copy]);
+    let width: number | undefined;
+    const measure = () => {
+      if (el.offsetWidth === width) return;
+      width = el.offsetWidth;
+      const top = el.scrollTop;
+      const dialog = el.closest('dialog');
+      const dialogTop = dialog?.scrollTop ?? 0;
+      const atEnd = dialog && dialogTop > 0 && dialog.scrollHeight - dialog.clientHeight - dialogTop <= 1;
+      el.style.overflowY = 'hidden';
+      el.style.height = '0px';
+      const full = el.scrollHeight;
+      el.style.height = (expanded ? full + 1 : Math.min(collapsedHeight, full + 1)) + 'px';
+      // Growing the dialog can add an outer scrollbar and wrap another line.
+      const clipped = el.scrollHeight > el.clientHeight;
+      if (expanded && clipped) el.style.height = (el.scrollHeight + 1) + 'px';
+      el.style.overflowY = 'auto';
+      el.scrollTop = top;
+      // Measuring at zero height can temporarily clamp the outer scrollTop.
+      // Keep a reader who just pressed End at the bottom after re-wrapping.
+      if (dialog) dialog.scrollTop = atEnd ? dialog.scrollHeight - dialog.clientHeight : dialogTop;
+      setOverflow(full > collapsedHeight || clipped);
+      if (full <= collapsedHeight && !clipped) setExpanded(false);
+    };
+    measure();
+    // A scrollbar can change the text width as the modal opens. Resize after
+    // the observer delivery, not inside it: WebView2 otherwise reports a loop.
+    let frame: number | undefined;
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
+      if (width === el.offsetWidth || frame !== undefined) return;
+      frame = requestAnimationFrame(() => {
+        frame = undefined;
+        measure();
+      });
+    });
+    observer?.observe(el);
+    return () => {
+      observer?.disconnect();
+      if (frame !== undefined) cancelAnimationFrame(frame);
+    };
+  }, [guide, client, zh, expanded]);
+  useLayoutEffect(() => {
+    if (copy === 'select') { field.current?.focus(); field.current?.select(); }
+  }, [copy]);
   const done = other || checked === null;
   return <>
     <p>{other ? (zh ? '在支持本机操作的客户端中新建会话，粘贴并发送下面的提示词。'
@@ -85,9 +152,16 @@ function Prompt({ client, onCheck, onClose, busy }: {
       <p>{zh ? '无法生成接入提示词。请检查接入目录和写入权限后重试。' : 'Could not prepare the prompt. Check the setup folder and write permissions, then try again.'}</p>
       <button className="agent-btn" onClick={() => { setGuide(undefined); setRetry(n => n + 1); }}>{zh ? '重试' : 'Retry'}</button>
     </div> : <div className="agent-prompt">
-      <textarea ref={field} readOnly spellCheck={false} aria-label={zh ? '接入提示词' : 'Setup prompt'}
+      <textarea id={fieldId} ref={field} readOnly spellCheck={false} aria-label={zh ? '接入提示词' : 'Setup prompt'} onKeyDown={event => scrollPrompt(event, expanded)}
         value={guide ? prompt(client, zh, guide) : zh ? '正在生成接入提示词…' : 'Preparing the setup prompt…'} />
       <div className="agent-copy">
+        {guide && overflow && <button type="button" className="agent-plain" data-agent-action="expand"
+          aria-controls={fieldId} aria-expanded={expanded} onClick={() => {
+            if (!expanded) field.current?.focus({ preventScroll: true });
+            setExpanded(!expanded);
+          }}>
+          {expanded ? (zh ? '收起全文' : 'Collapse prompt') : (zh ? '展开全文' : 'Show full prompt')}
+        </button>}
         <span role="status">{copy === 'ok' ? (zh ? '请粘贴到新会话中。' : 'Paste into a new conversation.')
           : copy === 'select' ? (zh ? '已选中文本，请手动复制。' : 'Text selected. Copy it manually.') : null}</span>
         <button disabled={!guide} className={copy === 'ok' ? 'agent-btn copied' : 'agent-btn primary'} data-agent-action="copy"
@@ -107,8 +181,9 @@ function Prompt({ client, onCheck, onClose, busy }: {
           : 'Check the OOOSplat version and control mode in another new conversation.')
           : (zh ? '收到回复后再验证，无需切换接管模式。' : 'Verify after the reply. No change of control is needed.'))}</p>
       </div>
-      <button className={done ? 'agent-btn primary' : 'agent-btn'} disabled={busy || (!done && !guide)}
+      <button className={done ? 'agent-btn primary' : 'agent-btn'} disabled={!done && !guide} aria-disabled={busy || undefined}
         data-agent-action={done ? 'done' : 'check'} onClick={async () => {
+          if (busy) return;
           if (done) onClose();
           else setChecked(await onCheck(client));
         }}>
@@ -133,12 +208,14 @@ export function AgentConnectionDialog({ request, busy, onClose, onCheck, onConfi
   useLayoutEffect(() => {
     const node = dialog.current!;
     const previous = document.activeElement;
+    const row = previous?.closest('[data-agent-client]');
     if (node.showModal) node.showModal();
     else node.open = true;
     node.querySelector<HTMLButtonElement>('.agent-dialog-foot button')?.focus();
     return () => {
       node.close?.();
       if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
+      else row?.querySelector<HTMLButtonElement>('[data-agent-action="more"]:enabled')?.focus({ preventScroll: true });
     };
   }, []);
   return <dialog ref={dialog} className={`agent-dialog ${kind}`} aria-labelledby={title}

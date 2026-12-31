@@ -1,0 +1,10 @@
+diff --git a/setup.py b/setup.py
+index 813ff56..029fe82 100644
+--- a/setup.py
++++ b/setup.py
+@@ -99 +99 @@ context_source, loader_source = package / "interface/context.cpp", package / "in
+-files = [*package.rglob("*"), *viewer.glob("*"), *viewer.glob("third_party/**/*")]
++files = [*package.rglob("*")]
+@@ -137 +137 @@ setup(name="instantgs", packages=["instantgs"],
+-      cmdclass={"build_ext": BuildWithViewer})
++      cmdclass={"build_ext": BuildExtension})

@@ -52,6 +52,14 @@ function compose(custom: CustomMaskSource | null, recipe: MaskRecipe | null): Ma
   return custom ? { kind: 'combined', custom, recipe } : { kind: 'ai', recipe };
 }
 
+/** In the two-layer editor a local inversion never changes layer ownership. */
+export function assignAiLayers(current: MaterialMasks, background: MaskRecipe | null, foreground: MaskRecipe | null): MaterialMasks {
+  return {
+    background: compose(customLayer(current.background), background),
+    foreground: compose(customLayer(current.foreground), foreground),
+  };
+}
+
 export function assignMaterialMask(current: MaterialMasks, role: MaskRole, source: MaskSource | null): MaterialMasks {
   if (source && 'recipe' in source) return { ...current, [role]: compose(customLayer(source) ?? customLayer(current[role]), source.recipe) };
   const other = role === 'background' ? 'foreground' : 'background';
@@ -63,19 +71,6 @@ export function assignMaterialMask(current: MaterialMasks, role: MaskRole, sourc
     [role]: compose(source, aiLayer(current[role])),
     [other]: moved ? compose(null, aiLayer(current[other])) : current[other],
   };
-}
-
-/** Leaving one editor cannot silently delete a layer owned by the other.
- * The AI editor always uses its starting polarity. When switching the group
- * role, convert each frame prompt too; brush strokes already mean keep/drop. */
-export function assignAiMask(current: MaterialMasks, role: MaskRole, recipe: MaskRecipe | null): MaterialMasks {
-  const other = role === 'background' ? 'foreground' : 'background';
-  if (recipe?.inverted && (recipe.automatic || recipe.target) && !aiLayer(current[other])) {
-    const moved = { ...recipe, inverted: false,
-      overrides: recipe.overrides?.map(view => ({ ...view, inverted: !view.inverted })) };
-    return { ...current, [role]: customLayer(current[role]), [other]: compose(customLayer(current[other]), moved) };
-  }
-  return { ...current, [role]: compose(customLayer(current[role]), recipe) };
 }
 
 /** An explicit selection must be acknowledged by the inspection. In particular,

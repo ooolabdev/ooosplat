@@ -9,14 +9,13 @@ import { stopPreview } from './useMaskView';
 import { ready } from './useMaskRecipe';
 
 export function useMaskSelection(material:PreviewSource, session:string, frame:number, target:MaskTarget,
-    foreground:boolean, active:boolean, report:(e:unknown)=>void) {
-  const key=frame+':'+targetKey({...target,inverted:false});
-  const cache=useRef(new Map<string,MaskPixels>());
+    foreground:boolean, active:boolean, report:(e:unknown)=>void, cache: Map<string, MaskPixels>) {
+  const key=JSON.stringify([session, frame, foreground, targetKey({...target,inverted:false})]);
   const pending=useRef<string|null>(null);
   const [busy,setBusy]=useState(false);
   const [pendingInstall, setInstall]=useState(false);
-  const [revision,bump]=useState(0);
-  const available=cache.current.get(key);
+  const [,bump]=useState(0);
+  const available=cache.get(key);
   function cancel() {
     const id=pending.current;
     pending.current=null;
@@ -36,9 +35,8 @@ export function useMaskSelection(material:PreviewSource, session:string, frame:n
       if(!installed)return;
       const image=await fetchSelection(material,session,id,frame,target,foreground,true);
       if(id!==pending.current)return;
-      const recent=cache.current;
-      recent.set(key,image);
-      if(recent.size>7)recent.delete(recent.keys().next().value!);
+      cache.set(key,image);
+      if(cache.size>7)cache.delete(cache.keys().next().value!);
       bump(n=>n+1);
     } catch(e) {
       if(id===pending.current)report(e);
@@ -51,6 +49,6 @@ export function useMaskSelection(material:PreviewSource, session:string, frame:n
     if(!active || available || !ready(target))return;
     const timer=setTimeout(()=>void generate(false),target.target && !target.shadows ? 450:140);
     return ()=>{clearTimeout(timer);cancel();};
-  },[key,active,session,revision]);
+  },[key,active,available]);
   return { mask:available,busy,pendingInstall,cancel,generate:()=>generate(true) };
 }

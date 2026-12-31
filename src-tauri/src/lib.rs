@@ -4,6 +4,7 @@ mod agent_integrations;
 mod appearance;
 mod auxiliary_log;
 pub mod commands;
+mod components;
 pub mod desktop;
 pub mod diagnostics;
 pub mod engines;
@@ -71,6 +72,7 @@ mod windows_manifest_tests {
 }
 
 pub fn run_app() {
+    let started = std::time::Instant::now();
     #[cfg(feature = "e2e")]
     testing::initialize().expect("an isolated E2E scenario is required");
     let builder = tauri::Builder::default();
@@ -128,9 +130,10 @@ pub fn run_app() {
                 }
             }
         })
-        .setup(|app| {
+        .setup(move |app| {
             use tauri::Manager;
             auxiliary_log::initialize();
+            auxiliary_log::record("startup_window", "setup", started.elapsed());
             appearance::initialize(app)?;
             let tasks = app.state::<commands::PipelineController>().inner().clone();
             tasks.attach(app.handle().clone());
@@ -145,18 +148,29 @@ pub fn run_app() {
                 }
             });
             tauri::async_runtime::spawn(async move {
+                let registry = std::time::Instant::now();
                 if let Err(e) = tasks.initialize().await {
+                    auxiliary_log::record("startup_registry", "failed", registry.elapsed());
                     tracing::error!(code=%e.code,"Task registry initialization failed");
                     return;
                 }
+                auxiliary_log::record("startup_registry", "ready", registry.elapsed());
+                let projects = std::time::Instant::now();
                 if let Err(e) = tasks.import_projects().await {
+                    auxiliary_log::record("startup_projects", "partial", projects.elapsed());
                     tracing::warn!(code=%e.code,"Some legacy projects could not be imported");
+                } else {
+                    auxiliary_log::record("startup_projects", "ready", projects.elapsed());
                 }
+                let receipts = std::time::Instant::now();
                 if let Err(e) = tasks.operations.load(&tasks).await {
+                    auxiliary_log::record("startup_receipts", "failed", receipts.elapsed());
                     tracing::error!(code=%e.code,"Could not restore operation receipts");
                     return;
                 }
+                auxiliary_log::record("startup_receipts", "ready", receipts.elapsed());
                 tasks.control.ready();
+                auxiliary_log::record("startup_recovery", "ready", started.elapsed());
                 tasks.spawn_review_expiry();
                 agent_integrations::refresh_managed();
                 if let Ok(settings) = project::catalog::load_settings().await {
@@ -198,6 +212,14 @@ pub fn run_app() {
             testing::lifecycle::e2e_deliver_late,
             commands::classify_material_paths,
             mask_models::desktop_mask_models,
+            components::component_catalog,
+            components::open_component_share,
+            components::scan_component_packages,
+            components::import_component_packages,
+            components::manage_component,
+            components::pause_component,
+            desktop::cli::compose::start_engine_project,
+            desktop::cli::retrain::start_project_retraining,
             mask_models::install_mask_model,
             mask_models::pause_mask_model,
             mask_models::remove_mask_model,
@@ -245,6 +267,7 @@ pub fn run_app() {
             commands::get_app_runtime_status,
             commands::open_project_location,
             commands::export_ply,
+            commands::get_startup_projects,
             commands::get_project_overview,
             commands::get_project_task_detail,
             imports::select_gaussian_import_source,

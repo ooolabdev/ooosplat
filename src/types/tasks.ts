@@ -138,19 +138,35 @@ function mergeRuns(previous: SharedTask | undefined, incoming: SharedTask) {
 
 /** Revisions are monotonic across executions; a delayed snapshot cannot undo a newer event. */
 export function mergeTask(tasks: Record<string, SharedTask>, incoming: SharedTask): Record<string, SharedTask> {
-  const previous = tasks[incoming.task_id];
+  return mergeTaskSnapshot(tasks, [incoming]);
+}
+
+/** Apply a snapshot in order, copying the task index at most once. */
+export function mergeTaskSnapshot(tasks: Record<string, SharedTask>, snapshot: readonly SharedTask[]) {
+  let result = tasks;
+  for (const incoming of snapshot) {
+    const previous = result[incoming.task_id];
+    const merged = mergeRecord(previous, incoming);
+    if (merged === previous) continue;
+    if (result === tasks) result = { ...tasks };
+    result[incoming.task_id] = merged;
+  }
+  return result;
+}
+
+function mergeRecord(previous: SharedTask | undefined, incoming: SharedTask): SharedTask {
   const sameRun = previous != null && previous.run_id === incoming.run_id;
   if (sameRun && previous.operation && incoming.operation && previous.operation.id === incoming.operation.id
-    && (previous.operation.sourceId ?? null) !== (incoming.operation.sourceId ?? null)) return tasks;
+    && (previous.operation.sourceId ?? null) !== (incoming.operation.sourceId ?? null)) return previous;
   const history = mergeActivityEvents(sameRun ? previous.recent_events : [], incoming.recent_events ?? [],
     { taskId: incoming.task_id, runId: incoming.run_id, allowUnbound: true });
   const runs = mergeRuns(previous, incoming);
-  if ((previous?.revision ?? -1) >= incoming.revision) {
+  if (previous && previous.revision >= incoming.revision) {
     // An old snapshot may fill a history gap, but cannot rewind status or
     // contribute events from an obsolete execution.
     const review = sameRun && previous.revision === incoming.revision && previous.review === undefined ? incoming.review : previous?.review;
     return sameRun && (history !== previous.recent_events || runs !== previous.runs || review !== previous.review)
-      ? { ...tasks, [incoming.task_id]: { ...previous, runs, review, recent_events: history } } : tasks;
+      ? { ...previous, runs, review, recent_events: history } : previous;
   }
   const observed = retainOperationProgress(sameRun ? { ...previous, taskId: previous.task_id, runId: previous.run_id, value: previous.progress } : null,
     { ...incoming, taskId: incoming.task_id, runId: incoming.run_id, value: incoming.progress });
@@ -164,5 +180,5 @@ export function mergeTask(tasks: Record<string, SharedTask>, incoming: SharedTas
     recent_events: history,
     dropped_event_count: incoming.dropped_event_count ?? (sameRun ? previous.dropped_event_count : 0),
   };
-  return { ...tasks, [incoming.task_id]: task };
+  return task;
 }

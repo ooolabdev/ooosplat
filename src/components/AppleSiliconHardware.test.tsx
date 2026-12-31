@@ -143,7 +143,7 @@ it("keeps the chip, reconstruction and Metal stages while only the optional reso
   expect(assistance().textContent).toContain("正在检测辅助能力");
   expect(assistance().textContent).not.toContain("正在检查辅助资源");
   await renderPanel({ capability: null, checking: false, modelState: "invalid", onRefresh });
-  expect(assistance().textContent).toContain("辅助模型资源校验失败");
+  expect(assistance().textContent).toContain("模型资源不完整");
   expect(host.querySelector(".apple-device strong")?.textContent).toBe(chip.name);
   expect(host.querySelector("dl dd")?.textContent).toBe("CPU");
   expect(host.textContent).toContain("GPU · Metal");

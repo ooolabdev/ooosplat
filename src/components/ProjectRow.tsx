@@ -1,8 +1,8 @@
-import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Check, Eye, Film, LoaderCircle, MapPin, Pencil, Play, Trash2, X } from 'lucide-react';
 import { localizePipelineMessage, useI18n, type TranslationKey } from '../i18n';
 import { isRenameShortcut, nameError } from '../app/projectAliases';
-import { taskAwaitingAgent, taskBasename, taskFormatBytes, taskStatusLabel } from '../app/taskPresentation';
+import { taskAwaitingAgent, taskBasename, taskFormatBytes, taskProjectSummary, taskStatusLabel } from '../app/taskPresentation';
 import { useTaskElapsed } from '../app/useTaskElapsed';
 import { displayPath } from '../lib/displayPath';
 import { taskFailureContext } from '../lib/pipelineError';
@@ -13,10 +13,13 @@ import { GenerationNotices } from './InputAdoptionWarning';
 import type { ExecutionRecord } from '../app/executionHistory';
 import { useExecutionLabels } from './DesktopControl';
 import { RowAgent } from './NewTaskRow';
+import { ProjectState } from './ProjectState';
+import { ProjectTierLine } from './ProjectTier';
 import { elapsedBetween } from './TaskHistory';
 
 interface Props {
   project: ProjectSummary | null;
+  customTraining?: boolean;
   task?: SharedTask;
   activity?: ExecutionRecord;
   alias?: string | null;
@@ -40,6 +43,43 @@ interface Props {
   onReveal: (project: ProjectSummary) => void;
   onDelete: (project: ProjectSummary) => void;
 }
+
+type RowActions = Pick<Props, 'onSelect' | 'onPreview' | 'onReshoot' | 'onResume' | 'onReveal' | 'onDelete'> & {
+  selectTask: (taskId: string) => void;
+  edit: (projectId: string, taskId: string | undefined, editing: boolean) => void;
+  save: (projectId: string, name: string | null) => boolean;
+};
+
+/** One dispatcher for the whole library. Only event handlers consult the ref;
+ * a retained row must still use the latest control revision and selection. */
+export function useRowActions(actions: RowActions) {
+  const current = useRef(actions);
+  useLayoutEffect(() => { current.current = actions; });
+  return current;
+}
+
+type LibraryProps = Omit<Props, keyof RowActions | 'onSelectTask' | 'rename'> & {
+  actions: ReturnType<typeof useRowActions>;
+  editing: boolean;
+  canRename: boolean;
+};
+
+export const LibraryRow = memo(function LibraryRow({actions, editing, canRename, project, task, ...props}: LibraryProps) {
+  const summary = task ? taskProjectSummary(task, project) : project;
+  return <ProjectRow {...props} task={task} project={summary}
+    rename={summary && canRename && summary.status !== 'running' ? {
+      editing,
+      setEditing: value => actions.current.edit(summary.id, task?.task_id, value),
+      save: name => actions.current.save(summary.id, name),
+    } : undefined}
+    onSelect={item => actions.current.onSelect(item)}
+    onSelectTask={task ? () => actions.current.selectTask(task.task_id) : undefined}
+    onPreview={item => actions.current.onPreview(item)}
+    onReshoot={item => actions.current.onReshoot(item)}
+    onResume={(item, run) => actions.current.onResume(item, run)}
+    onReveal={item => actions.current.onReveal(item)}
+    onDelete={item => actions.current.onDelete(item)} />;
+});
 
 function RecordNameEditor({ name, original, save, close }: {
   name: string;
@@ -97,7 +137,10 @@ function RecordNameEditor({ name, original, save, close }: {
 }
 
 /** The original project row, also used for submitted tasks before project creation. */
-export function ProjectRow({ project, task, activity, alias, rename, selected, busy, readOnly, previewing, previewDisabled, deleting, revealing, onSelect, onSelectTask, onPreview, onReshoot, onResume, onReveal, onDelete }: Props) {
+export function ProjectRow({
+  project, task, customTraining, activity: latest, alias, rename, selected, busy, readOnly, previewing,
+  previewDisabled, deleting, revealing, onSelect, onSelectTask, onPreview, onReshoot, onResume, onReveal, onDelete,
+}: Props) {
   const { locale, t, formatDate, formatDuration, formatNumber } = useI18n();
   const labels = useExecutionLabels();
   const steps = project?.taskKind === 'steps';
@@ -107,13 +150,16 @@ export function ProjectRow({ project, task, activity, alias, rename, selected, b
     : project && (adopted || steps) ? project.status : task?.status ?? project?.status ?? 'created';
   const published = status === 'completed' && !!project?.finalPly;
   const stepOnly = steps && !adopted && !published;
+  const activity = latest?.projectId === (project?.id ?? task?.project_id) ? latest : undefined;
   const working = activity?.operationId && ['preparing', 'running', 'cancelling'].includes(activity.status ?? '') ? activity : null;
+  const manualRun = working?.manualGeneration && working.projectId ? working : null;
   const active = task ? taskIsActive(task) : status === 'running';
   const locked = readOnly || active || !!working || deleting;
   const taskElapsed = useTaskElapsed(task);
   // Only the original generation owns the preset, elapsed time and warnings.
   const original = !steps && !adopted && !imported;
-  const quality = original ? task?.custom_training ? 'custom' : task?.quality ?? project?.quality : null;
+  const quality = !imported && (customTraining || (original && task?.custom_training)) ? 'custom'
+    : original ? task?.quality ?? project?.quality : null;
   const duration = stepOnly && activity ? elapsedBetween(activity)
     : original ? (task?.run_id ? taskElapsed : project?.durationMs) : null;
   const date = stepOnly ? activity?.endedAt ?? activity?.startedAt ?? project?.createdAt
@@ -125,9 +171,9 @@ export function ProjectRow({ project, task, activity, alias, rename, selected, b
   const format = activity?.imageFormat ?? activity?.format;
   const failure = published && adopted ? null : stepOnly ? activity?.error ?? project?.failureMessage
     : original && task ? task.error?.message : project?.failureMessage;
-  const stepTone = working ? 'running' : activity?.status === 'completed' && activity.kind === 'training'
-    ? 'waiting' : activity?.status ?? 'preparing';
-  const tone = stepOnly ? stepTone : active && !published ? 'running' : status;
+  const stepStatus = activity?.status === 'completed' && activity.kind === 'training'
+    ? 'waiting' : activity?.status ?? 'standby';
+  const progress = manualRun || stepOnly ? working?.progress : task?.display_progress ?? task?.estimated_progress ?? working?.progress;
   const matchesResult = stepOnly || (original && !!task) ||
     (adopted && activity?.status === 'completed' && activity.artifactId === project?.adoptedArtifactId);
   // Continuation validates the project in the shared service without an extra detail read.
@@ -161,7 +207,6 @@ export function ProjectRow({ project, task, activity, alias, rename, selected, b
   }}>
     <div className="project-row-main">
       <div className="project-title-line">
-        <span className={`project-status ${tone}`} />
         {editor?.editing && project
           ? <RecordNameEditor key={project.id} name={title} original={project.name} save={editor.save} close={focusTitle => {
             restoreFocus.current = focusTitle;
@@ -173,15 +218,18 @@ export function ProjectRow({ project, task, activity, alias, rename, selected, b
             {editor && <button type="button" className="record-rename" aria-label={t('project.rename')} title={t('project.rename')}
               onClick={event => { event.stopPropagation(); editor.setEditing(true); }}><Pencil size={14} /></button>}
           </>}
-        <span className="status-copy">{stepOnly ? labels.stepStatus(activity) : taskStatusLabel(locale, status, taskAwaitingAgent(task))}</span>
+        {!working && <RowAgent task={original ? task : undefined} activity={matchesResult ? activity : undefined} />}
+        <ProjectState className="status-copy" status={manualRun?.status ?? (stepOnly ? stepStatus : status)} progress={progress}
+          label={manualRun ? labels.status(manualRun.status)
+            : stepOnly ? labels.stepStatus(activity) : taskStatusLabel(locale, status, taskAwaitingAgent(task))} />
       </div>
       <p className="project-path" title={visiblePath}>{visiblePath}</p>
-      {working ? <div className="project-activity" role="status">
-        <LoaderCircle className="spin" size={13} />
+      {working && <div className="project-activity" role="status">
+        {!manualRun && <LoaderCircle className="spin" size={13} />}
         <RowAgent activity={working} />
         <span>{stepName}</span>
         {Number.isFinite(working.progress) && <strong>{labels.progress(working)}</strong>}
-      </div> : <RowAgent task={original ? task : undefined} activity={matchesResult ? activity : undefined} />}
+      </div>}
       {failure && <p className="project-failure"><CompactError message={failure} context={original ? taskFailureContext(task?.error) : undefined} /></p>}
       {original && <GenerationNotices project={project} warning={task?.result?.warning} />}
     </div>
@@ -200,6 +248,7 @@ export function ProjectRow({ project, task, activity, alias, rename, selected, b
       {canResume && <button className="resume-link" type="button" disabled={busy || locked} onClick={event => { event.stopPropagation(); select(); onResume(project, task?.run_id ?? undefined); }}><Play size={14} fill="currentColor" />{t('project.continue')}</button>}
       <button type="button" disabled={revealing} onClick={event => { event.stopPropagation(); select(); onReveal(project); }}>{revealing ? <LoaderCircle className="spin" size={14} /> : <MapPin size={14} />}{t('project.reveal')}</button>
       <button className="danger-link" type="button" disabled={busy || locked} onClick={event => { event.stopPropagation(); onDelete(project); }}>{deleting ? <LoaderCircle className="spin" size={14} /> : <Trash2 size={14} />}{t('project.delete')}</button>
+      {stepOnly && quality && <ProjectTierLine quality={quality} />}
     </div>}
   </article>;
 }

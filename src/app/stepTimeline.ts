@@ -149,15 +149,39 @@ export interface TimelineInput {
 export function timelineSteps({ records, current, events, stage, imported, previous }: TimelineInput): TimelineStep[] {
   const rows = [...records].reverse();
   if (current && !rows.some(row => row.key === current.key)) rows.push(current);
+  // A stop remains in the run journal. Once this task has actually passed it,
+  // its node is no longer an outstanding decision. A receipt, failed admission
+  // or work on another task in the same project is not evidence of a resume.
+  const resumed = new Set<string>();
+  const advanced = new Set<string>();
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (row.operationId || !row.taskId || !row.runId) continue;
+    const task = row.projectId + ':' + row.taskId;
+    if (row.status === 'waiting' && advanced.has(task)) resumed.add(row.key);
+    if (row.status === 'completed' || row.status === 'waiting' ||
+        row.boundaries?.length || row.eventStages?.length) advanced.add(task);
+  }
   return rows.flatMap(record => {
-    if (record.operationId) return [{
-      key: record.key, stage: record.kind, record, status: record.status,
-      startedAt: record.startedAt, endedAt: record.endedAt, terminal: true, progress: record.progress ?? undefined,
-    }] as TimelineStep[];
+    if (record.operationId) {
+      const step: TimelineStep = {
+        key: record.key, stage: record.kind, record, status: record.status,
+        startedAt: record.startedAt, endedAt: record.endedAt, terminal: true, progress: record.progress ?? undefined,
+      };
+      // One operation, two real boundaries. Older receipts have no publication
+      // timestamp, so keep their measured duration on the single training row.
+      const boundary = record.publicationStartedAt;
+      if (record.manualGeneration && record.kind === 'training' && boundary) return [
+        { ...step, status: 'completed' as const, terminal: false, endedAt: boundary, progress: 100 },
+        { ...step, key: `${step.key}:publish`, stage: 'exporting', startedAt: boundary, progress: undefined },
+      ];
+      return [step];
+    }
     const selected = record.key === current?.key;
     const saved = previous?.get(record.key);
     const steps = runSteps(saved?.length ? { ...record, boundaries: saved } : record,
       selected ? events : [], selected ? stage : undefined, imported);
+    if (resumed.has(record.key) && steps.length) steps[steps.length - 1].status = 'completed';
     if (selected && record.status !== 'completed') {
       const last = steps.at(-1)?.stage;
       const index = last === 'masks' ? 1 : last === 'imported' ? 4 : phases.indexOf(last ?? '');

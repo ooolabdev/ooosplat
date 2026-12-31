@@ -33,7 +33,11 @@ fn mcp_http_dispatch_has_a_bounded_inline_state() {
 /// contracts against real structuredContent. Select the successful branch for
 /// a successful call: a failed *task* is still a successful status response,
 /// and must not escape validation through the generic tool-error branch.
-fn check_schema(schema: &Value, value: &Value, path: &str) -> std::result::Result<(), String> {
+pub(super) fn check_schema(
+    schema: &Value,
+    value: &Value,
+    path: &str,
+) -> std::result::Result<(), String> {
     let fail = |reason: &str| Err(format!("{path}: {reason}; value={value}"));
     if let Some(types) = schema.get("type") {
         let matches = |kind: &Value| match kind.as_str() {
@@ -65,6 +69,27 @@ fn check_schema(schema: &Value, value: &Value, path: &str) -> std::result::Resul
             .is_some_and(|choices| !choices.contains(value))
     {
         return fail("not an allowed value");
+    }
+    if let Some(branches) = schema["allOf"].as_array() {
+        for branch in branches {
+            check_schema(branch, value, path)?;
+        }
+    }
+    if let Some(condition) = schema.get("if") {
+        let branch = if check_schema(condition, value, path).is_ok() {
+            "then"
+        } else {
+            "else"
+        };
+        if let Some(rule) = schema.get(branch) {
+            check_schema(rule, value, path)?;
+        }
+    }
+    if schema
+        .get("not")
+        .is_some_and(|rule| check_schema(rule, value, path).is_ok())
+    {
+        return fail("forbidden combination");
     }
     for (keyword, exactly_one) in [("anyOf", false), ("oneOf", true)] {
         if let Some(branches) = schema[keyword].as_array() {
@@ -130,7 +155,7 @@ fn check_schema(schema: &Value, value: &Value, path: &str) -> std::result::Resul
     Ok(())
 }
 
-fn assert_tool_schema(tools: &[Tool], name: &str, value: &Value, error: bool) {
+pub(super) fn assert_tool_schema(tools: &[Tool], name: &str, value: &Value, error: bool) {
     let definition = tools.iter().find(|tool| tool.name == name).unwrap();
     let schema = definition.output_schema.as_ref().unwrap();
     check_schema(&schema["anyOf"][usize::from(error)], value, name)
@@ -980,8 +1005,11 @@ async fn official_client_token_free_http_smoke_and_local_request_rejections() {
     );
     let client = ().serve(transport).await.unwrap();
     let definitions = client.list_tools(None).await.unwrap();
-    assert_eq!(definitions.tools.len(), 21);
+    assert_eq!(definitions.tools.len(), 24);
     for name in [
+        "list_engine_components",
+        "start_component_project",
+        "get_component_project_status",
         "list_candidates",
         "inspect_candidate",
         "adopt_candidate",
@@ -1445,7 +1473,7 @@ fn schemas_and_annotations_match_the_tool_contracts() {
             annotation.idempotent_hint,
             Some(!matches!(
                 tool.name.as_ref(),
-                "confirm_model_export" | "decide_agent_review"
+                "confirm_model_export" | "decide_agent_review" | "start_component_project"
             ))
         );
         assert_eq!(

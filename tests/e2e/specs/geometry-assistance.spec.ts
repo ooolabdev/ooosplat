@@ -133,7 +133,7 @@ test.describe('unavailable assistance', () => {
     await app.chooseInputs();
     await expect(switchFor(app)).toHaveAttribute('aria-checked', 'false');
     await expect(switchFor(app)).toBeDisabled();
-    await expect(app.page.locator('.generation-hardware')).toContainText('未配置');
+    await expect(app.page.locator('.generation-hardware')).toContainText('模型资源不完整');
     const rejected = await app.snapshot();
     expect(rejected.tasks).toHaveLength(0);
     expect(rejected.calls.filter(c => c.operation === 'mapper' || c.operation === 'train' || c.engine === 'inference')).toHaveLength(0);
@@ -154,7 +154,7 @@ test.describe('invalid assistance manifest', () => {
     await expect(switchFor(app)).toHaveAttribute('aria-checked', 'true');
     await expect(hardware).toContainText('辅助检测未完成，请重新检测');
     await hardware.getByRole('button', { name: '重新检测', exact: true }).click();
-    await expect(hardware).toContainText('辅助模型资源校验失败');
+    await expect(hardware).toContainText('模型资源不完整');
     await expect(app.page.locator('.engine-summary')).toHaveAttribute('data-engines-ready', 'true');
     const denied = await app.snapshot();
     expect(denied.tasks).toHaveLength(0);

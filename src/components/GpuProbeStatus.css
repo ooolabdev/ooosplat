@@ -1,0 +1,18 @@
+.gpu-probe-status {
+  display: grid;
+  gap: 6px;
+  padding: 0 12px 12px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.gpu-probe-wait, .gpu-probe-issue {
+  display: flex;
+  align-items: center;
+  gap: 4px 7px;
+  flex-wrap: wrap;
+}
+.gpu-probe-wait [role="timer"] { font-variant-numeric: tabular-nums; }
+.gpu-probe-issue { color: var(--amber); }
+.gpu-probe-issue .hardware-check-again { text-align: start; }

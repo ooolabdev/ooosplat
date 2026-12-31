@@ -4,7 +4,10 @@ use super::*;
 use crate::{
     pipeline::publication::{self, PublicationIdentity, PublicationPhase, PublicationTransaction},
     project::{
-        steps::{adopt_at, create_at, validate_name},
+        steps::{
+            adopt_at, create_at, preview_history_artifact_ids, registered_history_ply_from,
+            validate_name,
+        },
         GaussianEditing, ProjectOutput,
     },
     reconstruction::{
@@ -261,6 +264,243 @@ async fn selection_survives_reopen_and_reselection_and_only_the_current_copy_can
 }
 
 #[tokio::test]
+async fn preview_history_follows_publications_once_and_verifies_only_the_requested_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (index, project) = standalone(dir.path()).await;
+    let root = &project.project_path;
+    let token = CancellationToken::new();
+    let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (first, hash_a) = training_ply(&dir.path().join("a"), 1.);
+    let (second, hash_b) = training_ply(&dir.path().join("b"), 2.);
+    let (third, hash_c) = training_ply(&dir.path().join("c"), 3.);
+    let mut latest_a = PathBuf::new();
+    for (id, path, hash) in [
+        (a, &first, &hash_a),
+        (b, &second, &hash_b),
+        (a, &first, &hash_a),
+        (c, &third, &hash_c),
+    ] {
+        adopt_at(&index, project.id, id, path, hash, &token)
+            .await
+            .unwrap();
+        if id == a {
+            let saved = read_project_metadata_at(root, project.id).await.unwrap();
+            latest_a = root.join(&saved.model);
+            assert!(!preview_history_artifact_ids(root, &saved)
+                .await
+                .contains(&a.to_string()));
+        }
+    }
+    let current = read_project_metadata_at(root, project.id).await.unwrap();
+    let before = fs::read(root.join("project.json")).unwrap();
+    // Neither an orphan version directory nor a stray generation file is
+    // evidence of publication, even if both contain valid Gaussian models.
+    let orphan = Uuid::new_v4();
+    training_ply(&root.join(format!("model-{orphan}")), 4.);
+    training_ply(root, 5.);
+    assert_eq!(
+        preview_history_artifact_ids(root, &current).await,
+        [a.to_string(), b.to_string()]
+    );
+    for invalid in [
+        "original".to_owned(),
+        format!("pinned:{orphan}"),
+        "pinned:../final.ply".to_owned(),
+        "pinned:original".to_owned(),
+        c.to_string(),
+        orphan.to_string(),
+        Uuid::nil().to_string(),
+        "../final.ply".to_owned(),
+        first.display().to_string(),
+        String::new(),
+    ] {
+        assert!(registered_history_ply_from(&index, project.id, &invalid)
+            .await
+            .is_err());
+    }
+    let pinned = registered_history_ply_from(&index, project.id, &format!("pinned:{c}"))
+        .await
+        .unwrap();
+    assert_eq!(pinned.path, root.join(&current.model));
+    drop(pinned);
+    let model = registered_history_ply_from(&index, project.id, &a.to_string())
+        .await
+        .unwrap();
+    assert_eq!(model.path, latest_a);
+    assert_eq!(model.info.splat_count, 1);
+    drop(model);
+    // A valid replacement of the same size is not the published artifact.
+    fs::copy(&second, &latest_a).unwrap();
+    assert!(
+        registered_history_ply_from(&index, project.id, &a.to_string())
+            .await
+            .is_err()
+    );
+    assert!(
+        registered_history_ply_from(&index, project.id, &b.to_string())
+            .await
+            .is_ok()
+    );
+    assert_eq!(fs::read(root.join("project.json")).unwrap(), before);
+    assert!(validate_registered_final_ply_from(&index, &latest_a)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn preview_history_stops_at_foreign_corrupt_cyclic_or_redirected_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let (index, project) = standalone(dir.path()).await;
+    let root = &project.project_path;
+    let token = CancellationToken::new();
+    let (source, hash) = training_ply(&dir.path().join("source"), 4.);
+    let first = Uuid::new_v4();
+    for id in [first, Uuid::new_v4()] {
+        adopt_at(&index, project.id, id, &source, &hash, &token)
+            .await
+            .unwrap();
+    }
+    let current = read_project_metadata_at(root, project.id).await.unwrap();
+    let backup = root
+        .join(&current.model)
+        .with_file_name("previous-project.json");
+    let saved = fs::read(&backup).unwrap();
+    let previous: ProjectMetadata = serde_json::from_slice(&saved).unwrap();
+    let mut foreign = previous.clone();
+    foreign.id = Uuid::new_v4();
+    let mut moved = previous.clone();
+    moved.project_path = dir.path().join("other");
+    for invalid in [
+        serde_json::to_vec(&foreign).unwrap(),
+        serde_json::to_vec(&moved).unwrap(),
+        serde_json::to_vec(&current).unwrap(),
+        b"{".to_vec(),
+    ] {
+        fs::write(&backup, invalid).unwrap();
+        assert!(preview_history_artifact_ids(root, &current)
+            .await
+            .is_empty());
+        assert!(
+            registered_history_ply_from(&index, project.id, &first.to_string())
+                .await
+                .is_err()
+        );
+    }
+    let target = dir.path().join("foreign.json");
+    fs::write(&target, &saved).unwrap();
+    fs::remove_file(&backup).unwrap();
+    #[cfg(windows)]
+    if let Err(error) = std::os::windows::fs::symlink_file(&target, &backup) {
+        if error.raw_os_error() == Some(1314) {
+            return;
+        }
+        panic!("{error}");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &backup).unwrap();
+    assert!(
+        registered_history_ply_from(&index, project.id, &first.to_string())
+            .await
+            .is_err()
+    );
+    fs::remove_file(&backup).unwrap();
+    fs::write(&backup, saved).unwrap();
+    let ply = root.join(&previous.model);
+    fs::remove_file(&ply).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&source, &ply).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&source, &ply).unwrap();
+    assert!(preview_history_artifact_ids(root, &current)
+        .await
+        .is_empty());
+    assert!(
+        registered_history_ply_from(&index, project.id, &first.to_string())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn preview_history_original_requires_the_committed_output_and_rejects_substitution() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = dir.path().join("index.json");
+    let root = dir.path().join("generation");
+    let (candidate, _) = training_ply(&root.join("work/brush"), 7.);
+    let original = root.join("final.ply");
+    let transaction = root.join("work").join(publication::TRANSACTION_FILE_NAME);
+    let token = CancellationToken::new();
+    let published = publication::publish_candidate(
+        &root,
+        &transaction,
+        &candidate,
+        &original,
+        ProjectOutput::default(),
+        PublicationIdentity {
+            attempt_id: "brush-0".into(),
+            ..Default::default()
+        },
+        &token,
+    )
+    .await
+    .unwrap();
+    let project = ProjectMetadata {
+        id: Uuid::new_v4(),
+        app_id: PROJECT_APP_ID.into(),
+        project_path: root.clone(),
+        status: ProjectStatus::Completed,
+        model: "final.ply".into(),
+        output: Some(published.output),
+        ..Default::default()
+    };
+    atomic_write_json(&root.join("project.json"), &project)
+        .await
+        .unwrap();
+    register_project_at(&index, project.id, &root)
+        .await
+        .unwrap();
+    let pinned = registered_history_ply_from(&index, project.id, "pinned:original")
+        .await
+        .unwrap();
+    assert_eq!(pinned.path, original);
+    let (other, hash) = training_ply(&dir.path().join("new"), 8.);
+    adopt_at(&index, project.id, Uuid::new_v4(), &other, &hash, &token)
+        .await
+        .unwrap();
+    let selected = read_project_metadata_at(&root, project.id).await.unwrap();
+    let delayed = registered_history_ply_from(&index, project.id, "pinned:original")
+        .await
+        .unwrap();
+    assert_eq!(delayed.path, pinned.path);
+    drop((pinned, delayed));
+    assert!(registered_history_ply_from(&index, project.id, "original")
+        .await
+        .is_ok());
+    let mut uncommitted = published.transaction.clone();
+    uncommitted.phase = PublicationPhase::OutputInstalled;
+    let mut redirected = published.transaction.clone();
+    // Identical bytes in a valid project-owned file still aren't the destination.
+    redirected.destination_relative_path = redirected.candidate_relative_path.clone();
+    for invalid in [uncommitted, redirected] {
+        atomic_write_json(&transaction, &invalid).await.unwrap();
+        assert!(preview_history_artifact_ids(&root, &selected)
+            .await
+            .is_empty());
+        assert!(registered_history_ply_from(&index, project.id, "original")
+            .await
+            .is_err());
+    }
+    atomic_write_json(&transaction, &published.transaction)
+        .await
+        .unwrap();
+    fs::copy(&other, &original).unwrap();
+    assert!(registered_history_ply_from(&index, project.id, "original")
+        .await
+        .is_err());
+    assert!(registered_final_ply_from(&index, project.id).await.is_ok());
+}
+
+#[tokio::test]
 async fn adopting_over_a_generation_keeps_dates_recipe_publication_and_recoverable_old_edits() {
     let dir = tempfile::tempdir().unwrap();
     let index = dir.path().join("index.json");
@@ -311,6 +551,7 @@ async fn adopting_over_a_generation_keeps_dates_recipe_publication_and_recoverab
         version: publication::PUBLICATION_VERSION,
         transaction_id: Uuid::new_v4(),
         identity: PublicationIdentity {
+            attempt_id: "brush-0".into(),
             geometry: Some(GeometryPublication {
                 version: 1,
                 raw_path: "work/raw.ply".into(),
@@ -376,6 +617,16 @@ async fn adopting_over_a_generation_keeps_dates_recipe_publication_and_recoverab
     assert!(validate_registered_final_ply_from(&index, &original)
         .await
         .is_err());
+    assert_eq!(
+        preview_history_artifact_ids(&root, &loaded).await,
+        ["original"]
+    );
+    let history = registered_history_ply_from(&index, id, "original")
+        .await
+        .unwrap();
+    assert_eq!(history.path, original);
+    drop(history);
+    assert_eq!(fs::read(&transaction_path).unwrap(), old_transaction);
     // Current edit cleanup cannot destroy the archived edit bitmap.
     crate::reconstruction::edit_mask::remove_edit_files(&root).unwrap();
     let version = model.parent().unwrap();
@@ -600,6 +851,43 @@ async fn an_older_generation_keeps_its_inferred_date_and_position_after_adoption
     assert_eq!(after[1].completed_at, before[1].completed_at);
     assert_eq!(after[1].created_at, before[1].created_at);
     assert!(published.is_file());
+    let saved = read_project_metadata_at(&root, old.id).await.unwrap();
+    assert_eq!(
+        preview_history_artifact_ids(&root, &saved).await,
+        ["original"]
+    );
+    assert_eq!(
+        registered_history_ply_from(&index, old.id, "original")
+            .await
+            .unwrap()
+            .path,
+        published
+    );
+
+    // Without a transaction, an ambiguous pair must not let a stray file
+    // replace the generation. Only a known local layout can resolve it.
+    training_ply(&root, 9.);
+    assert!(registered_history_ply_from(&index, old.id, "original")
+        .await
+        .is_err());
+    let backup = root
+        .join(&saved.model)
+        .with_file_name("previous-project.json");
+    let mut archived = old.clone();
+    archived.output_path = Some(published.clone());
+    atomic_write_json(&backup, &archived).await.unwrap();
+    assert_eq!(
+        registered_history_ply_from(&index, old.id, "original")
+            .await
+            .unwrap()
+            .path,
+        published
+    );
+    archived.output_path = Some(candidate);
+    atomic_write_json(&backup, &archived).await.unwrap();
+    assert!(registered_history_ply_from(&index, old.id, "original")
+        .await
+        .is_err());
 }
 
 #[tokio::test]

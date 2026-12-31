@@ -28,10 +28,10 @@ const DECODE_LIMIT: u64 = 512 * 1024 * 1024;
 
 mod current;
 #[cfg(test)]
-pub(crate) use current::verify_launch_limit;
+pub(crate) use current::{apply_current_budget, verify_launch_limit};
 pub(crate) use current::{
-    apply_current_budget, apply_current_budget_with_limit, calculate_current, oom_retry_enabled,
-    record_retry_limit, switch_to_sparse_initialization, verify_frozen_launch, BudgetInput,
+    apply_current_budget_with_limit, calculate_current, oom_retry_enabled, record_retry_limit,
+    switch_to_sparse_initialization, verify_frozen_launch, BudgetInput,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

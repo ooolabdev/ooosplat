@@ -17,6 +17,32 @@ describe("preview edit persistence", () => {
   });
   afterEach(() => { writer.destroy(); state().close(); });
 
+  it("refuses a forced save in a history session even if a writer was created accidentally", async () => {
+    writer.destroy();
+    state().load({ ...state().descriptor!, historyArtifactId: "original" });
+    writer = new PreviewEditPersistence("project");
+    await expect(writer.flush(true)).rejects.toThrow();
+    expect(saveGaussianTransform).not.toHaveBeenCalled();
+    expect(beginGaussianEditSave).not.toHaveBeenCalled();
+  });
+
+  it("discards an outstanding mask reservation after switching versions within one project", async () => {
+    const current = state().descriptor!;
+    let resolveSave!: (reservation: { editId: string; expectedMaskBytes: number }) => void;
+    vi.mocked(beginGaussianEditSave).mockImplementationOnce(() => new Promise(resolve => { resolveSave = resolve; }));
+    state().setSelectionMask(new Uint8Array([1]));
+    state().deleteSelection();
+    const saving = writer.flush();
+    await vi.waitFor(() => expect(beginGaussianEditSave).toHaveBeenCalledOnce());
+    state().load({ ...current, historyArtifactId: "original" });
+    state().load(current);
+    resolveSave({ editId: "old", expectedMaskBytes: 1 });
+    await expect(saving).rejects.toThrow();
+    expect(commitGaussianEditSave).not.toHaveBeenCalled();
+    expect(state().editing.revision).toBe(0);
+    expect(state().saveState).toBe("saved");
+  });
+
   it("enqueues committed input synchronously, flushes without React frames, and does not write a PLY", async () => {
     state().beginTransaction(); state().setTransformLive({ ...IDENTITY_TRANSFORM, scale: 2 }); state().commitTransaction();
     await writer.flush();

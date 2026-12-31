@@ -398,11 +398,17 @@ test.describe('photo steps and their dependencies', () => {
       expect(await cli(app, ['task', 'wait', frames.receipt.operationId])).toEqual(frames.receipt);
     });
 
-    const featureArgs = ['sfm', 'features', ...from(frames.artifact.id), ...out(app, 'f'), ...device];
+    const featureArgs = ['sfm', 'features', ...from(frames.artifact.id), ...out(app, 'f'), ...device,
+      '--max-image-size', '1536', '--max-features', '6720'];
     await preflight(app, featureArgs, 'features', [frames.artifact.id], {
+      maxImageSize: 1536, maxFeatures: 6720,
       step: 'features', compute: ['features'], inputImages: 30, reuse: [], affected: ['match', 'map', 'geometry', 'train'],
     });
     const f = await step(app, 'features', featureArgs, [frames.artifact.id], [features], legacy);
+    expect(f.result.actualParameters).toMatchObject({ maxImageSize: 1536, maxFeatures: 6720 });
+    expect(flags(f.calls[0].args)).toMatchObject({
+      '--FeatureExtraction.max_image_size': '1536', '--SiftExtraction.max_num_features': '6720',
+    });
     expect(f.result).toMatchObject({ verifiedPairs: 0, inputImages: 30, input: frames.artifact.output });
     expect(f.calls[0].inputLists?.['--image_list_path']).toEqual(names);
     const rawDb = await sha(f.result.database);
@@ -804,6 +810,8 @@ test.describe('Agent on a completed project', () => {
     await expect(aRow.locator('.project-activity')).toContainText('Agent');
     await expect(aRow.locator('.project-activity')).toContainText('Splat 训练');
     await expect(aRow.locator('.project-activity strong')).toHaveText('68.0%');
+    await expect(aRow.locator('.project-stats dd').last()).toHaveText('自定义');
+    await expect(bRow.locator('.project-stats dd').last()).toHaveText('快速');
     await expect(operationRow(app, work.operationId)).toHaveCount(0);
     await unchanged();
     await expectControlBar(app);
@@ -812,7 +820,8 @@ test.describe('Agent on a completed project', () => {
     const stop = stopAction(app);
     await expect(stop).toHaveCount(0);
     await openProjectHistory(app, a.projectId, a.taskId);
-    await expectTaskConfiguration(app, a.taskId, 'photos', 'agent');
+    await expectTaskConfiguration(app, a.taskId, 'photos', { agent: 'custom' });
+    await expect(stepTimeline(app).locator('.step-retrain')).toHaveCount(0);
     const row = operationRow(app, work.operationId);
     const details = await expandStep(row);
     await expect(stepButton(row)).toBeFocused();
@@ -866,6 +875,9 @@ test.describe('Agent on a completed project', () => {
     await expect(row).toHaveAttribute('data-status', 'cancelled');
     await expect(stepButton(row).locator('.by-agent')).toHaveText('Agent');
     const next = operationRow(app, candidate.operationId);
+    expect((await desktop(app)).operations.find(op => op.operationId === candidate.operationId)).toMatchObject({
+      kind: 'training', source: 'cli', agentCreated: true, manualGeneration: false, published: false, trainingSteps: 2400,
+    });
     await expect(stepButton(next).locator('.by-agent')).toHaveText('Agent');
     await expandStep(next);
     await expect(next.locator('.version-actions strong')).toHaveText('待采用');
@@ -881,7 +893,7 @@ test.describe('Agent on a completed project', () => {
     await expect(stats.locator('dt')).toHaveText(['PLY', '生成日期', '耗时', '档位']);
     // The adopted model must not inherit elapsed time or quality from the old generation.
     await expect(stats.locator('dd').nth(2)).toHaveText('—');
-    await expect(stats.locator('dd').nth(3)).toHaveText('—');
+    await expect(stats.locator('dd').nth(3)).toHaveText('自定义');
     await expectCleanHistory(app, a.projectId, candidate.operationId);
     await expect(runSteps(app, a, 'trainingSplats')).toHaveAttribute('data-status', 'completed');
     const switched = (await inspectProject(app, a.projectId)).project;
@@ -895,7 +907,8 @@ test.describe('Agent on a completed project', () => {
     await expect(projectRow(app, a.projectId)).toHaveCount(1);
     await expect(app.page.locator('.completed-task-group .project-row')).toHaveCount(2);
     await expect(operationRow(app, work.operationId)).toHaveAttribute('data-status', 'cancelled');
-    await expectTaskConfiguration(app, a.taskId, 'photos', 'agent');
+    await expectTaskConfiguration(app, a.taskId, 'photos', { agent: 'custom' });
+    await expect(stepTimeline(app).locator('.step-retrain')).toHaveCount(0);
     expect((await inspectProject(app, a.projectId)).operations).toContainEqual(expect.objectContaining({
       operationId: work.operationId, status: 'cancelled', current: 1632, total: 2400, progress: 68,
     }));

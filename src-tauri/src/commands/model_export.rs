@@ -386,6 +386,7 @@ pub async fn begin_gaussian_model_export(
             "A render requires a desktop camera request",
         ));
     }
+    state.ensure_writable_preview().await?;
     let work = GuiSession::reserve(&app, "export", control_revision)?;
     work.start_export(
         app.state::<super::PipelineController>().operations.clone(),
@@ -502,6 +503,9 @@ async fn reserve(
 ) -> Result<Uuid> {
     let _lifecycle = state.lifecycle.lock().await;
     let saved = reservation.target.is_some();
+    if !saved {
+        state.ensure_writable_preview().await?;
+    }
     if saved
         && state
             .edit_save

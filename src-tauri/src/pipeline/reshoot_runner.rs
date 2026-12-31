@@ -2762,11 +2762,20 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (input, database) =
             crate::reconstruction::direct_input::tests::legacy_shared_frames_fixture(root.path());
-        std::fs::write(root.path().join("project.json"), b"legacy-project").unwrap();
-        std::fs::write(root.path().join("state.json"), b"legacy-state").unwrap();
         std::fs::write(root.path().join("final.ply"), b"published").unwrap();
         let metadata = ProjectMetadata::default();
         let state = PipelineStateFile::created(Quality::Balanced);
+        // Model selection and geometry lookup read the saved metadata as well.
+        std::fs::write(
+            root.path().join("project.json"),
+            serde_json::to_vec(&metadata).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("state.json"),
+            serde_json::to_vec(&state).unwrap(),
+        )
+        .unwrap();
         let legacy_identity = crate::reconstruction::direct_input::validate_legacy_shared_frames(
             &input.images,
             &database,

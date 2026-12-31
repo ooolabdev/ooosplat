@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Bot, ChevronRight } from 'lucide-react';
+import { Bot, ChevronRight, Eye, MapPin } from 'lucide-react';
+import { trainingHistory, type TrainingSource } from '../app/trainingHistory';
 import type { ExecutionRecord } from '../app/executionHistory';
 import type { TimelineStep } from '../app/stepTimeline';
 import { taskBasename, taskFormatBytes, taskStageLabels } from '../app/taskPresentation';
@@ -40,6 +41,14 @@ export interface ProjectHistoryProps {
   revision?: number;
   canDecide: boolean;
   hasModel: boolean;
+  customTraining?: boolean;
+  retrained?: boolean;
+  engineSummary?: string;
+  onPreview?: (historyArtifactId?: string) => void;
+  onLocateModel?: () => void;
+  onCheckOutput?: () => void;
+  onRetrain?: (source: TrainingSource, record: ExecutionRecord) => void;
+  renderContinuation?: (result: StepResult, item: ExecutionRecord) => ReactNode;
   onCancel?: () => void;
   onRefresh: () => void;
 }
@@ -122,18 +131,21 @@ export function StepTimeline({ steps, selected, onSelect, history, video, render
   const [refresh, setRefresh] = useState(0);
   const resultsKey = records.some(r => r.artifactId)
     ? records.filter(r => r.artifactId || ['adopt', 'reject', 'adoptModel', 'rejectModel'].includes(r.kind))
-      .map(r => r.key + ':' + r.status).join('|') : '';
+      .map(r => r.key + ':' + r.status).join('|') : hasModel && history?.onPreview ? 'model' : '';
   useEffect(() => {
     if (!projectId || !resultsKey) return;
     let dropped = false;
     void projectStepResults(projectId).then(next => {
-      if (!dropped && next.projectId === projectId) setVersions(next);
+      if (!dropped && next?.projectId === projectId) setVersions(next);
     }).catch(() => { if (!dropped) setFailure(t('history.loadError')); });
     return () => { dropped = true; };
   }, [projectId, resultsKey, refresh, t]);
   const results = useMemo(() => new Map(
     versions?.projectId === projectId ? versions?.results.map(result => [result.operationId, result]) : [],
   ), [projectId, versions]);
+  const training = useMemo(() => trainingHistory(steps, versions?.projectId === projectId ? versions : undefined),
+    [steps, projectId, versions]);
+  const branched = training.some(node => node.rail);
   const decide = async () => {
     if (deciding.current || !confirm || revision !== confirm.request.controlRevision || !canDecide) return;
     deciding.current = true;
@@ -174,10 +186,12 @@ export function StepTimeline({ steps, selected, onSelect, history, video, render
 
   return <>
     {failure && <p className="execution-error" role="alert">{localizePipelineMessage(locale, failure)}</p>}
-    <ol className="stage-timeline project-executions" aria-label={t('history.stages')}>
+    <ol className={`stage-timeline project-executions${branched ? ' branched' : ''}`} aria-label={t('history.stages')}>
       {!steps.length && <li className="execution-empty">{t('history.noOperations')}</li>}
-      {steps.map(step => {
+      {steps.map((step, index) => {
         const item = step.record;
+        const { rail, preview, source } = training[index];
+        const again = source && history?.onRetrain && canDecide && hasModel && !busy;
         const title = labels.title(step);
         if (!item || step.status === 'pending') return <li className="pending" key={step.key} data-stage={step.stage}>
           <span /><button type="button" disabled aria-label={`${title}, ${t('step.pending')}`}><b>{title}</b></button>
@@ -187,11 +201,25 @@ export function StepTimeline({ steps, selected, onSelect, history, video, render
         const time = labels.time(step.startedAt);
         const actor = item.agentCreated ? t('step.agent') :
           item.agentCreated === false || item.source === 'gui' ? t('step.manual') : '';
-        const registered = item.operationId ? results.get(item.operationId) : undefined;
+        const publication = item.manualGeneration && step.stage === 'exporting';
+        const registered = item.operationId && !publication ? results.get(item.operationId) : undefined;
         const result = item.artifactId && registered?.id === item.artifactId ? registered : undefined;
         const stats = open ? selected.observations : undefined;
         const duration = elapsedBetween(step);
         const stopped = ['failed', 'cancelled', 'interrupted'].includes(step.status ?? '');
+        const retained = open && step.terminal && stopped && hasModel && item.kind === 'training';
+        let upstream = -1;
+        if (open && step.terminal && stopped && item.kind === 'training'
+          && ['INPUT_CHANGED', 'ARTIFACT_INVALID', 'ARTIFACT_UNAVAILABLE', 'UPSTREAM_MISSING'].includes(item.errorCode ?? '')) {
+          for (let i = index - 1; i >= 0; i--) {
+            const node = steps[i];
+            if (item.fromArtifact ? node.record?.artifactId === item.fromArtifact
+              : node.record && !node.record.operationId && ['reconstructing', 'imported'].includes(node.stage)) {
+              upstream = i;
+              break;
+            }
+          }
+        }
         const pending = stateClass(step.status) === 'active';
         const live = step.key === liveStep?.key ? liveStep : undefined;
         // An indeterminate live operation must not inherit its last operation's
@@ -204,13 +232,15 @@ export function StepTimeline({ steps, selected, onSelect, history, video, render
         const summary = open && [
           stats?.iterations != null && t('history.trainingSteps', { count: formatNumber(stats.iterations) }),
           stats?.splats != null && `${formatNumber(stats.splats)} Splat`,
-          item.operationId && item.current != null && item.total != null && `${formatNumber(item.current)} / ${formatNumber(item.total)}`,
+          !publication && item.operationId && item.current != null && item.total != null && `${formatNumber(item.current)} / ${formatNumber(item.total)}`,
         ].filter(Boolean).join(' · ');
-        return <li key={step.key} className={`execution-row ${stateClass(step.status)}`}
+        return <li key={step.key} className={`execution-row ${stateClass(step.status)}${again ? ' retrainable' : ''}`}
+          data-branch={rail}
           data-stage={step.stage} data-task-id={item.taskId ?? undefined} data-run-id={item.runId ?? undefined}
-          data-operation-id={item.operationId ?? undefined} data-source={item.source ?? undefined}
+          data-operation-id={publication ? undefined : item.operationId ?? undefined} data-source={item.source ?? undefined}
           data-status={step.status ?? 'unknown'}>
           <span />
+          {rail && <i className={`branch-rail ${rail}`} aria-hidden="true" />}
           <button className="step-toggle" type="button"
             aria-expanded={open} title={status} aria-label={[title, actor, status, estimate ?? metric, time].filter(Boolean).join(', ')}
             onClick={() => onSelect(open ? null : step.key)}>
@@ -219,6 +249,8 @@ export function StepTimeline({ steps, selected, onSelect, history, video, render
             <span className={percent ? 'stage-percentage' : 'step-duration'} title={estimate} aria-label={estimate}>{metric}</span>
             <ChevronRight className="execution-arrow" size={13} aria-hidden="true" />
           </button>
+          {again && <button type="button" className="step-retrain"
+            onClick={() => history.onRetrain?.(source, item)}>{locale === 'zh-CN' ? '再次训练' : 'Train again'}</button>}
           {open && <div className="one-step execution-details" role="region" aria-label={title}>
             {renderStep?.(selected) ?? <StepFacts step={selected} />}
             <div className="step-head">
@@ -228,10 +260,34 @@ export function StepTimeline({ steps, selected, onSelect, history, video, render
               {actor && <span className="step-actor">{actor}</span>}
             </div>
             {step.terminal && item.error && <p className="execution-error">{localizePipelineMessage(locale, item.error)}</p>}
-            {hasModel && item.operationId && (item.status === 'failed' || item.status === 'cancelled') &&
-              <p>{t('history.modelRetained')}</p>}
-            {result && actions(result, title)}
-            {item.output && <div className="execution-output" title={displayPath(item.output)}>
+            {retained && <p>{t('history.modelRetained')}{' '}
+              {history?.onPreview && <button type="button" className="recovery-action" onClick={() => history.onPreview?.()}>
+                {t('history.previewRetained')}
+              </button>}
+            </p>}
+            {upstream >= 0 && <button type="button" className="recovery-action" onClick={event => {
+              const row = event.currentTarget.closest('ol.project-executions')?.children[upstream];
+              onSelect(steps[upstream].key);
+              row?.querySelector<HTMLButtonElement>('.step-toggle')?.focus({preventScroll: true});
+              row?.scrollIntoView?.({block: 'nearest'});
+            }}>{t('history.checkUpstream')}</button>}
+            {preview && history?.onPreview && <div className="training-model">
+              <span>{preview === 'current' ? t('history.currentModel') : locale === 'zh-CN' ? '此前生成' : 'Previously generated'}</span>
+              {item.manualGeneration && item.fileSize != null && <span>PLY · {taskFormatBytes(item.fileSize, locale)}</span>}
+              <button type="button" className="step-preview" onClick={() => history.onPreview?.(preview === 'current' ? undefined : preview)}>
+                <Eye size={13} aria-hidden="true" />{preview === 'current'
+                  ? locale === 'zh-CN' ? '预览模型' : 'Preview model'
+                  : locale === 'zh-CN' ? '预览原模型' : 'Preview previous model'}
+              </button>
+              {preview === 'current' && history.onLocateModel &&
+                <button type="button" className="step-locate" onClick={history.onLocateModel}>
+                  <MapPin size={13} aria-hidden="true" />{t('history.locateModel')}
+                </button>}
+            </div>}
+            {result && !item.manualGeneration && !(preview && item.source === 'gui') && actions(result, title)}
+            {result && !(item.manualGeneration && hasModel) && !(result.status === 'candidate' && versions?.results.some(other =>
+              other.stage === result.stage && other.status === 'adopted')) && history?.renderContinuation?.(result, item)}
+            {item.output && !item.manualGeneration && <div className="execution-output" title={displayPath(item.output)}>
               <span>{t('history.result')}</span><span>{displayPath(item.output)}</span>
               {item.fileSize != null ? <span>{taskFormatBytes(item.fileSize, locale)}</span> : result && (
                 <span>{t(result.files === 1 ? 'history.stepFile' : 'history.stepFiles', { count: formatNumber(result.files) })} · {taskFormatBytes(result.bytes, locale)}</span>

@@ -92,7 +92,7 @@
 .agent-btn.primary:hover:enabled { background: var(--accent-pressed); border-color: var(--accent-pressed); }
 .agent-btn.danger { color: white; border-color: #b43c35; background: #b43c35; }
 .agent-btn.danger:hover { background: #9d342d; }
-.agent-btn:disabled { background: var(--control-surface); color: var(--text-readonly); border-color: var(--settings-rule); box-shadow: none; cursor: default; }
+.agent-btn:disabled, .agent-check .agent-btn[aria-disabled="true"] { background: var(--control-surface); color: var(--text-readonly); border-color: var(--settings-rule); box-shadow: none; cursor: default; }
 .agent-quick { width: 92px; min-height: 31px; gap: 5px; padding: 0 6px; }
 .agent-quick:lang(en) { width: 110px; }
 .agent-actions [data-agent-action="manual"]:hover:enabled, .agent-footer [data-agent-action="dismiss"] { color: var(--blue-dark); }
@@ -154,7 +154,7 @@
 }
 .agent-dialog::backdrop { background: rgba(12,20,37,.28); }
 :root[data-theme="dark"] .agent-dialog::backdrop { background: rgba(0,0,0,.48); }
-.agent-dialog.manual { width: min(442px, calc(100vw - 32px)); }
+.agent-dialog.manual { width: min(442px, calc(100vw - 32px)); scrollbar-gutter: stable; }
 .agent-dialog header { margin-bottom: 14px; gap: 10px; }
 .agent-dialog h3 { overflow-wrap: anywhere; }
 .agent-dialog header button { margin-left: auto; margin-right: -7px; }
@@ -180,7 +180,8 @@
   user-select: text;
 }
 .agent-copy { gap: 7px; min-height: 31px; margin-top: 11px; font-size: 11.5px; color: var(--muted); }
-.agent-copy span { flex: 1; }
+.agent-copy span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.agent-copy .agent-plain { color: var(--blue-dark); padding-inline: 4px; margin-left: -4px; }
 .agent-copy .agent-btn { min-width: 104px; }
 .agent-copy .copied { color: var(--agent-good); }
 .agent-check { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 14px; }

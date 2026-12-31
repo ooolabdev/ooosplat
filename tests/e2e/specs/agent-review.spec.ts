@@ -76,7 +76,8 @@ async function generateArgs(app: NativeApp, manifest?: string) {
 
 async function generate(app: NativeApp, lease: Lease, options: string[] = [], manifest?: string): Promise<TaskRef> {
   const result = await cli(app, [...await generateArgs(app, manifest), '--review-goal', goal, ...options], lease);
-  expect(result).toMatchObject({ taskId: expect.any(String), runId: expect.any(String), status: 'waiting' });
+  expect(result).toMatchObject({ taskId: expect.any(String), runId: expect.any(String), status: 'waiting',
+    executionState: 'waitingForReview', waitingReason: 'review' });
   return { taskId: result.taskId, runId: result.runId };
 }
 

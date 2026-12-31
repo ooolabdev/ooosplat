@@ -550,7 +550,10 @@ fn safe_error_code(error: &SplatError, stage: Option<TelemetryStage>) -> Telemet
         | SplatError::EngineStart { .. }
         | SplatError::GeometryUnavailable { .. }
         | SplatError::UnsupportedEngine(_) => TelemetryErrorCode::EngineUnavailable,
-        SplatError::InputAdmission(_)
+        SplatError::ProjectNotFound
+        | SplatError::SmallImageSet { .. }
+        | SplatError::LockedStage { .. }
+        | SplatError::InputAdmission(_)
         | SplatError::InvalidVideo(_)
         | SplatError::InvalidPath(_) => TelemetryErrorCode::InvalidInput,
         SplatError::Io(io_error) => {

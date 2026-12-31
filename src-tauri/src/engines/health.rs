@@ -157,8 +157,15 @@ const ACCELERATION_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(300);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProbePolicy {
     Cached,
+    Startup,
     Refresh,
     Task,
+}
+
+impl ProbePolicy {
+    fn cached(self) -> bool {
+        matches!(self, Self::Cached | Self::Startup)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -456,6 +463,10 @@ impl EnginePaths {
 
     pub async fn check_all(&self) -> Vec<EngineStatus> {
         self.check_all_with_policy(ProbePolicy::Cached).await
+    }
+
+    pub(crate) async fn check_all_at_startup(&self) -> Vec<EngineStatus> {
+        self.check_all_with_policy(ProbePolicy::Startup).await
     }
 
     pub async fn check_all_for_task(&self) -> Vec<EngineStatus> {
@@ -784,25 +795,57 @@ async fn check_colmap_with_cache(
     probe_policy: ProbePolicy,
     nonblocking: bool,
 ) -> Option<EngineStatus> {
+    // Count time queued behind the other startup reader in the same budget.
+    // In particular, do not run a second nine-second check after a timeout.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(9);
+    let timed_out = || {
+        let mut status = missing(EngineKind::Colmap, path);
+        status.exists = path.is_file();
+        status.detail = "COLMAP detection timed out".into();
+        status.acceleration = Some(probe_error_status(
+            ProbeError::Timeout,
+            default_requirements(),
+        ));
+        Some(status)
+    };
     let cache = colmap_health_cache();
     let key = colmap_health_key(path, engines_root);
-    if probe_policy == ProbePolicy::Cached {
+    if probe_policy.cached() {
         if let Some(status) = cache.fresh_status(&key) {
             return Some(status);
         }
     }
     let _guard = if nonblocking {
         cache.gate.try_lock().ok()?
+    } else if probe_policy == ProbePolicy::Startup {
+        match tokio::time::timeout_at(deadline, cache.gate.lock()).await {
+            Ok(guard) => guard,
+            Err(_) => return timed_out(),
+        }
     } else {
         cache.gate.lock().await
     };
     let key = colmap_health_key(path, engines_root);
-    if probe_policy == ProbePolicy::Cached {
+    if probe_policy.cached() {
         if let Some(status) = cache.fresh_status(&key) {
             return Some(status);
         }
     }
-    let (status, pinned) = check_colmap_uncached(path, engines_root, probe_policy).await;
+    let check = check_colmap_uncached(path, engines_root, probe_policy, deadline);
+    let (status, pinned) = if probe_policy == ProbePolicy::Startup {
+        // A startup engine check may own the same gate as GPU discovery.
+        // Bound its help commands too. Dropping the run closes the Windows
+        // job / Unix process group. A timeout is never a cached engine verdict.
+        if tokio::time::Instant::now() >= deadline {
+            return timed_out();
+        }
+        match tokio::time::timeout_at(deadline, check).await {
+            Ok(result) => result,
+            Err(_) => return timed_out(),
+        }
+    } else {
+        check.await
+    };
     if let Some(acceleration) = status.acceleration.as_ref() {
         append_acceleration_diagnostic(
             ProbeDiagnosticKind::Outcome,
@@ -828,6 +871,7 @@ async fn check_colmap_uncached(
     path: &Path,
     engines_root: &Path,
     probe_policy: ProbePolicy,
+    deadline: tokio::time::Instant,
 ) -> (EngineStatus, bool) {
     if !path.is_file() {
         let mut status = missing(EngineKind::Colmap, path);
@@ -964,7 +1008,7 @@ async fn check_colmap_uncached(
             requirements_or_default(engines_root),
         )
     } else {
-        detect_acceleration(engines_root, probe_policy).await
+        detect_acceleration(engines_root, probe_policy, deadline).await
     };
     let family_label = cli_family.map_or("不支持的 CLI", ColmapCliFamily::label);
     #[cfg(target_os = "macos")]
@@ -1174,6 +1218,22 @@ pub async fn check_colmap_acceleration_cached(paths: &EnginePaths) -> ColmapAcce
     })
 }
 
+/// Startup can subscribe to the engine check already in progress. Planning
+/// requests keep their nonblocking behaviour and task admission still probes
+/// the engines independently.
+pub(super) async fn inventory_acceleration(
+    paths: &EnginePaths,
+    refresh: bool,
+) -> ColmapAccelerationStatus {
+    if refresh {
+        return check_colmap_acceleration(paths).await;
+    }
+    check_colmap(&paths.colmap, &paths.root, ProbePolicy::Startup)
+        .await
+        .acceleration
+        .unwrap_or_else(|| probe_error_status(ProbeError::Failed, default_requirements()))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct NumericVersion(u32, u32);
 
@@ -1201,7 +1261,7 @@ struct ManifestCudaCompatibility {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum ProbeError {
+pub(super) enum ProbeError {
     NotFound,
     Failed,
     Timeout,
@@ -1274,7 +1334,11 @@ fn cpu_status(
     }
 }
 
-async fn detect_acceleration(engines_root: &Path, policy: ProbePolicy) -> ColmapAccelerationStatus {
+async fn detect_acceleration(
+    engines_root: &Path,
+    policy: ProbePolicy,
+    deadline: tokio::time::Instant,
+) -> ColmapAccelerationStatus {
     let requirements = match load_requirements(engines_root) {
         Ok(requirements) => requirements,
         Err(error) => {
@@ -1286,9 +1350,22 @@ async fn detect_acceleration(engines_root: &Path, policy: ProbePolicy) -> Colmap
             )
         }
     };
-    acceleration_probe_service()
-        .probe(requirements, policy)
-        .await
+    let probe = acceleration_probe_service().probe(requirements.clone(), policy);
+    if policy == ProbePolicy::Startup {
+        // The optional NVIDIA query must not turn working COLMAP binaries
+        // into a failed core engine check if the driver stops responding.
+        let budget = (deadline - Duration::from_millis(300))
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(Duration::from_secs(6));
+        if budget.is_zero() {
+            return probe_error_status(ProbeError::Timeout, requirements);
+        }
+        tokio::time::timeout(budget, probe)
+            .await
+            .unwrap_or_else(|_| probe_error_status(ProbeError::Timeout, requirements))
+    } else {
+        probe.await
+    }
 }
 
 impl AccelerationProbeService {
@@ -1297,7 +1374,7 @@ impl AccelerationProbeService {
         requirements: AccelerationRequirements,
         policy: ProbePolicy,
     ) -> ColmapAccelerationStatus {
-        if policy == ProbePolicy::Cached {
+        if policy.cached() {
             if let Some(status) = self.fresh_status(&requirements).await {
                 return status;
             }
@@ -1306,7 +1383,7 @@ impl AccelerationProbeService {
         // Serialize nvidia-smi calls. A white-screen recovery and a source
         // analysis can otherwise start several copies at the same time. A
         // planning-only request never waits behind a slow startup probe.
-        let _run_guard = if policy == ProbePolicy::Cached {
+        let _run_guard = if policy.cached() {
             match self.run_lock.try_lock() {
                 Ok(guard) => guard,
                 Err(_) => return transient_probe_status(ProbeError::Failed, requirements, None),
@@ -1314,7 +1391,7 @@ impl AccelerationProbeService {
         } else {
             self.run_lock.lock().await
         };
-        if policy == ProbePolicy::Cached {
+        if policy.cached() {
             if let Some(status) = self.fresh_status(&requirements).await {
                 return status;
             }
@@ -1535,13 +1612,13 @@ pub(crate) async fn gpu_inventory_snapshot() -> (Vec<GpuDeviceInfo>, Vec<LocalGp
     probe_gpu_inventory().await.unwrap_or_default()
 }
 
-async fn probe_gpu_inventory(
+pub(super) async fn probe_gpu_inventory(
 ) -> std::result::Result<(Vec<GpuDeviceInfo>, Vec<LocalGpuIdentity>), ProbeError> {
     let candidate = nvidia_smi_candidates()
         .into_iter()
         .find(|candidate| candidate.is_file())
         .ok_or(ProbeError::NotFound)?;
-    let manager = ProcessManager::new();
+    let manager = ProcessManager::new().short_probe();
     let run = manager.run(ProcessSpec {
         executable: candidate,
         args: vec![
@@ -1629,7 +1706,7 @@ async fn probe_gpu_devices() -> std::result::Result<Vec<GpuDeviceInfo>, ProbeErr
         );
         return Err(ProbeError::NotFound);
     };
-    let manager = ProcessManager::new();
+    let manager = ProcessManager::new().short_probe();
     let run = manager.run(ProcessSpec {
         executable: candidate.clone(),
         args: vec![

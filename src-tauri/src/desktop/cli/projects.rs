@@ -17,15 +17,57 @@ pub(super) fn mismatch() -> ServiceError {
 }
 
 pub(super) async fn check(id: Uuid) -> ServiceResult<()> {
-    catalog::load_registered_project(id)
-        .await
-        .map(|_| ())
-        .map_err(|_| {
-            ServiceError::new(
-                "PROJECT_NOT_FOUND",
-                "Project is not available in this desktop",
-            )
-        })
+    match catalog::load_registered_project(id).await {
+        Ok(_) => Ok(()),
+        Err(err) => Err(project_error(id, err).await),
+    }
+}
+
+async fn project_error(id: Uuid, err: SplatError) -> ServiceError {
+    // NotFound for project.json can mean the entire volume is absent. Only
+    // distinguish it after resolving this exact authorized registration.
+    if err
+        .io_error()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    {
+        if let Ok(root) = catalog::registered_project_path(id).await {
+            match tokio::fs::symlink_metadata(root).await {
+                Ok(_) => {
+                    return ServiceError::new("PROJECT_INVALID", "项目记录缺失，请检查项目目录。")
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return ServiceError::new("PROJECT_ACCESS_DENIED", "没有访问项目目录的权限。")
+                }
+                _ => (),
+            }
+        }
+    }
+    lookup_error(err)
+}
+
+pub(super) fn lookup_error(err: SplatError) -> ServiceError {
+    if matches!(err, SplatError::ProjectNotFound) {
+        return err.into();
+    }
+    if let SplatError::Process(message) = &err {
+        if message.starts_with("PATH_NOT_AUTHORIZED") {
+            return err.into();
+        }
+    }
+    match err.io_error().map(std::io::Error::kind) {
+        Some(std::io::ErrorKind::PermissionDenied) => ServiceError::new(
+            "PROJECT_ACCESS_DENIED",
+            "没有访问项目目录的权限，请检查目录授权。",
+        ),
+        Some(_) => ServiceError::new(
+            "PROJECT_UNAVAILABLE",
+            "项目目录暂时不可访问，请检查存储设备和目录。",
+        ),
+        None => ServiceError::new(
+            "PROJECT_INVALID",
+            "项目数据不完整或身份不匹配，请检查项目目录。",
+        ),
+    }
 }
 
 impl Cli {
@@ -62,6 +104,7 @@ pub(super) async fn bind(
         let id = match &cli.command {
             Commands::Export(a) => a.project_id,
             Commands::Render(a) => a.project_id,
+            Commands::Project(ProjectAction::Retrain(a)) => a.id,
             Commands::Task(TaskAction::Resume { id, run_id, .. }) => {
                 // Pin the original project before checking overrides. A failed
                 // request has no new run and must not be folded into the
@@ -158,9 +201,38 @@ pub(super) async fn query(
             drop(permit);
             Ok(json!({"projectId":id,"name":metadata.name,"projectPath":path}))
         }
-        ProjectAction::List => Ok(json!({"projects":catalog::list_registered_projects().await?})),
+        ProjectAction::List => {
+            let projects = catalog::list_registered_projects()
+                .await
+                .map_err(lookup_error)?;
+            let tasks = service.project_task_summary(state::project_task).await?;
+            let active = service
+                .operations
+                .views()
+                .await
+                .into_iter()
+                .find(|o| o["endedAt"].is_null());
+            let mut rows = Vec::with_capacity(projects.len());
+            for project in projects {
+                let id = project.id;
+                let mut row = serde_json::to_value(project)?;
+                state::project(
+                    &mut row,
+                    tasks.get(&id),
+                    active.as_ref().filter(|o| o["projectId"] == id.to_string()),
+                );
+                rows.push(row);
+            }
+            Ok(json!({"projects":rows}))
+        }
+        ProjectAction::Retrain(_) => Err(invalid("project retrain requires compute admission")),
         ProjectAction::Inspect { id } => {
-            let (_, _, project) = catalog::load_registered_project_summary(id).await?;
+            let (_, _, summary) = match catalog::load_registered_project_summary(id).await {
+                Ok(found) => found,
+                Err(err) => return Err(project_error(id, err).await),
+            };
+            let mut project = serde_json::to_value(summary)?;
+            project["retraining"] = retrain::describe(id, &project).await;
             let records = service
                 .operations
                 .views()
@@ -176,6 +248,17 @@ pub(super) async fn query(
                 .map(task_view)
                 .collect::<ServiceResult<Vec<_>>>()?;
             let artifacts = service.operations.artifacts.list(Some(id)).await?;
+            state::project(
+                &mut project,
+                tasks.first(),
+                records.iter().find(|o| o["endedAt"].is_null()),
+            );
+            if project["retraining"]["canRetrain"] == true && project["activeOperationId"].is_null()
+            {
+                if let Some(actions) = project["actions"].as_array_mut() {
+                    actions.push(json!("retrain"));
+                }
+            }
             Ok(
                 json!({"project":project,"operations":records,"tasks":tasks,"artifacts":artifacts["artifacts"]}),
             )

@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { openTaskHistory } from './desktop-projects';
+import { expectFileManagerTarget } from './project-location';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
@@ -280,6 +282,8 @@ test('a lost committed model invalidates its matching CLI receipt and never repl
     expect(JSON.parse(response.stderr)).toMatchObject({ code: 'ARTIFACT_UNAVAILABLE',
       task_id: ref.taskId, run_id: ref.runId });
   }
+  await openTaskHistory(app, ref.taskId);
+  await expectFileManagerTarget(app, app.page.getByRole('button', { name: '检查成品位置', exact: true }), path.dirname(file), 'output');
   const after = await app.snapshot();
   expect(after.tasks).toMatchObject([{ task_id: ref.taskId, run_id: ref.runId, status: 'interrupted', result: null }]);
   expect(train(after)).toEqual(train(before));

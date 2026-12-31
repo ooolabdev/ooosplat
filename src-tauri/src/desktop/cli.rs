@@ -1,4 +1,6 @@
 use super::{delivery, operations::Admission, steps, transport, Authority, Permit};
+pub(crate) mod compose;
+pub(crate) mod retrain;
 use crate::pipeline::stage_control::StageOverrides;
 use crate::tasks::{Result as ServiceResult, ServiceError, TaskService};
 use serde_json::{json, Value};
@@ -23,6 +25,9 @@ use clap::{Parser, Subcommand};
     about = "Control the running OOOSplat desktop app"
 )]
 struct Cli {
+    /// Language for CLI diagnostics, independent of the desktop. Codes and field names are stable.
+    #[arg(long, global = true, value_parser = ["zh-CN", "en"])]
+    lang: Option<String>,
     /// Assert the running desktop is using this engine directory.
     #[arg(long, global = true)]
     engine_dir: Option<PathBuf>,
@@ -70,6 +75,7 @@ pub(crate) struct ProjectArgs {
 
 #[derive(Debug, clap::Args)]
 struct PolicyArgs {
+    /// Retry recoverable generation failures within the configured budget; this does not change extraction.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     auto_retry: bool,
     /// Experimental depth and normal assistance. Disable for RGB-only training.
@@ -99,6 +105,9 @@ impl PolicyArgs {
 // Clap constructs this one command value once; boxing its path flags is not useful.
 #[allow(clippy::large_enum_variant)]
 enum Commands {
+    /// Discover, verify or request changes to optional desktop components.
+    #[command(subcommand)]
+    Component(crate::components::Action),
     /// Report supported commands without running any engines.
     Capabilities,
     /// Inspect global control or connect to a user-enabled Agent session.
@@ -129,16 +138,21 @@ enum Commands {
     /// Validate FFmpeg, FFprobe, COLMAP, Brush and installed MoGe-2 resources.
     Health,
     /// Read video metadata or image-sequence information.
-    Probe { input: PathBuf },
+    Probe {
+        /// Video file or photo directory to read without creating a task.
+        input: PathBuf,
+    },
     /// List installed and optional local mask models. Never downloads weights.
     MaskModels,
     /// Create a mask for one photo or zero-based source view. Requires installed models.
     Mask {
         #[command(flatten)]
         project: ProjectArgs,
+        /// Source photo, image directory or video to mask.
         input: PathBuf,
         /// New output directory; never reused.
         output: PathBuf,
+        /// Zero-based frame or image index; defaults to the first view.
         #[arg(long, default_value_t = 0)]
         frame: u64,
         /// Detect an English target, e.g. shoe. Otherwise select the main subject.
@@ -164,7 +178,9 @@ enum Commands {
     Plan {
         #[command(flatten)]
         policy: PolicyArgs,
+        /// Video file or directory of photos to inspect.
         input: PathBuf,
+        /// Preset for frame sampling; no images are written.
         #[arg(long, value_enum, default_value_t = Quality::Balanced)]
         quality: Quality,
     },
@@ -175,8 +191,11 @@ enum Commands {
         project: ProjectArgs,
         #[command(flatten)]
         policy: PolicyArgs,
+        /// Video file or photo directory to prepare.
         input: PathBuf,
+        /// New directory for extracted views and masks. Must not already exist.
         output: PathBuf,
+        /// Sampling preset; a specific FPS or ratio overrides its video target.
         #[arg(long, value_enum, default_value_t = Quality::Balanced)]
         quality: Quality,
     },
@@ -188,6 +207,7 @@ enum Commands {
         tweaks: Tweaks,
         #[command(flatten)]
         policy: PolicyArgs,
+        /// Source files or photo directories in capture order. Do not combine with an input manifest.
         input: Vec<PathBuf>,
         /// Ordered shared input JSON, including per-set projections and confirmed answers.
         #[arg(long,conflicts_with_all=["input","colmap_model"])]
@@ -195,18 +215,25 @@ enum Commands {
         #[arg(long, requires = "images", conflicts_with = "input")]
         /// Temporarily unavailable: direct COLMAP imports are disabled.
         colmap_model: Option<PathBuf>,
+        /// Photo directory for direct COLMAP import (currently unavailable).
         #[arg(long, requires = "colmap_model")]
         images: Option<PathBuf>,
+        /// Matching database for direct COLMAP import (currently unavailable).
         #[arg(long, requires = "colmap_model")]
         database: Option<PathBuf>,
+        /// Photo order for matching: sequential for ordered captures, exhaustive for unordered views.
         #[arg(long,value_parser=["sequential","exhaustive"])]
         image_order: Option<String>,
+        /// Only after user consent, accept the risk of poor reconstruction with 2 to 29 images.
         #[arg(long)]
         accept_small_image_warning: bool,
+        /// Completed source project UUID for a separate reshoot project. The original stays unchanged.
         #[arg(long)]
         source_project: Option<uuid::Uuid>,
+        /// Condition of the reshoot source model, as reported by the user.
         #[arg(long,value_parser=["good","appearance","geometry","unsure"])]
         model_condition: Option<String>,
+        /// Whether a reshoot used the same camera as the original capture.
         #[arg(long,value_parser=["same","different","unsure"])]
         camera_relation: Option<String>,
         /// Print metadata/plans only; no task or generation process is created.
@@ -219,8 +246,10 @@ enum Commands {
         /// reported by `generate --inspect`.
         #[arg(long)]
         gpu: Option<String>,
+        /// Base generation preset. Higher quality usually takes longer and uses more GPU memory.
         #[arg(long, value_enum, default_value_t = Quality::Balanced)]
         quality: Quality,
+        /// Video projection. Auto detects supported panoramic inputs.
         #[arg(long, value_enum, default_value_t = crate::video::panorama::VideoProjection::Auto)]
         video_projection: crate::video::panorama::VideoProjection,
     },
@@ -230,13 +259,19 @@ enum Commands {
 enum ProjectAction {
     /// Create an empty project in the desktop projects directory.
     Create {
+        /// New project name, 1 to 128 characters. This command does not deduplicate requests.
         #[arg(long)]
         name: String,
     },
     /// List projects known to this desktop.
     List,
     /// Show a project, its runs and individual step results.
-    Inspect { id: Uuid },
+    Inspect {
+        /// Registered project UUID from project list.
+        id: Uuid,
+    },
+    /// Train a candidate from a completed project's verified RGB dataset. Never publish automatically.
+    Retrain(retrain::Args),
 }
 
 #[derive(Debug, Subcommand)]
@@ -245,6 +280,7 @@ enum ControlAction {
     Status,
     /// Connect only after the user has selected Agent in the desktop app.
     Connect {
+        /// Client transport for this connection. The user must have explicitly enabled Agent control.
         #[arg(long,value_parser=["cli","mcp"],default_value="cli")]
         via: String,
         /// Local integration binding. This selects a preference, never grants authority.
@@ -262,20 +298,33 @@ enum TaskAction {
     /// List desktop tasks and standalone operations.
     List,
     /// Read one task or operation by ID.
-    Status { id: Uuid },
+    Status {
+        /// Task or operation UUID from task list or the submission receipt.
+        id: Uuid,
+    },
     /// Show progress until a stopping point or a terminal state.
-    Watch { id: Uuid },
+    Watch {
+        /// Task or operation UUID from task list or the submission receipt.
+        id: Uuid,
+    },
     /// Wait for completion or a stage boundary; does not start work.
-    Wait { id: Uuid },
+    Wait {
+        /// Task or operation UUID from task list or the submission receipt.
+        id: Uuid,
+    },
     /// Cancel a standalone operation, or a task with its current --run-id.
     Cancel {
+        /// Task or operation UUID from task list.
         id: Uuid,
+        /// Current task run UUID from task status; required when cancelling a task, not a standalone operation.
         #[arg(long)]
         run_id: Option<Uuid>,
     },
     /// Continue an existing task with the specified run as a precondition.
     Resume {
+        /// Task UUID to continue. Reuses previously verified stages.
         id: Uuid,
+        /// Current run UUID from task status. On success read the new run ID before any further changes.
         #[arg(long)]
         run_id: Uuid,
         #[command(flatten)]
@@ -287,21 +336,27 @@ enum TaskAction {
 enum ArtifactAction {
     /// List standalone snapshots or candidates for --task-id.
     List {
+        /// List reconstruction versions for this task instead of standalone artifacts.
         #[arg(long)]
         task_id: Option<Uuid>,
+        /// Restrict standalone artifacts to one registered project.
         #[arg(long, conflicts_with = "task_id")]
         project_id: Option<Uuid>,
     },
     /// Inspect a snapshot, or a task candidate and its registered cameras.
     Inspect {
+        /// Artifact UUID or reconstruction candidate UUID returned by artifact list.
         id: Uuid,
+        /// Owning task UUID for a reconstruction candidate; omit for standalone artifacts.
         #[arg(long)]
         task_id: Option<Uuid>,
     },
     /// Derive another reconstruction without adopting it.
     Create {
+        /// Task stopped at reconstruction. This creates a version without replacing the current one.
         #[arg(long)]
         task_id: Uuid,
+        /// Current run UUID from task status; stale runs are rejected.
         #[arg(long)]
         run_id: Uuid,
         /// Use this verified mask from an independent mask command.
@@ -321,25 +376,34 @@ enum ArtifactAction {
 
 #[derive(Debug, clap::Args)]
 struct Decision {
+    /// UUID of the exact version to change. Never selects an alternate version automatically.
     id: Uuid,
+    /// Current revision from artifact list or inspect; refresh after a decision.
     #[arg(long)]
     revision: u64,
+    /// Owning task UUID for a reconstruction version; omit for standalone artifacts.
     #[arg(long, requires = "run_id")]
     task_id: Option<Uuid>,
+    /// Current run UUID for that task. Must accompany --task-id.
     #[arg(long, requires = "task_id")]
     run_id: Option<Uuid>,
 }
 
 #[derive(Debug, clap::Args)]
 struct Tweaks {
+    /// Brush training iterations (1–1000000). More steps take longer and may improve detail.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=discovery::MAX_STEPS))]
     steps: Option<u32>,
+    /// Brush longest training edge in pixels (1–16384); reducing it usually saves GPU memory.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=discovery::MAX_RESOLUTION))]
     max_resolution: Option<u32>,
+    /// Brush Splat count ceiling (1–100000000). Larger limits may use more GPU memory.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=discovery::MAX_SPLATS))]
     max_splats: Option<u32>,
+    /// Pairing strategy before matching. After reconstruction, use artifact create instead of resume.
     #[arg(long,value_parser=["sequential","exhaustive"])]
     matching: Option<String>,
+    /// Maximum SIFT features per image (1–65536). More features can increase matching time and memory.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=discovery::MAX_FEATURES))]
     max_features: Option<u32>,
 }
@@ -363,8 +427,10 @@ impl Tweaks {
 
 pub(super) mod candidates;
 pub(crate) mod discovery;
+mod messages;
 mod projects;
 mod review;
+mod state;
 mod work;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -376,11 +442,12 @@ struct Request {
 
 pub async fn run_cli() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let locale = messages::language(&args);
     if let Some(result) = discovery::schema_request(&args) {
         match result {
             Ok(schema) => println!("{schema:#}"),
             Err(error) => {
-                eprintln!("{}", json!(error));
+                eprintln!("{}", json!(messages::present(error, locale)));
                 std::process::exit(2);
             }
         }
@@ -394,18 +461,24 @@ pub async fn run_cli() {
             .with_target(false)
             .try_init();
     }
-    let parsed = match parse(&args) {
+    let (parsed, unsupported) = match discovery::parse_request(&args) {
         Ok(c) => c,
-        Err(e) if e.use_stderr() && args.iter().any(|a| a == "--json") => {
-            eprintln!(
-                "{}",
-                json!({"code":"INVALID_ARGUMENT","message":e.to_string()})
-            );
+        Err(e) if e.use_stderr() => {
+            let error = messages::present(messages::parse_failure(&e, &args), locale);
+            if args.iter().any(|a| a == "--json") {
+                eprintln!("{}", json!(error));
+            } else {
+                eprintln!("{error}");
+            }
             std::process::exit(2);
         }
         Err(e) => e.exit(),
     };
-    match client(&parsed, args).await {
+    let response = match unsupported {
+        Some(error) => Err(error),
+        None => client(&parsed, args).await,
+    };
+    match response {
         Ok(value) => {
             let show = if parsed.json || parsed.no_wait || parsed.dry_run {
                 &value
@@ -421,6 +494,7 @@ pub async fn run_cli() {
             );
         }
         Err(error) => {
+            let error = messages::present(error, parsed.lang.as_deref());
             if parsed.json {
                 eprintln!("{}", json!(error))
             } else {
@@ -431,8 +505,9 @@ pub async fn run_cli() {
     }
 }
 
+#[cfg(test)]
 fn parse(args: &[String]) -> std::result::Result<Cli, clap::Error> {
-    Cli::try_parse_from(std::iter::once("ooosplat").chain(args.iter().map(String::as_str)))
+    discovery::parse_request(args).map(|(cli, _)| cli)
 }
 
 async fn send(args: Vec<String>, cwd: &Path) -> ServiceResult<Value> {
@@ -485,7 +560,7 @@ fn progress_line(value: &Value) -> Option<String> {
 
 async fn client(cli: &Cli, args: Vec<String>) -> ServiceResult<Value> {
     let cwd = std::env::current_dir()?;
-    let mut value = send(args, &cwd).await?;
+    let mut value = state::receipt(send(args, &cwd).await?);
     let explicit = matches!(
         cli.command,
         Commands::Task(TaskAction::Wait { .. } | TaskAction::Watch { .. })
@@ -523,7 +598,7 @@ async fn client(cli: &Cli, args: Vec<String>) -> ServiceResult<Value> {
                 session.to_string(),
             ]);
         }
-        let next = send(args, &cwd).await?;
+        let next = state::receipt(send(args, &cwd).await?);
         check_wait_run(&value, &next)?;
         value = next;
     }
@@ -556,7 +631,7 @@ impl Cli {
             Commands::Mask { .. } => "mask",
             Commands::Generate { inspect: false, .. } => "generate",
             Commands::Sfm(s) => s.stage(),
-            Commands::Train(_) => "training",
+            Commands::Train(_) | Commands::Project(ProjectAction::Retrain(_)) => "training",
             Commands::Geometry(_) => "geometry",
             Commands::Export(_) => "export",
             Commands::Render(_) => "render",
@@ -622,6 +697,24 @@ impl Cli {
     }
 }
 
+fn request_signature(cli: &Cli) -> String {
+    let mut command = format!("{:?}", cli.command);
+    if let Some(rest) = command.strip_prefix("Train(TrainArgs { max_splats: None, ") {
+        command = format!("Train(TrainArgs {{ {rest}");
+    }
+    // Preserve pre-extension digests for implicit defaults, without ever
+    // rewriting user data (the fields are before all caller arguments).
+    for prefix in ["Sfm(SfmArgs", "Train(TrainArgs"] {
+        if let Some(rest) =
+            command.strip_prefix(&format!("{prefix} {{ engine: None, engine_args: None, "))
+        {
+            command = format!("{prefix} {{ {rest}");
+            break;
+        }
+    }
+    format!("{command}:{:?}:{:?}", cli.stop_after, cli.from_artifact)
+}
+
 pub(super) async fn dispatch(
     app: tauri::AppHandle,
     service: TaskService,
@@ -632,12 +725,13 @@ pub(super) async fn dispatch(
     if !cwd.is_absolute() {
         return Err(invalid("An absolute client working directory is required"));
     }
-    let mut cli = parse(&args).map_err(|e| invalid(e.to_string()))?;
+    let (mut cli, unsupported) =
+        discovery::parse_request(&args).map_err(|e| messages::parse_failure(&e, &args))?;
+    if let Some(error) = unsupported {
+        return Err(error);
+    }
     if cli.schema {
         return Err(invalid("--schema is a local CLI query"));
-    }
-    if cli.dry_run && cli.work_kind().is_none() {
-        return Err(invalid("--dry-run requires a compute command"));
     }
     cli.resolve_paths(&cwd);
     let engines = crate::commands::paths_for_app(&app);
@@ -652,22 +746,6 @@ pub(super) async fn dispatch(
         session: cli.agent_session,
         listener: None,
     };
-    if cli.from_artifact.is_some()
-        && !matches!(
-            cli.command,
-            Commands::Sfm(_) | Commands::Train(_) | Commands::Geometry(_)
-        )
-    {
-        return Err(invalid("--from-artifact requires sfm, geometry or train"));
-    }
-    if cli.stop_after.is_some()
-        && !matches!(
-            cli.command,
-            Commands::Generate { .. } | Commands::Task(TaskAction::Resume { .. })
-        )
-    {
-        return Err(invalid("--stop-after requires generate or task resume"));
-    }
     if let Commands::Control(action) = &cli.command {
         return match action {
             ControlAction::Status => Ok(service.control.snapshot(Vec::new())),
@@ -692,7 +770,8 @@ pub(super) async fn dispatch(
         };
     }
 
-    if auth.session.is_some() {
+    if auth.session.is_some() || matches!(cli.command, Commands::Project(ProjectAction::Retrain(_)))
+    {
         service.control.check("cli", &auth)?;
     }
     if cli.dry_run {
@@ -702,16 +781,13 @@ pub(super) async fn dispatch(
         return query(&app, service, cli, engines, &auth, &cwd).await;
     };
     use sha2::{Digest, Sha256};
-    let signature = format!(
-        "{:?}:{:?}:{:?}",
-        cli.command, cli.stop_after, cli.from_artifact
-    );
+    let signature = request_signature(&cli);
     let fingerprint = format!("{:x}", Sha256::digest(signature.as_bytes()));
     let request_id = cli
         .request_id
         .clone()
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let (permit, reservation) = match service
+    let (permit, mut reservation) = match service
         .operations
         .admit(&service, &auth, kind, &request_id, fingerprint)
         .await?
@@ -720,6 +796,25 @@ pub(super) async fn dispatch(
         Admission::New(permit, reservation) => (permit, reservation),
     };
     let id = permit.id();
+    if let Commands::Project(ProjectAction::Retrain(args)) = &mut cli.command {
+        args.admit(&permit).await?;
+        reservation.retraining(args.engine());
+    }
+    match &cli.command {
+        Commands::Sfm(args) => {
+            args.validate_options()?;
+            if args.project.new_project.is_some()
+                && matches!(args.engine.as_deref(), Some("flashsfm" | "vggt-mu"))
+            {
+                // Validate ownership before inspecting the source. A failed
+                // component or device check must not create an empty project.
+                projects::bind(&service, &cli, None).await?;
+                steps::preflight_sfm(&engines, args).await?;
+            }
+        }
+        Commands::Train(args) => args.validate_options()?,
+        _ => {}
+    }
     let project = projects::bind(&service, &cli, Some(&permit)).await?;
     let pending = service.operations.running(reservation, project).await?;
     service.control.notify();
@@ -770,12 +865,19 @@ async fn query(
 ) -> ServiceResult<Value> {
     match cli.command {
         Commands::Capabilities => Ok(discovery::capabilities(&service, &engines)),
+        Commands::Component(action) => {
+            crate::components::command(app, &service, auth, &engines, action).await
+        }
         Commands::Project(action) => projects::query(&service, auth, action).await,
         Commands::Review(action) => review::command(&service, auth, action, engines).await,
         Commands::Task(action) => match action {
-            TaskAction::List => Ok(
-                json!({"tasks":service.desktop_views().await?,"operations":service.operations.views().await}),
-            ),
+            TaskAction::List => {
+                let mut tasks = serde_json::to_value(service.desktop_views().await?)?;
+                for task in tasks.as_array_mut().expect("task list") {
+                    state::list_task(task);
+                }
+                Ok(json!({"tasks": tasks,"operations":service.operations.views().await}))
+            }
             TaskAction::Status { id } | TaskAction::Watch { id } | TaskAction::Wait { id } => {
                 match service.operations.get(id).await {
                     Err(e) if e.code == "OPERATION_NOT_FOUND" => task_view(service.get(id).await?),
@@ -819,19 +921,49 @@ async fn query(
 
 fn task_view(task: crate::tasks::TaskRecord) -> ServiceResult<Value> {
     let actions = crate::tasks::review::actions(&task);
-    Ok(
+    Ok(state::receipt(
         json!({"taskId":task.task_id,"runId":task.run_id,"status":task.status,
         "projectId":task.project_id,"stage":task.stage,"substage":task.substage,"progress":task.progress,
         "estimatedProgress":task.estimated_progress,"current":task.current,"total":task.total,"unit":task.unit,
         "error":task.error,"result":task.result,"source":task.source,"revision":task.revision,
         "review":task.review.as_deref().map(|r|r.summary()),"actions":actions}),
-    )
+    ))
 }
 
 #[cfg(test)]
 mod input_admission_tests {
     use super::*;
     use crate::pipeline::runner::default_engine_paths;
+
+    #[test]
+    fn existing_requests_keep_the_implicit_engine_spelling_and_new_choices_are_distinct() {
+        for (name, old, engine, args) in [
+            (
+                "sfm",
+                "Sfm(SfmArgs { project: ",
+                "flashsfm",
+                "--max-features 8192",
+            ),
+            (
+                "train",
+                "Train(TrainArgs { project: ",
+                "instantgs",
+                "--iterations 1234",
+            ),
+        ] {
+            let mut words = vec![name, "--input", "input", "--output", "output"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let implicit = request_signature(&parse(&words).unwrap());
+            assert!(implicit.starts_with(old), "{implicit}");
+            words.extend(["--engine".into(), engine.to_owned()]);
+            let explicit = request_signature(&parse(&words).unwrap());
+            assert_ne!(implicit, explicit);
+            words.extend(["--engine-args".into(), args.to_owned()]);
+            assert_ne!(explicit, request_signature(&parse(&words).unwrap()));
+        }
+    }
 
     #[test]
     fn task_wait_never_conflates_two_runs_even_if_the_second_is_done() {
@@ -893,12 +1025,25 @@ mod input_admission_tests {
         for flag in [
             "ooosplat",
             "process",
-            "--no-wait",
             "--agent-session",
             "--control-revision",
         ] {
             assert!(text.contains(flag), "{flag} omitted from help");
         }
+        let generation = parse(&["generate".into(), "--help".into()]).unwrap_err();
+        assert_eq!(generation.kind(), clap::error::ErrorKind::DisplayHelp);
+        for flag in ["--no-wait", "--dry-run", "--request-id", "--stop-after"] {
+            assert!(!text.contains(flag), "{flag} advertised globally");
+            assert!(
+                generation.to_string().contains(flag),
+                "{flag} missing from generate"
+            );
+        }
+        assert!(
+            parse(&["generate".into(), "photos".into(), "--no-wait".into()])
+                .unwrap()
+                .no_wait
+        );
         let args = ["process", "a.mp4", "frames"].map(String::from);
         assert!(matches!(
             parse(&args).unwrap().command,

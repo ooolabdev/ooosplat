@@ -159,6 +159,7 @@ pub async fn begin_gaussian_html_export(
     locale: HtmlLocale,
     control_revision: Option<u64>,
 ) -> std::result::Result<GaussianVideoExportReservation, tauri::ipc::InvokeError> {
+    state.ensure_writable_preview().await?;
     let work = super::GuiSession::reserve(&app, "export", control_revision)?;
     let project_id = parse_project_id(&project_id)?;
     work.start_export(
@@ -191,6 +192,7 @@ async fn reserve_html(
 ) -> Result<GaussianVideoExportReservation> {
     view.validate()?;
     let _lifecycle = state.lifecycle.lock().await;
+    state.ensure_writable_preview().await?;
     if state
         .active
         .lock()

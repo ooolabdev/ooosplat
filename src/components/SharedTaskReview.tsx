@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { Clock3 } from 'lucide-react';
 import { useI18n, type TranslationKey } from '../i18n';
 import type { TaskReview } from '../types/tasks';
@@ -12,6 +13,47 @@ const decisions = new Map<string, [string, string]>([
   ['retry', ['要求重试', 'Retry requested']], ['reject', ['未通过', 'Rejected']],
   ['timeout', ['已超时', 'Timed out']], ['exhausted', ['修正次数已用完', 'Retry limit reached']],
 ]);
+
+const warningSeconds = 5 * 60;
+
+function ReviewNotice({ deadline }: { deadline: number | null }) {
+  const { locale, formatDuration } = useI18n();
+  const zh = locale === 'zh-CN';
+  const [now, setNow] = useState(Date.now);
+  const seconds = deadline === null ? null : Math.max(0, Math.ceil((deadline - now) / 1000));
+  useEffect(() => {
+    if (deadline === null) return;
+    let timer: number;
+    const refresh = () => {
+      window.clearTimeout(timer);
+      // A suspended window may miss ticks. Always use the original service deadline.
+      const current = Date.now();
+      setNow(current);
+      const remaining = deadline - current;
+      if (remaining > 0) timer = window.setTimeout(refresh, remaining % 1000 || 1000);
+    };
+    refresh();
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [deadline]);
+
+  return <div className="review-notice">
+    {seconds === 0 ? <strong role="status" className="review-urgent">
+      {zh ? '已到截止时间，等待服务确认。' : 'Deadline reached. Waiting for confirmation.'}
+    </strong> : seconds !== null && <strong role="timer" className={seconds <= warningSeconds ? 'review-urgent' : undefined}>
+      {zh ? `剩余 ${formatDuration(seconds * 1000)}` : `${formatDuration(seconds * 1000)} left`}
+    </strong>}
+    {' '}{zh ? '保持连接不会延长时限。审核超时后任务失败，项目保留，成品不发布。'
+      : 'Staying connected does not extend the deadline. On timeout the task fails and the project is kept without publishing a result.'}
+    {seconds !== 0 && <div>
+      {zh ? '换会话或重开后，请让 Agent 在原期限内重新取证' : 'After a restart or session change, ask the agent to inspect again before the original deadline'}
+      {zh ? '（CLI ' : ' (CLI '}<code>review inspect</code> / MCP <code>inspect_agent_review</code>{zh ? '）。' : ').'}
+    </div>}
+  </div>;
+}
 
 /** The task service owns review decisions and timeouts, including across runs. */
 export function SharedTaskReview({ review }: { review: TaskReview }) {
@@ -30,7 +72,8 @@ export function SharedTaskReview({ review }: { review: TaskReview }) {
   const latest = review.history.at(-1);
   const used = review.history.filter(item => item.stage === pending && (item.decision === 'correct' || item.decision === 'retry')).length;
   const left = Math.max(0, review.maxRetries - used);
-  const deadline = pending && review.deadline && Number.isFinite(Date.parse(review.deadline)) ? review.deadline : null;
+  const timestamp = pending && review.deadline ? Date.parse(review.deadline) : NaN;
+  const deadline = Number.isFinite(timestamp) ? review.deadline : null;
   const title = zh ? 'Agent 审核' : 'Agent review';
   return <section className="agent-review" aria-label={title} data-review-state={state} data-review-stage={pending ?? undefined}>
     <header>
@@ -53,6 +96,11 @@ export function SharedTaskReview({ review }: { review: TaskReview }) {
           : (zh ? `审核时限 ${review.timeoutMinutes} 分钟` : `${review.timeoutMinutes} min review limit`)}
       </span>}
     </div>
+    {pending && <ReviewNotice key={deadline} deadline={deadline ? timestamp : null} />}
+    {review.closed && latest?.decision === 'timeout' && <div className="review-notice">
+      {zh ? '审核超时，任务已失败。项目已保留，未发布成品。'
+        : 'The review timed out and the task failed. The project was kept without publishing a result.'}
+    </div>}
     {latest && <dl>
       <dt>{zh ? '最近审核' : 'Last review'}</dt>
       <dd data-review-decision={latest.decision}>

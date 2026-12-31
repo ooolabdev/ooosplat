@@ -38,7 +38,8 @@ export function EngineStatusPopover({ engines, model, onManage }: { engines: Eng
   const [layout, setLayout] = useState<CSSProperties>({});
   const id = useId();
   const modelIssue = model?.state === "invalid" || model?.state === "incomplete";
-  const modelLabel = model?.state === "checking" ? t("geometry.checkingResources") : model?.state === "incomplete" ? t("geometry.incomplete")
+  const modelLabel = model?.state === "deferred" ? t("geometry.runtime")
+    : model?.state === "checking" ? t("geometry.checkingResources") : model?.state === "incomplete" ? t("geometry.incomplete")
     : t(model?.state === "ready" ? "top.modelReady" : model?.state === "invalid" ? "top.modelInvalid" : "top.modelNotConfigured");
   const coreIssueCount = engines.filter(engine => !engine.canStart).length;
   const issueCount = coreIssueCount + (modelIssue ? 1 : 0);

@@ -1,7 +1,7 @@
 //! Reconstruction choices belong to the project. Each revision points to
 //! immutable, verified state snapshots. A single atomic state.json replacement
 //! changes the selection, its dependencies and the expected revision together.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -59,6 +59,16 @@ pub(crate) struct CandidateInfo {
     pub registered: Vec<RegisteredView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unregistered: Vec<String>,
+    /// Display only; prepared names remain the sole stable keys. Never
+    /// persist source paths or allow display hints to affect validation.
+    #[serde(
+        default,
+        skip_deserializing,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub source_names: BTreeMap<String, String>,
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -352,17 +362,8 @@ impl Workspace {
             return Err(error("INVALID_STAGE"));
         }
         verify_waiting(state)?;
-        let inputs = state.inputs.as_ref().ok_or_else(invalid_artifact)?;
-        if self.metadata.reshoot.is_some()
-            || state.reshoot.is_some()
-            || inputs.imported_reconstruction
-            || inputs.insv_rig.is_some()
-            || inputs.insv_scale.is_some()
-            || inputs.sources.is_empty()
-            || inputs.reference_image.is_some()
-            || !ordinary_photos(inputs)
-            || state.gps.as_ref().is_some_and(|g| g.status != "absent")
-        {
+        state.inputs.as_ref().ok_or_else(invalid_artifact)?;
+        if self.metadata.reshoot.is_some() || !supports_alternatives(state) {
             return Err(error("UNSUPPORTED_INPUT"));
         }
         Ok(())
@@ -550,6 +551,20 @@ pub(in crate::pipeline) fn photo_request(request: &GenerationInputs) -> bool {
             && i.projection == VideoProjection::Perspective))
 }
 
+/// Keep the recovery hint and the actual admission check in sync.
+pub(in crate::pipeline) fn supports_alternatives(state: &PipelineStateFile) -> bool {
+    state.reshoot.is_none()
+        && state.gps.as_ref().is_none_or(|g| g.status == "absent")
+        && state.inputs.as_ref().is_some_and(|inputs| {
+            !inputs.imported_reconstruction
+                && inputs.insv_rig.is_none()
+                && inputs.insv_scale.is_none()
+                && !inputs.sources.is_empty()
+                && inputs.reference_image.is_none()
+                && ordinary_photos(inputs)
+        })
+}
+
 pub(in crate::pipeline) fn ordinary_photos(inputs: &InputCheckpoint) -> bool {
     photo_request(&inputs.request)
         && inputs
@@ -589,6 +604,7 @@ async fn save_receipt(
     // names and camera positions into every later work-order checkpoint.
     info.registered = Vec::new();
     info.unregistered = Vec::new();
+    info.source_names.clear();
     Ok(Record {
         info,
         receipt,
@@ -703,6 +719,21 @@ async fn inspect_state(
                     .sfm_max_features,
             );
         }
+        let mut source_names = BTreeMap::new();
+        for source in &inputs.sources {
+            if source.video.is_some() || source.names.len() != source.originals.len() {
+                continue;
+            }
+            for (name, file) in source.names.iter().zip(&source.originals) {
+                if let Some(base) = file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.contains(['/', '\\', ':']) && !n.chars().any(char::is_control))
+                {
+                    source_names.insert(name.clone(), base.to_owned());
+                }
+            }
+        }
         Ok(CandidateInfo {
             id,
             revision: 0,
@@ -719,6 +750,8 @@ async fn inspect_state(
             colmap_release: control(&verified).and_then(|c| c.colmap_release),
             registered,
             unregistered: unregistered.into_iter().collect(),
+            source_names,
+            unavailable_reason: None,
         })
     })
     .await
@@ -741,6 +774,9 @@ pub(crate) async fn verify_resume_selection(
     workspace.require_waiting()?;
     if workspace.active() != active_id(state, workspace.paths.id) {
         return Err(error("STALE_REVISION"));
+    }
+    if correction_binding(state).is_some_and(|b| b.missing_foreground(&workspace.paths)) {
+        return Err(error("ARTIFACT_INVALID: foregroundMaskMissing"));
     }
     let details = workspace
         .verified_active(cancel)
@@ -768,7 +804,17 @@ pub(crate) async fn list_candidates(project: &Path) -> Result<CandidateList> {
         let candidates = catalog
             .entries
             .iter()
-            .map(|entry| entry.summary(revision, active))
+            .map(|entry| {
+                let mut summary = entry.summary(revision, active);
+                if summary
+                    .correction
+                    .as_ref()
+                    .is_some_and(|b| b.missing_foreground(&workspace.paths))
+                {
+                    summary.unavailable_reason = Some("foregroundMaskMissing".into());
+                }
+                summary
+            })
             .collect();
         return Ok(CandidateList {
             revision,
@@ -780,6 +826,7 @@ pub(crate) async fn list_candidates(project: &Path) -> Result<CandidateList> {
     let mut original = workspace.verified_active(&CancellationToken::new()).await?;
     original.registered = Vec::new();
     original.unregistered = Vec::new();
+    original.source_names.clear();
     Ok(CandidateList {
         revision: 0,
         active,

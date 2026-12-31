@@ -32,6 +32,27 @@ describe("task workspace persistence", () => {
   });
   beforeEach(() => localStorage.clear());
 
+  it('keeps each engine recipe per generation draft, even when its current engines are the defaults', () => {
+    const a = { ...createGenerationDraft(1), engineSettings: {
+      sfm: 'colmap' as const, trainer: 'brush' as const,
+      quality: { colmap: 'fast' as const, brush: 'high' as const },
+      args: { flashsfm: '--opt-pp', 'vggt-mu': '--image-size 320', instantgs: '--iterations 1200' },
+    } };
+    const b = { ...createGenerationDraft(2), engineSettings: {
+      sfm: 'vggt-mu' as const, trainer: 'instantgs' as const, args: { 'vggt-mu': '--image-size 128' },
+    } };
+    const reshoot = { ...createReshootDraft(3, 'original', 'Original', 'high'), engineSettings: b.engineSettings };
+    saveTaskWorkspace([a, b, reshoot], { kind: 'draft', id: b.id }, 4);
+    const restored = loadTaskWorkspace();
+    expect(restored.drafts.map(draft => draft.engineSettings)).toEqual([a.engineSettings, b.engineSettings, undefined]);
+    expect(restored.selected.id).toEqual(b.id);
+    const saved = JSON.parse(localStorage.getItem(TASK_WORKSPACE_STORAGE_KEY)!);
+    saved.drafts[0].engineSettings.args.extra = '--unexpected';
+    saved.drafts[1].engineSettings.sfm = 'bad-id';
+    localStorage.setItem(TASK_WORKSPACE_STORAGE_KEY, JSON.stringify(saved));
+    expect(loadTaskWorkspace().drafts.map(draft => draft.engineSettings)).toEqual([a.engineSettings, undefined, undefined]);
+  });
+
   it.each(['materials', 'colmap'] as const)('drops legacy mask menu history but preserves current %s bindings on restoration and save', mode => {
     const masks: MaterialMasks = { background: { kind: 'external', source: { kind: 'imageFolder', path: 'E:/masks/current' }, identity: 'frozen' }, foreground: null };
     const inputs: GenerationInputs = mode === 'materials'

@@ -1,5 +1,88 @@
 use serde_json::{json, Value};
 
+pub(super) fn component_project() -> Value {
+    let options = json!({"type":"string","maxLength":2048,"description":"Only documented parameters for this optional engine from list_engine_components. Omit for bundled engines. No commands, executables or file destinations."});
+    json!({
+        "input":{"type":"string","minLength":1,"description":"Absolute path to a flat photo folder or one MP4/MOV in an authorized root."},
+        "name":{"type":"string","minLength":1,"maxLength":128,"pattern":r"\S","description":"Display name for a new desktop project."},
+        "sfm":{"type":"string","enum":["colmap","flashsfm","vggt-mu"]},
+        "trainer":{"type":"string","enum":["brush","instantgs"]},
+        "sfmArgs":options,"trainerArgs":options,
+        "gpu":{"type":"string","minLength":1,"description":"Local device ID chosen by the user."},
+        "quality":{"type":"string","enum":["fast","balanced","high"]},
+        "matching":{"type":"string","enum":["sequential","exhaustive"],"description":"COLMAP matching strategy."},
+        "acceptSmallImageWarning":{"type":"boolean","description":"Set true only after the user acknowledges the small photo set warning."},
+        "frameSamplingFps":{"type":"number","minimum":0.1,"description":"Requested sampling rate for a video."}
+    })
+}
+
+pub(super) fn extend_components(name: &str, schema: &mut Value) {
+    match name {
+        "start_component_project" => {
+            schema["not"] =
+                json!({"properties":{"sfm":{"const":"colmap"},"trainer":{"const":"brush"}}});
+            schema["allOf"] = json!([
+                {"if":{"properties":{"sfm":{"const":"colmap"}}},"then":{"not":{"required":["sfmArgs"]}}},
+                {"if":{"properties":{"sfm":{"const":"flashsfm"}}},"then":{"not":{"required":["matching"]}}},
+                {"if":{"properties":{"sfm":{"const":"vggt-mu"}}},"then":{"properties":{"matching":{"const":"exhaustive"}}}},
+                {"if":{"properties":{"trainer":{"const":"brush"}}},"then":{"not":{"required":["trainerArgs"]}}}
+            ]);
+        }
+        "get_component_project_status" => {
+            schema["oneOf"] = json!([{"required":["operation_id"]},{"required":["project_id"]}]);
+        }
+        "list_engine_components" => {}
+        _ => return,
+    }
+    schema["dependentRequired"] = json!({"agent_session":["control_revision"]});
+}
+
+fn component_catalog() -> Value {
+    let flag = json!({"type":"boolean"});
+    json!({"type":"object","required":["items"],"properties":{
+        "items":{"type":"array","items":{
+            "type":"object","required":["id","name","description","installed","available","online","usable","compatibility","parameters"],
+            "properties":{
+                "id":{"type":"string"},"name":{"type":"string"},"version":{"type":"string"},"license":{"type":"string"},
+                "dependencies":{"type":"array","items":{"type":"string"}},
+                "description":{"type":"object","properties":{"zh":{"type":"string"},"en":{"type":"string"}}},
+                "installed":flag,"available":flag,"online":flag,"usable":flag,
+                "compatibility":{"type":"object","required":["state","reason","compatibleGpus","requirements"],"properties":{
+                    "state":{"type":"string"},"reason":{"type":["string","null"]},
+                    "compatibleGpus":{"type":"array","items":{"type":"string"}},"requirements":{"type":"object"}
+                }},
+                "parameters":{"type":"object"}
+            }
+        }}
+    }})
+}
+
+fn component_status(id: &Value, nullable_id: &Value) -> Value {
+    let count = json!({"type":["integer","null"],"minimum":0});
+    let step = json!({"type":"object","additionalProperties":false,
+        "required":["operationId","kind","status","progress","artifactId","error"],"properties":{
+            "operationId":id,"kind":{"enum":["extract","sfm","training"]},"engine":{"type":["string","null"]},
+            "engineParameters":{"type":["object","null"],"additionalProperties":{"type":["number","boolean"]}},
+            "status":{"enum":["preparing","running","cancelling","completed","failed","interrupted","cancelled"]},
+            "progress":{"type":["number","null"],"minimum":0,"maximum":100},"current":count,"total":count,
+            "startedAt":{"type":"string","format":"date-time"},"endedAt":{"type":["string","null"],"format":"date-time"},
+            "error":{"type":["string","null"]},"artifactId":nullable_id,"revision":count,
+            "frameCount":count,"samplingFps":{"type":["number","null"]},"fileSize":count,"splatCount":count
+        }
+    });
+    json!({"type":"object","additionalProperties":false,
+        "required":["projectId","active","operations","result"],"properties":{
+            "projectId":id,"active":nullable_id,
+            "operations":{"type":"array","items":step},
+            "result":{"type":["object","null"],"additionalProperties":false,
+                "required":["operationId","artifactId","revision","fileSize","splatCount","isCurrentModel"],"properties":{
+                    "operationId":id,"artifactId":id,"revision":count,"fileSize":count,
+                    "splatCount":count,"isCurrentModel":{"type":"boolean"}
+                }}
+        }
+    })
+}
+
 fn review_text() -> Value {
     json!({"type":"string","minLength":1,"maxLength":1024,"pattern":r"\S"})
 }
@@ -226,6 +309,12 @@ pub(super) fn output(name: &str) -> Value {
     }});
     task["properties"]["runs"]["items"]["properties"]["run_observations"] = run_observations();
     let mut success = match name {
+        "list_engine_components" => component_catalog(),
+        "start_component_project" => {
+            json!({"type":"object","additionalProperties":false,"required":["accepted","operationId","projectId"],
+                "properties":{"accepted":{"const":true},"operationId":id,"projectId":id}})
+        }
+        "get_component_project_status" => component_status(&id, &nullable_id),
         "inspect_agent_review" => {
             json!({"type":"object","required":["taskId","runId","stage","identity","evidence","review","remainingRetries"],
             "oneOf":[
@@ -294,13 +383,17 @@ pub(super) fn output(name: &str) -> Value {
         success["properties"]["geometry_assistance"] = geometry_preflight();
     }
     // MCP output schemas describe structured errors and pending questions too.
-    let failure = json!({"type":"object","required":["error"],"properties":{
+    let mut failure = json!({"type":"object","required":["error"],"properties":{
         "error":{"type":"object","required":["code","message"],"properties":{
             "code":{"type":"string"},"message":{"type":"string"},"reason":{"type":"string","enum":["colmap_disabled","unsupported_input","insufficient_images"]},"details":{"type":["object","null"],"properties":{"geometry_assistance":{"type":"object","properties":{
                 "resources":geometry_resources(),"requires_user_confirmation":{"type":"boolean"},"requires_new_preflight":{"type":"boolean"},"saved_policy_unchanged":{"type":"boolean"},"suggested_generation_policy":{"type":["object","null"]},"detail":{"type":"string"}
             }}}}
         }}
     }});
+    if name == "start_component_project" {
+        failure["properties"]["error"]["properties"]["details"]["properties"]
+            ["requires_desktop_confirmation"] = json!({"type":"boolean"});
+    }
     let mut variants = vec![success, failure];
     if name == "get_app_status" {
         variants.push(json!({"type":"object","additionalProperties":false,

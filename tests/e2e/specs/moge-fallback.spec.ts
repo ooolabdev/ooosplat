@@ -188,7 +188,7 @@ test.describe('runtime inference failure and committed publication', () => {
     expect(app.task(before).result).toBeNull();
     await app.stop(); await app.start();
     const restarted = await app.snapshot();
-    expectStartupCapabilityChecks(before,restarted,['brush:help','inference:check-probe','inference:check-predict']);
+    expectStartupCapabilityChecks(before,restarted);
     let s = restarted;
     if (app.task(s).status !== 'completed') { await app.continueTask(); s = await app.waitTerminal(); }
     expect(app.task(s).result.warning).toContain(warning);
@@ -216,7 +216,7 @@ test.describe('CPU failure and restart', () => {
     expect(await readdir(archive)).toEqual(expect.arrayContaining(['geometry', 'geometry-inference']));
     await app.cancelTask(); const cancelled = await app.waitTerminal('cancelled'); await app.stop(); await app.start();
     const restarted = await app.snapshot();
-    expectStartupCapabilityChecks(cancelled,restarted,['brush:help','inference:check-probe','inference:check-predict']);
+    expectStartupCapabilityChecks(cancelled,restarted);
     await app.continueTask(); const s = await app.waitTerminal(); verifyRgb(app, s);
     expect(s.calls.filter(c => c.engine === 'inference')).toEqual(restarted.calls.filter(c => c.engine === 'inference'));
     expect(app.project(s).state.brushTraining.resolved).toEqual(p.state.brushTraining.resolved);

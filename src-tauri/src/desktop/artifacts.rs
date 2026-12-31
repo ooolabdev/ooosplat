@@ -550,11 +550,24 @@ impl Artifacts {
 
     pub(crate) async fn inspect(&self, id: Uuid) -> Result<Value> {
         self.read(move |store, catalog| {
-            let mut result = serde_json::to_value(catalog.get(id)?)?;
+            let artifact = catalog.get(id)?;
+            let mut result = serde_json::to_value(artifact)?;
             let error = store.verify(&catalog, id).err();
             check_cancel(&store.cancel)?;
             result["valid"] = json!(error.is_none());
             result["usable"] = json!(error.is_none() && catalog.available(id).is_ok());
+            // Training versions are selected explicitly, not supplied as
+            // --from-artifact input to another computation.
+            result["canUseAsInput"] =
+                json!(result["usable"] == true && artifact.stage != "training");
+            result["isCurrent"] = json!(artifact.status == ArtifactStatus::Adopted);
+            result["canAdopt"] = json!(
+                artifact.project.is_some()
+                    && error.is_none()
+                    && catalog
+                        .check_decision(id, artifact.revision, catalog::Decision::Adopt)
+                        .is_ok()
+            );
             result["verificationError"] = json!(error);
             result["decisions"] = catalog.history(id);
             Ok(result)

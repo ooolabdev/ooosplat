@@ -556,6 +556,27 @@ impl GenerationInputCount {
     }
 }
 
+/// Only suggest the component for a single ordinary photo folder. This
+/// inexpensive input check never probes a GPU or implies it is installed.
+pub(crate) fn vggt_candidate(items: &[MaterialInput], analyses: &[MaterialAnalysis]) -> bool {
+    let ([item], [analysis]) = (items, analyses) else {
+        return false;
+    };
+    matches!(item.source, InputSource::ImageFolder { .. })
+        && item.masks.is_none()
+        && analysis.masks.is_none()
+        && matches!(projection(item, analysis), Ok(VideoProjection::Perspective))
+        && !analysis.projection_detection.requires_choice
+        && analysis
+            .image_sequence
+            .as_ref()
+            .is_some_and(|s| !s.has_alpha && (2..=32).contains(&s.image_count))
+        && analysis
+            .dimensions
+            .windows(2)
+            .all(|pair| pair[0] == pair[1])
+}
+
 /// Admission is shared by GUI, MCP and CLI; transports cannot silently choose missing answers.
 pub async fn validate(
     engines: &EnginePaths,
@@ -620,7 +641,10 @@ pub async fn validate_for_camera_policy(
         if count.needs_small_warning(reshoot)
             && items.iter().any(|item| !item.confirmed_small_images)
         {
-            return Err(SplatError::Process("CONFIRMATION_REQUIRED".into()));
+            return Err(SplatError::SmallImageSet {
+                images: count.images,
+                vggt_candidate: vggt_candidate(items, &analyses),
+            });
         }
         for (item, a) in items.iter().zip(&analyses) {
             projection(item, a)?;
@@ -1438,7 +1462,7 @@ mod tests {
                 result.unwrap();
             } else {
                 assert!(
-                    matches!(result, Err(SplatError::Process(ref message)) if message == "CONFIRMATION_REQUIRED")
+                    matches!(result, Err(SplatError::SmallImageSet { images, vggt_candidate: false }) if images == (left + right) as u64)
                 );
                 let GenerationInputs::Materials { items } = &mut inputs else {
                     unreachable!()

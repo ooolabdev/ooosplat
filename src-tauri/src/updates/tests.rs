@@ -43,6 +43,80 @@ fn cache() -> CachedManifest {
 }
 
 #[test]
+fn component_shares_follow_the_catalogue_even_without_a_new_app_release() {
+    let mut value = cache();
+    let key = "c".repeat(64);
+    let platform = "windows-x86_64";
+    let share = json!({"quark":"https://pan.quark.cn/s/abcd1234","quarkCode":"3xZ7"});
+    assert!(component_download(&value.manifest, platform, &key).is_none());
+    value.manifest.component_downloads = json!({(platform):{(&key):share}});
+    let roundtrip: CachedManifest =
+        serde_json::from_slice(&serde_json::to_vec(&value).unwrap()).unwrap();
+    assert_eq!(
+        component_download(&roundtrip.manifest, platform, &key)
+            .unwrap()
+            .quark_code
+            .as_deref(),
+        Some("3xZ7")
+    );
+    assert!(component_download(&value.manifest, "linux-x86_64", &key).is_none());
+    assert!(component_download(&value.manifest, platform, &"a".repeat(64)).is_none());
+    if let Some(id) = crate::components::catalog_id() {
+        value.manifest.component_downloads =
+            json!({(platform):{(&id):{"quark":"https://pan.quark.cn/s/xyz"}}});
+        let result = evaluate(&value, platform, "0.9.3", true).unwrap();
+        assert_eq!(result.status, UpdateStatus::UpToDate);
+        assert_eq!(result.component_download.unwrap().quark_code, None);
+    }
+}
+
+#[test]
+fn untrusted_component_metadata_is_ignored_without_breaking_update_notices() {
+    let mut value = cache();
+    let platform = "windows-x86_64";
+    value
+        .manifest
+        .releases
+        .get_mut(platform)
+        .unwrap()
+        .downloads
+        .quark = Some("https://pan.quark.cn/s/installer/?source=test".into());
+    let id = "a".repeat(64);
+    let mut rejected = vec![
+        json!("not typed"),
+        json!(null),
+        json!({"quark":"https://pan.quark.cn/s/xyz","extra":true}),
+    ];
+    for quark in [
+        "https://pan.quark.cn/s/abc123", // Installer link
+        "https://pan.quark.cn/s/installer",
+        "http://pan.quark.cn/s/xyz",
+        "https://pan.quark.cn.example.com/s/xyz",
+        "https://user@pan.quark.cn/s/xyz",
+        "https://pan.quark.cn:443/s/xyz",
+        "https://pan.quark.cn/s/",
+        "https://pan.quark.cn/s/abc/../xyz",
+        "https://pan.quark.cn/s/xyz?redirect=xxx",
+        "https://pan.quark.cn/s/xyz#foo",
+        "https://pan.quark.cn/s/xyz\n",
+        "https://pan.quark.cn/s/xyz%20",
+    ] {
+        rejected.push(json!({"quark":quark}));
+    }
+    for code in ["", "提取码", "abc\n", "01234567890123456"] {
+        rejected.push(json!({"quark":"https://pan.quark.cn/s/xyz","quarkCode":code}));
+    }
+    for entry in rejected {
+        value.manifest.component_downloads = json!({(platform):{(&id):entry}});
+        assert!(component_download(&value.manifest, platform, &id).is_none());
+        assert_eq!(
+            evaluate(&value, platform, "0.6.1", false).unwrap().status,
+            UpdateStatus::UpdateAvailable
+        );
+    }
+}
+
+#[test]
 fn numeric_versions_stable_releases_platforms_and_build_metadata() {
     let mut cache = cache();
     for (os, arch, expected) in [
@@ -243,6 +317,58 @@ fn service(server: &Server, path: Option<PathBuf>, timeout: Duration) -> UpdateS
         cache_path: path,
         state: Mutex::new(CheckState::default()),
     }
+}
+
+#[tokio::test]
+async fn component_share_survives_restart_but_not_expiry_or_removal() {
+    let Some(id) = crate::components::catalog_id() else {
+        return; // Bundles without optional archives have no share.
+    };
+    let mut fresh = manifest();
+    fresh.component_downloads = json!({"windows-x86_64":{(&id):{
+        "quark":"https://pan.quark.cn/s/component42","quarkCode":"aB9C"
+    }}});
+    let mock = server(vec![
+        Reply {
+            body: serde_json::to_string(&fresh).unwrap(),
+            ..Reply::json()
+        },
+        Reply::json(),
+    ])
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("optional-download.json");
+    let first = service(&mock, Some(path.clone()), Duration::from_secs(2));
+    assert!(first.cached_component_download().await.is_none());
+    let result = first.check(false).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&result).unwrap()["componentDownload"]["quarkCode"],
+        "aB9C"
+    );
+    let reopened = service(&mock, Some(path), Duration::from_secs(2));
+    assert!(reopened.check(false).await.unwrap().from_cache);
+    assert_eq!(
+        reopened.cached_component_download().await,
+        result.component_download
+    );
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
+    reopened
+        .state
+        .lock()
+        .await
+        .cache
+        .as_mut()
+        .unwrap()
+        .checked_at = Utc::now() - chrono::Duration::hours(24);
+    assert!(reopened.cached_component_download().await.is_none());
+    assert!(reopened
+        .check(true)
+        .await
+        .unwrap()
+        .component_download
+        .is_none());
+    assert!(reopened.cached_component_download().await.is_none());
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

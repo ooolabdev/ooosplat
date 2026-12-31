@@ -94,15 +94,15 @@ export function TaskProgress(props: Props) {
   // only the recorded timestamps and outcome, never another run's engine log.
   const receipts = useMemo(() => steps.flatMap(step => {
     const item = step.record;
-    if (!item?.operationId || (selected && step.key !== selected.key)) return [];
+    if (!item?.operationId || step.status === 'pending' || (selected && step.key !== selected.key)) return [];
     const name = labels.title(step);
     const source = item.agentCreated ? 'Agent' : 'system';
     const entries: TaskLogLine[] = [];
-    if (item.startedAt) entries.push({ key: step.key + ':start', source, timestamp: item.startedAt,
+    if (step.startedAt) entries.push({ key: step.key + ':start', source, timestamp: step.startedAt,
       text: `${name} · ${t('task.running')}` });
-    if (item.endedAt) entries.push({ key: step.key + ':end', source, timestamp: item.endedAt,
-      text: [name, labels.status(item.status), item.error && localizePipelineMessage(locale, item.error)].filter(Boolean).join(' · '),
-      level: item.status === 'failed' ? 'error' : 'info' });
+    if (step.endedAt) entries.push({ key: step.key + ':end', source, timestamp: step.endedAt,
+      text: [name, labels.status(step.status), step.terminal && item.error && localizePipelineMessage(locale, item.error)].filter(Boolean).join(' · '),
+      level: step.status === 'failed' ? 'error' : 'info' });
     return entries;
   }), [steps, selected, labels, locale, t]);
   const runLogs = scopedLogs ?? props.logs;

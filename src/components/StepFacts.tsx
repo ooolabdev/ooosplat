@@ -5,6 +5,20 @@ import { presetOf } from './useMaskRecipe';
 import type { TimelineStep } from '../app/stepTimeline';
 import type { ProjectSummary, ProjectTaskDetail } from '../types/pipeline';
 import type { TaskConfigurationProps } from './TaskConfiguration';
+import { engineNames } from '../app/engineSettings';
+
+const optionNames: Record<string, string> = {
+  maxFeatures: '--max-features', maxMatches: '--max-matches', optPp: '--opt-pp',
+  imageSize: '--image-size', iterations: '--iterations', skipLpips: '--skip-lpips',
+  whiteBackground: '--white-background',
+};
+
+const manualLabels: Record<string, [string, string]> = {
+  maxFeatures: ['特征点上限', 'Feature limit'], maxMatches: ['参与匹配的点数', 'Points to match'],
+  maxImageSize: ['分析分辨率', 'Analysis resolution'], maxResolution: ['训练分辨率', 'Training resolution'],
+  optPp: ['自动校正画面中心', 'Auto-correct the image center'], imageSize: ['分析分辨率', 'Analysis resolution'],
+  iterations: ['训练次数', 'Training steps'], whiteBackground: ['白色背景', 'White background'],
+};
 
 interface Props {
   step: TimelineStep;
@@ -27,6 +41,19 @@ export function StepFacts({ step, config, project, detail, registered, inputImag
     fields.push([label, typeof value === 'number' ? formatNumber(value) : value]);
   };
   const operation = record?.operationId ? record : null;
+  if (operation?.manualGeneration && stage === 'exporting') {
+    if (!operation.published) return null;
+    return <dl className="step-params">
+      <div><dt>{t('project.format')}</dt><dd>PLY</dd></div>
+      {operation.fileSize != null && <div><dt>{t('result.fileSize')}</dt><dd>{taskFormatBytes(operation.fileSize, locale)}</dd></div>}
+      {operation.splatCount != null && <div><dt>{t('result.splats')}</dt><dd>{formatNumber(operation.splatCount)}</dd></div>}
+    </dl>;
+  }
+  const engineId = operation && ['extract', 'sfm', 'map', 'train', 'training'].includes(operation.kind)
+    ? (operation.engine || operation.summary).toLowerCase() : null;
+  const engine = engineId && Object.hasOwn(engineNames, engineId) ? engineNames[engineId as keyof typeof engineNames] : null;
+  const params = Object.entries(operation?.engineParameters ?? {}).filter(([key, value]) =>
+    (!operation?.manualGeneration || Object.hasOwn(manualLabels, key)) && (typeof value === 'boolean' || Number.isFinite(value)));
   const original = !step.repeated && !project?.adoptedArtifactId;
   const request = config?.inputs?.request;
   const sources = config?.inputs?.sources ?? [];
@@ -41,11 +68,11 @@ export function StepFacts({ step, config, project, detail, registered, inputImag
   const hardware = runtime?.device ?? (step.repeated ? null : config?.resolvedHardware?.deviceName);
 
   if (operation) {
-    add('candidate.trainingSteps', operation.trainingSteps);
+    if (operation.engineParameters?.iterations == null) add('candidate.trainingSteps', operation.trainingSteps);
     add('step.fps', operation.samplingFps ? `${formatNumber(operation.samplingFps)} FPS` : null);
     add('step.frameCount', operation.frameCount);
     add('step.imageFormat', operation.imageFormat?.toUpperCase());
-    add('result.splats', operation.splatCount);
+    if (!operation.publicationStartedAt) add('result.splats', operation.splatCount);
   } else if (stage === 'masks') {
     if (request?.mode === 'materials') {
       const targets = new Set<string>();
@@ -134,6 +161,19 @@ export function StepFacts({ step, config, project, detail, registered, inputImag
     training && original && config?.automaticallyRetried && t('retry.used'),
   ].filter(Boolean);
   return <>
+    {engine && <dl className="step-params step-engine">
+      <div><dt>{locale === 'zh-CN' ? '引擎' : 'Engine'}</dt><dd>{engine}</dd></div>
+      {operation?.trainingQuality && <div><dt>{locale === 'zh-CN' ? '训练质量' : 'Training quality'}</dt>
+        <dd>{t(`quality.${operation.trainingQuality}`)}</dd></div>}
+      {operation?.resolvedHardware?.deviceName && <div><dt>{locale === 'zh-CN' ? '显卡' : 'GPU'}</dt>
+        <dd>{operation.resolvedHardware.deviceName}</dd></div>}
+      {params.map(([key, value]) => <div key={key}>
+        <dt>{operation?.manualGeneration ? manualLabels[key][locale === 'zh-CN' ? 0 : 1]
+          : Object.hasOwn(optionNames, key) ? optionNames[key] : key}</dt>
+        <dd>{typeof value === 'boolean' ? t(value ? 'top.yes' : 'top.no') : formatNumber(value)}
+          {operation?.manualGeneration && key === 'imageSize' ? ' px' : ''}</dd>
+      </div>)}
+    </dl>}
     {fields.length > 0 && <dl className={stage === 'extractingFrames' ? 'step-params step-sampling' : 'step-params'}>
       {fields.map(([label, value]) => <div key={label}><dt>{t(label)}</dt><dd>{value}</dd></div>)}
     </dl>}

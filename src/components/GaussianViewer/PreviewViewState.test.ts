@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { BoundingBox, PROJECTION_ORTHOGRAPHIC, PROJECTION_PERSPECTIVE, Vec3 } from "playcanvas";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { applyOpeningPreviewView, readPreviewView, savePreviewView } from "./PreviewViewState";
+import { applyOpeningPreviewView, PreviewViewSession, readPreviewView, savePreviewView } from "./PreviewViewState";
 import type { ViewerCameraState } from "./ViewerControls";
 
 const view: ViewerCameraState = {
@@ -12,6 +12,24 @@ const view: ViewerCameraState = {
 
 describe("preview view persistence", () => {
   beforeEach(() => { localStorage.clear(); vi.restoreAllMocks(); });
+
+  it("keeps a historical camera in memory through a retry without reading or replacing the project's camera", () => {
+    const current = new PreviewViewSession({ projectId: "project" });
+    expect(current.remember(view)).toBe(true);
+    const read = vi.spyOn(Storage.prototype, "getItem");
+    const write = vi.spyOn(Storage.prototype, "setItem");
+    const history = new PreviewViewSession({ projectId: "project", historyArtifactId: "original" });
+    expect(history.readSaved()).toBeNull();
+    const moved = { ...view, yaw: 120 };
+    history.presented = true;
+    expect(history.remember(moved)).toBe(false);
+    const controls = { initializeReferenceView: vi.fn(), restore: vi.fn() };
+    applyOpeningPreviewView(controls, history, null, null, history.readSaved());
+    expect(controls.restore).toHaveBeenCalledWith(moved);
+    expect(read).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    expect(new PreviewViewSession({ projectId: "project" }).readSaved()).toEqual(view);
+  });
 
   it("restores separate project views including orthographic framing", () => {
     const side = { ...view, projection: PROJECTION_ORTHOGRAPHIC, orthographicView: "side" as const, orthoHeight: 4 };

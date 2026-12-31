@@ -26,6 +26,18 @@ const action = (name: string, client?: AgentClient) =>
 const click = (name: string, client?: AgentClient) => act(async () => action(name, client).click());
 const render = (props: ComponentProps<typeof AgentConnections> = {}) =>
   act(async () => root.render(<LanguageProvider><AgentConnections {...props} /></LanguageProvider>));
+function pendingCommand() {
+  let finish!: (result: AgentIntegrations) => void;
+  let fail!: (error: unknown) => void;
+  host.invoke.mockImplementationOnce(() => new Promise<AgentIntegrations>((resolve, reject) => {
+    finish = resolve;
+    fail = reject;
+  }));
+  return {
+    succeed: (result: AgentIntegrations) => act(async () => finish(result)),
+    reject: () => act(async () => fail({ code: 'INTEGRATION_REPAIR', message: diagnostic })),
+  };
+}
 const expectPlainLanguage = () => {
   expect(container.textContent?.replace(/MCP (?:设置|settings)/g, '')).not.toMatch(/Skill|\bCLI\b|MCP|端口|目录|路径|PRIVATE|\/private|127\.0\.0\.1|config\.json/i);
 };
@@ -176,6 +188,103 @@ describe('Agent setup', () => {
     expect(host.invoke).not.toHaveBeenCalled();
   });
 
+  it.each(['verify', 'repair'])('restores the original More button after %s succeeds or fails', async name => {
+    const data = integrations({ dsh: 'configured', claude: 'configured' });
+    await render({ initial: data });
+    const more = action('more', 'dsh');
+    const announcement = container.querySelector('.agent-connections > [role="status"]');
+    expect(announcement?.getAttribute('aria-atomic')).toBe('true');
+    for (const success of [true, false]) {
+      const command = pendingCommand();
+      more.focus();
+      await click('more', 'dsh');
+      action(name, 'dsh').focus();
+      await click(name, 'dsh');
+      expect(more.disabled).toBe(true);
+      expect(document.activeElement).toBe(row('dsh'));
+      if (success) await command.succeed(data);
+      else await command.reject();
+      expect(more.disabled).toBe(false);
+      expect(document.activeElement).toBe(more);
+      expect(container.querySelector('.agent-feedback')?.getAttribute('role')).toBe(success ? 'status' : 'alert');
+      if (success) expect(container.querySelector('.agent-feedback')).toBe(announcement);
+      expectPlainLanguage();
+    }
+  });
+
+  it.each(['repair', 'missing'] as const)('uses the same row’s enabled action when verification changes state to %s', async state => {
+    const command = pendingCommand();
+    await render({ initial: integrations({ workbuddy: 'configured' }) });
+    await click('more', 'workbuddy');
+    await click('verify', 'workbuddy');
+    await command.succeed(integrations({ workbuddy: state }));
+    expect(container.querySelector('.agent-feedback[role="alert"]')).toBeTruthy();
+    expect(action('more', 'workbuddy')).toBeNull();
+    expect(document.activeElement).toBe(action(state === 'repair' ? 'repair' : 'manual', 'workbuddy'));
+  });
+
+  it('restores focus after confirming removal and after a direct repair replaces its button', async () => {
+    await render({ initial: integrations({ workbuddy: 'configured' }) });
+    const remove = pendingCommand();
+    await click('more', 'workbuddy');
+    await click('remove', 'workbuddy');
+    await click('confirmRemove');
+    await remove.succeed(integrations({ workbuddy: 'repair' }));
+    expect(document.activeElement).toBe(action('repair', 'workbuddy'));
+    const repair = pendingCommand();
+    await click('repair', 'workbuddy');
+    await repair.succeed(integrations({ workbuddy: 'configured' }));
+    expect(document.activeElement).toBe(action('more', 'workbuddy'));
+  });
+
+  it.each(['manual', 'connected'] as const)('keeps keyboard focus on the switch after disabling in %s mode', async mode => {
+    const data = integrations({ codex: 'configured' });
+    const command = pendingCommand();
+    await render({ initial: data, mode });
+    const toggle = action('toggle', 'codex');
+    toggle.focus();
+    await click('toggle', 'codex');
+    if (mode === 'connected') await click('confirmStop');
+    const off = structuredClone(data);
+    off.clients.find(item => item.client === 'codex')!.disabled = true;
+    await command.succeed(off);
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect(document.activeElement).toBe(toggle);
+    const enable = pendingCommand();
+    await click('toggle', 'codex');
+    await enable.succeed(data);
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect(document.activeElement).toBe(toggle);
+  });
+
+  it.each([true, false])('does not steal focus after the user leaves the row (success=%s)', async success => {
+    const command = pendingCommand();
+    const data = integrations({ dsh: 'configured' });
+    await render({ initial: data });
+    await click('more', 'dsh');
+    await click('verify', 'dsh');
+    const other = action('advanced');
+    other.focus();
+    if (success) await command.succeed(data);
+    else {
+      other.blur();
+      await command.reject();
+    }
+    expect(document.activeElement).toBe(success ? other : document.body);
+  });
+
+  it('restores focus when resizing closes the menu but leaves a deliberate focus change alone', async () => {
+    await render({ initial: integrations({ dsh: 'configured' }) });
+    await click('more', 'dsh');
+    await act(async () => { window.dispatchEvent(new Event('resize')); });
+    expect(container.querySelector('[role="menu"]')).toBeNull();
+    expect(document.activeElement).toBe(action('more', 'dsh'));
+    await click('more', 'dsh');
+    await act(async () => action('advanced').focus());
+    expect(container.querySelector('[role="menu"]')).toBeNull();
+    expect(document.activeElement).toBe(action('advanced'));
+  });
+
   it('only checks availability until the user explicitly connects the newly detected app', async () => {
     await render({ initial: integrations({ codex: 'missing', claude: 'unsupported', dsh: 'conflict' }) });
     for (const client of ['codex', 'claude', 'dsh'] as const) {
@@ -290,12 +399,116 @@ describe('Agent setup', () => {
     await render({ initial: integrations() });
     await click('manual', 'codex');
     const field = container.querySelector<HTMLTextAreaElement>('dialog textarea')!;
+    expect(action('expand')).toBeNull();
     expect(field.value).toContain(`Follow the instructions in “${guide}”.`);
     expect(field.value.split(guide)).toHaveLength(2);
     for (const end of [field.value.length, 5]) {
       field.setSelectionRange(0, end);
       expect(field.dispatchEvent(new Event('copy', { bubbles: true, cancelable: true }))).toBe(true);
     }
+  });
+
+  it.each(['zh-CN', 'en'])('expands only overflowing %s prompts, preserves copy and scrolls the visible text', async locale => {
+    window.localStorage.setItem('ooo-splat-language', locale);
+    let resize!: () => void;
+    let paint!: FrameRequestCallback;
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { paint = callback; return 1; });
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: () => void) { resize = callback; }
+      observe() {}
+      disconnect() {}
+    });
+    let prepare!: (guide: string) => void;
+    host.invoke.mockImplementationOnce(() => new Promise<string>(resolve => { prepare = resolve; }));
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: host.copy } });
+    await render({ initial: integrations() });
+    await click('manual', 'dsh');
+    const dialog = container.querySelector('dialog')!;
+    const field = dialog.querySelector('textarea')!;
+    expect(action('expand')).toBeNull();
+    let full = 236;
+    let width = 360;
+    Object.defineProperties(field, {
+      // The expanded dialog acquires a scrollbar, costing one more line.
+      scrollHeight: { get: () => Math.max(full + (field.clientHeight > 236 && full > 236 ? 22 : 0), field.clientHeight) },
+      clientHeight: { get: () => parseInt(field.style.height, 10) },
+      offsetWidth: { get: () => width },
+    });
+    Object.defineProperties(dialog, {
+      scrollHeight: { get: () => 480 + field.clientHeight }, clientHeight: { value: 540 },
+    });
+    await act(async () => prepare('D:/Agent Setup/SETUP.md'));
+    expect(action('expand')).toBeNull();
+    const value = field.value;
+    const key = (key: string, ctrlKey = false, shiftKey = false) => field.dispatchEvent(
+      new KeyboardEvent('keydown', { key, ctrlKey, shiftKey, bubbles: true, cancelable: true }));
+    await act(async () => { width = 300; full = 625; resize(); });
+    expect(action('expand')).toBeNull();
+    await act(async () => paint(16));
+    const expand = action('expand');
+    expect(expand.textContent).toBe(locale === 'en' ? 'Show full prompt' : '展开全文');
+    expect(expand.getAttribute('aria-controls')).toBe(field.id);
+    expect(expand.getAttribute('aria-expanded')).toBe('false');
+    field.focus();
+    expect(key('PageDown')).toBe(false);
+    expect(field.scrollTop).toBeGreaterThan(0);
+    expect(field.scrollTop).toBeLessThan(field.scrollHeight - field.clientHeight);
+    key('PageUp');
+    expect(field.scrollTop).toBe(0);
+    key('End', true);
+    expect(field.scrollTop + field.clientHeight).toBe(field.scrollHeight);
+    expect(field.selectionEnd).toBe(value.length);
+    expect(key('Home', true, true)).toBe(true);
+    expect(key('c', true)).toBe(true);
+    key('Home', true);
+    expect(field.scrollTop).toBe(0);
+    expect(field.selectionStart).toBe(0);
+    expect(document.activeElement).toBe(field);
+    expand.focus();
+    await click('expand');
+    expect(expand.getAttribute('aria-expanded')).toBe('true');
+    expect(document.activeElement).toBe(field);
+    expect(field.clientHeight).toBeGreaterThanOrEqual(full + 22);
+    expect(field.value).toBe(value);
+    key('End', true);
+    expect(dialog.scrollTop + dialog.clientHeight).toBe(dialog.scrollHeight);
+    // The dialog gains a scrollbar after expansion: the reader is already
+    // at the end when a delayed layout notification wraps two more lines.
+    await act(async () => { width -= 12; full += 44; resize(); });
+    await act(async () => paint(24));
+    expect(dialog.scrollTop + dialog.clientHeight).toBe(dialog.scrollHeight);
+    key('Home', true);
+    expect(dialog.scrollTop).toBe(0);
+    await click('copy');
+    expect(host.copy).toHaveBeenCalledExactlyOnceWith(value);
+    expect(field.value).toBe(value);
+    expect(expand.getAttribute('aria-expanded')).toBe('true');
+    await click('expand');
+    expect(field.clientHeight).toBe(236);
+    expect(expand.getAttribute('aria-expanded')).toBe('false');
+    await act(async () => { width = 380; full = 180; resize(); });
+    await act(async () => paint(32));
+    expect(action('expand')).toBeNull();
+    expect(action('copy').disabled).toBe(false);
+  });
+
+  it('keeps manual verification inside the dialog and returns to More when setup replaces the original action', async () => {
+    host.invoke.mockResolvedValueOnce('D:/Agent Setup/SETUP.md');
+    const command = pendingCommand();
+    await render({ initial: integrations() });
+    action('manual', 'claude').focus();
+    await click('manual', 'claude');
+    action('check').focus();
+    await click('check');
+    expect(action('check').getAttribute('aria-disabled')).toBe('true');
+    await click('check');
+    expect(host.invoke).toHaveBeenCalledTimes(2);
+    const manual = integrations({ claude: 'configured' });
+    manual.clients.find(item => item.client === 'claude')!.manual = true;
+    await command.succeed(manual);
+    expect(document.activeElement).toBe(action('done'));
+    await click('done');
+    expect(document.activeElement).toBe(action('more', 'claude'));
   });
 
   it('selects the prompt on clipboard failure and finishing generic setup never grants control', async () => {

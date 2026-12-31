@@ -47,8 +47,10 @@ pub(crate) struct RenderArgs {
     /// Vertical field of view in degrees (1–179).
     #[arg(long, default_value_t = 60., value_parser = fov)]
     pub(crate) fov: f32,
+    /// Rendered image width in pixels (1–4096).
     #[arg(long, default_value_t = 1280, value_parser = clap::value_parser!(u32).range(1..=4096))]
     pub(crate) width: u32,
+    /// Rendered image height in pixels (1–4096).
     #[arg(long, default_value_t = 720, value_parser = clap::value_parser!(u32).range(1..=4096))]
     pub(crate) height: u32,
 }

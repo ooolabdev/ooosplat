@@ -26,7 +26,7 @@ function readAlias(id: string) {
 export function useProjectAliases() {
   // The same project can appear in several places during frequent progress updates.
   const cache = useMemo(() => new Map<string, string | null>(), []);
-  const [, refresh] = useReducer((revision: number) => revision + 1, 0);
+  const [revision, refresh] = useReducer((previous: number) => previous + 1, 0);
 
   function get(id: string | null | undefined) {
     if (!id) return null;
@@ -46,5 +46,6 @@ export function useProjectAliases() {
     return true;
   }
 
-  return { get, save };
+  // A rename invalidates cached activity titles. Merely selecting a project does not.
+  return useMemo(() => ({ get, save }), [cache, revision]);
 }

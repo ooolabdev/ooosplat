@@ -40,29 +40,41 @@ impl Options {
 pub(super) enum ReviewAction {
     /// Inspect bound evidence without approving it. Crop uses full-size pixels.
     Inspect {
+        /// Task UUID with a pending Agent review.
         id: Uuid,
+        /// Current waiting run UUID from task status.
         #[arg(long)]
         run_id: Uuid,
+        /// Zero-based starting view for mask evidence.
         #[arg(long)]
         offset: Option<u32>,
+        /// Maximum mask views to return in this page (1–32).
         #[arg(long, value_parser=clap::value_parser!(u32).range(1..=32))]
         limit: Option<u32>,
+        /// Exact view name from the mask evidence; use to inspect one view or request a crop.
         #[arg(long)]
         view: Option<String>,
+        /// Crop x,y,width,height in full-resolution pixels for the named view.
         #[arg(long, requires="view", value_delimiter=',', num_args=1..=4)]
         crop: Vec<u32>,
     },
     /// Decide one reviewed run. This never grants control or upload permission.
     Decide {
+        /// Task UUID for the review being decided.
         id: Uuid,
+        /// Waiting run UUID bound to the evidence. Read task status again after continuing.
         #[arg(long)]
         run_id: Uuid,
+        /// Evidence token from review inspect. Inspect again after changing input, version, run or session.
         #[arg(long)]
         evidence: String,
+        /// Approve the inspected result, correct masks, retry with supported settings or reject.
         #[arg(long,value_parser=["approve","correct","retry","reject"])]
         decision: String,
+        /// Nonempty review rationale (up to 1024 characters); do not include credentials.
         #[arg(long)]
         reason: String,
+        /// Attest that the required images were actually reviewed. Never set this on the user’s behalf without review.
         #[arg(long)]
         visual: bool,
         /// One local mask patch as a JSON object.

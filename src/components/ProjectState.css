@@ -1,0 +1,63 @@
+.project-state,
+.project-state.run-state,
+.project-state.run-state.active {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary, #515d71);
+  font: 550 12px/1.35 var(--font-sans);
+  letter-spacing: .02em;
+  white-space: nowrap;
+}
+
+.project-state.status-copy {
+  gap: 5px;
+  margin-left: auto;
+  color: var(--text-secondary, #515d71);
+  font-size: 11.5px;
+  letter-spacing: normal;
+}
+
+.project-state .project-status.state-glyph {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  background: none;
+  color: var(--faint);
+}
+.project-state.status-copy .state-glyph { width: 14px; height: 14px; }
+.project-state .state-glyph.good { color: var(--green); }
+.project-state .state-glyph.active { color: var(--blue); }
+.project-state .state-glyph.waiting { color: var(--amber); }
+.project-state .state-glyph.error { color: var(--red); }
+.project-state .state-glyph > i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.project-state .state-glyph svg { width: 100%; height: 100%; }
+.project-state .progress-ring { transform: rotate(-90deg); }
+.project-state .ring-rest { opacity: .2; }
+@media (prefers-reduced-motion: no-preference) {
+  .project-state .ring-value { transition: stroke-dasharray .25s ease; }
+}
+
+/* Rows now start at the title, with the only status mark beside its label. */
+.projects-pane .project-row :is(.project-path, .project-failure, .project-quality-warning, .project-actions, .project-activity, .task-origin, .project-stats) {
+  margin-left: 0;
+}
+.project-title-line > .task-origin { flex: none; margin: 0; }
+.project-row .project-stats > div:first-child { padding-left: 0; }
+@container project-list (max-width: 320px) {
+  .project-row .project-title-line { flex-wrap: wrap; row-gap: 4px; }
+  .project-row .project-title-line :is(.project-select, strong) { max-width: 100%; }
+}
+@container task-panel (max-width: 385px) {
+  .pane-header > .project-state.run-state { gap: 5px; padding: 0; font-size: 11.5px; }
+}
+@container task-panel (max-width: 267px) {
+  .pane-header:has(> .project-state) { flex-wrap: wrap; }
+}

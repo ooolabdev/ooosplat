@@ -9,7 +9,7 @@ export const projectionIdentity = (draft: TaskDraft) => draft.projectionDetectio
 export const preflightSnapshot = (draft: TaskDraft) => JSON.stringify([draft.id,draft.inputs,draft.frameSamplingFps, draft.inputPath, draft.inputType, draft.quality, draft.autoRetryEnabled, draft.geometryAssistanceEnabled, draft.gpuSelection, draft.frameSamplingRatio, projectionIdentity(draft), draft.imageSequence?.imageCount, draft.projectionDetection?.confirmedErp, draft.projectionDetection?.supportedErp, resolvedProjection(draft), draft.reshootSource?.sourceIdentity, draft.reshootPlan?.sourceIdentity, draft.reshootPlan?.imageCount, draft.reshootSource?.warmAvailable, draft.inputs?.mode === 'materials' ? draft.inputs.items.map(item => {
   const analysis = draft.inputAnalyses?.[item.id];
   return [item.id, analysis?.identity, analysis?.imageSequence?.imageCount, Boolean(analysis?.video)];
-}) : null]);
+}) : null, draft.engineSettings]);
 
 /** Actual still-image membership only. Video estimates and ERP faces do not count. */
 export function generationInputCount(draft: TaskDraft): { images: number; hasVideo: boolean } | null {

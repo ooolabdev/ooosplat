@@ -13,7 +13,7 @@ export interface MaskModel {
 }
 type Action = "download" | "import" | "remove";
 interface Transfer { id: ModelId; received: number; total: number; action: Action }
-interface Snapshot { items?: MaskModel[]; transfer?: Transfer; error?: string }
+interface Snapshot { items?: MaskModel[]; transfer?: Transfer; error?: string; errorId?: ModelId }
 let current: Snapshot = {};
 const listeners = new Set<() => void>();
 let pending: Promise<MaskModel[]> | null = null;
@@ -38,6 +38,18 @@ function refresh(force = false) {
   pending = active;
   return active;
 }
+export async function refreshMaskModels() {
+  if (current.transfer) return;
+  // Invalidate an earlier status request as well as the generation cache.
+  const snapshot = { items: current.items };
+  notify(snapshot);
+  try {
+    const items = await refresh(true);
+    if (current === snapshot) notify({ items });
+  } catch {
+    if (current === snapshot) notify({ error: "storage" });
+  }
+}
 export function useMaskModels(loadCatalogue = true) {
   const value = useSyncExternalStore(subscribe, () => current);
   useEffect(() => {
@@ -54,7 +66,7 @@ export function useMaskModels(loadCatalogue = true) {
 export const modelSize = (n: number) => Math.round(n / 1e6) + " MB";
 export function pauseModel(id: ModelId) {
   return invoke<void>("pause_mask_model", { id }).catch(() => {
-    if (current.transfer?.id === id) notify({ ...current, error: "storage" });
+    if (current.transfer?.id === id) notify({ ...current, errorId: id, error: "storage" });
   });
 }
 
@@ -65,7 +77,8 @@ export async function manageModel(item: MaskModel, action: Action) {
   if (current.transfer) return false;
   const locale = getCurrentLocale();
   try {
-    const offline = action === "import" ? await open({ directory: true, multiple: false, title: name }) : null;
+    const offline = action === "import" ? await open({ directory: true, multiple: false,
+      title: translate(locale, "parts.offlineDirectory", { files: id + ".ooc" }) }) : null;
     if (action === "import" && !offline) return false;
     const message = action === "remove" ? translate(locale, "parts.removeConfirm", { name })
       : translate(locale, offline ? "parts.importConfirm" : "parts.confirm", { name, size: modelSize(item.bytes) })
@@ -85,7 +98,7 @@ export async function manageModel(item: MaskModel, action: Action) {
       }
     } catch (e) {
       const error = String(e);
-      notify({ items: await refresh(true), error: error === "paused" ? undefined : error });
+      notify({ items: await refresh(true), errorId: id, error: error === "paused" ? undefined : error });
       return false;
     }
     const items = await refresh(true);
@@ -93,7 +106,7 @@ export async function manageModel(item: MaskModel, action: Action) {
     return items.some(x => x.model.id === id && x.state === (action === "remove" ? "missing" : "installed"));
   } catch {
     const active: Snapshot = current;
-    notify({ ...active, transfer: active.transfer?.id === id ? undefined : active.transfer, error: "storage" });
+    notify({ ...active, transfer: active.transfer?.id === id ? undefined : active.transfer, errorId: id, error: "storage" });
     return false;
   }
 }

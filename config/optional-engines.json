@@ -1,0 +1,42 @@
+[
+  {
+    "id": "gpu-runtime",
+    "version": "2.8.0-cu128.1",
+    "bytes": 3037878913,
+    "installedBytes": 4852263046,
+    "sha256": "a69ee135f52a3a7cb8839827c1d38f4bb8fd9df507873882ea27a29e3c511784",
+    "indexSha256": "cbb4e9bf075927fa997f5c8f729d1750e20fffb3ad2b62ef3acfb165243a6d7f",
+    "payloadSha256": "d3e3dfd0c13910f04a94f253f1af46bc24809c418995975e1b3f3dfc8233bd53",
+    "url": ""
+  },
+  {
+    "id": "flashsfm",
+    "version": "0.1.0-cba6ac9",
+    "bytes": 525490,
+    "installedBytes": 1240175,
+    "sha256": "0ae5d4c58f717c84a3771e145e81f4b13fc3f096ca18a0b14070d423adc1e244",
+    "indexSha256": "a6f752c95eccf2947a9bcc2de58fa322af6b634967c2f65d9d7594b8c18d1321",
+    "payloadSha256": "4449b79d2279090584416964a52145781c69ae08d0d4291c5db053a6297a05e6",
+    "url": ""
+  },
+  {
+    "id": "instantgs",
+    "version": "0.1.0-ead9118",
+    "bytes": 1473682,
+    "installedBytes": 5037315,
+    "sha256": "c3b0d0dc18869ffbf761dc74677ba83294325ab3eaaed7c67fc00f43d09f1784",
+    "indexSha256": "fde0d8e503cf72798b230e414b3429a97e21daab0c11ed604a5a416ba8005527",
+    "payloadSha256": "025c934c4fa3b84099cf9a478bc70134f4ee5c2345ea98526eedc9d8dd222ca3",
+    "url": ""
+  },
+  {
+    "id": "vggt-mu",
+    "version": "1.0.0-2d751cf",
+    "bytes": 449267441,
+    "installedBytes": 483895820,
+    "sha256": "9a9480c2a2cbabd030dfec0e08940de479559626a746c023fbb2a7f90b1e6499",
+    "indexSha256": "0697446735095e1e07c69aaf12124509dda9582ff7363ea054fe0f1eccbd30f6",
+    "payloadSha256": "4f828acd8eb1f873a7fb08f10f376de15ed3d99feda4abcde8c64730061d09e8",
+    "url": ""
+  }
+]

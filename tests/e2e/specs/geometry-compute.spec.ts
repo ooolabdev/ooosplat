@@ -1,4 +1,4 @@
-import { test, expect, expectStartupCapabilityChecks, type NativeApp, type Snapshot } from '../fixtures/native';
+import { test, expect, expectNoAssistanceWork, expectStartupCapabilityChecks, type NativeApp, type Snapshot } from '../fixtures/native';
 import { flags } from '../expected/recipes';
 import { readFile, realpath, rename } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -26,15 +26,12 @@ function verifyCompleted(app: NativeApp, s: Snapshot) {
 test.describe('independent GPU compute worker', () => {
   test.use({scenario: {...base, name:'geometry-compute-success'}});
   test('executes both phases sequentially on the selected device', async ({app}) => {
-    // This fixture waits for the independent auxiliary checks at startup.
-    const startup = await app.snapshot();
-    expect(startup.calls.filter(c=>c.engine==='inference'&&c.operation==='check-predict')).toHaveLength(1);
-    expect(operation(startup, 'check-pair')).toHaveLength(1);
+    expectNoAssistanceWork(await app.snapshot());
     await app.page.locator('.engine-summary').hover();
     const modelHealth=app.page.locator('.engine-diagnostics-panel [aria-label="MoGe-2"]');
     await expect(modelHealth).toBeVisible();
     await expect(modelHealth).not.toContainText('深度与法线辅助');
-    await expect(app.page.locator('.generation-hardware')).toContainText('深度与法线辅助可用');
+    await expect(app.page.locator('.generation-hardware')).toContainText('预计支持 GPU 加速');
     await app.page.keyboard.press('Escape');
     await generate(app); const s=await app.waitTerminal();
     verifyCompleted(app,s);
@@ -194,7 +191,7 @@ test.describe('geometry compute publication recovery',()=>{
     await app.release('gpu-publish'); await app.waitTerminal('failed');
     await app.stop(); await app.start();
     const restarted=await app.snapshot();
-    expectStartupCapabilityChecks(before,restarted,['brush:help','inference:check-predict','geometry:check-pair']);
+    expectStartupCapabilityChecks(before,restarted);
     let s=restarted;
     if(app.task(s).status!=='completed'){await app.continueTask();s=await app.waitTerminal();}
     verifyCompleted(app,s);
@@ -311,7 +308,8 @@ test.describe('alpha restriction',()=>{
     const checking=await app.waitHit('alpha-resource-check');
     await app.chooseInputs([0],false);
     const panel=app.page.locator('.generation-hardware');
-    await expect(panel).toContainText('正在检查辅助资源');
+    await expect(panel).toContainText('运行时确认');
+    expectNoAssistanceWork(await app.snapshot());
     await expect(panel).toContainText('当前素材仅使用法线辅助');
     await app.releaseHit(checking);
     await app.setGeometryAssistance(true); await app.quality('fast'); await app.generate(false);

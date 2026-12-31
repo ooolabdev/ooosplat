@@ -70,6 +70,54 @@ test.describe('material mask selector layout', () => {
     {kind:'images', name:'wrong-mask', count:3, width:320, height:256},
     {kind:'images', name:'valid-mask', count:3, width:256, height:256},
   ]}});
+  test('switching out of custom generation preserves an explicit foreground mask', async ({app}) => {
+    await app.chooseInputs([0]);
+    await app.quality('fast');
+    await moveAlphaToForeground(app);
+    await closeMaskEditor(app, 'accept');
+    await app.quality('custom');
+    const reason = app.page.locator('.generation-block');
+    await expect(reason).toContainText('自定义生成不支持遮罩');
+    await reason.getByRole('button', { name:'切回平衡并保留遮罩' }).click();
+    await expect(app.page.locator('.quality-list [aria-checked="true"] strong')).toHaveText('平衡');
+    await expect(app.page.locator('.engine-panel')).toHaveCount(0);
+    const editor = await openMaskEditor(app);
+    await expect(editor.getByRole('combobox', { name:'前景遮罩', exact:true })).toHaveAttribute('value','source-alpha');
+    await expect(editor.getByRole('combobox', { name:'背景遮罩', exact:true })).toHaveAttribute('value','none');
+    await closeMaskEditor(app, 'cancel');
+    expect((await app.snapshot()).tasks).toEqual([]);
+  });
+  test('AI editor keeps the two preset groups separate and discards both drafts on cancel', async ({app}) => {
+    await app.chooseInputs([0, 1], false);
+    await app.page.locator('.material-row-main').first().click();
+    const open = app.page.locator('.material-inspector .mask-ai-entry');
+    const dialog = app.page.locator('dialog.ai-mask-editor[open]');
+    const presets = dialog.locator('[data-mask-preset]');
+    const background = dialog.locator('[data-mask-role="background"]');
+    const foreground = dialog.locator('[data-mask-role="foreground"]');
+    await open.click();
+    await expect(foreground).toHaveAttribute('aria-pressed', 'true');
+    await expect(presets).toHaveText(['去除人物及影子', '去除天空', '指定物体…']);
+    await presets.last().click();
+    await dialog.locator('.mask-query').fill('bicycle');
+    await background.click();
+    await expect(presets).toHaveText(['保留主体']);
+    await presets.first().click();
+    await expect(background).toContainText('已设置');
+    await expect(foreground).toContainText('已设置');
+    await dialog.locator('.mask-clear').click();
+    await expect(background).toContainText('未设置');
+    await foreground.click();
+    await expect(dialog.locator('.mask-query')).toHaveValue('bicycle');
+    await dialog.locator('.mask-cancel').click();
+    await expect(dialog).toHaveCount(0);
+    await open.click();
+    await expect(foreground).toContainText('未设置');
+    await expect(background).toContainText('未设置');
+    await app.page.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
+    await expect(open.locator('[aria-label]')).toHaveCount(0);
+  });
   test('material list grows and gray mask dropdowns fit both themes and enlarged UI', async ({app}, info) => {
     await app.chooseInputs([0,1,2,3,4,5], false);
     await app.page.locator('.material-row-main').first().click();

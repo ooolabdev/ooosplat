@@ -46,6 +46,23 @@ pub(crate) struct MaskBinding {
 }
 
 impl MaskBinding {
+    /// A read-only reason for the version picker. Never trust a path from a
+    /// damaged receipt, and never treat presence as proof of valid contents.
+    pub(super) fn missing_foreground(&self, paths: &ProjectPaths) -> bool {
+        if !self.foreground || prepared_name(&self.view).ok().as_ref() != Some(&self.prepared_view)
+        {
+            return false;
+        }
+        let path = self
+            .root(paths)
+            .join("foreground_masks")
+            .join(format!("{}.png", self.prepared_view));
+        crate::pipeline::artifacts::validate_recovery_path(&paths.project, &path).is_err_and(|e| {
+            e.io_error()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
+    }
+
     pub(in crate::pipeline) fn root(&self, paths: &ProjectPaths) -> PathBuf {
         paths
             .work

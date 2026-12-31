@@ -10,6 +10,7 @@ use uuid::Uuid;
 pub(crate) mod export_operation;
 pub mod html_export;
 pub mod model_export;
+mod preview_history;
 
 use export_operation::{ExportKind, ExportOperation, ExportOutcome};
 
@@ -289,19 +290,28 @@ pub struct ImportedProjectDetail {
 #[serde(rename_all = "lowercase")]
 pub enum ProjectLocation {
     Project,
+    Model,
+    Output,
     Logs,
     Source,
+}
+
+#[derive(Debug, Clone)]
+enum PreviewSource {
+    Asset,
+    External(PathBuf),
+    History(std::sync::Arc<preview_history::HistoryReader>),
 }
 
 #[derive(Debug, Clone)]
 struct GaussianPreviewSession {
     _capability_block:
         std::sync::Arc<crate::pipeline::geometry_supervision::capability::PreviewBlock>,
+    source: PreviewSource,
     culling: Option<CullingPreviewSession>,
     project_id: Uuid,
     asset_paths: Vec<PathBuf>,
     read_token: Option<Uuid>,
-    read_path: Option<PathBuf>,
     read_size: Option<u64>,
     read_modified_ms: Option<u64>,
 }
@@ -368,6 +378,8 @@ impl VideoOrientation {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GaussianPreviewDescriptor {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history_artifact_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     culling: Option<CullingPreviewDescriptor>,
     project_id: Uuid,
@@ -885,7 +897,7 @@ pub async fn check_engines(app: tauri::AppHandle) -> Vec<EngineStatus> {
     // This reply unlocks standard generation. Optional resources have their
     // own IPC so neither a slow disk nor a missing model can delay it.
     let started = std::time::Instant::now();
-    let engines = paths_for_app(&app).check_all().await;
+    let engines = paths_for_app(&app).check_all_at_startup().await;
     let outcome = if engines.iter().all(|engine| engine.can_start) {
         "ready"
     } else {
@@ -896,25 +908,23 @@ pub async fn check_engines(app: tauri::AppHandle) -> Vec<EngineStatus> {
 }
 
 #[tauri::command]
-pub async fn check_geometry_model(
+pub(crate) async fn check_geometry_model(
     app: tauri::AppHandle,
     refresh: Option<bool>,
-) -> crate::pipeline::geometry_supervision::GeometryModelHealth {
-    use crate::pipeline::geometry_supervision::GeometryModelState;
+) -> crate::pipeline::geometry_supervision::preview::Preview {
+    use crate::pipeline::geometry_supervision::preview::{self, State};
     let started = std::time::Instant::now();
-    let refresh = refresh.unwrap_or(false);
+    #[cfg(not(feature = "e2e"))]
+    let _ = refresh;
     crate::auxiliary_log::record("resources", "checking", started.elapsed());
     #[cfg(feature = "e2e")]
-    crate::testing::before_geometry_model_health(refresh).await;
-    let model = crate::pipeline::geometry_supervision::check_display_model_health(
-        &paths_for_app(&app).brush,
-        refresh,
-    )
-    .await;
+    crate::testing::before_geometry_model_health(refresh.unwrap_or(false)).await;
+    let model = preview::check(paths_for_app(&app).brush).await;
     let outcome = match model.state {
-        GeometryModelState::Ready => "ready",
-        GeometryModelState::Invalid => "invalid",
-        GeometryModelState::NotConfigured => "absent",
+        State::Ready => "ready",
+        State::Invalid => "invalid",
+        State::NotConfigured => "absent",
+        State::Deferred => "timeout",
     };
     crate::auxiliary_log::record("resources", outcome, started.elapsed());
     tracing::debug!(
@@ -1369,6 +1379,11 @@ pub async fn estimate_project_runtime(
 }
 
 #[tauri::command]
+pub async fn get_startup_projects(selected: Option<Uuid>) -> Result<Vec<ProjectSummary>> {
+    catalog::startup_preview(selected).await
+}
+
+#[tauri::command]
 pub async fn get_project_overview(
     state: State<'_, PipelineController>,
 ) -> std::result::Result<ProjectOverview, SplatError> {
@@ -1756,6 +1771,8 @@ pub async fn set_planner_enabled(enabled: bool) -> std::result::Result<AppSettin
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HardwareSettingsView {
+    geometry_targets:
+        std::collections::BTreeMap<String, crate::pipeline::geometry_supervision::preview::Target>,
     pub settings: crate::project::catalog::HardwareSettings,
     pub inventory: crate::engines::gpu_selection::GpuInventory,
     pub accelerations: std::collections::BTreeMap<String, ColmapAccelerationStatus>,
@@ -1781,30 +1798,93 @@ fn apple_silicon() -> Option<AppleSilicon> {
     })
 }
 
+#[derive(serde::Serialize)]
+pub struct GpuSettingsReply {
+    #[serde(flatten)]
+    hardware: Option<HardwareSettingsView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe: Option<crate::engines::gpu_selection::startup::Progress>,
+}
+
 #[tauri::command]
 pub async fn get_gpu_settings(
     app: tauri::AppHandle,
+    webview: tauri::Webview,
     refresh: Option<bool>,
-) -> std::result::Result<HardwareSettingsView, SplatError> {
-    let paths = paths_for_app(&app);
+    retry: Option<crate::engines::gpu_selection::startup::Retry>,
+    on_progress: Option<tauri::ipc::JavaScriptChannelId>,
+) -> std::result::Result<GpuSettingsReply, SplatError> {
+    use crate::engines::gpu_selection::startup::{self, Progress, Source, State};
     let started = std::time::Instant::now();
-    let inventory =
-        crate::engines::gpu_selection::inventory(&paths, refresh.unwrap_or(false)).await;
-    let outcome = match &inventory {
-        Ok(list) if list.devices.is_empty() => "empty",
-        Ok(_) => "ready",
-        Err(_) => "failed",
+    let deadline = tokio::time::Instant::now() + startup::BUDGET;
+    let channel = on_progress.map(|id| id.channel_on::<_, Progress>(webview));
+    let notify = |progress: &Progress| {
+        if let Some(channel) = &channel {
+            let _ = channel.send(progress.clone());
+        }
+    };
+    let paths = paths_for_app(&app);
+    let mut report =
+        startup::probe(&paths, refresh.unwrap_or(false), retry, deadline, notify).await?;
+    let mut hardware = None;
+    if let Some(inventory) = report.inventory {
+        let read = std::time::Instant::now();
+        report
+            .progress
+            .record(Source::Settings, State::Checking, read.elapsed());
+        report.progress.partial = Some(inventory.clone());
+        notify(&report.progress);
+        let settings = tokio::time::timeout_at(
+            deadline,
+            catalog::hardware_settings_for_inventory(&inventory),
+        )
+        .await;
+        report.progress.partial = None;
+        let state = match settings {
+            _ if tokio::time::Instant::now() >= deadline => State::Timeout,
+            Ok(Ok(settings)) => {
+                hardware = Some(HardwareSettingsView {
+                    settings,
+                    geometry_targets: crate::pipeline::geometry_supervision::preview::targets(
+                        &inventory,
+                    ),
+                    inventory,
+                    accelerations: report.accelerations,
+                    apple_silicon: apple_silicon(),
+                });
+                State::Ready
+            }
+            Ok(Err(error)) if channel.is_none() => return Err(error),
+            Ok(Err(_)) => State::Failed,
+            Err(_) => State::Timeout,
+        };
+        report
+            .progress
+            .record(Source::Settings, state, read.elapsed());
+    }
+    let outcome = if report
+        .progress
+        .stages
+        .values()
+        .any(|state| *state == State::Timeout)
+    {
+        "timeout"
+    } else if report.progress.stages.get(&Source::Brush) == Some(&State::Empty) {
+        "empty"
+    } else if hardware.is_some() {
+        "ready"
+    } else {
+        "failed"
     };
     crate::auxiliary_log::record("inventory", outcome, started.elapsed());
-    let inventory = inventory?;
-    let accelerations =
-        crate::engines::gpu_selection::preview_accelerations(&paths, &inventory).await;
-    let settings = catalog::hardware_settings_for_inventory(&inventory).await?;
-    Ok(HardwareSettingsView {
-        settings,
-        inventory,
-        accelerations,
-        apple_silicon: apple_silicon(),
+    // Older callers expect a complete settings view or a rejection. The
+    // startup channel also receives structured, recoverable failure states.
+    if channel.is_none() && hardware.is_none() {
+        return Err(SplatError::Process("GPU_SELECTION_UNAVAILABLE".into()));
+    }
+    Ok(GpuSettingsReply {
+        hardware,
+        probe: channel.map(|_| report.progress),
     })
 }
 
@@ -1833,6 +1913,7 @@ pub async fn set_gpu_settings(
     let settings = catalog::save_hardware_settings(hardware).await?;
     Ok(HardwareSettingsView {
         settings: settings.hardware,
+        geometry_targets: crate::pipeline::geometry_supervision::preview::targets(&inventory),
         inventory,
         accelerations,
         apple_silicon: apple_silicon(),
@@ -1842,35 +1923,39 @@ pub async fn set_gpu_settings(
 #[tauri::command]
 pub async fn check_geometry_capability(
     app: tauri::AppHandle,
+    webview: tauri::Webview,
     selection: crate::engines::gpu_selection::GpuSelection,
     normals_only: bool,
     refresh: Option<bool>,
+    on_progress: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> crate::pipeline::geometry_supervision::capability::View {
     use crate::pipeline::geometry_supervision::capability;
+    let on_progress = on_progress.map(|id| id.channel_on(webview));
     let lock = match crate::tasks::TaskService::desktop_execution_lock() {
         Ok(lock) => lock,
         Err(_) => return capability::View::from_result(&Err(capability::Issue::Start)),
     };
-    let result = capability::check_selection(
+    capability::check_selection_view(
         &paths_for_app(&app),
         &selection,
         normals_only,
         refresh.unwrap_or(false),
-        Some(&lock),
-        true,
-        None,
+        &lock,
+        on_progress,
     )
-    .await;
-    capability::View::from_result(&result)
+    .await
 }
 
 #[tauri::command]
 pub async fn check_geometry_capabilities(
     app: tauri::AppHandle,
+    webview: tauri::Webview,
     selection: crate::engines::gpu_selection::GpuSelection,
     refresh: Option<bool>,
+    on_progress: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> crate::pipeline::geometry_supervision::capability::Views {
     use crate::pipeline::geometry_supervision::capability;
+    let on_progress = on_progress.map(|id| id.channel_on(webview));
     let lock = match crate::tasks::TaskService::desktop_execution_lock() {
         Ok(lock) => lock,
         Err(_) => return capability::Views::failed(capability::Issue::Start),
@@ -1880,6 +1965,7 @@ pub async fn check_geometry_capabilities(
         &selection,
         refresh.unwrap_or(false),
         &lock,
+        on_progress,
     )
     .await
 }
@@ -2382,12 +2468,30 @@ pub async fn open_project_location(
     location: ProjectLocation,
 ) -> Result<()> {
     let id = parse_project_id(&project_id)?;
-    let (project, _) = catalog::load_registered_project(id).await?;
+    // Resolve at click time. A successful retrain can leave the original
+    // final.ply at the root even though a different version is now active.
+    if matches!(location, ProjectLocation::Model) {
+        let (root, file, metadata) = catalog::registered_final_ply_for_project(id).await?;
+        if metadata.imported.is_some() || !file.starts_with(std::fs::canonicalize(root)?) {
+            return Err(SplatError::Process("当前项目没有可定位的生成模型".into()));
+        }
+        #[cfg(feature = "e2e")]
+        return app
+            .emit("e2e-model-revealed", &file)
+            .map_err(|error| SplatError::Process(error.to_string()));
+        #[cfg(not(feature = "e2e"))]
+        return app
+            .opener()
+            .reveal_item_in_dir(file)
+            .map_err(|error| SplatError::Process(format!("无法定位模型：{error}")));
+    }
+    let (project, metadata) = catalog::load_registered_project(id).await?;
     let target = match location {
+        ProjectLocation::Model => unreachable!(),
         ProjectLocation::Project => project,
+        ProjectLocation::Output => metadata.output_directory(&project)?,
         ProjectLocation::Logs => project.join("logs"),
         ProjectLocation::Source => {
-            let (_, metadata) = catalog::load_registered_project(id).await?;
             let source = metadata
                 .imported
                 .ok_or_else(|| SplatError::Process("该项目没有外部源文件".into()))?
@@ -2401,14 +2505,20 @@ pub async fn open_project_location(
     if !target.is_dir() {
         return Err(SplatError::InvalidPath(target));
     }
+    #[cfg(feature = "e2e")]
+    if matches!(location, ProjectLocation::Output) {
+        return app
+            .emit("e2e-output-inspected", &target)
+            .map_err(|error| SplatError::Process(error.to_string()));
+    }
     app.opener()
         .open_path(target.to_string_lossy().into_owned(), None::<String>)
         .map_err(|error| SplatError::Process(format!("无法打开文件夹：{error}")))
 }
 
 impl PreviewController {
-    /// Model selection is a metadata write. A live preview or edit session
-    /// must never be allowed to save its old transform on the new version.
+    /// A writable preview must never save its old transform on a new version.
+    /// A history reader holds a verified file handle and cannot edit or export.
     pub(crate) async fn model_change_guard(
         &self,
         id: Uuid,
@@ -2422,7 +2532,7 @@ impl PreviewController {
             .lock()
             .await
             .as_ref()
-            .is_some_and(|s| s.project_id == id)
+            .is_some_and(|s| s.project_id == id && !matches!(s.source, PreviewSource::History(_)))
             || self
                 .edit_save
                 .lock()
@@ -2578,6 +2688,7 @@ pub async fn prepare_gaussian_preview(
     app: tauri::AppHandle,
     state: State<'_, PreviewController>,
     project_id: String,
+    history_artifact_id: Option<String>,
 ) -> Result<GaussianPreviewDescriptor> {
     let _lifecycle = state.lifecycle.lock().await;
     if state.html_export.lock().await.is_some()
@@ -2592,6 +2703,9 @@ pub async fn prepare_gaussian_preview(
     let capability_block = std::sync::Arc::new(
         crate::pipeline::geometry_supervision::capability::suspend_for_viewer().await,
     );
+    if let Some(selector) = history_artifact_id {
+        return preview_history::prepare(&app, &state, id, selector, capability_block).await;
+    }
     let (project_root, path, metadata) = catalog::registered_editable_ply_for_project(id).await?;
     let reference_root = project_root.clone();
     let imported = metadata.imported.is_some();
@@ -2631,10 +2745,6 @@ pub async fn prepare_gaussian_preview(
         ))
     })?;
 
-    let previous = state.active.lock().await.take();
-    if let Some(previous) = previous {
-        discard_preview_asset(&app, previous).await;
-    }
     let direct_external = metadata
         .imported
         .as_ref()
@@ -2673,22 +2783,28 @@ pub async fn prepare_gaussian_preview(
     } else {
         None
     };
-    *state.active.lock().await = Some(GaussianPreviewSession {
+    let session = GaussianPreviewSession {
         _capability_block: capability_block,
+        source: if direct_external {
+            PreviewSource::External(path.clone())
+        } else {
+            PreviewSource::Asset
+        },
         culling,
         project_id: id,
         asset_paths,
         read_token,
-        read_path: direct_external.then_some(path.clone()),
         read_size: direct_external.then_some(info.file_size),
         read_modified_ms: metadata
             .imported
             .as_ref()
             .filter(|_| direct_external)
             .and_then(|imported| imported.source_fingerprint.modified_ms),
-    });
+    };
+    state.install_preview(&app, session).await;
 
     Ok(GaussianPreviewDescriptor {
+        history_artifact_id: None,
         culling: culling_descriptor,
         project_id: id,
         model_path: preview_client_path(&path),
@@ -2789,10 +2905,6 @@ pub async fn read_gaussian_preview_chunk(
         .as_ref()
         .filter(|session| session.read_token == Some(token))
         .ok_or_else(|| SplatError::Process("Gaussian 预览读取会话已结束".into()))?;
-    let path = session
-        .read_path
-        .clone()
-        .ok_or_else(|| SplatError::Process("Gaussian 预览读取会话已结束".into()))?;
     let file_size = session
         .read_size
         .ok_or_else(|| SplatError::Process("Gaussian 预览读取会话已结束".into()))?;
@@ -2802,7 +2914,15 @@ pub async fn read_gaussian_preview_chunk(
     }
     let remaining = usize::try_from(file_size - offset).unwrap_or(usize::MAX);
     let length = length.min(remaining);
+    let source = session.source.clone();
     let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let path = match source {
+            PreviewSource::History(reader) => return reader.read(offset, length),
+            PreviewSource::External(path) => path,
+            PreviewSource::Asset => {
+                return Err(SplatError::Process("Gaussian 预览读取会话已结束".into()))
+            }
+        };
         let metadata = path.metadata()?;
         let modified_ms = metadata
             .modified()
@@ -2901,6 +3021,7 @@ pub async fn begin_gaussian_edit_save(
 ) -> Result<GaussianEditSaveReservation> {
     let _lifecycle = state.lifecycle.lock().await;
     let project_id = parse_project_id(&project_id)?;
+    state.ensure_writable_preview().await?;
     model_export::ensure_editable(&state, project_id).await?;
     let (root, source, metadata) = catalog::registered_editable_ply_for_project(project_id).await?;
     let info = inspect_gaussian_ply(&source)?;
@@ -2969,6 +3090,8 @@ pub async fn commit_gaussian_edit_save(
             ))
         }
     };
+    let _lifecycle = state.lifecycle.lock().await;
+    state.ensure_writable_preview().await?;
     let mut active = state.edit_save.lock().await;
     if !active
         .as_ref()
@@ -3027,6 +3150,7 @@ pub async fn reset_gaussian_edits(
 ) -> Result<GaussianEditing> {
     let id = parse_project_id(&project_id)?;
     let _lifecycle = state.lifecycle.lock().await;
+    state.ensure_writable_preview().await?;
     model_export::ensure_editable(&state, id).await?;
     let mut active = state.edit_save.lock().await;
     if active
@@ -3060,6 +3184,7 @@ pub async fn save_gaussian_transform(
 ) -> Result<GaussianTransform> {
     let id = parse_project_id(&project_id)?;
     let _lifecycle = state.lifecycle.lock().await;
+    state.ensure_writable_preview().await?;
     model_export::ensure_editable(&state, id).await?;
     let transform = transform.validate()?;
     let _write_guard = state.metadata_write.lock().await;
@@ -3084,6 +3209,7 @@ pub async fn export_transformed_gaussian(
 ) -> std::result::Result<GaussianExportResult, tauri::ipc::InvokeError> {
     let permit = crate::desktop::reserve_at(&app, "gui", "export", control_revision)?;
     let project_id = parse_project_id(&project_id)?;
+    let guard = state.reserve_gui_ply_export().await?;
     let operation = ExportOperation::start(
         app.state::<PipelineController>().operations.clone(),
         &permit,
@@ -3092,25 +3218,20 @@ pub async fn export_transformed_gaussian(
     )
     .await?;
     let result =
-        export_transformed(&app, &state, project_id, transform, edit_revision, permit).await;
+        export_transformed(&app, guard, project_id, transform, edit_revision, permit).await;
     operation.finish(ExportOutcome::from_result(&result)).await;
     result.map_err(Into::into)
 }
 
 async fn export_transformed(
     app: &tauri::AppHandle,
-    state: &PreviewController,
+    export_guard: tokio::sync::OwnedMutexGuard<()>,
     id: Uuid,
     transform: GaussianTransform,
     edit_revision: Option<u64>,
     permit: crate::desktop::Permit,
 ) -> Result<GaussianExportResult> {
     let transform = transform.validate()?;
-    let export_guard = state
-        .export
-        .clone()
-        .try_lock_owned()
-        .map_err(|_| SplatError::Process("已有导出正在进行".into()))?;
     let cancel = permit.token();
     let (root, source, metadata) = catalog::registered_editable_ply_for_project(id).await?;
     html_export::cancelled(&cancel)?;
@@ -3344,6 +3465,7 @@ pub async fn begin_gaussian_video_export(
     edit_revision: Option<u64>,
     control_revision: Option<u64>,
 ) -> std::result::Result<GaussianVideoExportReservation, tauri::ipc::InvokeError> {
+    state.ensure_writable_preview().await?;
     let work = GuiSession::reserve(&app, "export", control_revision)?;
     let project_id = parse_project_id(&project_id)?;
     work.start_export(
@@ -3375,6 +3497,7 @@ async fn reserve_video(
     browser_ack: bool,
 ) -> Result<GaussianVideoExportReservation> {
     let _lifecycle = state.lifecycle.lock().await;
+    state.ensure_writable_preview().await?;
     let (root, _, metadata) = catalog::registered_final_ply_for_project(project_id).await?;
     if edit_revision.is_some_and(|revision| revision != metadata.editing.revision) {
         return Err(SplatError::Process(
@@ -3602,6 +3725,10 @@ pub async fn export_ply(
     control_revision: Option<u64>,
 ) -> std::result::Result<u64, tauri::ipc::InvokeError> {
     let permit = crate::desktop::reserve_at(&app, "gui", "export", control_revision)?;
+    let guard = app
+        .state::<PreviewController>()
+        .reserve_gui_ply_export()
+        .await?;
     let (project, source) = catalog::registered_export_source(Path::new(&source_path)).await?;
     let destination = PathBuf::from(destination_path);
     if !destination.is_absolute()
@@ -3623,6 +3750,7 @@ pub async fn export_ply(
         // The copy may outlive the invoking window. Keep the desktop slot
         // until the private temporary file has been installed or discarded.
         let _permit = permit;
+        let _guard = guard;
         copy_export_ply(&source, &target, &_permit.token())
     })
     .await
@@ -3700,6 +3828,7 @@ mod tests {
     fn unified_memory_is_separate_from_the_inventory_and_keeps_unknown_as_null() {
         use super::*;
         let mut view = HardwareSettingsView {
+            geometry_targets: Default::default(),
             settings: Default::default(),
             inventory: crate::engines::gpu_selection::GpuInventory {
                 devices: vec![],

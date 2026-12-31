@@ -171,6 +171,19 @@ async fn prepare(
                 .flatten()
         });
     if inspect {
+        let count = GenerationInputCount::from_analyses(&analyses);
+        let warning = match &inputs {
+            GenerationInputs::Materials { items }
+                if count.needs_small_warning(source_project.is_some())
+                    && items.iter().any(|item| !item.confirmed_small_images) =>
+            {
+                Some(ServiceError::small_image_details(
+                    count.images,
+                    vggt_candidate(items, &analyses),
+                ))
+            }
+            _ => None,
+        };
         let mut summaries = serde_json::to_value(&analyses)?;
         for (analysis, material) in summaries
             .as_array_mut()
@@ -196,7 +209,7 @@ async fn prepare(
             _ => None,
         };
         return Ok(Prepared::Inspect(
-            serde_json::json!({"inputs":inputs,"materials":summaries,"colmap":colmap,"generationPolicy":policy,"overrides":overrides,"planIsEstimate":true,"gpu":{"devices":gpu_inventory.devices,"recommendedDeviceId":gpu_inventory.recommended_device_id,"selection":gpu_selection}}),
+            serde_json::json!({"inputs":inputs,"materials":summaries,"smallPhotoSetConfirmation":warning,"colmap":colmap,"generationPolicy":policy,"overrides":overrides,"planIsEstimate":true,"gpu":{"devices":gpu_inventory.devices,"recommendedDeviceId":gpu_inventory.recommended_device_id,"selection":gpu_selection}}),
         ));
     }
     let gpu_selection = gpu_selection.ok_or_else(|| {
@@ -511,6 +524,7 @@ pub(super) async fn preflight(
         Commands::Sfm(a) => steps::preflight_sfm(engines, &a).await?,
         Commands::Geometry(a) => steps::preflight_geometry(engines, &a).await?,
         Commands::Train(a) => steps::preflight_train(engines, &a).await?,
+        Commands::Project(ProjectAction::Retrain(args)) => args.preflight(engines).await?,
         Commands::Export(a) => a.preflight(app).await?,
         Commands::Render(a) => a.preflight(app).await?,
         Commands::Extract {
@@ -648,6 +662,11 @@ pub(super) async fn preflight(
         _ => return Err(invalid("Unsupported command")),
     };
     let (compute, affects) = impacts(kind, &details);
+    let deps = if details["retraining"] == true {
+        json!(["trainingDataset"])
+    } else {
+        json!(deps)
+    };
     let mut missing = vec![];
     if !details["review"].is_null() && cli.agent_session.is_none() {
         missing.push("agent_session");
@@ -658,6 +677,18 @@ pub(super) async fn preflight(
 }
 
 fn impacts(kind: &str, details: &Value) -> (Vec<String>, Vec<String>) {
+    if let Some(engine @ ("flashsfm" | "vggt-mu" | "instantgs")) = details["engine"].as_str() {
+        let compute = match engine {
+            "vggt-mu" => vec!["features", "match", engine],
+            "instantgs" if details["undistort"] == true => vec!["undistort", engine],
+            _ => vec![engine],
+        };
+        let mut affects = vec![kind.to_owned()];
+        if let Some(extra) = details["affected"].as_array() {
+            affects.extend(extra.iter().filter_map(Value::as_str).map(str::to_owned));
+        }
+        return (compute.into_iter().map(str::to_owned).collect(), affects);
+    }
     let steps = super::discovery::GENERATION_STEPS;
     let start = match kind {
         "generate" => 0,
@@ -714,9 +745,21 @@ fn impacts(kind: &str, details: &Value) -> (Vec<String>, Vec<String>) {
     (compute, affects)
 }
 
-async fn engine_fingerprint(engines: &EnginePaths, kind: &str) -> ServiceResult<Value> {
+async fn engine_fingerprint(
+    engines: &EnginePaths,
+    kind: &str,
+    command: &Commands,
+) -> ServiceResult<Value> {
+    let component = match command {
+        Commands::Sfm(args) => args.engine.as_deref().filter(|id| *id != "colmap"),
+        Commands::Train(args) => args.engine.as_deref().filter(|id| *id != "brush"),
+        _ => None,
+    };
+    let pinned = component.map(crate::components::fingerprint).transpose()?;
     // Bind the selected executables by content rather than capturing user paths.
     let paths = match kind {
+        _ if component == Some("flashsfm") => vec![],
+        _ if component.is_some() => vec![&engines.colmap],
         "extract" => vec![&engines.ffmpeg, &engines.ffprobe],
         "training" => vec![&engines.brush],
         "geometry" => vec![&engines.brush, &engines.colmap],
@@ -726,11 +769,13 @@ async fn engine_fingerprint(engines: &EnginePaths, kind: &str) -> ServiceResult<
     .into_iter()
     .cloned()
     .collect::<Vec<_>>();
-    let manifest = engines.root.join("inference/bundle/resources.json");
+    let manifest = component
+        .is_none()
+        .then(|| engines.root.join("inference/bundle/resources.json"));
     let hashes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<String>> {
         use sha2::Digest;
         let mut hashes = Vec::new();
-        for path in paths.into_iter().chain(std::iter::once(manifest)) {
+        for path in paths.into_iter().chain(manifest) {
             if path.is_file() {
                 let mut hasher = sha2::Sha256::new();
                 std::io::copy(&mut std::fs::File::open(path)?, &mut hasher)?;
@@ -741,7 +786,11 @@ async fn engine_fingerprint(engines: &EnginePaths, kind: &str) -> ServiceResult<
     })
     .await
     .map_err(|e| invalid(e.to_string()))??;
-    Ok(json!({"app":env!("CARGO_PKG_VERSION"),"stage":kind,"sha256":hashes}))
+    let mut value = json!({"app":env!("CARGO_PKG_VERSION"),"stage":kind,"sha256":hashes});
+    if let Some(pinned) = pinned {
+        value["component"] = pinned;
+    }
+    Ok(value)
 }
 
 pub(super) async fn execute(
@@ -755,10 +804,76 @@ pub(super) async fn execute(
     let kind = cli
         .work_kind()
         .ok_or_else(|| invalid("Not a computation"))?;
+    if let Commands::Project(ProjectAction::Retrain(args)) = &cli.command {
+        return Box::pin(args.run(app, service, permit)).await;
+    }
     let dependencies = upstream(service, &mut cli, project).await?;
+    execute_bound(
+        app,
+        service,
+        permit,
+        engines,
+        BoundStep {
+            command: cli.command,
+            kind,
+            project,
+            dependencies,
+            original: None,
+        },
+    )
+    .await
+}
+
+struct BoundStep<'a> {
+    command: Commands,
+    kind: &'static str,
+    project: Option<Uuid>,
+    dependencies: Vec<Uuid>,
+    original: Option<&'a crate::pipeline::retrain::Source>,
+}
+
+/// Only the native project reader can supply a verified ordinary dataset.
+/// CLI input paths still go through upstream() above.
+pub(super) async fn train_original(
+    app: &tauri::AppHandle,
+    service: &TaskService,
+    permit: &Permit,
+    args: steps::TrainArgs,
+    source: &crate::pipeline::retrain::Source,
+) -> ServiceResult<Value> {
+    execute_bound(
+        app,
+        service,
+        permit,
+        crate::commands::paths_for_app(app),
+        BoundStep {
+            project: args.project.project_id,
+            command: Commands::Train(args),
+            kind: "training",
+            dependencies: Vec::new(),
+            original: Some(source),
+        },
+    )
+    .await
+}
+
+async fn execute_bound(
+    app: &tauri::AppHandle,
+    service: &TaskService,
+    permit: &Permit,
+    engines: EnginePaths,
+    mut cli: BoundStep<'_>,
+) -> ServiceResult<Value> {
+    let BoundStep {
+        kind,
+        dependencies,
+        project,
+        original,
+        ..
+    } = cli;
     let process = permit.process();
     use super::super::artifacts::NewArtifact;
-    let (input, output, parameters) = match &cli.command {
+    let (input, output, mut parameters) = match &cli.command {
         Commands::Extract {
             policy,
             input,
@@ -818,6 +933,13 @@ pub(super) async fn execute(
             }
         }
     };
+    let input = if let Some(source) = original {
+        parameters["input"] = json!(source.original_dataset);
+        parameters["trainingIdentity"] = json!(source.identity);
+        &source.original_dataset
+    } else {
+        input
+    };
     if input.as_os_str().is_empty() {
         return Err(invalid("--input or --from-artifact is required"));
     }
@@ -867,7 +989,7 @@ pub(super) async fn execute(
             input_path: inputs.first().ok_or_else(projects::mismatch)?.clone(),
         }
     };
-    let engine = engine_fingerprint(&engines, kind).await?;
+    let engine = engine_fingerprint(&engines, kind, &cli.command).await?;
     let mut pending = store
         .prepare(NewArtifact {
             operation_id: permit.id(),
@@ -948,6 +1070,19 @@ pub(super) async fn execute(
             }
         }
     };
+    if let Some(source) = original {
+        crate::pipeline::retrain::verify(project_id, source, permit.token()).await?;
+        if permit.token().is_cancelled() || permit.handoff().is_cancelled() {
+            return Err(permit.admission_cancelled());
+        }
+        value["retraining"] = json!(true);
+        if permit.source() == "cli" {
+            value["requiresAdoption"] = json!(true);
+        }
+        value["input"] = json!(source.original_dataset);
+        value["trainingIdentity"] = json!(source.identity);
+        value["registeredImages"] = json!(source.registered);
+    }
     delivery.map_result(&mut value)?;
     pending.record_effective(json!({"requested":parameters,"actual":value.get("actualParameters"),"recipe":value.get("recipe")}),
         json!({"engines":engine,"device":value.get("device"),"models":value.get("models")}));

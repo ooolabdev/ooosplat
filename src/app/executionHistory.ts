@@ -48,6 +48,7 @@ export function taskRecord(task: SharedTask, summary: string, run = task.runs?.f
     endedAt: run?.ended_at ?? (current ? task.result?.completedAt ?? null : null),
     progress: current ? task.display_progress ?? task.estimated_progress : null,
     error: current ? task.error?.message ?? null : run?.error?.message ?? null,
+    errorCode: current ? task.error?.code ?? null : run?.error?.code ?? null,
   };
 }
 

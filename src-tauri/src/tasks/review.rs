@@ -127,6 +127,9 @@ impl ReviewState {
             transition: None,
         }
     }
+    pub(crate) fn checkpoint(&self) -> Value {
+        json!({"pending":self.pending,"closed":self.closed || self.expired()})
+    }
     pub(crate) fn summary(&self) -> Value {
         json!({"goal":self.plan.goal,"output":self.plan.output,"maxRetries":self.plan.max_retries,
             "timeoutMinutes":self.plan.timeout_minutes,"pending":self.pending,"deadline":self.deadline,

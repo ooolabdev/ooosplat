@@ -1,7 +1,7 @@
 import { confirm } from '@tauri-apps/plugin-dialog';
 import {
-  BoxSelect, Brush, ChevronDown, ChevronLeft, ChevronRight, CircleMinus, CirclePlus, Contrast,
-  Eraser, Layers, Pause, Redo2, RotateCcw, Sparkles, Trash2, Undo2, X,
+  BoxSelect, Brush, ChevronLeft, ChevronRight, CircleMinus, CirclePlus, Contrast,
+  Eraser, Layers, Pause, Redo2, RotateCcw, Sparkles, Undo2, X,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -9,12 +9,13 @@ import { localizePipelineMessage, useI18n } from '../i18n';
 import { pipelineErrorMessage } from '../lib/pipelineError';
 import { isTaskAdmissionConflict } from '../lib/taskAdmission';
 import { pauseModel, requireMaskModels, useMaskModels } from '../lib/maskModels';
-import { aiLayer, targetKey } from '../lib/materialMasks';
-import type { InputSource, MaskRecipe, MaskTarget, MaskRole, MaskSource, MaterialMasks } from '../types/inputs';
+import { layerValidity, type MaskPixels } from './maskPainting';
+import { aiLayer, assignAiLayers, targetKey } from '../lib/materialMasks';
+import type { InputSource, MaskRecipe, MaskTarget, MaskRole, MaterialMasks } from '../types/inputs';
 import type { GpuSelection } from '../types/pipeline';
 import { MaskFilmstrip } from './MaskFilmstrip';
 import { MaskCanvas, type Tool } from './MaskCanvas';
-import { MaskLegend, useCustomValidity } from './MaskPreview';
+import { MaskLegend, mergedValidity, useCustomValidity } from './MaskPreview';
 import { useMaskView } from './useMaskView';
 import { useMaskBatch } from './useMaskBatch';
 import { useMaskSelection } from './useMaskSelection';
@@ -29,21 +30,62 @@ export interface PreviewSource {
 
 interface Props {
   material: PreviewSource;
-  role: MaskRole;
-  source: MaskSource | null;
-  selection?: MaterialMasks;
+  selection: MaterialMasks;
   onClose: () => void;
-  onSave: (recipe: MaskRecipe|null) => void;
-  onSwitch?: (recipe: MaskRecipe) => void;
+  onSave: (selection: MaterialMasks) => void;
 }
 
-export function MaskEditor({ material, role, source, selection, onSave, onSwitch, onClose }: Props) {
+const presets = {
+  background: ['subject'],
+  foreground: ['shadow', 'sky', 'custom'],
+} as const;
+const presetLabels = { subject: 'ai.mainSubject', shadow: 'ai.personShadows', sky: 'ai.sky', custom: 'ai.custom' } as const;
+type BatchPreset = keyof typeof presetLabels;
+
+function useEditorLayer(material: PreviewSource, session: string, foreground: boolean, initial: MaskRecipe | null,
+  frame: number, invalid: () => void, report: (error: unknown, failed?: number) => void) {
+  const [configured, configure] = useState(!!initial);
+  const [preset, setPreset] = useState<Preset>(() => initial ? presetOf(initial) : 'manual');
+  const [flags, setFlags] = useState(new Map<number, string>());
+  const editor = useMaskRecipe(initial, foreground, material.panorama, frame, invalid);
+  const { recipe, current } = editor;
+  const batch = useMaskBatch(material, session, recipe, foreground, report);
+  const target = useMemo(() => targetOf(current.prompt ?? recipe, material.panorama),
+    [current.prompt, recipe, material.panorama]);
+  const remove = foreground !== !!target.inverted;
+  // Old recipes can contain localized prompts. Do not silently discard them
+  // when the user edits the other layer.
+  const invalidTerm = foreground && preset === 'custom' && recipe.target !== initial?.target
+    && !/[a-z]/i.test(recipe.target ?? '');
+  const valid = !configured || (!invalidTerm && ready(recipe) && !recipe.overrides?.some(v => !ready(v)));
+  const needsDino = configured && (!!recipe.target || !!recipe.overrides?.some(v => v.target));
+  function clear() {
+    configure(false);
+    setPreset('manual');
+    setFlags(new Map());
+    batch.reset();
+    editor.clear();
+  }
+  function choose(next: BatchPreset) {
+    configure(true);
+    setPreset(next);
+    editor.group(presetTarget(next, foreground, material.panorama));
+  }
+  return { ...editor, batch, configured, configure, valid, target, remove, needsDino, flags, setFlags,
+    preset, choose, clear, saved: configured ? recipe : null };
+}
+
+export function MaskEditor({ material, selection, onSave, onClose }: Props) {
   const { t, locale } = useI18n();
   const controlError = (error: unknown) => isTaskAdmissionConflict(error)
     ? localizePipelineMessage(locale, pipelineErrorMessage(error) ?? t('parts.busy')) : null;
   const dialog = useRef<HTMLDialogElement>(null);
+  const [role, setRole] = useState<MaskRole>(() => aiLayer(selection.background) && !aiLayer(selection.foreground)
+    ? 'background' : 'foreground');
   const foreground = role === 'foreground';
-  const initial=aiLayer(source);
+  const query = useRef<HTMLInputElement>(null);
+  const [cache] = useState(() => new Map<string, MaskPixels>());
+  const [mergeError, setMergeError] = useState(false);
   const [position,setPosition]=useState(0);
   const [scrub,setScrub]=useState<number|null>(null);
   const [error,setError]=useState<string>();
@@ -52,27 +94,43 @@ export function MaskEditor({ material, role, source, selection, onSave, onSwitch
   const [merged,setMerged]=useState(true);
   const [tool,setTool]=useState<Tool>('point');
   const [radius,setRadius]=useState(230);
-  const [flags,setFlags]=useState(new Map<number,string>());
   const frame=material.frames?.[position]??position;
   const count=Math.max(1,material.frames?.length??material.count);
   const video=material.source.kind==='video';
   const insv=material.source.kind==='video' && /\.insv$/i.test(material.source.path);
   const brush=tool==='keep'||tool==='remove';
-  const {recipe,current,edit,step,group,canUndo,canRedo}=useMaskRecipe(initial,foreground,material.panorama,
-    frame,()=>setError(t('ai.invalid')));
-  const target=useMemo(()=>targetOf(current.prompt??recipe,material.panorama),[current.prompt,recipe,material.panorama]);
-  const [preset,setPreset]=useState<Preset>(()=>presetOf(recipe));
-  const remove=foreground!==!!target.inverted;
   const {photo,projection,session,ready:viewReady,error:viewError,retry,loaded}=useMaskView(material,frame,expanded);
   const custom=useCustomValidity(material,session,frame,selection,viewReady);
   const {transfer}=useMaskModels(false);
-  const batch=useMaskBatch(material,session,recipe,foreground,requestError);
-  const preview=useMaskSelection(material,session,frame,target,foreground,
-    viewReady && scrub===null && !batch.running,requestError);
-  const enabled=viewReady && !saving && !batch.running && scrub===null;
-  const mask=viewReady ? preview.mask : undefined;
-  const empty=mask?.empty && !remove && !current.strokes.some(s=>s.keep);
-  const valid=ready(recipe) && !recipe.overrides?.some(v=>!ready(v));
+  const invalid = () => setError(t('ai.invalid'));
+  const backgroundLayer = useEditorLayer(material, session, false, aiLayer(selection.background), frame, invalid, requestError);
+  const foregroundLayer = useEditorLayer(material, session, true, aiLayer(selection.foreground), frame, invalid, requestError);
+  const layer = foreground ? foregroundLayer : backgroundLayer;
+  const other = foreground ? backgroundLayer : foregroundLayer;
+  const { recipe, current, edit, step, group, canUndo, canRedo, target, remove, batch, flags, setFlags,
+    preset, configured, valid } = layer;
+  const enabled = viewReady && !saving && !batch.running && scrub === null;
+  const mayEdit = enabled && (configured || count === 1);
+  const canPredict = viewReady && scrub === null && !batch.running;
+  // The host owns one inference slot per editor. Fetch the editable mask first,
+  // then the other layer, sharing the bounded raw cache across tab switches.
+  const preview = useMaskSelection(material, session, frame, target, foreground,
+    canPredict && configured && valid, requestError, cache);
+  const mask = viewReady && configured ? preview.mask : undefined;
+  const empty = mask?.empty && !remove && !current.strokes.some(s => s.keep);
+  const secondary = useMaskSelection(material, session, frame, other.target, !foreground,
+    canPredict && other.configured && other.valid && (!configured || !!mask),
+    () => setMergeError(true), cache);
+  const otherMask = viewReady && other.configured && other.valid ? secondary.mask : undefined;
+  const otherEmpty = otherMask?.empty && !other.remove && !other.current.strokes.some(s => s.keep);
+  const locked = useMemo(() => {
+    if (!merged) return;
+    if (!otherMask) return custom.mask;
+    const validity = layerValidity(otherMask, other.remove, other.recipe.strokes, frame);
+    return custom.mask ? mergedValidity(validity, custom.mask) : validity;
+  }, [merged, otherMask, other.remove, other.recipe.strokes, frame, custom.mask]);
+  const canSave = enabled && valid && other.valid && (!configured || (!!mask && !empty))
+    && (!other.configured || (!!otherMask && !otherEmpty));
   const corrected=new Set([...recipe.strokes,...(recipe.overrides??[])].map(s=>s.frame));
   const marked=new Set(batch.marked);
   for (const [index,fingerprint] of flags) {
@@ -106,17 +164,36 @@ export function MaskEditor({ material, role, source, selection, onSave, onSwitch
     setScrub(null);
     if(to===position || to<0 || to>=count || saving)return;
     preview.cancel();
+    secondary.cancel();
+    setMergeError(false);
     setPosition(to);
     setTool('point');
     setError(undefined);
   }
-  function choose(value:Preset) {
-    if(preset===value || value==='manual')return;
+  function switchRole(next: MaskRole) {
+    if (role === next || saving || batch.running) return;
+    preview.cancel();
+    secondary.cancel();
+    setError(undefined);
+    setMergeError(false);
+    setTool('point');
+    setRole(next);
+  }
+  function choose(next: BatchPreset) {
+    if (configured && preset === next) return;
     preview.cancel();
     setError(undefined);
+    setMergeError(false);
     setTool('point');
-    setPreset(value);
-    group(presetTarget(value,foreground,material.panorama));
+    layer.choose(next);
+    if (next === 'custom') requestAnimationFrame(() => query.current?.focus());
+  }
+  function clear() {
+    preview.cancel();
+    layer.clear();
+    setTool('point');
+    setError(undefined);
+    setMergeError(false);
   }
 
   function undo(redo:boolean) {
@@ -136,23 +213,24 @@ export function MaskEditor({ material, role, source, selection, onSave, onSwitch
       finally {setSaving(false);}
     }
     setError(undefined);
-    edit({prompt:next,strokes:[]});
+    if (!configured) {
+      layer.configure(true);
+      group(next);
+    } else edit({prompt:next,strokes:[]});
   }
   function invert() {
     setError(undefined);
     edit({prompt:{...target,inverted:!target.inverted},strokes:current.strokes.map(s=>({...s,keep:!s.keep}))});
   }
-  async function finish(clear=false) {
+  async function finish() {
+    if (!canSave) return;
     setSaving(true);
     try {
-      if(clear) {
-        if(await confirm(t('ai.clearConfirm'),{ title:t('ai.clear') }) && dialog.current)onSave(null);
-        return;
-      }
-      if(!valid || !mask || empty)return;
-      // A box on this frame may not need DINO, while the group still does.
-      if(!await requireMaskModels(!!recipe.target || !!recipe.overrides?.some(v=>v.target)))return;
-      if(dialog.current)onSave(recipe);
+      // The active frame can use a box even though the other layer or
+      // another frame still needs text detection. Check the entire draft.
+      if ((configured || other.configured) &&
+          !await requireMaskModels(layer.needsDino || other.needsDino)) return;
+      if (dialog.current) onSave(assignAiLayers(selection, backgroundLayer.saved, foregroundLayer.saved));
     } catch(e) {requestError(e);}
     finally {setSaving(false);}
   }
@@ -160,6 +238,7 @@ export function MaskEditor({ material, role, source, selection, onSave, onSwitch
     setError(undefined);
     if(batch.running){batch.pause();return;}
     preview.cancel();
+    secondary.cancel();
     void batch.start();
   }
 
@@ -180,14 +259,15 @@ export function MaskEditor({ material, role, source, selection, onSave, onSwitch
   const controls={point:CirclePlus, exclude:CircleMinus, box:BoxSelect, keep:Brush, remove:Eraser};
   function action(id:Tool,label:string) {
     const Icon=controls[id];
-    return <button type="button" disabled={!enabled || (!mask && (id==='remove'||id==='keep'))}
+    return <button type="button" disabled={!mayEdit || (!mask && (id==='remove'||id==='keep'))}
         aria-label={label} title={label} aria-pressed={tool===id} onClick={()=>setTool(id)}>
       <Icon size={15}/><span>{label}</span></button>;
   }
   const status=viewError ? controlError(viewError) ?? t(pipelineErrorMessage(viewError)?.includes('已发生变化')?'ai.changed':'ai.readFailed') :
-    error ?? (merged&&custom.error?t('ai.customError'):empty?t('ai.empty'):null);
+    error ?? (merged && custom.error ? t('ai.customError') : empty ? t('ai.empty') :
+      (other.configured && !otherMask && (mergeError || secondary.pendingInstall)) || otherEmpty ? t('ai.mergeError') : null);
   const hasDownload=transfer?.action==='download' && (batch.running || preview.busy || saving);
-  const loading=preview.busy || (merged && custom.hasCustom && !custom.mask && !custom.error);
+  const loading=preview.busy || secondary.busy || (merged && custom.hasCustom && !custom.mask && !custom.error);
 
   return createPortal(<dialog ref={dialog} className="mask-editor ai-mask-editor" aria-label={t('ai.cut')}
     onCancel={e=>{e.preventDefault();onClose();}} onKeyDown={e=>{
@@ -202,52 +282,58 @@ export function MaskEditor({ material, role, source, selection, onSave, onSwitch
     }}>
     <header>
       <Sparkles size={17}/><strong>{t('ai.cut')}</strong>
-      {onSwitch && <div className="mask-preset">
-        <select className="mask-role-select" value={role} disabled={!valid || saving || batch.running}
-          aria-label={t('ai.correct')} onChange={()=>onSwitch(recipe)}>
-          <option value="background">{t('inputs.backgroundMask')}</option>
-          <option value="foreground">{t('inputs.foregroundMask')}</option>
-        </select><ChevronDown size={14}/>
-      </div>}
       <span className="mask-spacer"/>
-      {initial && <button type="button" className="mask-clear" title={t('ai.clear')} aria-label={t('ai.clear')}
-        disabled={saving || batch.running} onClick={()=>void finish(true)}><Trash2 size={15}/></button>}
-      <button type="button" className="mask-accept" disabled={!enabled || !mask || empty || !valid}
+      <button type="button" className="mask-accept" disabled={!canSave}
         onClick={()=>void finish()}>{t('ai.complete')}</button>
       <span className="mask-divider"/>
       <button type="button" className="mask-cancel" onClick={onClose} aria-label={t('common.close')}><X size={17}/></button>
     </header>
 
+    <div className="mask-roles" role="group" aria-label={t('ai.layers')}>
+      {(['background', 'foreground'] as const).map(id => {
+        const item = id === 'background' ? backgroundLayer : foregroundLayer;
+        const label = t(id === 'background' ? 'inputs.backgroundMask' : 'inputs.foregroundMask');
+        return <button type="button" key={id} data-mask-role={id} aria-pressed={id === role}
+          disabled={saving || batch.running} onClick={() => switchRole(id)}>
+          <strong>{label}</strong>
+          <span data-configured={item.configured && item.valid}>
+            {t(!item.configured ? 'ai.notSet' : item.valid ? 'ai.configured' : 'ai.needsTarget')}
+          </span>
+          <small>{t(id === 'background' ? 'ai.backgroundHint' : 'ai.foregroundHint')}</small>
+        </button>;
+      })}
+    </div>
     <div className="mask-options">
-      <span className="mask-scope"><Layers size={15}/>{t(count>1?'ai.batch':'ai.picture')}</span>
-      <div className="mask-preset">
-        <select aria-label={t('ai.presets')} value={preset} disabled={batch.running || saving}
-          onChange={e=>choose(e.currentTarget.value as Preset)}>
-          <option value="subject">{t('ai.mainSubject')}</option>
-          <option value="shadow">{t('ai.personShadows')}</option>
-          <option value="sky">{t('ai.sky')}</option>
-          <option value="custom">{t('ai.custom')}</option>
-          {preset==='manual'&&<option value="manual">{t('ai.manual')}</option>}
-        </select><ChevronDown size={14}/>
+      <span className="mask-scope"><Layers size={15}/>{t('ai.presets')}</span>
+      <div className="mask-presets" role="group" aria-label={t('ai.presets')}>
+        {presets[role].map(value => <button type="button" key={value} data-mask-preset={value}
+          aria-pressed={configured && preset === value} disabled={batch.running || saving}
+          onClick={() => choose(value)}>{t(presetLabels[value])}</button>)}
       </div>
-      {preset==='custom' && <input className="mask-query" type="text" value={recipe.target??''}
-        aria-label={t('ai.target')} placeholder={t('ai.keyword')} maxLength={96} disabled={batch.running || saving}
-        onKeyDown={e=>{if(e.key==='Enter' && !e.nativeEvent.isComposing)void preview.generate();}}
-        onChange={e=>{
-          setError(undefined);
-          group({...presetTarget('custom',foreground,material.panorama),target:e.currentTarget.value});
-        }}/>}
+      <button type="button" className="mask-clear" disabled={!configured || saving || batch.running}
+        onClick={clear}>{t('ai.clearLayer')}</button>
       <span className="mask-spacer"/>
       {count>1 && <button type="button" className={'mask-batch'+(batch.complete?' finished':' mask-primary')}
-        disabled={!batch.running && (saving || batch.complete || !valid || !viewReady)}
+        disabled={!batch.running && (saving || batch.complete || !configured || !valid || !viewReady)}
         onClick={run}>
         {batch.running?<Pause size={14}/>:!batch.complete&&<Sparkles size={14}/>}{batch.label}
       </button>}
     </div>
+    {configured && preset === 'custom' && foreground && <label className="mask-object">
+      {t('ai.target')}
+      <input ref={query} className="mask-query" type="text" value={recipe.target ?? ''}
+        aria-label={t('ai.target')} placeholder={t('ai.keyword')} maxLength={96} disabled={batch.running || saving}
+        autoComplete="off" autoCapitalize="off" aria-invalid={!valid}
+        onKeyDown={e=>{if(e.key==='Enter' && !e.nativeEvent.isComposing && valid)void preview.generate();}}
+        onChange={e=>{
+          setError(undefined);
+          group({...presetTarget('custom',true,material.panorama),target:e.currentTarget.value});
+        }}/>
+    </label>}
     <div className="mask-stage">
       {photo && <MaskCanvas photo={photo} frame={frame} projection={projection} mask={mask}
-        locked={merged?custom.mask:undefined} remove={remove} target={target} strokes={recipe.strokes}
-        tool={tool} radius={radius} enabled={enabled} onPrompt={value=>void prompt(value)}
+        locked={locked} remove={remove} target={target} strokes={recipe.strokes}
+        tool={tool} radius={radius} enabled={mayEdit} onPrompt={value=>void prompt(value)}
         onBrush={lines=>edit({prompt:current.prompt,strokes:[...current.strokes,...lines]})}
         onError={setError} onRatio={ratio=>flag(remove?ratio<.05:ratio<.003||ratio>.995)} />}
       {viewError ? <button type="button" onClick={retry}>{t('ai.retry')}</button>
@@ -255,12 +341,12 @@ export function MaskEditor({ material, role, source, selection, onSave, onSwitch
           {t('ai.download')} {Math.floor(100*transfer.received/transfer.total)}% · {t('parts.pause')}
         </button>
         : !viewReady || loading ? <span role="status">{t(viewReady?'ai.working':photo?'ai.aligning':'ai.loading')}</span>
-        : enabled && !mask && ready(target) && (preview.pendingInstall || error) &&
+        : enabled && configured && valid && !mask && ready(target) && (preview.pendingInstall || error) &&
           <button type="button" className="mask-generate"
             onClick={()=>{setError(undefined);void preview.generate();}}>{t('ai.preview')}</button>}
     </div>
     <MaskLegend insv={insv} expanded={expanded} toggleView={()=>setExpanded(v=>!v)}
-      merged={merged} allowMerge={custom.hasCustom} toggleMerge={()=>setMerged(v=>!v)}/>
+      merged={merged} allowMerge toggleMerge={()=>setMerged(v=>!v)}/>
     {count>1 && <>
       <MaskFilmstrip loaded={loaded} material={material} position={position} count={count} onMove={move}
         marked={marked} corrected={corrected}/>
@@ -297,6 +383,7 @@ export function MaskEditor({ material, role, source, selection, onSave, onSwitch
         <RotateCcw size={15}/></button>
     </div>
     {status ? <small className="mask-notice" role="alert">{status}</small> :
+      !configured && count > 1 ? <small className="mask-notice">{t('ai.pickPreset')}</small> :
       marked.has(frame)?<small className="mask-notice">{t('ai.review')}</small>:
       current.prompt && count>1 && <small className="mask-notice">{t('ai.batchEdited')}</small>}
   </dialog>,document.body);

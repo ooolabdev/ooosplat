@@ -23,9 +23,12 @@ export interface ColmapAccelerationStatus {
   detectedNvidiaDeviceCount?: number;
 }
 export interface GeometryModelHealth {
-  state: "notConfigured" | "ready" | "invalid";
+  state: "notConfigured" | "ready" | "invalid" | "deferred";
   path: string | null;
-  detail: string;
+  detail?: string;
+  /** File metadata only. Neither field qualifies an actual execution. */
+  provider?: "gpu" | "cpu" | "runtime";
+  gpuCompute?: boolean;
 }
 export type GeometryModelStatus = GeometryModelHealth | { state: "checking" | "incomplete"; path?: never; detail?: never };
 export interface EngineStatus { kind: EngineKind; path: string; exists: boolean; canStart: boolean; version: string | null; cpuOnly: boolean | null; acceleration: ColmapAccelerationStatus | null; colmapCliFamily?: "legacy39" | "modern4"; detail: string; }
@@ -261,23 +264,25 @@ export interface HardwareSettings { defaultGpu: GpuSelection | null; askOnMultip
 export interface HardwareSettingsView {
   settings: HardwareSettings;
   inventory: GpuInventory;
+  geometryTargets?: Record<string, "gpu" | "inferenceOnly" | "unknown">;
   accelerations?: Record<string, ColmapAccelerationStatus>;
   /** Host-reported physical memory in MiB, independent of GPU memory. */
   appleSilicon?: { unifiedMemoryMb: number | null } | null;
 }
 export type GeometryCapabilityReason = "resources" | "device" | "unconfirmed" | "capacity" | "start" | "output" | "timeout";
 export interface GeometryCapabilityStatus {
-  state: "gpu" | "cpu" | "mixed" | "unavailable" | "timeout";
+  state: "gpu" | "cpu" | "mixed" | "unavailable" | "timeout" | "expectedGpu" | "expectedCpu" | "runtime";
   reason: GeometryCapabilityReason | null;
   inference?: "webgpu" | "cpu" | null;
   compute?: "webgpu" | "cpu" | null;
 }
-/** Both material modes from one verified device qualification. */
+/** Display states for both modes. A preview cannot supply an execution route. */
 export interface GeometryCapabilityViews {
   full: GeometryCapabilityStatus;
   normalsOnly: GeometryCapabilityStatus;
 }
 export interface DeviceGeometryCapability {
+  check?: import("../lib/geometryCheck").GeometryCheck;
   selection: GpuSelection;
   deviceName: string;
   /** Inference alone cannot qualify full geometry. */
@@ -286,7 +291,13 @@ export interface DeviceGeometryCapability {
   checking: boolean;
 }
 export interface AppSettings { schemaVersion: number; projectsRoot: string; plannerEnabled: boolean; hardware: HardwareSettings; }
-export interface ProjectOverview { projectsRoot: string; plannerEnabled: boolean; projects: ProjectSummary[]; }
+export interface ProjectOverview {
+  projectsRoot: string;
+  plannerEnabled: boolean;
+  projects: ProjectSummary[];
+  /** Offline or temporarily inaccessible. Never use these for actions. */
+  pendingProjects?: ProjectSummary[];
+}
 export interface AppRuntimeStatus {
   pipelineRunning: boolean;
   pipelineProjectId?: string | null;
@@ -366,6 +377,8 @@ export interface GaussianEditSaveSession {
   expectedMaskBytes: number;
 }
 export interface GaussianPreviewDescriptor {
+  /** "original" or the selected training artifact UUID. History is always read-only. */
+  historyArtifactId?: string;
   culling?: { token: string; defaultThreshold: number; maximumThreshold: number } | null;
   projectId: string;
   modelPath: string;

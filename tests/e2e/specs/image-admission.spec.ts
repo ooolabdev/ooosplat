@@ -9,6 +9,9 @@ const hardMessage = '至少需要2张有重叠的图片才能生成模型，请�
 async function acknowledgeSmallTask(app: NativeApp, total: number) {
   const dialog = app.page.locator('.preflight-dialog');
   await expect(dialog.locator('#preflight-description')).toContainText(`本次共包含 ${total} 张图片`);
+  // These are two separate folders. A one-click engine switch cannot use this input.
+  await expect(dialog.locator('.preflight-vggt')).toHaveAttribute('data-offer', 'input');
+  await expect(dialog.locator('.use-vggt, .manage-vggt, .preflight-vggt li')).toHaveCount(0);
   await expect(dialog.locator('input[type=checkbox]')).toHaveCount(1);
   await dialog.locator('input[type=checkbox]').check();
   await dialog.locator('button.primary-action').click();

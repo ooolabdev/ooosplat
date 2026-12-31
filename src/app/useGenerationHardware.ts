@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { cancelGeometryCapability, checkEngines, checkGeometryCapabilities, checkGeometryCapability, checkGeometryModel, getGpuSettings } from "../lib/backend";
+import { checkEngines, checkGeometryModel } from "../lib/backend";
+import type { GpuProbe, GpuProbeRetry } from "../lib/gpuProbe";
+import { useGenerationHardwareProbe } from "./useGenerationHardwareProbe";
 import { capabilityReady, deviceSelection, selectedDevice, defaultDevice } from "../components/GenerationHardwarePanel";
 import type { DeviceGeometryCapability, GeometryCapabilityStatus, GeometryModelStatus, GpuSelection, HardwareSettingsView } from "../types/pipeline";
 import type { TaskDraft } from "./taskWorkspace";
 import { analyzedSourceAlpha } from '../lib/materialMasks';
+import type { GeometryCheck } from "../lib/geometryCheck";
 
 export function normalsOnly(draft: TaskDraft) {
   // Removing a foreground occluder leaves a scene, not a cut-out subject.
@@ -30,14 +33,22 @@ function capabilityKey(view: HardwareSettingsView | null, selection?: GpuSelecti
 }
 
 type CheckedViews = NonNullable<DeviceGeometryCapability["views"]>;
-const incomplete: GeometryCapabilityStatus = { state: "unavailable", reason: null };
+const runtime: GeometryCapabilityStatus = { state: "runtime", reason: null };
+const expectedGpu: GeometryCapabilityStatus = { state: "expectedGpu", reason: null };
+const expectedCpu: GeometryCapabilityStatus = { state: "expectedCpu", reason: null };
+const failed: GeometryCapabilityStatus = { state: "unavailable", reason: null };
 
-async function qualify(selection: GpuSelection, onlyNormals: boolean, refresh: boolean): Promise<CheckedViews> {
-  if (onlyNormals) {
-    const result = await checkGeometryCapability(selection, true, refresh).catch(() => incomplete);
-    return { normalsOnly: result };
+// Preview only. CUDA/COLMAP acceleration does not establish a WebGPU binding.
+// A transparent input needs inference alone, not the geometry compute backend.
+function previewViews(model: GeometryModelStatus, hardware: HardwareSettingsView | null, gpu: GpuSelection): CheckedViews | null {
+  if (model.state === "deferred") return { full: runtime, normalsOnly: runtime };
+  if (model.state !== "ready") return null;
+  if (model.provider === "cpu") return { full: expectedCpu, normalsOnly: expectedCpu };
+  const target = hardware?.geometryTargets?.[gpu.localDeviceId];
+  if (model.provider !== "gpu" || gpu.selectionConfidence === "ordered" || !target || target === "unknown") {
+    return { full: runtime, normalsOnly: runtime };
   }
-  return checkGeometryCapabilities(selection, refresh).catch(() => ({ full: incomplete }));
+  return { full: target === "gpu" && model.gpuCompute ? expectedGpu : runtime, normalsOnly: expectedGpu };
 }
 
 export function useGenerationHardware(
@@ -51,96 +62,67 @@ export function useGenerationHardware(
   const [hardware, setHardware] = useState<HardwareSettingsView | null>(null);
   const hardwareRef = useRef(hardware);
   const [model, setModel] = useState<GeometryModelStatus>({ state: "checking" });
-  const modelRequest = useRef<{ refresh: boolean } | null>(null);
-  const modelPath = useRef<string | null>(null);
-  const receipts = useRef(new Map<string, { views: CheckedViews; retryAt: number }>());
+  const modelRequest = useRef<{ refresh: boolean; timer: number } | null>(null);
+  // Only a real, failed admission blocks a specific card and mode. Never
+  // treat a successful preview as a reusable native qualification.
+  const [failures, setFailures] = useState<ReadonlySet<string>>(() => new Set());
   const inventoryRevision = useRef(0);
   const refreshingInventory = useRef(false);
-  const [revision, setRevision] = useState(0);
-  const forceChecks = useRef(new Set<string>());
-  const lastPreview = useRef<{ key: string; unfinished: keyof CheckedViews | null } | null>(null);
-  const selectionRef = useRef<GpuSelection | undefined>(undefined);
-  const pending = useRef<{ key: string; onlyNormals: boolean; refresh: boolean; started: boolean } | null>(null);
-  const probeQueue = useRef<Promise<void>>(Promise.resolve());
-  const cancelPending = useCallback(() => {
-    const attempt = pending.current;
-    pending.current = null;
-    if (!attempt?.started) return;
-    const cancelled = cancelGeometryCapability().catch(() => undefined);
-    // Never race the new request against the old request's global cancellation.
-    // Wait for the previous IPC to finish/reap its worker before starting it.
-    probeQueue.current = Promise.all([probeQueue.current, cancelled]).then(() => undefined);
-  }, []);
-  // Model health belongs to the application. A refresh supersedes a startup
-  // read, and both the hardware panel and the top bar observe the same result.
-  const loadModel = useCallback(async (refresh = false) => {
-    if (modelRequest.current && (!refresh || modelRequest.current.refresh)) return;
-    const request = { refresh };
+  const { status: probeStatus, scan, dismiss } = useGenerationHardwareProbe();
+  const loadModel = useCallback((refresh = false) => {
+    const prior = modelRequest.current;
+    if (prior && (!refresh || prior.refresh)) return;
+    if (prior) window.clearTimeout(prior.timer);
+    const request = { refresh, timer: 0 };
     modelRequest.current = request;
-    cancelPending();
+    const finish = (status: GeometryModelStatus) => {
+      if (modelRequest.current !== request) return;
+      window.clearTimeout(request.timer);
+      modelRequest.current = null;
+      setModel(status);
+    };
     setModel({ state: "checking" });
-    const next = await checkGeometryModel(refresh).catch(() => ({ state: "incomplete" } as const));
-    if (modelRequest.current !== request) return;
-    modelRequest.current = null;
-    const path = next.state === "ready" ? next.path : null;
-    if (next.state !== "ready" || modelPath.current !== path) receipts.current.clear();
-    modelPath.current = path;
-    setModel(next);
-  }, [cancelPending]);
-  const applyHardware = useCallback((result: HardwareSettingsView, refreshTarget?: GpuSelection) => {
-    const refreshed = capabilityKey(result, refreshTarget);
-    const inventoryChanged = JSON.stringify(hardwareRef.current?.inventory) !== JSON.stringify(result.inventory);
-    if (refreshed || inventoryChanged) {
-      const live = new Set(result.inventory.devices.map(device => capabilityKey(result, deviceSelection(device))));
-      if (pending.current && (pending.current.key === refreshed || !live.has(pending.current.key))) cancelPending();
-      for (const key of receipts.current.keys()) {
-        if (key === refreshed || !live.has(key)) receipts.current.delete(key);
-      }
-      setRevision(r => r + 1);
-    }
+    // Also bound a stalled IPC. Late replies must not replace another check.
+    request.timer = window.setTimeout(() => finish({ state: "deferred", path: null }), 280);
+    void checkGeometryModel(refresh).then(finish, () => finish({ state: "incomplete" }));
+  }, []);
+  const applyHardware = useCallback((result: HardwareSettingsView) => {
     hardwareRef.current = result;
     setHardware(result);
-  }, [cancelPending]);
+  }, []);
   const adoptHardware = useCallback((result: HardwareSettingsView) => {
     inventoryRevision.current += 1;
     refreshingInventory.current = false;
+    dismiss();
     applyHardware(result);
-  }, [applyHardware]);
-  const load = useCallback(async (refresh = false) => {
-    const target = refresh ? selectionRef.current : undefined;
-    if (refreshingInventory.current || (refresh && (modelRequest.current?.refresh || pending.current?.refresh))) return;
+  }, [applyHardware, dismiss]);
+  const load = useCallback(async (refresh = false, retry?: GpuProbeRetry) => {
+    const fullRefresh = refresh && !retry;
+    if (refreshingInventory.current || (fullRefresh && modelRequest.current?.refresh)) return;
     const request = ++inventoryRevision.current;
-    if (refresh) {
+    if (fullRefresh) {
       refreshingInventory.current = true;
-      void loadModel(true);
-      if (target) {
-        forceChecks.current.add(target.localDeviceId);
-        const key = capabilityKey(hardwareRef.current, target);
-        if (key) receipts.current.delete(key);
-      }
+      setFailures(new Set());
+      loadModel(true);
     }
-    try {
-      const result = await getGpuSettings(refresh);
-      if (request === inventoryRevision.current) {
-        refreshingInventory.current = false;
-        applyHardware(result, target);
-      }
-    } catch {
-      if (request !== inventoryRevision.current) return;
-      refreshingInventory.current = false;
-      if (!hardwareRef.current) {
-        applyHardware({ settings: { defaultGpu: null, askOnMultipleGpus: true },
-          inventory: { devices: [], recommendedDeviceId: null } });
-        return;
-      }
-      const key = capabilityKey(hardwareRef.current, target);
-      if (key) {
-        const unavailable = { state: "unavailable", reason: "unconfirmed" } as const;
-        receipts.current.set(key, { views: { full: unavailable, normalsOnly: unavailable }, retryAt: Date.now() + 1000 });
-      }
-      setRevision(r => r + 1);
-    }
-  }, [applyHardware, loadModel]);
+    const result = await scan(refresh, retry, hardwareRef.current);
+    if (request !== inventoryRevision.current) return;
+    refreshingInventory.current = false;
+    // Keep the requested identity for recovery, but never let a failed
+    // refresh make the previous device available for a new computation.
+    applyHardware(result ?? {
+      settings: hardwareRef.current?.settings ?? { defaultGpu: null, askOnMultipleGpus: true },
+      inventory: { devices: [], recommendedDeviceId: null },
+    });
+  }, [applyHardware, loadModel, scan]);
+  const displayedRevision = inventoryRevision.current;
+  const probe: GpuProbe | undefined = probeStatus && {
+    ...probeStatus,
+    retry: source => {
+      if (probeStatus.running || displayedRevision !== inventoryRevision.current) return;
+      void load(true, { source, attempt: probeStatus.progress.attempt });
+    },
+  };
   // Only the core engines participate in the application's startup gate.
   const initialize = useCallback(() => {
     const status = checkEngines();
@@ -158,89 +140,53 @@ export function useGenerationHardware(
   const selection = draft?.gpuSelection ?? defaultSelection;
   const requested = draft ? selection : continuationDevices.find(candidate => candidate != null);
   const probeSelection = requested ?? defaultSelection;
-  const key = capabilityKey(hardware, probeSelection);
-  // A read-only selection may resume an interrupted check on this same card,
-  // but completing a normals-only task does not request a full geometry check.
-  const hasTarget = draft !== null || continuationDevices.length > 0;
-  const unfinished = lastPreview.current?.key === key ? lastPreview.current.unfinished : null;
-  const onlyNormals = draft ? normalsOnly(draft) : hasTarget ? continuationNormalsOnly : unfinished === "normalsOnly";
-  const canProbe = previewAllowed && (hasTarget || unfinished !== null) && model.state === "ready" && !refreshingInventory.current;
+  const onlyNormals = draft ? normalsOnly(draft) : continuationNormalsOnly;
+  const target = capabilityKey(hardware, probeSelection);
+  // The same resource layout serves all GPUs. Switching devices recomputes
+  // both hints from the inventory; no IPC on a switch or assistance toggle.
+  const retryTarget = target && previewAllowed && !probeStatus?.running
+    ? target + (onlyNormals ? ":normals" : ":full") : null;
+  const activeTarget = useRef(retryTarget);
   useLayoutEffect(() => {
-    selectionRef.current = probeSelection;
-    if (!key || !canProbe || !probeSelection || modelRequest.current) {
-      cancelPending();
-      return;
-    }
-    // Returning to idle on the same card is not a retry request. A manual
-    // refresh already removed its receipt, and cancellation never creates one.
-    const switched = lastPreview.current?.key !== key;
-    const previous = receipts.current.get(key);
-    const cached = previous?.views[onlyNormals ? "normalsOnly" : "full"];
-    if (previous && cached && (capabilityReady(cached) || !switched || previous.retryAt > Date.now())) {
-      lastPreview.current = { key, unfinished: null };
-      cancelPending();
-      return;
-    }
-    if (cached) {
-      receipts.current.delete(key);
-      setRevision(r => r + 1);
-    }
-    if (pending.current?.key === key && pending.current.onlyNormals === onlyNormals) return;
-    cancelPending();
-    const refresh = forceChecks.current.has(probeSelection.localDeviceId);
-    const attempt = { key, onlyNormals, refresh, started: false };
-    lastPreview.current = { key, unfinished: onlyNormals ? "normalsOnly" : "full" };
-    pending.current = attempt;
-    probeQueue.current = probeQueue.current.then(async () => {
-      if (pending.current !== attempt) return;
-      attempt.started = true;
-      const result = await qualify(probeSelection, onlyNormals, refresh);
-      if (pending.current !== attempt) return;
-      pending.current = null;
-      lastPreview.current = { key, unfinished: null };
-      forceChecks.current.delete(probeSelection.localDeviceId);
-      // If full qualification fails to return, keep verified inference.
-      const views = !cached && previous ? { ...previous.views, ...result } : result;
-      const failures = Object.values(views).filter(view => !capabilityReady(view));
-      const delay = failures.some(view => view.state === "timeout") ? 30_000 : 1_000;
-      receipts.current.set(key, { views, retryAt: failures.length ? Date.now() + delay : Infinity });
-      setRevision(r => r + 1);
-    });
-  }, [key, canProbe, hasTarget, probeSelection, onlyNormals, revision, cancelPending]);
+    activeTarget.current = retryTarget;
+    return () => { activeTarget.current = null; };
+  }, [retryTarget]);
   useLayoutEffect(() => () => {
     inventoryRevision.current += 1;
     refreshingInventory.current = false;
+    if (modelRequest.current) window.clearTimeout(modelRequest.current.timer);
     modelRequest.current = null;
-    cancelPending();
-  }, [cancelPending]);
-  const refresh = useCallback(() => {
-    void load(true);
-  }, [load]);
-  const interrupt = useCallback(() => {
-    if (!pending.current) return;
-    cancelPending();
-    // A short operation may start and finish in the same render batch.
-    setRevision(r => r + 1);
-  }, [cancelPending]);
+  }, []);
+  const refresh = useCallback(() => { void load(true); }, [load]);
 
+  // A disappeared saved selection is not replaced by a recommendation.
+  const deviceFor = (item: TaskDraft) => item.gpuSelection
+    ? selectedDevice(hardwareRef.current, item.gpuSelection) : defaultDevice(hardwareRef.current);
   const selectionFor = (item: TaskDraft): GpuSelection | undefined => {
-    // A disappeared saved selection is not replaced by a recommendation.
-    const d = item.gpuSelection ? selectedDevice(hardwareRef.current, item.gpuSelection) : defaultDevice(hardwareRef.current);
+    const d = deviceFor(item);
     return d ? deviceSelection(d) : undefined;
   };
+  const viewsFor = (gpu: GpuSelection): CheckedViews | null => {
+    if (refreshingInventory.current || modelRequest.current) return null;
+    const device = selectedDevice(hardwareRef.current, gpu);
+    if (!device) return null;
+    const key = capabilityKey(hardwareRef.current, gpu);
+    const views = previewViews(model, hardwareRef.current, deviceSelection(device));
+    if (!views || failures.size === 0) return views;
+    return {
+      full: failures.has(key + ":full") ? failed : views.full,
+      normalsOnly: failures.has(key + ":normals") ? failed : views.normalsOnly,
+    };
+  };
   const readyFor = (item: TaskDraft, gpu: GpuSelection) => {
-    if (model.state !== "ready" || modelRequest.current || refreshingInventory.current) return false;
-    const k = capabilityKey(hardwareRef.current, gpu);
-    const views = k ? receipts.current.get(k)?.views : undefined;
+    const views = viewsFor(gpu);
     return capabilityReady(normalsOnly(item) ? views?.normalsOnly : views?.full);
   };
   const admissionFailed = (item: TaskDraft, gpu: GpuSelection) => {
-    const k = capabilityKey(hardwareRef.current, gpu);
-    if (!k) return;
-    const prior = receipts.current.get(k)?.views;
-    const views = normalsOnly(item) ? { normalsOnly: incomplete } : { ...prior, full: incomplete };
-    receipts.current.set(k, { views, retryAt: Date.now() + 1000 });
-    setRevision(r => r + 1);
+    const key = capabilityKey(hardwareRef.current, gpu);
+    if (!key) return;
+    const failure = key + (normalsOnly(item) ? ":normals" : ":full");
+    setFailures(previous => new Set(previous).add(failure));
   };
   const capabilityFor = (gpu?: GpuSelection | null): DeviceGeometryCapability | null => {
     const device = selectedDevice(hardware, gpu);
@@ -250,16 +196,32 @@ export function useGenerationHardware(
       const unknown = { state: "unavailable", reason: "unconfirmed" } as const;
       return { selection: gpu, deviceName: "", views: { full: unknown, normalsOnly: unknown }, checking: false };
     }
-    const views = model.state === "ready" && !refreshingInventory.current ? receipts.current.get(k)?.views ?? null : null;
-    const checking = canProbe && k === key && !views?.[onlyNormals ? "normalsOnly" : "full"];
-    return { selection: deviceSelection(device), deviceName: device.name, views, checking, modelState: model.state };
+    const views = viewsFor(deviceSelection(device));
+    const checking = model.state === "checking" || refreshingInventory.current;
+    const check: GeometryCheck | undefined = k === target ? {
+      device: device.name,
+      assistanceEnabled: previewAllowed ? draft?.geometryAssistanceEnabled : undefined,
+      blocked: !previewAllowed || probeStatus?.running || checking,
+    } : undefined;
+    if (check && !check.blocked && retryTarget) {
+      check.retry = () => {
+        if (activeTarget.current !== retryTarget || refreshingInventory.current || modelRequest.current) return;
+        setFailures(previous => {
+          if (!previous.has(retryTarget)) return previous;
+          const next = new Set(previous);
+          next.delete(retryTarget);
+          return next;
+        });
+        loadModel(true);
+      };
+    }
+    return { selection: deviceSelection(device), deviceName: device.name, views, checking, modelState: model.state, check };
   };
   const selected = capabilityFor(selection);
-  const checkingDevice = capabilityFor(probeSelection);
   return {
-    hardware, model, selection, onlyNormals,
+    hardware, probe, model, selection, onlyNormals,
     capability: (onlyNormals ? selected?.views?.normalsOnly : selected?.views?.full) ?? null,
-    selectedCapability: selected, checkingDevice,
-    initialize, refresh, interrupt, load, adoptHardware, selectionFor, readyFor, capabilityFor, admissionFailed,
+    selectedCapability: selected,
+    initialize, refresh, load, adoptHardware, deviceFor, selectionFor, readyFor, capabilityFor, admissionFailed,
   };
 }

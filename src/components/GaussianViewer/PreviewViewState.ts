@@ -1,15 +1,30 @@
 import { PROJECTION_ORTHOGRAPHIC, PROJECTION_PERSPECTIVE, type BoundingBox } from "playcanvas";
+import type { GaussianPreviewDescriptor } from "../../types/pipeline";
 import type { ReferenceView, ViewerCameraState, ViewerControls } from "./ViewerControls";
 
-/** Local to one opened preview, not a project setting or a renderer instance. */
-export interface PreviewViewSession {
-  presented: boolean;
-  lastView: ViewerCameraState | null;
+/** History retains its camera across renderer retries, without sharing the current product's saved view. */
+export class PreviewViewSession {
+  presented = false;
+  lastView: ViewerCameraState | null = null;
+  private readonly projectId: string | null;
+
+  constructor(descriptor: Pick<GaussianPreviewDescriptor, "projectId" | "historyArtifactId">) {
+    this.projectId = descriptor.historyArtifactId == null ? descriptor.projectId : null;
+  }
+
+  readSaved() {
+    return this.projectId === null ? null : readPreviewView(this.projectId);
+  }
+
+  remember(view: ViewerCameraState) {
+    this.lastView = view;
+    return this.projectId !== null && savePreviewView(this.projectId, view);
+  }
 }
 
 export function applyOpeningPreviewView(
   controls: Pick<ViewerControls, "initializeReferenceView" | "restore">,
-  session: PreviewViewSession,
+  session: Pick<PreviewViewSession, "presented" | "lastView">,
   reference: ReferenceView | null,
   bounds: BoundingBox | null,
   saved: ViewerCameraState | null,
