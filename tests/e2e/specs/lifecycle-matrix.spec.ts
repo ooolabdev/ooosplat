@@ -5,6 +5,32 @@ import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const checkpoints = ['creationIntent', 'project', 'configuration', 'sourcePrepared', 'prepared', 'features', 'matching', 'reconstruction', 'trainingDataset', 'candidate', 'candidateSummary', 'publication:prepared', 'publication:outputInstalled', 'publication:committed', 'projectState', 'projectMetadata', 'publication:projectViewsReconciled', 'taskView', 'publication:reconciled'];
+test.describe('project checkpoint before task binding', () => {
+  test.use({ scenario: { name: 'cancel after ready before binding', sharedJsonReaders: true, inputs: mixedInputs,
+    barriers: [{ id: 'stop', operation: 'project', boundary: 'checkpoint', task: 1 }] } });
+  test('refresh keeps one selected row and continues on the original reservation', async ({ app }) => {
+    const ref = await generate(app, [0, 1, 2]);
+    expect((await app.waitHit('stop')).scope.taskId).toBe(ref.taskId);
+    const before = app.task(await app.snapshot(), ref.taskId);
+    await app.cancelTask(ref.taskId);
+    await expect.poll(async () => app.task(await app.snapshot(), ref.taskId).status).toBe('cancelled');
+    const row = app.page.locator('#unfinished-task-group-content .project-row');
+    const action = app.page.getByRole('region', { name: '任务详情', exact: true })
+      .getByRole('button', { name: '继续生成', exact: true });
+    await expect(action).toBeEnabled();
+    await app.page.locator('.projects-pane .refresh-action').click();
+    await expect(row).toHaveCount(1);
+    await expect(row).toHaveAttribute('data-task-id', ref.taskId);
+    await expect(row).toHaveAttribute('aria-pressed', 'true');
+    await action.click({ timeout: 10_000 });
+    const end = await completed(app, ref.taskId);
+    const task = app.task(end, ref.taskId);
+    expect(task.creation_intent).toEqual(before.creation_intent);
+    expect(task.run_id).not.toBe(ref.runId);
+    expect(end.projects).toHaveLength(1);
+    expect(end.calls.filter(c => c.engine === 'brush' && c.operation === 'train')).toHaveLength(1);
+  });
+});
 const windows: [string, BarrierRule['boundary'], StopMode, string?][] = [
   ['project', 'written', 'crash'], ['configuration', 'written', 'crash'],
   ['analysis', 'entered', 'cancel'], ['analysis', 'written', 'crash'], ['sourcePlan', 'written', 'crash'],

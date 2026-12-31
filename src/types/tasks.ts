@@ -39,6 +39,8 @@ export interface SharedTask {
   unit?: string | null;
   substage?: string | null;
   task_id: string; run_id: string | null; project_id: string | null; project_path: string | null;
+  /** List reconciliation only. A reservation is not an executable project binding. */
+  reserved_project_id?: string;
   project_deleted?: boolean; runtime?: import("./pipeline").RuntimeSnapshot | null;
   runs?: Array<{
     run_id: string; kind: string; run_observations?: import('./pipeline').GeometryRunObservation | null;

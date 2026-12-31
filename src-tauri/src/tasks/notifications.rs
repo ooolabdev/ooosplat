@@ -30,6 +30,10 @@ pub struct TaskView {
     pub task_id: Uuid,
     pub run_id: Option<Uuid>,
     pub project_id: Option<Uuid>,
+    /// UI identity only: the ready checkpoint can reach the catalog before binding.
+    /// Never use the reservation as authority to open or resume a project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reserved_project_id: Option<Uuid>,
     pub project_path: Option<PathBuf>,
     pub project_deleted: bool,
     pub input_path: PathBuf,
@@ -187,6 +191,15 @@ impl From<&TaskRecord> for TaskView {
             task_id: task.task_id,
             run_id: task.run_id,
             project_id: task.project_id,
+            reserved_project_id: task
+                .creation_intent
+                .as_ref()
+                .filter(|intent| {
+                    !task.project_deleted
+                        && task.project_id.is_none()
+                        && intent.task_id == task.task_id
+                })
+                .map(|intent| intent.project_id),
             project_path: task.project_path.clone(),
             project_deleted: task.project_deleted,
             input_path: task.input_path.clone(),

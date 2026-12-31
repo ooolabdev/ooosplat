@@ -5452,6 +5452,40 @@ describe("App preview workspace", () => {
     expect(container.querySelector('.gps-source-hint')?.getAttribute('title')).toContain('GPS 辅助未启用');
   });
 
+  it('keeps a selected project on the original task when its creation checkpoint reaches the catalog first', async () => {
+    const stopped = sharedTask({ status: 'cancelled', stage: 'cancelled', source: 'gui',
+      project_id: null, project_path: null, reserved_project_id: project.id });
+    const discovered = { ...project, status: 'interrupted' as const, workspaceTaskId: stopped.task_id,
+      finalPly: null, completedAt: null };
+    mocks.getProjectOverview.mockResolvedValue({ projectsRoot: "E:/Projects", projects: [discovered] });
+    await act(async () => useAppStore.getState().setProjects([discovered]));
+    await act(async () => container.querySelector<HTMLElement>('.unfinished .project-row')!.click());
+    await flush();
+    await publishTask(stopped);
+    expect(container.querySelectorAll('.unfinished .project-row')).toHaveLength(1);
+    expect(container.querySelector('.unfinished .selected')?.getAttribute('data-task-id')).toBe(stopped.task_id);
+    const action = container.querySelector<HTMLButtonElement>('.shared-task-detail .primary-action')!;
+    expect(action.textContent).toBe('继续生成');
+    expect(action.disabled).toBe(false);
+    expect(container.querySelector('.unfinished .record-rename')).toBeNull();
+    await publishTask({ ...stopped, revision: 2, project_id: project.id, project_path: project.projectPath,
+      reserved_project_id: undefined });
+    expect(container.querySelectorAll('.unfinished .project-row')).toHaveLength(1);
+    expect(container.querySelector('.unfinished .selected')?.getAttribute('data-task-id')).toBe(stopped.task_id);
+  });
+
+  it.each(['other-owner', 'other-project', 'completed'] as const)('does not hide a separate catalog row for a reservation: %s', async reason => {
+    const task = sharedTask({ status: 'cancelled', stage: 'cancelled', project_id: null, project_path: null,
+      reserved_project_id: reason === 'other-project' ? 'different' : project.id });
+    const discovered = { ...project, workspaceTaskId: reason === 'other-owner' ? 'other' : task.task_id,
+      ...(reason === 'completed' ? {} : { status: 'interrupted' as const, finalPly: null, completedAt: null }) };
+    mocks.getProjectOverview.mockResolvedValue({ projectsRoot: "E:/Projects", projects: [discovered] });
+    await act(async () => useAppStore.getState().setProjects([discovered]));
+    await publishTask(task);
+    expect(container.querySelector('.project-row[data-task-id="shared-1"]')).not.toBeNull();
+    expect(container.querySelector(`.project-row[data-project-id="${project.id}"]`)).not.toBeNull();
+  });
+
   it.each(['failed', 'cancelled', 'interrupted'] as const)('continues a %s shared project with its displayed run identity and no new questions', async status => {
     await publishTask(sharedTask({ status, run_id: 'stopped-run', stage: 'trainingSplats', result: null }));
     const row = container.querySelector<HTMLElement>('[data-task-id="shared-1"]')!;

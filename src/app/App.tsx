@@ -514,7 +514,22 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE, initialProjects }:
   inputModalOpen.current = Boolean(!desktop.writable || unsupportedInput || gaussianImportSelectionId || preflight || retraining || settingsOpen || failurePresentation || showCancellationOverlay || (telemetryPreferences && !telemetryPreferences.consentDecided));
   const drafts = taskWorkspace.drafts;
   const catalog = useMemo(() => new Map(store.projects.map(project => [project.id, project])), [store.projects]);
-  const selectedTask = taskWorkspace.selected;
+  // The catalog may discover the ready project before its owner has bound it.
+  // Keep the task row and its continuation action, without giving it a project path.
+  const reservedRows = useMemo(() => {
+    const rows = new Map<string, string>();
+    for (const task of Object.values(sharedTasks)) {
+      if (task.project_id || task.project_deleted || !task.reserved_project_id) continue;
+      const project = catalog.get(task.reserved_project_id);
+      if (project && project.workspaceTaskId === task.task_id && project.taskKind !== "steps"
+        && !project.adoptedArtifactId && !project.finalPly && project.status !== "completed") {
+        rows.set(project.id, task.task_id);
+      }
+    }
+    return rows;
+  }, [catalog, sharedTasks]);
+  const selectedOwner = taskWorkspace.selected.kind === "project" && reservedRows.get(taskWorkspace.selected.id);
+  const selectedTask: TaskSelection = selectedOwner ? { kind: "task", id: selectedOwner } : taskWorkspace.selected;
   const provisional = useMemo(() => {
     const rows = new Map(browsable.filter(project => !catalog.has(project.id)).map(project => [project.id, project]));
     for (const task of Object.values(sharedTasks)) {
@@ -588,9 +603,9 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE, initialProjects }:
   const generationReady = engineCheckComplete && initialSnapshotReady && overviewReady && missingEngines.length === 0;
   const catalogProjects = useMemo(() => {
     const sharedProjectIds = new Set(submittedTasks.map(task => task.project_id));
-    return store.projects.filter(project => !sharedProjectIds.has(project.id) && (project.status === "completed" ||
+    return store.projects.filter(project => !sharedProjectIds.has(project.id) && !reservedRows.has(project.id) && (project.status === "completed" ||
       !drafts.some(draft => draft.running && (draft.linkedProjectId === project.id || draft.id === project.workspaceTaskId))));
-  }, [drafts, store.projects, submittedTasks]);
+  }, [drafts, store.projects, submittedTasks, reservedRows]);
   const activitySyncKey = desktop.snapshot?.operations.filter(item => item.projectId)
     .map(item => [item.projectId, item.operationId, item.status].join(":")).join("|") ?? "";
   const projectSyncKey = (desktop.snapshot?.catalogRevision ? desktop.snapshot.catalogRevision + ':' : '') + activitySyncKey + ";" + Object.values(sharedTasks).filter(task => task.project_id && !task.project_deleted)

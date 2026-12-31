@@ -1110,12 +1110,18 @@ async fn ready_project_binding_is_persisted_and_stale_runs_cannot_replace_it() {
         .start(task.task_id, default_engine_paths(None), None)
         .await
         .unwrap();
-    let intent = service
-        .get(task.task_id)
-        .await
-        .unwrap()
-        .creation_intent
-        .unwrap();
+    let pending = service.get(task.task_id).await.unwrap();
+    let intent = pending.creation_intent.as_ref().unwrap();
+    for view in [TaskView::from(&pending), TaskView::snapshot(&pending)] {
+        assert_eq!(view.reserved_project_id, Some(intent.project_id));
+        assert!(view.project_id.is_none() && view.project_path.is_none());
+    }
+    let mut stale = pending.clone();
+    stale.project_deleted = true;
+    assert!(TaskView::snapshot(&stale).reserved_project_id.is_none());
+    stale.project_deleted = false;
+    stale.task_id = Uuid::new_v4();
+    assert!(TaskView::snapshot(&stale).reserved_project_id.is_none());
     let metadata = crate::project::ProjectMetadata {
         id: intent.project_id,
         workspace_task_id: Some(task.task_id),
@@ -1126,6 +1132,9 @@ async fn ready_project_binding_is_persisted_and_stale_runs_cannot_replace_it() {
         .bind_created_project(task.task_id, started.run_id.unwrap(), metadata.clone())
         .await
         .unwrap();
+    let bound = TaskView::snapshot(&service.get(task.task_id).await.unwrap());
+    assert_eq!(bound.project_id, Some(intent.project_id));
+    assert!(bound.reserved_project_id.is_none());
     let saved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.path().join("registry/tasks.json")).unwrap())
             .unwrap();
