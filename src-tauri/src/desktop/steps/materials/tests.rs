@@ -82,7 +82,7 @@ async fn real_ffmpeg_batch_checks_camera_and_tracks_each_original_frame() {
         &engines,
         &process,
         Quality::Balanced,
-        policy.clone(),
+        policy,
         &shots,
     )
     .await

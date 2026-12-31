@@ -483,17 +483,17 @@ async fn scan(
     // Apple keeps the old binding through the comparison above. Do not
     // leave it usable after an empty or unconfirmed replacement inventory.
     cache.ready = None;
-    if checks.retry.is_none() && !progress.stages.values().any(|s| s.retryable()) {
-        if cache
+    if checks.retry.is_none()
+        && !progress.stages.values().any(|s| s.retryable())
+        && cache
             .finish(paths, key.clone(), Ok(inventory.clone()))
             .is_err()
-            && !inventory.devices.is_empty()
-        {
-            progress.record(Source::Preview, State::Failed, started.elapsed());
-            progress.names.clear();
-            sender.send_modify(|report| report.progress = progress);
-            return;
-        }
+        && !inventory.devices.is_empty()
+    {
+        progress.record(Source::Preview, State::Failed, started.elapsed());
+        progress.names.clear();
+        sender.send_modify(|report| report.progress = progress);
+        return;
     }
     cache.retry = Some(RetrySnapshot {
         key,

@@ -5675,6 +5675,26 @@ mod tests {
         assert_ne!(digest(), original);
     }
 
+    // A volume without change identities (e.g. NTFS without a USN journal)
+    // must recapture every time, even if size and modification time agree.
+    fn assert_captures(cache: &CaptureCache, stage: &str, reusable: u64, total: u64) {
+        let (stamps, count) = if stage == FEATURES {
+            (
+                &cache.database.as_ref().unwrap().stamp,
+                cache.database_captures,
+            )
+        } else {
+            (&cache.stages[stage].stamp, cache.stage_captures[stage])
+        };
+        assert!(!stamps.is_empty());
+        let expected = if stamps.iter().all(|s| s.change_identity.is_some()) {
+            reusable
+        } else {
+            total
+        };
+        assert_eq!(count, expected, "unexpected capture count for {stage}");
+    }
+
     #[tokio::test]
     async fn recorder_reuses_verified_upstream_and_only_captures_new_dataset() {
         let mut fixture = fixture(false);
@@ -5699,10 +5719,10 @@ mod tests {
         let deep = capture_collection_artifacts(&fixture.paths, &fixture.state, run).unwrap();
         assert_eq!(fixture.state.artifact_manifests, deep);
         let cache = recorder.cache.lock().unwrap();
-        assert_eq!(cache.database_captures, 1);
-        assert_eq!(cache.stage_captures[PREPARED], 1);
-        assert_eq!(cache.stage_captures[RECONSTRUCTION], 1);
-        assert_eq!(cache.stage_captures[TRAINING_DATASET], 1);
+        assert_captures(&cache, FEATURES, 1, 3);
+        assert_captures(&cache, PREPARED, 1, 3);
+        assert_captures(&cache, RECONSTRUCTION, 1, 3);
+        assert_captures(&cache, TRAINING_DATASET, 1, 2);
         assert_eq!(
             deep.entries[FEATURES].files[0],
             deep.entries[MATCHING].files[0]
@@ -5731,12 +5751,14 @@ mod tests {
                     .record(&fixture.paths, &mut fixture.state, run, &cancel)
                     .await
                     .unwrap();
-                let (stages, database) = recorder.capture_counts();
-                assert_eq!(database, expected_database);
-                assert_eq!(stages[PREPARED], 1);
-                assert_eq!(stages[RECONSTRUCTION], expected_model);
-                assert_eq!(stages[TRAINING_DATASET], expected_dataset);
-                assert_eq!(stages[BRUSH_CANDIDATE], expected_dataset);
+                let cache = recorder.cache.lock().unwrap();
+                // Each invalidation reaches the dataset, so its expected
+                // count also equals the number of record calls so far.
+                assert_captures(&cache, FEATURES, expected_database, expected_dataset);
+                assert_captures(&cache, PREPARED, 1, expected_dataset);
+                assert_captures(&cache, RECONSTRUCTION, expected_model, expected_dataset);
+                assert_eq!(cache.stage_captures[TRAINING_DATASET], expected_dataset);
+                assert_eq!(cache.stage_captures[BRUSH_CANDIDATE], expected_dataset);
                 assert_eq!(fixture.state.artifact_manifests, expected);
             }
             // An unknown writer still discards all invocation-local evidence.
@@ -5835,7 +5857,7 @@ mod tests {
         );
         let cache = recorder.cache.lock().unwrap();
         assert_eq!(cache.database_captures, 2);
-        assert_eq!(cache.stage_captures[PREPARED], 1);
+        assert_captures(&cache, PREPARED, 1, 2);
     }
 
     #[tokio::test]
@@ -6478,7 +6500,14 @@ mod tests {
         let text = std::fs::read_to_string(&model).unwrap();
         // Keep names, image dimensions, and a fully valid model. A changed
         // calibration must still revoke the old completion signature.
-        std::fs::write(&model, text.replace("PINHOLE 4 4 4 4", "PINHOLE 4 4 5 5")).unwrap();
+        let mut camera: Vec<_> = text.split_whitespace().map(str::to_owned).collect();
+        assert_eq!(camera[1], "PINHOLE");
+        let focal = camera[4].parse::<u32>().unwrap() + 1;
+        camera[4] = focal.to_string();
+        camera[5] = focal.to_string();
+        let changed = format!("{}\n", camera.join(" "));
+        assert_ne!(changed, text);
+        std::fs::write(&model, changed).unwrap();
         assert!(
             normalize_collection(&fixture.paths, &mut fixture.state, None)
                 .await
