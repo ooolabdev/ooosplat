@@ -18,20 +18,25 @@ const inputMessages = {
   reshoot: ['补拍请改用预设档位。', 'Choose a preset for additional captures.'],
   geometry: ['请关闭几何辅助，或改用预设档位。', 'Turn off geometry assistance or choose a preset.'],
   colmap: ['导入 COLMAP 模型时请改用预设档位。', 'Choose a preset to import a COLMAP model.'],
-  multiple: ['请只保留一个照片目录或一个视频。', 'Keep one photo folder or one video.'],
-  looseImages: ['请直接添加照片文件夹，不能单独选择照片。', 'Add a photo folder instead of individual files.'],
+  camera: ['素材尺寸或相机参数不一致，或无法确认兼容性，请使用预设档位。', 'Image sizes or camera settings differ or could not be matched. Use a preset.'],
+  duplicate: ['请移除重复添加的素材。', 'Remove duplicate sources.'],
+  checking: ['正在检查画面尺寸、相机参数和透明度…', 'Checking dimensions, camera settings and transparency…'],
+  rgbTraining: ['InstantGS 需要 RGB 彩色图片。', 'InstantGS requires RGB photos.'],
+  rgb8: ['当前重建方式需要 8 位 RGB 照片。', 'This method needs 8-bit RGB photos.'],
   path: ['请重新选择原始素材。', 'Select the original media again.'],
   insv: ['INSV 素材请改用预设档位。', 'Choose a preset for INSV files.'],
   panorama: ['全景素材请改用预设档位。', 'Choose a preset for panoramas.'],
-  mask: ['自定义生成不支持遮罩。', 'Custom generation does not support masks.'],
-  alpha: ['请选择不含透明通道的素材。', 'Choose media without an alpha channel.'],
+  mask: ['自定义档不支持前景和背景遮罩。', 'Custom does not support foreground or background masks.'],
+  alpha: ['自定义档不支持透明背景，请使用预设档位。', 'For transparent media, choose a preset.'],
   matching: ['当前重建方式不支持按顺序匹配照片。', 'This method cannot match photos in sequence.'],
   minCount: ['至少需要 2 张照片或视频帧。', 'At least 2 photos or video frames are required.'],
   flashCount: ['FlashSfM 至少需要 3 张照片或视频帧。', 'FlashSfM needs at least 3 photos or video frames.'],
   vggtCount: ['VGGT-μ 最多支持 32 张照片或视频帧。请减少照片或降低抽帧率。', 'VGGT-μ accepts up to 32 photos or video frames. Use fewer photos or lower the sampling rate.'],
 } satisfies Record<NonNullable<InputIssue>, [string, string]>;
 
-export function engineInputMessage(locale: Locale, issue: NonNullable<InputIssue>) {
+export function engineInputMessage(locale: Locale, issue: NonNullable<InputIssue>, count?: number | null) {
+  if (count && issue === 'vggtCount') return locale === 'zh-CN'
+    ? `当前共 ${count} 张画面，VGGT-μ 最多支持 32 张。` : `There are ${count} views. VGGT-μ accepts up to 32.`;
   return inputMessages[issue][locale === 'zh-CN' ? 0 : 1];
 }
 
@@ -46,6 +51,8 @@ interface PanelProps {
   trainingOnly?: boolean;
   brushOnly?: boolean;
   issue?: InputIssue;
+  frameCount?: number | null;
+  onPreset?: () => void;
   onResetMatching?: () => void;
 }
 
@@ -170,8 +177,9 @@ function CheckAgain({ disabled }: { disabled: boolean }) {
     onClick={() => void refreshComponentCatalog(true)}>{t('geometry.checkAgain')}</button>;
 }
 
-function ComponentNotice({ id, components, device, disabled, onManage }: {
+function ComponentNotice({ id, components, device, disabled, onManage, fallback }: {
   id: OptionalEngine;
+  fallback: () => void;
 } & Pick<PanelProps, 'components' | 'device' | 'disabled' | 'onManage'>) {
   const { t, locale } = useI18n();
   const { catalog, loading, active } = components;
@@ -183,16 +191,21 @@ function ComponentNotice({ id, components, device, disabled, onManage }: {
       {t(componentMessage(item.compatibility.reason, 'parts.limited'))}
     </div> : null;
   }
-  const hardware = (item && !hardwareAllows(item)) || issue === 'parts.gpuRequired' || issue === 'parts.gpuUnavailable';
-  return <div className="engine-status engine-issue" role="status">
+  const hardware = !!item && !!hardwareBlock(item,device);
+  const label = id === 'instantgs' ? 'Brush' : 'COLMAP';
+  return <div className="engine-status engine-warning" role="status">
     <span>{engineNames[id]} · {hardware ? componentHardwareMessage(item, locale, device, issue) : t(issue)}</span>
+    {hardware && device && <button type="button" className="engine-link" disabled={disabled} onClick={fallback}>
+      {locale === 'zh-CN' ? '改用 ' : 'Use '}{label}
+    </button>}
     {hardware ? <CheckAgain disabled={disabled || !!active} /> :
       <button type="button" className="engine-link" disabled={disabled} aria-label={t('parts.obtain') + ' · ' + engineNames[id]}
-        onClick={() => onManage(id === 'instantgs' ? 'train' : 'sfm', id)}>{t('parts.obtain')}</button>}
+        onClick={() => onManage(id === 'instantgs' ? 'train' : 'sfm', id)}>{issue === 'parts.updateRequired'
+          ? (locale === 'zh-CN' ? '更新组件' : 'Update component') : t('parts.obtain')}</button>}
   </div>;
 }
 
-function EngineStage({ stage, settings, quality = 'balanced', onChange, components, disabled, device, onManage, brushOnly }:
+function EngineStage({ stage, settings, quality = 'balanced', onChange, components, disabled, device, onManage, brushOnly, issue }:
   PanelProps & { stage: 'sfm' | 'train' }) {
   const { t, locale } = useI18n();
   const zh = locale === 'zh-CN';
@@ -227,8 +240,9 @@ function EngineStage({ stage, settings, quality = 'balanced', onChange, componen
         })}
       </select>
     </div>
-    {id !== 'colmap' && id !== 'brush' &&
-      <ComponentNotice id={id} components={components} device={device} disabled={disabled} onManage={onManage} />}
+    {!issue && id !== 'colmap' && id !== 'brush' &&
+      <ComponentNotice id={id} components={components} device={device} disabled={disabled} onManage={onManage}
+        fallback={() => change(training ? { trainer: 'brush' } : { sfm: 'colmap' })} />}
     <EngineParameters key={id} id={id} title={title} training={training} settings={settings}
       quality={quality} disabled={disabled} onChange={onChange} />
   </section>;
@@ -300,16 +314,30 @@ function CatalogStatus({ components, settings, trainingOnly, disabled, device }:
 }
 
 export function EngineSettingsPanel(props: PanelProps) {
-  const { disabled, trainingOnly, issue, onResetMatching } = props;
+  const { disabled, trainingOnly, issue, onResetMatching, onPreset, settings, onChange, frameCount } = props;
   const { locale } = useI18n();
+  const zh = locale === 'zh-CN';
+  const useColmap = issue === 'vggtCount' || issue === 'flashCount' || issue === 'rgb8' || issue === 'matching';
   return <div className="engine-panel">
+    {onPreset && !trainingOnly && <p className="engine-scope">{zh
+      ? '支持普通图片和视频，可混合添加相机参数一致的素材。不支持透明背景、遮罩及全景素材。'
+      : 'Use photos and videos with matching camera settings. Transparent backgrounds, masks and panoramas are not supported.'}</p>}
+    {issue && <div className={issue === 'checking' ? 'engine-status' : 'engine-status engine-warning'} role="status">
+      <span>{engineInputMessage(locale, issue, frameCount)}</span>
+      {issue === 'matching' && onResetMatching && <button type="button" className="engine-link" disabled={disabled}
+        onClick={onResetMatching}>{zh ? '改用默认匹配方式' : 'Use default matching'}</button>}
+      {useColmap && settings.sfm !== 'colmap' && <button type="button" className="engine-link" disabled={disabled}
+        onClick={() => onChange({ ...settings, custom: true, sfm: 'colmap' })}>{zh ? '改用 COLMAP' : 'Use COLMAP'}</button>}
+      {issue === 'rgbTraining' && <button type="button" className="engine-link" disabled={disabled}
+        onClick={() => onChange({ ...settings, custom: true, trainer: 'brush' })}>{zh ? '改用 Brush' : 'Use Brush'}</button>}
+      {onPreset && !useColmap && issue !== 'rgbTraining' && !['checking','minCount','path','duplicate'].includes(issue) &&
+        <button type="button" className="engine-link" disabled={disabled} onClick={onPreset}>
+          {issue === 'mask' ? (zh ? '切换至平衡并保留遮罩' : 'Switch to Balanced and keep masks')
+            : (zh ? '切换至平衡' : 'Switch to Balanced')}
+        </button>}
+    </div>}
     {!trainingOnly && <EngineStage {...props} stage="sfm" />}
     <EngineStage {...props} stage="train" />
-    <CatalogStatus {...props} />
-    {issue && issue !== 'mask' && <div className="engine-status engine-issue" role="status">
-      <span>{engineInputMessage(locale, issue)}</span>
-      {issue === 'matching' && onResetMatching && <button type="button" className="engine-link" disabled={disabled}
-        onClick={onResetMatching}>{locale === 'zh-CN' ? '改用默认匹配方式' : 'Use default matching'}</button>}
-    </div>}
+    {!issue && <CatalogStatus {...props} />}
   </div>;
 }

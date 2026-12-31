@@ -458,6 +458,46 @@ impl Artifacts {
         .await
     }
 
+    /// Multiple raw sources are not an implicit dependency list. Check all
+    /// roots against one catalogue snapshot before allocating the project.
+    pub(crate) async fn check_raw_sources(
+        &self,
+        first: &Path,
+        others: &[PathBuf],
+        output: &Path,
+        project_id: Option<Uuid>,
+    ) -> Result<()> {
+        let sources = std::iter::once(first.to_owned())
+            .chain(others.iter().cloned())
+            .collect::<Vec<_>>();
+        let output = output.to_owned();
+        self.read(move |store, catalog| {
+            delivery::check_parent(&catalog, &output)?;
+            let parent = files::canonical(output.parent().ok_or_else(invalid_output)?)?;
+            for input in sources {
+                check_cancel(&store.cancel)?;
+                let path = files::canonical(&input)?;
+                if parent.starts_with(&path) {
+                    return Err(ServiceError::new(
+                        "INVALID_ARGUMENT",
+                        "Output cannot be inside input",
+                    ));
+                }
+                files::require_external(&store.root, &path)?;
+                if foreign_delivery(&catalog, &path, project_id)
+                    || catalog
+                        .artifacts
+                        .iter()
+                        .any(|item| item.source_output == path)
+                {
+                    return Err(project_mismatch());
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
     async fn lookup_path(&self, path: &Path, purpose: PathLookup) -> Result<Option<Uuid>> {
         let path = path.to_path_buf();
         self.read(move |store, catalog| {
@@ -546,6 +586,30 @@ impl Artifacts {
             Ok(json!({ "artifacts": artifacts }))
         })
         .await
+    }
+
+    pub(crate) async fn desktop_steps(&self, project_id: Uuid) -> Result<Vec<Value>> {
+        self.read(move |store,catalog| {
+            let mut available=BTreeSet::new();
+            let mut inventory=BTreeMap::new();
+            let mut rows=Vec::new();
+            // The catalog guarantees dependencies precede their dependents.
+            for a in catalog.artifacts.iter().filter(|a|a.project.as_ref().is_some_and(|p|p.project_id==project_id)){
+                check_cancel(&store.cancel)?;
+                let stage=matches!(a.stage.as_str(),"extract"|"sfm"|"features"|"match"|"map");
+                let intact=stage && !matches!(a.status,ArtifactStatus::Rejected|ArtifactStatus::Invalidated)
+                    && a.dependencies.iter().all(|id|available.contains(id))
+                    && files::inventory_matches(&a.output,&a.content,&store.cancel)
+                    && a.inputs.iter().all(|i| *inventory.entry((&i.path,i.content.files,i.content.bytes))
+                        .or_insert_with(||files::inventory_matches(&i.path,&i.content,&store.cancel)));
+                if intact { available.insert(a.id); }
+                let reusable=intact && catalog.available(a.id).is_ok() && matches!(a.stage.as_str(),"extract"|"sfm"|"map");
+                rows.push(json!({"id":a.id,"operationId":a.operation_id,"stage":a.stage,"reusable":reusable,
+                    "status":a.status,"revision":a.revision,"bytes":a.content.bytes,"files":a.content.files,
+                    "output":a.source_output,"dependencies":a.dependencies}));
+            }
+            Ok(rows)
+        }).await
     }
 
     pub(crate) async fn inspect(&self, id: Uuid) -> Result<Value> {

@@ -76,9 +76,9 @@ test.describe('material mask selector layout', () => {
     await moveAlphaToForeground(app);
     await closeMaskEditor(app, 'accept');
     await app.quality('custom');
-    const reason = app.page.locator('.generation-block');
-    await expect(reason).toContainText('自定义生成不支持遮罩');
-    await reason.getByRole('button', { name:'切回平衡并保留遮罩' }).click();
+    const reason = app.page.locator('.engine-panel > .engine-warning');
+    await expect(reason).toContainText('自定义档不支持前景和背景遮罩');
+    await reason.getByRole('button', { name:'切换至平衡并保留遮罩' }).click();
     await expect(app.page.locator('.quality-list [aria-checked="true"] strong')).toHaveText('平衡');
     await expect(app.page.locator('.engine-panel')).toHaveCount(0);
     const editor = await openMaskEditor(app);

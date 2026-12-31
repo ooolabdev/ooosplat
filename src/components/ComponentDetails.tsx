@@ -6,7 +6,7 @@ import type { ComponentDownload } from "../types/updates";
 import { QuarkLink } from "./OfflineImport";
 import {
   componentDependencyNote, componentHardwareGuidance, componentHardwareMessage, componentMessage,
-  componentPackageBreakdown, componentPlan, componentVram, hardwareAllows, manageComponent, pauseComponent,
+  componentPackageBreakdown, componentPlan, hardwareAllows, manageComponent, pauseComponent,
   type ComponentAction, type ComponentCatalog, type ComponentItem, type ComponentOperation, type OptionalComponentId,
 } from "../lib/optionalComponents";
 
@@ -19,11 +19,12 @@ function componentStatus(item: ComponentItem, plan: ReturnType<typeof componentP
   if (task?.running && task.action !== "cleanup" && task.action !== "move") return actionLabels[task.action];
   if (!plan.published) return "parts.unreleased";
   if (plan.online && plan.partial > 0) return "parts.paused";
+  if (plan.blocked) return plan.blocked.compatibility.state === "unknown" ? "parts.hwUnknown" : "parts.hwUnsupported";
   if (item.invalid) return "parts.needsRepair";
   if (plan.update) return "parts.updateAvailable";
   if (plan.needsDependencies) return "parts.needsDependencies";
   if (item.installed) return item.usable ? "parts.installed" : "parts.installedUnavailable";
-  return plan.online ? "parts.notAdded" : "parts.offlineOnly";
+  return "parts.notInstalled";
 }
 
 export function ComponentPath({ path }: { path: string }) {
@@ -40,33 +41,17 @@ export function HardwareHint({ item, engine }: { item?: ComponentItem; engine?: 
   const { t, locale } = useI18n();
   const compatibility = item?.compatibility;
   const cards = compatibility?.detectedGpus ?? [];
+  if (item?.updateRequired) return <p className="part-warning">{t("parts.updateRequired")}</p>;
   if (compatibility?.state === "supported" && !cards.some(card => card.reason)) return null;
   const multiple = cards.length > 1;
-  const zh = locale === "zh-CN";
-  const unknown = zh ? "未知" : "unknown";
-  const requirements = compatibility?.requirements;
-  const { driver, vramMiB } = requirements?.validatedProfile ?? {};
   const guidance = componentHardwareGuidance(item, locale, engine);
   return <p className={hardwareAllows(item) ? "part-note" : "part-warning"}>
     {!multiple && componentHardwareMessage(item, locale)}
-    {requirements?.computeCapability && driver && vramMiB != null &&
-      <span className="part-profile">{t("parts.validatedProfile", {
-        compute: requirements.computeCapability, driver, vram: componentVram(vramMiB, locale),
-      })}</span>}
-    {cards.map((card, index) => {
-      const label = multiple ? "GPU " + (index + 1) : zh ? "本机检测" : "Detected";
-      const compute = card.reason === "COMPONENT_NVIDIA_REQUIRED" ? (zh ? "不适用" : "N/A")
-        : card.computeCapability ?? unknown;
-      const vram = componentVram(card.vramMiB, locale);
-      return <span key={index} className="part-detected">
-        {zh ? `${label} · CUDA 计算能力 ${compute} · 驱动 ${card.driver ?? unknown} · 显存 ${vram}`
-          : `${label} · CUDA compute ${compute} · Driver ${card.driver ?? unknown} · ${vram} GPU memory`}
-        {multiple && <span className={card.reason ? "part-gpu-issue" : undefined}>
-          {" · "}{card.reason ? componentHardwareMessage(item, locale, card, componentMessage(card.reason, "parts.unknown"))
-            : t("hardware.gpuAvailable")}
-        </span>}
-      </span>;
-    })}
+    {multiple && cards.map((card, index) => <span key={index} className="part-detected">
+      {card.reason === "COMPONENT_COMPUTE_UNSUPPORTED" && card.name ? "" : (card.name ?? "GPU " + (index + 1)) + " · "}
+      {card.reason ? componentHardwareMessage(item, locale, card, componentMessage(card.reason, "parts.unknown"))
+        : t("hardware.gpuAvailable")}
+    </span>)}
     {guidance && <span className="part-guidance">{guidance}</span>}
   </p>;
 }
@@ -97,7 +82,7 @@ export function OptionalComponentEntry({ id, catalog, disabled, active, share }:
   const { partial, update, hasLocal } = plan;
   const pending = plan.published && plan.packages.length > 0;
   const breakdown = componentPackageBreakdown(plan, locale);
-  const getLabel = partial ? "parts.resume" : item.invalid || plan.needsDependencies
+  const getLabel = partial && plan.online ? "parts.resume" : item.invalid || plan.needsDependencies
     ? "parts.repair" : update ? "parts.update" : "parts.get";
   const size = (bytes: number) => formatFileSize(bytes, locale);
   return <div className="part-entry" data-component={id} role="group" aria-label={item.name}>
@@ -132,7 +117,7 @@ export function OptionalComponentEntry({ id, catalog, disabled, active, share }:
         {plan.online && <button type="button" className="part-primary" disabled={disabled || !plan.canInstall}
           onClick={() => void manageComponent(id, "install")}><ArrowDownToLine size={14} />{t(getLabel)}</button>}
         <button type="button" className={plan.online ? undefined : "part-primary"} disabled={disabled || !plan.canInstall}
-          onClick={() => void manageComponent(id, "import")}><FolderInput size={14} />{t("parts.import")}</button>
+          onClick={() => void manageComponent(id, "import")}><FolderInput size={14} />{t(!plan.online && (update || item.invalid) ? getLabel : "parts.import")}</button>
       </>}
       {hasLocal && <button type="button" className="part-uninstall" disabled={disabled || !!plan.dependents.length}
         onClick={() => void manageComponent(id, "remove")}>

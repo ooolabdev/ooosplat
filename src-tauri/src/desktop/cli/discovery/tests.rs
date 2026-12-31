@@ -107,6 +107,13 @@ fn schema_is_local_and_does_not_echo_arguments_or_consume_escaped_paths() {
     ));
     assert!(!accepted(&["probe"]));
     assert_eq!(query(&["--json", "process"]), query(&["extract"]));
+    let batch = query(&["extract"]);
+    assert_eq!(batch["properties"]["add-input"]["type"], "array");
+    assert_eq!(batch["properties"]["add-input"]["maxItems"], 4095);
+    assert_eq!(
+        batch["constraints"]["withAdditionalInputs"]["pngAlpha"],
+        "fullyOpaqueOnly"
+    );
     assert_eq!(query(&["probe", "private-location"]), query(&["probe"]));
     let unknown = ["task", "private-location", "--schema"].map(String::from);
     let error = schema_request(&unknown).unwrap().unwrap_err();

@@ -7,6 +7,8 @@ export type TaskSelection = { kind: "draft" | "project" | "task"; id: string };
 
 export interface TaskDraft {
   engineSettings?: EngineSettings;
+  /** Session-only result. Never persisted or trusted as execution authority. */
+  engineMaterialCheck?: import('./engineMaterials').MaterialCheck;
   inputs?: import('../types/inputs').GenerationInputs | null;
   /** A picker/classification in flight is not a persisted or validated choice. */
   maskSelectionPending?: boolean;

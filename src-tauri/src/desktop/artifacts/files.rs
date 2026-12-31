@@ -346,6 +346,18 @@ pub(super) fn fingerprint(path: &Path, cancel: &CancellationToken) -> Result<Fin
         .content)
 }
 
+/// UI hint only. Detect missing files or changed sizes without reading the
+/// contents of every image/video on project selection. resolve() still checks
+/// the complete digest of the selected dependency graph before execution.
+pub(super) fn inventory_matches(
+    path: &Path,
+    expected: &Fingerprint,
+    cancel: &CancellationToken,
+) -> bool {
+    Inventory::scan(path, cancel)
+        .is_ok_and(|found| found.files == expected.files && found.bytes == expected.bytes)
+}
+
 pub(super) fn verify(
     path: &Path,
     expected: &Fingerprint,

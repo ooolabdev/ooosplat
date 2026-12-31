@@ -71,6 +71,7 @@ test('discovery, desktop navigation and a driver refusal cannot transfer a packa
   const catalog = await cli(app, ['component', 'list']);
   expect(catalog).not.toHaveProperty('root');
   expect(catalog).not.toHaveProperty('modelStorage');
+  expect(catalog).not.toHaveProperty('bundledDownload');
   expect(catalog.items.map((item: any) => item.id)).toEqual(expect.arrayContaining([
     'flashsfm', 'vggt-mu', 'instantgs', 'gpu-runtime', 'sam', 'dino', 'moge', 'brush', 'colmap', 'ffmpeg'
   ]));
@@ -269,7 +270,7 @@ test.describe('small ordinary photo folder', () => {
     await expect(warning.locator('.preflight-vggt')).toContainText(/设置.*组件管理/);
     await expect(warning.locator('.preflight-vggt li, .use-vggt')).toHaveCount(0);
     await page.screenshot({ path: info.outputPath('few-photos.png'), animations: 'disabled' });
-    await warning.getByRole('button', { name: '获取组件' }).click();
+    await warning.getByRole('button', { name: '获取 VGGT-μ' }).click();
     await expect(warning).toHaveCount(0);
     const entry = page.locator('#settings-panel-components [data-component="vggt-mu"]');
     await expect(entry).toBeVisible();
@@ -289,9 +290,10 @@ test.describe('small ordinary photo folder', () => {
     await expect(page.getByRole('button', { name: '开始生成', exact: true })).toBeDisabled();
     await expect(page.locator('[data-engine="vggt-mu"] .engine-status .engine-link')).toHaveText('获取组件');
     await page.locator('[data-engine="vggt-mu"] input[type=radio]').last().check();
-    const blocked = page.locator('.generation-block');
+    const blocked = page.locator('[data-engine="vggt-mu"] .engine-warning');
     await expect(blocked).toContainText('VGGT-μ');
-    await blocked.getByRole('button', { name: '改用内置方案' }).click();
+    await expect(page.locator('.generation-block')).toHaveCount(0);
+    await app.quality('fast');
     await expect(quality.getByRole('radio', { checked: true }).locator('strong')).toHaveText('快速');
     await expect(page.getByRole('button', { name: '开始生成', exact: true })).toBeEnabled();
     await app.quality('custom');

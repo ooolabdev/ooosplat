@@ -51,6 +51,8 @@ pub struct InputFixture {
     pub jpeg: bool,
     #[serde(default)]
     pub mismatched_dimensions: bool,
+    #[serde(default)]
+    pub focal_mm: Option<u16>,
     #[serde(default = "default_fps")]
     pub fps: f64,
     #[serde(default = "default_duration")]

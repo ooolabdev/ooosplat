@@ -7,6 +7,7 @@ import type { EngineStatus } from '../../src/types/pipeline';
 import '../../src/styles.css';
 
 const params = new URLSearchParams(location.search);
+const mode = params.get('theme') === 'dark' ? 'dark' : 'light';
 localStorage.setItem('ooo-splat-language', params.get('locale') === 'en' ? 'en' : 'zh-CN');
 localStorage.setItem('ooo-splat-ui-scale', params.get('scale') || '100');
 
@@ -32,4 +33,4 @@ Object.assign(window, {
   },
 });
 
-createRoot(document.getElementById('root')!).render(<LanguageProvider><App /></LanguageProvider>);
+createRoot(document.getElementById('root')!).render(<LanguageProvider><App initialAppearance={{ mode }} /></LanguageProvider>);

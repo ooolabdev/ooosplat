@@ -230,7 +230,11 @@ pub(super) fn require_rgb(files: &[PathBuf], cancel: &CancellationToken) -> Resu
         let decoder = image::ImageReader::open(path)?
             .into_decoder()
             .map_err(|_| unsupported("无法读取 SfM 组件输入图片"))?;
-        if decoder.color_type() != image::ColorType::Rgb8 {
+        // Photos::inspect verifies every alpha sample; staging emits RGB.
+        if !matches!(
+            decoder.color_type(),
+            image::ColorType::Rgb8 | image::ColorType::Rgba8
+        ) {
             return Err(unsupported("SfM 组件只接受 8 位 RGB 照片"));
         }
     }

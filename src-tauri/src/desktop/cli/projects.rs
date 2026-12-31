@@ -141,9 +141,22 @@ pub(super) async fn bind(
     if cli.from_artifact.is_none() && input.as_os_str().is_empty() {
         return Err(invalid("--input or --from-artifact is required"));
     }
-    let matched = store
-        .check_step_paths(input, output, target.project_id)
-        .await?;
+    let matched = match &cli.command {
+        Commands::Extract {
+            additional_inputs, ..
+        } if !additional_inputs.is_empty() => {
+            super::compose::paths::Source::inspect_all(input, additional_inputs, None).await?;
+            store
+                .check_raw_sources(input, additional_inputs, output, target.project_id)
+                .await?;
+            None
+        }
+        _ => {
+            store
+                .check_step_paths(input, output, target.project_id)
+                .await?
+        }
+    };
     let upstream = cli.from_artifact.or(matched);
     if let Some(id) = upstream {
         let project = store
@@ -180,7 +193,14 @@ pub(super) async fn bind(
         return Err(permit.admission_cancelled());
     }
     let id = Uuid::new_v4();
-    projects::create(id, name, input).await?;
+    if let Commands::Extract {
+        additional_inputs, ..
+    } = &cli.command
+    {
+        projects::create_materials(id, name, input, additional_inputs).await?;
+    } else {
+        projects::create(id, name, input).await?;
+    }
     service.control.catalog_changed();
     Ok(Some(id))
 }

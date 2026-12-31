@@ -882,6 +882,7 @@ test.describe('Agent on a completed project', () => {
     await expandStep(next);
     await expect(next.locator('.version-actions strong')).toHaveText('待采用');
     await expect(next.locator('.step-primary')).toBeDisabled();
+    await expect(stepTimeline(app).locator('.step-retrain')).toHaveCount(0);
     expect((await inspectProject(app, b.projectId)).operations).toHaveLength(0);
     await page.getByRole('button', { name: '人工接管', exact: true }).click();
     await expect(next.locator('.step-primary')).toBeEnabled();
@@ -908,7 +909,24 @@ test.describe('Agent on a completed project', () => {
     await expect(app.page.locator('.completed-task-group .project-row')).toHaveCount(2);
     await expect(operationRow(app, work.operationId)).toHaveAttribute('data-status', 'cancelled');
     await expectTaskConfiguration(app, a.taskId, 'photos', { agent: 'custom' });
-    await expect(stepTimeline(app).locator('.step-retrain')).toHaveCount(0);
+    // Control has returned to the person. Only the reusable reconstruction
+    // and the current adopted model offer actions, never a cancelled attempt.
+    const resume = operationRow(app, mapped.operationId).locator('.step-retrain');
+    const again = operationRow(app, candidate.operationId).locator('.step-retrain');
+    await expect(resume).toHaveText('继续训练');
+    await expect(again).toHaveText('再次训练');
+    await expect(stepTimeline(app).locator('.step-retrain')).toHaveCount(2);
+    await expect(operationRow(app, work.operationId).locator('.step-retrain')).toHaveCount(0);
+    const recordCount = (await desktop(app)).operations.length;
+    await stepButton(operationRow(app, mapped.operationId)).hover();
+    await resume.click();
+    const dialog = app.page.getByRole('dialog', { name: '继续训练', exact: true });
+    await expect(dialog).toBeVisible();
+    await expect(dialog.locator('[data-engine-stage=sfm]')).toHaveCount(0);
+    await expect(dialog.locator('[data-engine-stage=train]')).toHaveValue('brush');
+    await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    expect((await desktop(app)).operations).toHaveLength(recordCount);
     expect((await inspectProject(app, a.projectId)).operations).toContainEqual(expect.objectContaining({
       operationId: work.operationId, status: 'cancelled', current: 1632, total: 2400, progress: 68,
     }));

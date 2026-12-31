@@ -9,9 +9,19 @@ fn gui_retry_can_pin_the_model_that_was_current_when_the_dialog_opened() {
     assert!(EngineProject::mcp(data.clone()).is_err());
     data["projectId"] = json!(Uuid::new_v4());
     data["fromArtifact"] = json!(Uuid::new_v4());
-    let req: EngineProject = serde_json::from_value(data).unwrap();
+    let req: EngineProject = serde_json::from_value(data.clone()).unwrap();
     req.validate().unwrap();
-    assert_eq!(req.expected_artifact_id, Some(previous));
+    assert_eq!(req.expected_artifact_id, Some(Some(previous)));
+    data["expectedArtifactId"] = Value::Null;
+    let empty: EngineProject = serde_json::from_value(data).unwrap();
+    assert_eq!(empty.expected_artifact_id, Some(None));
+    check_expected_model(empty.expected_artifact_id, None).unwrap();
+    assert_eq!(
+        check_expected_model(empty.expected_artifact_id, Some(previous))
+            .unwrap_err()
+            .code,
+        "STALE_REVISION"
+    );
     check_expected_model(req.expected_artifact_id, Some(previous)).unwrap();
     for actual in [None, Some(Uuid::new_v4())] {
         let error = check_expected_model(req.expected_artifact_id, actual).unwrap_err();

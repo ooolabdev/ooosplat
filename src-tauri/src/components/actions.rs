@@ -65,7 +65,7 @@ pub(crate) async fn command(
         Action::Verify { id } => {
             let _lease = ACCESS.try_read().map_err(|_| super::busy())?;
             let path = root()?;
-            let packages = catalog::packages()?;
+            let packages = catalog::active_packages(&path)?;
             let token = CancellationToken::new();
             let package = catalog::find(&packages, &id)?;
             if id != catalog::RUNTIME {

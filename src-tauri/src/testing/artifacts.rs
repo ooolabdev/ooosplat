@@ -228,6 +228,9 @@ pub(super) fn prepare_inputs(h: &Harness) -> Result<()> {
                         i.transparent,
                         i.name.bytes().fold(n as u8, u8::wrapping_add),
                     )?;
+                    if let Some(focal) = i.focal_mm {
+                        tag_camera(&p, focal)?;
+                    }
                 }
             }
         } else {
@@ -236,6 +239,53 @@ pub(super) fn prepare_inputs(h: &Harness) -> Result<()> {
     }
     Ok(())
 }
+fn tag_camera(path: &Path, focal: u16) -> Result<()> {
+    use exif::{Field, In, Rational, Tag, Value};
+    use image::ImageEncoder;
+    let mut tags = exif::experimental::Writer::new();
+    let model = Field {
+        tag: Tag::Model,
+        ifd_num: In::PRIMARY,
+        value: Value::Ascii(vec![b"Fixture lens".to_vec()]),
+    };
+    let lens = Field {
+        tag: Tag::FocalLength,
+        ifd_num: In::PRIMARY,
+        value: Value::Rational(vec![Rational {
+            num: focal as u32,
+            denom: 1,
+        }]),
+    };
+    tags.push_field(&model);
+    tags.push_field(&lens);
+    let mut tiff = std::io::Cursor::new(Vec::new());
+    tags.write(&mut tiff, true).map_err(invalid)?;
+    let img = image::open(path).map_err(invalid)?;
+    let file = std::fs::File::create(path)?;
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg"))
+    {
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(file, 95);
+        encoder
+            .set_exif_metadata(tiff.into_inner())
+            .map_err(invalid)?;
+        return encoder.encode_image(&img).map_err(invalid);
+    }
+    let mut encoder = image::codecs::png::PngEncoder::new(file);
+    encoder
+        .set_exif_metadata(tiff.into_inner())
+        .map_err(invalid)?;
+    encoder
+        .write_image(
+            img.as_bytes(),
+            img.width(),
+            img.height(),
+            img.color().into(),
+        )
+        .map_err(invalid)
+}
+
 pub(super) fn write_image(
     path: &Path,
     width: u32,

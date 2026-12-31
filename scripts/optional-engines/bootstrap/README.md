@@ -43,4 +43,4 @@ python -I -B -S $bootstrap build --work E:/build/optional-replay --offline "$wor
 
 可用输入为 `runtime/`、`py/`、`extra/`、`fs/`、`igs/`、`mu/` 和 `vggtmu.pt`。保留原始 Python 发行包元数据和许可、源码许可与通知、CPython 的 `LICENSE.txt`、编解码库和 `runtime/licenses/` 下的原文。构建目录内的 `python312._pth` 包括三套源码路径以便验证。打包阶段会生成自己的受限路径配置。
 
-`verify` 仅用于已知可信的本机构建结果。它在只含 Windows 系统目录的 PATH 下运行私有解释器，核验 16 个发行包及许可、DLL 实际加载位置、扩展导入和权重摘要，报告产物大小与 SHA-256，不加载模型或调用 GPU。此流程复现固定输入、编译步骤与导入结果。PE 时间戳和编译路径可能导致二进制摘要变化。只针对 sm_86 验证，FlashSfM 的静态 CUDA 运行库与 C++ 源文件统一使用静态 CRT（/MT），不再混用 /MD。分发前需单独审查第三方许可，尤其是 DINOv3 权重条款。
+`verify` 仅用于已知可信的本机构建结果。它在只含 Windows 系统目录的 PATH 下运行私有解释器，核验 16 个发行包及许可、DLL 实际加载位置、扩展导入和权重摘要，报告产物大小与 SHA-256，不加载模型或调用 GPU。此流程复现固定输入、编译步骤与导入结果。PE 时间戳和编译路径可能导致二进制摘要变化。FlashSfM 构建 sm_75/80/86/89/90/100/120，InstantGS 构建 sm_80/86/89/90/100/120。构建时逐个核对扩展中实际嵌入的架构；这不等于对应实卡通过。FlashSfM 的静态 CUDA 运行库与 C++ 源文件统一使用静态 CRT（/MT），不再混用 /MD。分发前需单独审查第三方许可，尤其是 DINOv3 权重条款。

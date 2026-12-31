@@ -3,6 +3,16 @@ import os
 import subprocess
 from pathlib import Path
 
+# Build native images even on build machines with no visible GPU. InstantGS
+# uses warp reductions that first appeared on Ampere; do not target Turing.
+from architectures import SFM_ARCHES, TRAIN_ARCHES
+
+
+def cuda_images(architectures):
+    for arch in architectures:
+        sm = arch.replace(".", "")
+        yield f"-gencode=arch=compute_{sm},code=sm_{sm}"
+
 
 def isolated_env(root):
     env = {k: os.environ[k] for k in (
@@ -49,7 +59,7 @@ def compiler_env(root, vs_root, jobs):
     env.update(
         CUDA_HOME=str(cuda), CUDA_PATH=str(cuda), INSTANTGS_WIN_DEPS=str(root / "deps"),
         PATH=os.pathsep.join((str(ninja), str(cuda / "bin"), env["PATH"])),
-        MAX_JOBS=str(jobs), TORCH_CUDA_ARCH_LIST="8.6", DISTUTILS_USE_SDK="1", MSSDK="1",
+        MAX_JOBS=str(jobs), TORCH_CUDA_ARCH_LIST=";".join(TRAIN_ARCHES), DISTUTILS_USE_SDK="1", MSSDK="1",
     )
     print(f"MSVC {env['VCTOOLSVERSION']} x64, max {jobs} jobs", flush=True)
     subprocess.run([cuda / "bin/nvcc.exe", "--version"], cwd=root, env=env, check=True)
@@ -65,7 +75,7 @@ def build(root, env, target):
         # The pinned static CUDA runtime requests LIBCMT. Match its CRT in
         # every translation unit; no CRT-owned objects cross this C ABI.
         cmd = [
-            root / "cuda/bin/nvcc.exe", "-O3", "-std=c++17", "--use_fast_math", "-arch=sm_86",
+            root / "cuda/bin/nvcc.exe", "-O3", "-std=c++17", "--use_fast_math", *cuda_images(SFM_ARCHES),
             "--cudart=static", "-diag-suppress", "177", "-Xcompiler", "/O2,/utf-8,/MT,/DNOMINMAX,/D_USE_MATH_DEFINES",
             "--shared", *(src / s for s in ("ba.cu", "dense.cu", "match.cu", "sift.cu", "twoview.cu", "ra.cpp")),
             "-o", root / "fs/flashsfm/flashsfm.dll",

@@ -191,8 +191,15 @@ enum Commands {
         project: ProjectArgs,
         #[command(flatten)]
         policy: PolicyArgs,
-        /// Video file or photo directory to prepare.
+        /// First video, photo folder or loose photo.
         input: PathBuf,
+        /// Add a matching-camera source. Repeat for more sources.
+        #[arg(long = "add-input")]
+        additional_inputs: Vec<PathBuf>,
+        // Desktop sampling controls can differ per video. CLI uses its
+        // existing shared FPS/ratio.
+        #[arg(skip)]
+        frame_removal_fps: Vec<Option<f64>>,
         /// New directory for extracted views and masks. Must not already exist.
         output: PathBuf,
         /// Sampling preset; a specific FPS or ratio overrides its video target.
@@ -659,8 +666,16 @@ impl Cli {
                     abs(p)
                 }
             }
-            Commands::Extract { input, output, .. } => {
+            Commands::Extract {
+                input,
+                output,
+                additional_inputs,
+                ..
+            } => {
                 abs(input);
+                for path in additional_inputs {
+                    abs(path);
+                }
                 abs(output)
             }
             Commands::Probe { input } | Commands::Plan { input, .. } => abs(input),
@@ -811,6 +826,27 @@ pub(super) async fn dispatch(
                 projects::bind(&service, &cli, None).await?;
                 steps::preflight_sfm(&engines, args).await?;
             }
+        }
+        Commands::Extract {
+            input,
+            additional_inputs,
+            policy,
+            quality,
+            ..
+        } if !additional_inputs.is_empty() => {
+            projects::bind(&service, &cli, None).await?;
+            let sources = std::iter::once(input.clone())
+                .chain(additional_inputs.iter().cloned())
+                .collect::<Vec<_>>();
+            steps::materials::Batch::inspect(
+                &sources,
+                &engines,
+                permit.process(),
+                *quality,
+                policy.policy()?,
+                &[],
+            )
+            .await?;
         }
         Commands::Train(args) => args.validate_options()?,
         _ => {}

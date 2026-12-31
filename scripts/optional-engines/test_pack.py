@@ -19,6 +19,17 @@ import pack
 
 
 PE = b"MZ" + bytes(58) + struct.pack("<I", 64) + b"PE\0\0\x64\x86"
+
+
+def cuda_pe(arches):
+    entries = b"".join(struct.pack("<HHIQ12xI", 2, 1, 32, 16, sm) + bytes(16) for sm in arches)
+    section = struct.pack("<IHHQ", 0xBA55ED50, 1, 16, len(entries)) + entries
+    pe = PE + struct.pack("<H16x", 1)
+    return pe + struct.pack("<8s8xII16x", b".nv_fatb", len(section), len(pe) + 40) + section
+
+
+SFM_PE = cuda_pe([75, 80, 86, 89, 90, 100, 120])
+TRAIN_PE = cuda_pe([80, 86, 89, 90, 100, 120])
 PYTHON_PE = PE + struct.pack("<8H", 0x04BD, 0xFEEF, 0, 1, 12, 3, 1013, 7150)
 FAKE_WEIGHTS = b"a tiny offline test instead of a real model"
 ADAPTER = b"raise AssertionError('the packer must never execute its inputs')"
@@ -72,14 +83,14 @@ def fixture(root):
         put(root / source / "LICENSE")
         put(root / source / "NOTICE")
         put(root / source / "setup.py")
-    put(root / "fs/flashsfm/flashsfm.dll", PE)
+    put(root / "fs/flashsfm/flashsfm.dll", SFM_PE)
     for name in ("lib", "pipeline", "io", "export"):
         put(root / f"fs/flashsfm/{name}.py")
     for name in ("train", "instantgs/__init__", "lpipsPyTorch/__init__", "arguments/__init__",
                  "arguments/schedule", "scene/__init__", "utils/image_utils"):
         put(root / f"igs/{name}.py")
     for module in ("_instantgs", "instantgs_cuda_context", "instantgs_image_loader"):
-        put(root / f"igs/{module}.cp312-win_amd64.pyd", PE)
+        put(root / f"igs/{module}.cp312-win_amd64.pyd", TRAIN_PE if module == "_instantgs" else PE)
     put(root / "mu/src/vggtmu/__init__.py")
     put(root / "mu/src/vggtmu/benchmarks/sfm.py")
     put(root / "vggtmu.pt", FAKE_WEIGHTS)
@@ -180,8 +191,8 @@ class OfflineTest(unittest.TestCase):
                          {p.name: p.read_bytes() for p in second.iterdir()})
         self.assertEqual(json.loads((first / "index.json").read_bytes()), entries)
         self.assertEqual([(item["id"], item["version"]) for item in entries],
-                         [("gpu-runtime", "2.8.0-cu128.1"), ("flashsfm", "0.1.0-cba6ac9"),
-                          ("instantgs", "0.1.0-ead9118"), ("vggt-mu", "1.0.0-2d751cf")])
+                         [("gpu-runtime", "2.8.0-cu128.1"), ("flashsfm", "0.1.0-cba6ac9.2"),
+                          ("instantgs", "0.1.0-ead9118.2"), ("vggt-mu", "1.0.0-2d751cf")])
         self.assertEqual([item["url"] for item in entries], ["", url, "", ""])
         runtime, flash, instant, mu = [self.decode(item) for item in entries]
         self.assertIn("py/numpy/_core/tests/_natype.py", runtime)
@@ -215,12 +226,18 @@ class OfflineTest(unittest.TestCase):
         for members in (flash, instant, runtime):
             self.assertFalse(any(name.endswith(".pt") for name in members))
 
+    def test_do_not_relabel_a_single_arch_or_truncated_extension(self):
+        for sample in (cuda_pe([86]), TRAIN_PE, SFM_PE[:-1], PE):
+            with self.assertRaisesRegex(ValueError, "CUDA"):
+                pack.verify_images(sample, pack.SFM_ARCHES)
+        self.assertEqual(pack.verify_images(TRAIN_PE, pack.TRAIN_ARCHES), 1)
+
     def test_independent_engine_and_no_overwrite(self):
         root = self.base / "elsewhere"
         put(root / "LICENSE.md")
         for name in ("lib", "pipeline", "io", "export"):
             put(root / f"flashsfm/{name}.py")
-        put(root / "flashsfm/flashsfm.dll", PE)
+        put(root / "flashsfm/flashsfm.dll", SFM_PE)
         put(self.source / "adapter/run.py", ADAPTER)
         put(self.source / "adapter/ooo_ply.py")
         options = ["--only", "flashsfm", "--flashsfm", root]

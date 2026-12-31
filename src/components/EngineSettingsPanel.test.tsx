@@ -231,12 +231,15 @@ it('supports rechecking the device, repairing input matching and locking every c
   props.issue = 'matching';
   props.onResetMatching = vi.fn();
   await act(render);
+  expect(host.textContent).not.toContain(translate('zh-CN', 'parts.gpuUnavailable'));
+  await click('.engine-panel > .engine-warning button');
+  expect(props.onResetMatching).toHaveBeenCalledOnce();
+  props.issue = null;
+  await act(render);
   expect(host.textContent).toContain(translate('zh-CN', 'parts.gpuUnavailable'));
-  await click('.engine-recipe .engine-status button');
+  await click('.engine-recipe .engine-status button:last-child');
   expect(refreshComponentCatalog).toHaveBeenCalledWith(true);
   expect(props.onManage).not.toHaveBeenCalled();
-  await click('.engine-panel > .engine-issue button');
-  expect(props.onResetMatching).toHaveBeenCalledOnce();
   await click('.engine-fine-toggle');
   props.disabled = true;
   await act(render);

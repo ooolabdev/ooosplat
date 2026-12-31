@@ -13,6 +13,7 @@ import struct
 import sys
 import tempfile
 
+from bootstrap.architectures import SFM_ARCHES, TRAIN_ARCHES, verify_images
 from ooc import Archive, inspect_path, local_path, open_source, table_bytes, validate_url
 
 
@@ -28,8 +29,8 @@ DINO_SHA256 = "25d122eb8f5b880fd23c736fb6ea8018ee45c12237e00b8a86d14c653904999e"
 CODEC_LICENSES = (("jpeg", "README"), ("libdeflate", "COPYING"))
 VERSIONS = {
     "gpu-runtime": "2.8.0-cu128.1",
-    "flashsfm": "0.1.0-cba6ac9",
-    "instantgs": "0.1.0-ead9118",
+    "flashsfm": "0.1.0-cba6ac9.2",
+    "instantgs": "0.1.0-ead9118.2",
     "vggt-mu": "1.0.0-2d751cf",
 }
 # 0.9.3 shipping file sets, independent of compiler timestamps, compressed bytes
@@ -141,6 +142,9 @@ def check_binary(path):
 def add(bundle, name, path):
     if path.suffix.lower() in (".exe", ".dll", ".pyd"):
         check_binary(path)
+    if name in ("upstream/flashsfm/flashsfm.dll", "upstream/_instantgs.cp312-win_amd64.pyd"):
+        with open_source(path) as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
+            verify_images(image, SFM_ARCHES if name.endswith(".dll") else TRAIN_ARCHES)
     bundle.add(name, path)
 
 

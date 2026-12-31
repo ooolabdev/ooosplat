@@ -551,6 +551,10 @@ describe("App preview workspace", () => {
     await act(async () => { trigger.focus(); });
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
     expect(details.textContent).toContain("FFprobe");
+    expect(details.textContent).toContain("缺少运行库");
+    expect(details.textContent).toContain("文件缺失");
+    expect(details.textContent).not.toContain("ffprobe.exe");
+    await act(async () => details.querySelector<HTMLButtonElement>('[aria-label="FFprobe"] button')!.click());
     expect(details.textContent).toContain("E:\\engines\\ffprobe.exe");
     expect(details.querySelector('.engine-item-flags')?.textContent).toContain("可启动否");
     expect(details.textContent).toContain("Missing runtime dependency");
@@ -934,7 +938,7 @@ describe("App preview workspace", () => {
     const top = container.querySelector<HTMLButtonElement>(".engine-summary")!;
     await act(async () => top.focus());
     expect(top.getAttribute("data-engines-ready")).toBe("true");
-    expect(container.querySelector('[aria-label="MoGe-2"]')?.textContent).toContain("正在检查辅助资源");
+    expect(container.querySelector('[aria-label="MoGe-2"]')?.textContent).toContain("检测中");
     if (queued) {
       await act(async () => container.querySelector<HTMLButtonElement>(".queue-toggle")!.click());
       expect(container.querySelector(".queue-toggle")?.getAttribute("aria-checked")).toBe("true");
@@ -945,7 +949,7 @@ describe("App preview workspace", () => {
     await act(async () => start.click());
     expect(mocks.startInputsPipeline.mock.calls[0][4]).toMatchObject({ geometryAssistanceEnabled: false });
     await act(async () => finish({ state: "ready", path: "E:/models/moge2.onnx", detail: "" }));
-    expect(container.querySelector('[aria-label="MoGe-2"]')?.textContent).toContain("模型状态正常");
+    expect(container.querySelector('[aria-label="MoGe-2"] .engine-available')?.textContent).toBe("正常");
     expect(mocks.checkGeometryModel).toHaveBeenCalledExactlyOnceWith(false);
     expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
   });
@@ -1064,18 +1068,20 @@ describe("App preview workspace", () => {
     expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
     expect(container.querySelector(".generation-hardware")?.textContent).toContain("模型资源不完整");
     await act(async () => container.querySelector<HTMLButtonElement>(".engine-summary")!.focus());
+    expect(container.querySelector('[aria-label="MoGe-2"]')?.textContent).toContain("资源校验失败");
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="MoGe-2"] button')!.click());
     expect(container.querySelector('[aria-label="MoGe-2"]')?.textContent).toContain("hash mismatch");
     let finish!: (model: GeometryModelHealth) => void;
     mocks.checkGeometryModel.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     await act(async () => container.querySelector<HTMLButtonElement>(".hardware-check-again")!.click());
-    expect(container.querySelector('[aria-label="MoGe-2"]')?.textContent).toContain("正在检查辅助资源");
+    expect(container.querySelector('[aria-label="MoGe-2"]')?.textContent).toContain("检测中");
     expect(container.querySelector(".generation-hardware")?.textContent).toContain("正在检查辅助资源");
     expect(mocks.checkGeometryModel.mock.calls).toEqual([[false], [true]]);
     expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
     expect(start.disabled).toBe(true);
     await act(async () => finish({ state: "ready", path: "E:/models/moge2.onnx", detail: "" }));
     expect(mocks.checkGeometryCapabilities).not.toHaveBeenCalled();
-    expect(container.querySelector('[aria-label="MoGe-2"]')?.textContent).toContain("模型状态正常");
+    expect(container.querySelector('[aria-label="MoGe-2"] .engine-available')?.textContent).toBe("正常");
     expect(start.disabled).toBe(false);
     mocks.startInputsPipeline.mockImplementationOnce(() => new Promise(() => undefined));
     await act(async () => start.click());
@@ -4283,6 +4289,10 @@ describe("App preview workspace", () => {
         vi.spyOn(tauri, 'invoke').mockImplementation(async (command, args) => {
           if (command === 'component_catalog') return { items, root: 'D:/components', freeBytes: 1e8 };
           if (command === 'start_engine_project') return start(args);
+          if (command === 'inspect_engine_materials') {
+            if ((args as { input: string }).input === 'E:/Capture/photos') return { frameCount: 20, rgb8: true, rgb: true };
+            throw { details: { reason: 'camera' } };
+          }
           throw new Error('Unexpected desktop command ' + command);
         });
         vi.spyOn(desktopApi, 'projectStepResults').mockResolvedValue({ projectId: project.id, activeModel: null, results: [] });
@@ -4367,7 +4377,8 @@ describe("App preview workspace", () => {
         expect(button('.primary-action').disabled).toBe(false);
         await addVideo('E:/another.mov');
         expect(button('.primary-action').disabled).toBe(true);
-        expect(container.querySelector('.engine-issue')?.textContent).toContain('一个视频');
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 180)); });
+        expect(container.querySelector('.engine-warning')?.textContent).toContain('相机参数');
         await click('.queue-toggle');
         expect(button('.queue-toggle').getAttribute('aria-checked')).toBe('false');
         expect(container.querySelector('.queue-input-notice')?.textContent).toContain('自定义档位');
@@ -4534,14 +4545,14 @@ describe("App preview workspace", () => {
         expect(container.querySelector('.one-step .step-engine')?.textContent).toContain('FlashSfM');
         expect(container.querySelector('.one-step .step-engine')?.textContent).toContain('--max-features');
         expect(container.querySelector('.one-step .step-engine')?.textContent).toContain('--opt-pp');
-        await click('.engine-continue > .version-actions button');
+        await click('.execution-row > .step-retrain');
         expect(container.querySelector(sfm)).toBeNull();
         expect(container.querySelector('[data-engine="flashsfm"]')).toBeNull();
-        expect(button('.engine-actions .step-primary').disabled).toBe(false);
+        expect(button('.retrain-dialog footer .primary-action').disabled).toBe(false);
         await click('[data-engine="brush"] input[value="high"]');
-        await click('.engine-actions .step-primary');
+        await click('.retrain-dialog footer .primary-action');
         expect(start).toHaveBeenCalledExactlyOnceWith({ controlRevision: 8, request: {
-          projectId: project.id, fromArtifact: 'registered', name: 'Walk', input: 'E:/Original/photos',
+          projectId: project.id, fromArtifact: 'registered', expectedArtifactId: null, name: 'Walk', input: 'E:/Original/photos',
           sfm: 'flashsfm', trainer: 'brush', quality: 'high', gpu: 'test-gpu',
         } });
         expect(mocks.resumePipeline).not.toHaveBeenCalled();
@@ -4550,16 +4561,16 @@ describe("App preview workspace", () => {
       it.each([20, 121])('reuses registered extracted stills and asks only for the applicable confirmation (%i photos)', async count => {
         await showArtifact('extract', 'E:/Original/photos', count);
         await click('.queue-toggle');
-        await click('.engine-continue > .version-actions button');
-        expect(button('.engine-actions .step-primary').disabled).toBe(true);
+        await click('.execution-row > .step-retrain');
+        expect(button('.retrain-dialog footer .primary-action').disabled).toBe(true);
         await select(trainer, 'instantgs');
-        expect(button('.engine-actions .step-primary').disabled).toBe(true);
+        expect(button('.retrain-dialog footer .primary-action').disabled).toBe(true);
         if (count < 30) await click('.engine-photo-warning input');
         else await click('.engine-photo-order input[value="sequential"]');
-        expect(button('.engine-actions .step-primary').disabled).toBe(false);
-        await click('.engine-actions .step-primary');
+        expect(button('.retrain-dialog footer .primary-action').disabled).toBe(false);
+        await click('.retrain-dialog footer .primary-action');
         expect(start).toHaveBeenCalledExactlyOnceWith({ controlRevision: 8, request: {
-          projectId: project.id, fromArtifact: 'registered', name: 'Walk', input: 'E:/Original/photos',
+          projectId: project.id, fromArtifact: 'registered', expectedArtifactId: null, name: 'Walk', input: 'E:/Original/photos',
           sfm: 'colmap', trainer: 'instantgs', trainerArgs: '--iterations 1000 --skip-lpips',
           quality: 'balanced', gpu: 'test-gpu', ...(count < 30 ? { acceptSmallImageWarning: true } : { matching: 'sequential' }),
         } });
@@ -4568,27 +4579,27 @@ describe("App preview workspace", () => {
 
       it.each(['superseded', 'candidate'] as const)('does not offer an unselected %s artifact', async status => {
         await showArtifact('extract', 'D:/photos', 20, status, status === 'candidate');
-        expect(container.querySelector('.engine-continue')).toBeNull();
+        expect(container.querySelector('.execution-row > .step-retrain')).toBeNull();
         expect(start).not.toHaveBeenCalled();
       });
 
       it.each(['D:/original/photos', 'D:/original/clip.MOV'])('handles missing frame counts on legacy extract records for %s', async path => {
         await showArtifact('extract', path, null, 'adopted');
-        await click('.engine-continue > .version-actions button');
+        await click('.execution-row > .step-retrain');
         await select(trainer, 'instantgs');
         const photos = path.endsWith('photos');
-        expect(button('.engine-actions .step-primary').disabled).toBe(photos);
+        expect(button('.retrain-dialog footer .primary-action').disabled).toBe(photos);
         if (photos) {
           await click('.engine-photo-warning input');
-          expect(button('.engine-actions .step-primary').disabled).toBe(true);
+          expect(button('.retrain-dialog footer .primary-action').disabled).toBe(true);
           await click('.engine-photo-order input[value="exhaustive"]');
         } else {
           expect(container.querySelector('.engine-photo-warning')).toBeNull();
           expect(container.querySelector('.engine-photo-order')).toBeNull();
         }
-        await click('.engine-actions .step-primary');
+        await click('.retrain-dialog footer .primary-action');
         expect(start).toHaveBeenCalledExactlyOnceWith({ controlRevision: 8, request: {
-          name: 'Walk', projectId: project.id, fromArtifact: 'registered', input: path,
+          name: 'Walk', projectId: project.id, fromArtifact: 'registered', expectedArtifactId: null, input: path,
           sfm: 'colmap', trainer: 'instantgs', trainerArgs: '--iterations 1000 --skip-lpips',
           quality: 'balanced', gpu: 'test-gpu', ...(photos ? { matching: 'exhaustive', acceptSmallImageWarning: true } : {}),
         } });
@@ -4601,6 +4612,9 @@ describe("App preview workspace", () => {
         await click('.material-input-menu button:last-child');
         await click('.quality-list > .quality-option:last-child');
         await select(sfm, 'vggt-mu');
+        expect(button('.primary-action').disabled).toBe(true);
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 180)); });
+        expect(button('.primary-action').disabled).toBe(false);
         await click('.primary-action');
         expect(container.querySelector('.preflight-dialog')?.textContent).toContain('20');
         expect(start).not.toHaveBeenCalled();

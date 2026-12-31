@@ -403,9 +403,11 @@ impl Lease {
                 super::forget_invalid(&root, id);
             }
             Action::Cleanup if id == catalog::RUNTIME => {
+                let packages = catalog::active_packages(&root)?;
                 store::cleanup(&root, &packages).await?;
             }
             Action::Move if id == catalog::RUNTIME => {
+                let packages = catalog::active_packages(&root)?;
                 let destination = path.ok_or_else(invalid)?;
                 let needed = packages
                     .iter()

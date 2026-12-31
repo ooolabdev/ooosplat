@@ -29,6 +29,8 @@ InstantGS 三枚扩展位于 `igs/` 根目录，模块名分别为 `_instantgs`�
 
 VGGT-μ 权重必须是 483636107 字节，SHA-256 必须为 `aa0c5fdbb8120c07e725ad167927265d7b929b2f69810d1ee22c59763094b709`。没有跳过校验的命令行选项。构建前还要独立核对 Python 签名和补丁版本、torch 轮包摘要、源码提交与本地补丁、原生库来源和 GPU 架构。目录名、PE 头与包元数据无法证明这些内容。
 
+`.2` 版 FlashSfM 要求原生扩展内含 7.5、8.0、8.6、8.9、9.0、10.0 和 12.0 架构的 CUDA 代码，InstantGS 不含 7.5。构建和打包时检查实际二进制，不能只改配置。`gpu-runtime` 与 `vggt-mu` 可按原摘要复用。新包须与内置对应 `config/optional-engines.json` 的应用一起发放；`config/optional-engines-legacy.json` 仅用于识别已安装的受信旧版，不能作为新包的导入来源。
+
 ## 调用
 
 在仓库根目录运行，推荐使用 Python 3.12。输出目录必须尚不存在，其父目录须已存在。默认适配器是脚本旁的 `adapter/`，必须含 `run.py` 与 `ooo_ply.py`，三件引擎包各保留一份。
@@ -54,15 +56,15 @@ python -B -S $pack --source E:/build/stage --out E:/build/ooc-runtime --only gpu
 | id | version | 主要内容 |
 | --- | --- | --- |
 | gpu-runtime | 2.8.0-cu128.1 | 共享的 runtime/、py/、extra/ |
-| flashsfm | 0.1.0-cba6ac9 | adapter/、upstream/flashsfm/ |
-| instantgs | 0.1.0-ead9118 | adapter/、upstream/train.py 及训练扩展 |
+| flashsfm | 0.1.0-cba6ac9.2 | adapter/、upstream/flashsfm/ |
+| instantgs | 0.1.0-ead9118.2 | adapter/、upstream/train.py 及训练扩展 |
 | vggt-mu | 1.0.0-2d751cf | adapter/、upstream/src/、weights/vggtmu.pt |
 
 - `<id>.ooc` 是单个 gzip 流。解压后依次为 ASCII `OOC1`、小端 u32 文件表字节长度、紧凑 UTF-8 JSON 文件表、与表顺序一致的文件内容。对象按 `id, version, files` 写入，文件项按 `path, size, sha256` 写入。相对路径使用正斜线，按 UTF-8 字节排序。拒绝 Windows 设备名、非法字符、目录穿越、大小写及文件与目录冲突。
 - `<id>.files.json` 是表的逐字节副本，不附加换行。它便于在构建机审查文件列表，无需解压整个运行时。
 - `index.json` 和标准输出均为数组。每项包含 `id`、`version`、压缩文件字节数 `bytes`、净文件大小之和 `installedBytes`、整个 gzip 文件的 `sha256`、原始 JSON 表的 `indexSha256`、运行内容的 `payloadSha256` 和 `url`。摘要均为小写十六进制。进度写入标准错误。
 - `payloadSha256` 用于复用同版本的现有安装和标识实际运行内容。对紧凑 UTF-8 JSON `[id,version,files]` 计算摘要，文件顺序和字段沿用 OOC1，仅排除根目录 `NOTICE.txt`、gpu-runtime 的 `licenses/CUDA-LICENSE.txt` 和 vggt-mu 的 `licenses/DINOv3-LICENSE.md`。重打包只改这些声明时不要求用户重新安装。旧索引未提供此字段时仍要求完整匹配。开始运行和迁移前仍按原安装表逐文件校验。新导入和分发始终校验完整包及其文件表，`catalogId` 仍绑定实际分发包。
-- 默认 `url` 为空。本地构建可用 `--url flashsfm=https://example.invalid/flashsfm.ooc` 测试 HTTPS 元数据。0.9.3 网盘分发要求六个包的 `url` 均为空，分享链接只放在更新清单中。不要信任下载地址旁另附的索引。
+- 默认 `url` 为空。本地构建可用 `--url flashsfm=https://example.invalid/flashsfm.ooc` 测试 HTTPS 元数据。0.9.3 网盘分发要求六个包的 `url` 均为空，分享链接由内置配置或更新清单单独提供。不要信任下载地址旁另附的索引。
 
 构建过程分块读取文件，先测量、再压缩并复核每个文件的摘要。仅在全部成功后才把临时目录改名为输出目录。为复现压缩字节，应固定构建机 Python 和 zlib 版本，保持输入文件内容及路径大小写一致。gzip 不嵌入文件名，时间戳固定为 0，压缩级别为 6。
 
@@ -72,7 +74,7 @@ python -B -S $pack --source E:/build/stage --out E:/build/ooc-runtime --only gpu
 
 ## 准备 0.9.3 离线分发
 
-**只在本地打包，手动上传。** GitHub Actions 不生成、不托管也不上传 `.ooc`。构建客户端只需要仓库里的小型校验清单 `config/optional-engines.json` 和 `config/optional-models.json`。不要把构建输入、组件包或分享凭据放进仓库。
+**只在本地打包，独立上传。** GitHub Actions 不生成、不托管也不上传 `.ooc`。构建客户端使用仓库里的校验清单 `config/optional-engines.json`、`config/optional-models.json` 和公开地址配置 `config/component-downloads.json`。不要把构建输入、组件包或网盘账号凭据放进仓库。
 
 ### 1. 准备通知
 
@@ -130,7 +132,7 @@ vggt-mu.ooc
 
 中英文说明会提示用户将所需原文件下载到同一文件夹，无需解压。仅扩展引擎首次安装需要 `gpu-runtime.ooc`。在「设置 → 组件管理 → 智能抠图 / 目标识别 / 相机重建 / 模型训练 → 批量导入」选择文件夹。单个 AI 模型仍支持「+ 添加 → 下载」和「+ 添加 → 导入离线包」。
 
-### 4. 输出更新清单片段
+### 4. 配置客户端和更新清单中的链接
 
 获得可公开分享的地址后，使用上一步的本地目录再次核验。`$publicShareUrl` 和可选的 `$publicShareCode` 仅代表发布者拟公开的网盘分享信息。脚本不登录、不访问网盘、不上传、不写入更新清单。请勿提供网盘密码、Cookie 或令牌。
 
@@ -138,6 +140,10 @@ vggt-mu.ooc
 python -B -S $dist --source E:/build/OOOSplat-0.9.3-offline --check-export --quark $publicShareUrl
 python -B -S $dist --source E:/build/OOOSplat-0.9.3-offline --check-export --quark $publicShareUrl --quark-code $publicShareCode
 ```
+
+确认分享页只列出本次导出的七个文件。将核验命令输出的 JSON 片段放入 `config/component-downloads.json`，在构建应用时一并内置，无需把组件包放入安装程序。应用只使用与平台及六个包的 `catalogId` 都匹配的条目。即使更新服务暂不可用，仍可通过组件管理中的按钮打开系统浏览器。
+
+已有客户端需要更换分享时，可将同一片段合并到线上更新清单，保留其他平台、其他目录和应用安装包的字段。匹配的线上条目优先。要停用内置链接，将该平台下对应 `catalogId` 的值明确设为 `null` 并保留该键；删除键会回到内置地址。更新清单和客户端均不接受网盘作为软件包校验清单来源。
 
 仅接受 `https://pan.quark.cn/s/<ID>`，ID 为 1 到 128 位 ASCII 字母或数字，不接受额外路径、查询参数、端口或片段。公开提取码为 1 到 16 位 ASCII 字母或数字，省略时输出 JSON `null`。核验成功后，标准输出仅含以下结构的 JSON 片段。
 

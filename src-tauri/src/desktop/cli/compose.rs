@@ -17,7 +17,7 @@ use tauri::Manager;
 use uuid::Uuid;
 
 mod admission;
-mod paths;
+pub(super) mod paths;
 mod publication;
 mod request;
 #[cfg(test)]
@@ -29,6 +29,10 @@ pub(crate) use publication::publish_gui_training;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct EngineProject {
     input: PathBuf,
+    #[serde(default)]
+    additional_inputs: Vec<PathBuf>,
+    #[serde(default)]
+    frame_removal_fps: Vec<Option<f64>>,
     name: String,
     sfm: Sfm,
     trainer: Trainer,
@@ -38,13 +42,15 @@ pub(crate) struct EngineProject {
     brush_tuning: Option<BrushTuning>,
     gpu: Option<String>,
     quality: Quality,
+    sampling_quality: Option<Quality>,
     sfm_quality: Option<Quality>,
     matching: Option<steps::Matching>,
     #[serde(default)]
     accept_small_image_warning: bool,
     project_id: Option<Uuid>,
     from_artifact: Option<Uuid>,
-    expected_artifact_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "model_at_open")]
+    expected_artifact_id: Option<Option<Uuid>>,
     frame_sampling_fps: Option<f64>,
     projects_root: Option<PathBuf>,
 }
@@ -106,8 +112,16 @@ fn manual_gui(permit: &Permit) -> bool {
     permit.source() == "gui" && !permit.agent()
 }
 
-fn check_expected_model(expected: Option<Uuid>, current: Option<Uuid>) -> Result<()> {
-    if expected.is_some() && expected != current {
+// Omitted by legacy callers and new projects. An explicit JSON null pins
+// the unversioned state just as strongly as a UUID pins an adopted model.
+fn model_at_open<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Option<Uuid>>, D::Error> {
+    Option::<Uuid>::deserialize(d).map(Some)
+}
+
+fn check_expected_model(expected: Option<Option<Uuid>>, current: Option<Uuid>) -> Result<()> {
+    if expected.is_some_and(|value| value != current) {
         return Err(ServiceError::new(
             "STALE_REVISION",
             "项目模型已变更，请刷新后重试",
@@ -146,6 +160,35 @@ impl Caller {
         service.control.check(self.source(), &self.auth)?;
         Ok(())
     }
+}
+
+// Read-only custom-material preview. Does not reserve a slot or allocate a
+// project. Admission repeats every check; the UI result grants no authority.
+#[tauri::command]
+pub(crate) async fn inspect_engine_materials(
+    app: tauri::AppHandle,
+    input: PathBuf,
+    additional_inputs: Vec<PathBuf>,
+    quality: Quality,
+    frame_removal_fps: Vec<Option<f64>>,
+) -> Result<Value> {
+    let media = paths::Source::inspect_all(&input, &additional_inputs, None).await?;
+    let paths: Vec<_> = std::iter::once(input.clone())
+        .chain(additional_inputs.iter().cloned())
+        .collect();
+    let result = steps::materials::Batch::inspect(
+        &paths,
+        &crate::commands::paths_for_app(&app),
+        &crate::process::ProcessManager::new(),
+        quality,
+        Default::default(),
+        &frame_removal_fps,
+    )
+    .await?;
+    if paths::Source::inspect_all(&input, &additional_inputs, None).await? != media {
+        return Err(ServiceError::new("INPUT_CHANGED", "素材在检查期间发生变化"));
+    }
+    Ok(result.summary())
 }
 
 #[tauri::command]
@@ -196,7 +239,13 @@ async fn start(
     caller.auth.revision = Some(service.control.check(source, &caller.auth)?);
     request.validate()?;
     service.control.require_available(None)?;
-    let media = paths::Source::inspect(&request.input, caller.access.as_ref()).await?;
+    request.restore_sources(&service).await?;
+    let media = paths::Source::inspect_all(
+        &request.input,
+        &request.additional_inputs,
+        caller.access.as_ref(),
+    )
+    .await?;
     let first = request.first_stage(&service, media.video).await?;
     let permit = service
         .control
@@ -320,6 +369,7 @@ impl Chain {
             .with_permit(permit.clone());
         let project = self.project.clone();
         let input = self.request.input.clone();
+        let additional = self.request.additional_inputs.clone();
         let expected = self.request.expected_artifact_id;
         let media = self.media.clone();
         // Isolate engine failures (including panics) so the owner always
@@ -328,7 +378,9 @@ impl Chain {
             let imports = app.state::<crate::imports::ImportController>();
             let guard = crate::mcp::generation_admission(Some(imports.inner())).await?;
             caller.check(&service, &permit)?;
-            if paths::Source::inspect(&input, caller.access.as_ref()).await? != media {
+            if paths::Source::inspect_all(&input, &additional, caller.access.as_ref()).await?
+                != media
+            {
                 return Err(ServiceError::new("INPUT_CHANGED", "素材在准入后发生变化"));
             }
             project.verify(&input, expected).await?;

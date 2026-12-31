@@ -186,10 +186,13 @@ async fn real_offline_batch_and_reuse() {
     let source = std::path::PathBuf::from(std::env::var_os("OOOSPLAT_OFFLINE_BATCH_QA").unwrap())
         .canonicalize()
         .unwrap();
-    assert!(source.starts_with(&cache));
+    // Large Windows builds can use a separate private temporary volume. Never
+    // create installation files next to the supplied archives.
+    let scratch = std::env::temp_dir().canonicalize().unwrap();
+    assert!(source.starts_with(&cache) || source.starts_with(&scratch));
     let dir = tempfile::Builder::new()
         .prefix("qa-offline-")
-        .tempdir_in(&cache)
+        .tempdir_in(&scratch)
         .unwrap();
     let root = dir.path().join("store");
     let packages = catalog::packages().unwrap();
@@ -230,7 +233,7 @@ async fn existing_install_survives_notice_only_repack() {
         .unwrap();
     assert!(root.starts_with(repo.join(".cache").canonicalize().unwrap()));
     assert!(root.ends_with("engine-components"));
-    let packages = catalog::packages().unwrap();
+    let packages = catalog::active_packages(&root).unwrap();
     assert_eq!(packages.len(), CUDA_IDS.len());
     let hw = machine(vec![card("validated", 0)]);
     let ids: Vec<_> = CUDA_IDS.iter().map(|&id| id.to_owned()).collect();
@@ -240,7 +243,11 @@ async fn existing_install_survives_notice_only_repack() {
         .is_empty());
     println!("Reused all four packages in {:?}", started.elapsed());
     let paths = EnginePaths::from_root(repo.join("engines"));
-    let view = catalog::list(&root, &hw, &packages, &paths);
+    let latest = catalog::packages().unwrap();
+    let view = catalog::list(&root, &hw, &latest, &paths);
+    let mut blackwell = card("next", 0);
+    blackwell.compute_capability = Some("12.0".into());
+    let upgraded = catalog::list(&root, &machine(vec![blackwell]), &latest, &paths);
     for p in packages {
         let row = view["items"]
             .as_array()
@@ -251,7 +258,16 @@ async fn existing_install_survives_notice_only_repack() {
         assert_eq!(row["installed"], true, "{}", p.id);
         assert_eq!(row["invalid"], false, "{}", p.id);
         assert_eq!(row["usable"], true, "{}", p.id);
-        let identity = crate::components::fingerprint(&p.id).unwrap();
+        let next = upgraded["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == p.id)
+            .unwrap();
+        assert_eq!(next["updateRequired"], catalog::original(&p));
+        assert_eq!(next["invalid"], false);
+        assert_eq!(next["usable"], !catalog::original(&p));
+        let identity = crate::components::runner::fingerprint_at(&p.id, &root).unwrap();
         assert_eq!(
             identity["engine"]["payloadSha256"],
             p.payload_sha256.as_ref().unwrap().as_str()
@@ -376,7 +392,10 @@ fn profile_is_not_a_minimum_and_private_binding_never_enters_ipc() {
         assert_eq!(value["compatibleGpus"], json!(["local"]));
         assert!(value.get("detectedGpus").is_none());
         let req = &value["requirements"];
-        assert_eq!(req["cudaArch"], "sm_86");
+        assert!(req["cudaArchitectures"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("sm_86")));
         assert_eq!(req["validatedProfile"]["driver"], "616.92");
         assert_eq!(req["validatedProfile"]["vramMiB"], 8192);
         assert_eq!(req.get("minimumVramMiB"), Some(&Value::Null));
@@ -407,7 +426,7 @@ fn profile_is_not_a_minimum_and_private_binding_never_enters_ipc() {
 #[test]
 fn diagnostics_follow_each_local_card_even_if_another_allows_installation() {
     let mut newer = card("newer", 4);
-    newer.compute_capability = Some("8.9".into());
+    newer.compute_capability = Some("13.0".into());
     newer.driver = Some("617.00".into());
     newer.total_memory_mb = Some(24 * 1024);
     let mut small = card("small", 3);
@@ -423,13 +442,13 @@ fn diagnostics_follow_each_local_card_even_if_another_allows_installation() {
         assert_eq!(
             value["detectedGpus"],
             json!([
-                {"localDeviceId":"newer","computeCapability":"8.9","driver":"617.00",
+                {"localDeviceId":"newer","name":"RTX 3060 Ti","computeCapability":"13.0","driver":"617.00",
                     "vramMiB":24576,"reason":"COMPONENT_COMPUTE_UNSUPPORTED"},
-                {"localDeviceId":"validated","computeCapability":"8.6","driver":"616.92",
+                {"localDeviceId":"validated","name":"RTX 3060 Ti","computeCapability":"8.6","driver":"616.92",
                     "vramMiB":8192,"reason":null},
-                {"localDeviceId":"small","computeCapability":"8.6","driver":"616.92",
+                {"localDeviceId":"small","name":"RTX 3060 Ti","computeCapability":"8.6","driver":"616.92",
                     "vramMiB":8191,"reason":"COMPONENT_VRAM_UNVALIDATED"},
-                {"localDeviceId":"outdated","computeCapability":"8.6","driver":"616.91",
+                {"localDeviceId":"outdated","name":"RTX 3060 Ti","computeCapability":"8.6","driver":"616.91",
                     "vramMiB":8192,"reason":"COMPONENT_DRIVER_UNVALIDATED"},
             ])
         );
@@ -469,7 +488,7 @@ fn diagnostics_preserve_unknowns_without_echoing_private_probe_data() {
         json!([
             {"localDeviceId":"unknown","computeCapability":null,"driver":null,
                 "vramMiB":null,"reason":"COMPONENT_COMPUTE_UNKNOWN"},
-            {"localDeviceId":"missing","computeCapability":"8.6","driver":null,
+            {"localDeviceId":"missing","name":"RTX 3060 Ti","computeCapability":"8.6","driver":null,
                 "vramMiB":null,"reason":"COMPONENT_DRIVER_UNKNOWN"},
         ])
     );
@@ -487,13 +506,43 @@ fn diagnostics_preserve_unknowns_without_echoing_private_probe_data() {
 }
 
 #[test]
-fn neither_marketing_name_nor_a_higher_architecture_proves_sm86_support() {
+fn component_architectures_follow_the_actual_build_not_the_card_name() {
+    for arch in ["7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "12.0"] {
+        let mut d = card("local", 0);
+        d.compute_capability = Some(arch.into());
+        let host = machine(vec![d]);
+        for &id in CUDA_IDS {
+            let report = host.check(id, None);
+            assert_eq!(
+                report.allowed(),
+                arch != "7.5" || id != "instantgs",
+                "{arch}: {id}"
+            );
+            assert_eq!(
+                report.allowed(),
+                report.requirements["computeCapabilities"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(arch))
+            );
+            if matches!(id, "flashsfm" | "instantgs") {
+                assert_eq!(
+                    host.cuda(None, id, true).allowed(),
+                    matches!(arch, "8.6" | "8.9")
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn neither_marketing_name_nor_a_higher_architecture_proves_support() {
     for (capability, state, code) in [
         (None, "unknown", "COMPONENT_COMPUTE_UNKNOWN"),
         (Some("N/A"), "unknown", "COMPONENT_COMPUTE_UNKNOWN"),
-        (Some("8.0"), "unsupported", "COMPONENT_COMPUTE_UNSUPPORTED"),
-        (Some("8.9"), "unsupported", "COMPONENT_COMPUTE_UNSUPPORTED"),
-        (Some("9.0"), "unsupported", "COMPONENT_COMPUTE_UNSUPPORTED"),
+        (Some("7.0"), "unsupported", "COMPONENT_COMPUTE_UNSUPPORTED"),
+        (Some("8.7"), "unsupported", "COMPONENT_COMPUTE_UNSUPPORTED"),
+        (Some("12.9"), "unsupported", "COMPONENT_COMPUTE_UNSUPPORTED"),
     ] {
         let mut d = card("local", 0);
         d.compute_capability = capability.map(str::to_owned);
@@ -541,7 +590,7 @@ fn invalid_driver_data_unknown_vram_and_below_profile_values_fail_closed() {
 #[test]
 fn multi_card_install_and_execution_have_different_selection_requirements() {
     let mut old = card("old", 2);
-    old.compute_capability = Some("7.5".into());
+    old.compute_capability = Some("7.0".into());
     let host = machine(vec![old, card("a", 1), card("b", 0)]);
     let aggregate = host.check("vggt-mu", None);
     assert_eq!(aggregate.compatible_gpus, ["a", "b"]);

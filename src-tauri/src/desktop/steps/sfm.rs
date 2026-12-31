@@ -1,5 +1,5 @@
 use super::{
-    dataset,
+    dataset, materials,
     workspace::{
         self, blocking, check_cancel, child, copy_new, invalid, missing, required_file,
         unsupported, write_new, Device,
@@ -127,7 +127,6 @@ impl Photos {
         }
         let analysis = image_projection::analyze_files(&files, String::new(), false)?;
         if !dataset::within_decode_limit(analysis.info.width, analysis.info.height)
-            || analysis.info.has_alpha
             || analysis.detection.requires_choice
             || analysis
                 .images
@@ -135,9 +134,10 @@ impl Photos {
                 .any(|image| image.orientation != 1 || image.complete_erp || image.unsupported)
         {
             return Err(unsupported(
-                "独立 SfM 只接受已校正方向、无 Alpha 的普通透视照片，不支持全景或未确认的 2:1 投影",
+                "自定义档只接受已校正方向的普通透视照片，全景或未确认的 2:1 投影请使用预设档位",
             ));
         }
+        materials::verify_photos(&analysis, false, cancel)?;
         if component.is_some() {
             component::require_rgb(&files, cancel)?;
         }
@@ -172,7 +172,7 @@ impl Photos {
         fs::create_dir(&images)?;
         for name in &self.names {
             let source = required_file(&self.directory, name)?;
-            copy_new(&source, &images.join(name), cancel)?;
+            materials::stage_photo(&source, &images.join(name), cancel)?;
         }
         Ok(())
     }

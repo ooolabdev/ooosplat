@@ -32,6 +32,8 @@ use crate::{
 #[serde(rename_all = "camelCase")]
 pub struct ProjectSteps {
     standalone: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) additional_inputs: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     current: Option<AdoptedModel>,
 }
@@ -234,16 +236,37 @@ pub(super) fn validate_model_access(root: &Path, editing: GaussianEditing) -> Re
 }
 
 pub async fn create(id: Uuid, name: &str, source: &Path) -> Result<ProjectMetadata> {
-    let root = catalog::load_settings().await?.projects_root;
-    create_at(&catalog::index_path()?, &root, id, name, source).await
+    create_materials(id, name, source, &[]).await
 }
 
+pub(crate) async fn create_materials(
+    id: Uuid,
+    name: &str,
+    source: &Path,
+    additional: &[PathBuf],
+) -> Result<ProjectMetadata> {
+    let root = catalog::load_settings().await?.projects_root;
+    create_materials_at(&catalog::index_path()?, &root, id, name, source, additional).await
+}
+
+#[cfg(test)]
 pub(super) async fn create_at(
     index: &Path,
     root: &Path,
     id: Uuid,
     name: &str,
     source: &Path,
+) -> Result<ProjectMetadata> {
+    create_materials_at(index, root, id, name, source, &[]).await
+}
+
+async fn create_materials_at(
+    index: &Path,
+    root: &Path,
+    id: Uuid,
+    name: &str,
+    source: &Path,
+    additional: &[PathBuf],
 ) -> Result<ProjectMetadata> {
     validate_name(name)?;
     check_path(root)?;
@@ -252,6 +275,12 @@ pub(super) async fn create_at(
         authorize_e2e(source)?;
     }
     let project = root.join(project_folder(id));
+    for other in additional {
+        authorize_e2e(other)?;
+        if !other.is_absolute() || other.starts_with(&project) || project.starts_with(other) {
+            return Err(SplatError::InvalidPath(other.clone()));
+        }
+    }
     if id.is_nil() || source.starts_with(&project) {
         return Err(SplatError::InvalidPath(project));
     }
@@ -272,6 +301,7 @@ pub(super) async fn create_at(
         status: ProjectStatus::Interrupted,
         steps: Some(ProjectSteps {
             standalone: true,
+            additional_inputs: additional.to_vec(),
             current: None,
         }),
         ..Default::default()
@@ -757,6 +787,11 @@ pub(super) async fn adopt_at(
         let standalone = metadata.is_steps_project();
         metadata.steps = Some(ProjectSteps {
             standalone,
+            additional_inputs: metadata
+                .steps
+                .as_ref()
+                .map(|s| s.additional_inputs.clone())
+                .unwrap_or_default(),
             current: Some(AdoptedModel {
                 artifact_id,
                 version_id,

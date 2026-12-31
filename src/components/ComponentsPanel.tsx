@@ -17,7 +17,12 @@ import {
 import { ComponentIcon } from "./ComponentIcon";
 import "./componentsPanel.css";
 
-export interface ComponentHealth { engines?: EngineStatus[]; model?: GeometryModelStatus; componentDownload?: ComponentDownload }
+export interface ComponentHealth {
+  engines?: EngineStatus[];
+  model?: GeometryModelStatus;
+  /** Undefined while updates are unavailable; null when the host explicitly withheld a link. */
+  componentDownload?: ComponentDownload | null;
+}
 const categories = ["sam", "dino", "media", "sfm", "train", "depth", "shared"] as const;
 export type ComponentKind = typeof categories[number];
 type Builtin = Exclude<ComponentKind, ModelId | "shared">;
@@ -167,7 +172,7 @@ function ModelDetails({ id, models, catalog, disabled }: {
   </>;
 }
 
-export function ComponentsPanel({ selected, onSelect, engines, model, target, componentDownload }: ComponentHealth & {
+export function ComponentsPanel({ selected, onSelect, engines, model, target, componentDownload: checkedDownload }: ComponentHealth & {
   selected: ComponentKind;
   target?: OptionalComponentId;
   onSelect: (id: ComponentKind) => void;
@@ -177,6 +182,7 @@ export function ComponentsPanel({ selected, onSelect, engines, model, target, co
   const { items, transfer } = models;
   const state = useOptionalComponents();
   const { catalog, active, loading } = state;
+  const componentDownload = checkedDownload === undefined ? catalog?.bundledDownload : checkedDownload ?? undefined;
   const detail = useRef<HTMLDivElement>(null);
   const hasTarget = target && extensions[selected].includes(target) && !!catalog?.items.some(p => p.id === target);
   useEffect(() => {

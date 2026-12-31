@@ -7,7 +7,10 @@ import { componentGpu } from './desktop-projects';
 
 test.use({ scenario: {
   name: 'engine-parameter-order',
-  inputs: [{ name: 'orbit-32', kind: 'images', count: 32, width: 160, height: 96 }],
+  inputs: [
+    { name: 'orbit-32', kind: 'images', count: 32, width: 160, height: 96, focalMm: 35 },
+    { name: 'zoom', kind: 'images', count: 10, width: 160, height: 96, focalMm: 50 },
+  ],
   gpuAdapters: [componentGpu],
 } });
 
@@ -109,5 +112,23 @@ test('MCP checks control and input grants before options, then GPU selection', a
   expect(JSON.stringify(train)).not.toContain('private-');
   expect((await rejected(client, { ...fixed, trainerArgs: '--iterations 1000000' })).code)
     .toBe('GPU_SELECTION_UNAVAILABLE');
+  expect(await inventory(app)).toEqual(before);
+});
+
+test('MCP verifies each extra source grant and its camera before any installation request', async ({ app }) => {
+  const client = await connectNativeMcp(app);
+  const [input, zoom] = (await app.snapshot()).inputs;
+  const args = { input, name: 'Orbit', sfm: 'flashsfm', trainer: 'brush', quality: 'balanced' };
+  const before = await inventory(app);
+  const unauthorized = await rejected(client, { ...args, additionalInputs: [zoom, app.root] });
+  expect(unauthorized.code).toBe('PATH_NOT_AUTHORIZED');
+  const incompatible = await rejected(client, { ...args, additionalInputs: [zoom] });
+  expect(incompatible.code).toBe('UNSUPPORTED_INPUT');
+  expect(incompatible.details?.requires_desktop_confirmation).toBeUndefined();
+  const files = (await readdir(input)).filter(file => file.endsWith('.png')).map(file => path.join(input, file));
+  expect(files.length).toBe(32);
+  const missing = await rejected(client, { ...args, input: files[0], additionalInputs: files.slice(1) });
+  expect(missing.code).toBe('COMPONENT_MISSING');
+  expect(missing.details?.requires_desktop_confirmation).toBe(true);
   expect(await inventory(app)).toEqual(before);
 });

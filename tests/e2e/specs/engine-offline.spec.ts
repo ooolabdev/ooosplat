@@ -27,7 +27,32 @@ async function pick(app: NativeApp, ...answers: (boolean | string | null)[]) {
   await app.page.evaluate(values => (window as any).__e2eDialogResults.push(...values), answers);
 }
 
-test('manual delivery handles an absent share, incomplete and unrelated files without activation', async ({ app }) => {
+test('the Windows component share works without an update server and never auto-downloads', async ({ app }) => {
+  const catalog = await invoke(app, 'component_catalog', { refresh: false });
+  const update = await invoke(app, 'check_app_update', { force: true });
+  expect(update.release).toBeNull();
+  expect(catalog.bundledDownload).toMatchObject({
+    quark: expect.stringMatching(/^https:\/\/pan\.quark\.cn\/s\/[A-Za-z0-9]+$/),
+    quarkCode: null,
+  });
+  expect(update.componentDownload).toEqual(catalog.bundledDownload);
+  const panel = await settings(app);
+  await expect(panel).not.toContainText('组件链接暂未提供');
+  for (const label of ['智能抠图', '目标识别']) {
+    await panel.locator('.part-choice').filter({ hasText: label }).click();
+    const open = panel.getByRole('button', { name: '前往夸克网盘下载' });
+    await expect(open).toBeEnabled();
+    await expect(panel.getByRole('alert')).toHaveCount(0);
+    await open.click();
+    // The isolated host deliberately refuses to launch an external browser.
+    await expect(panel.getByRole('alert')).toContainText('组件链接暂未提供');
+    await expect(panel.locator('.part-batch')).toBeEnabled();
+  }
+  expect(await readdir(path.join(app.root, 'app-data'))).not.toContain('engine-components');
+  expect(await invoke(app, 'desktop_snapshot')).toMatchObject({ active: null, operations: [] });
+});
+
+test('manual delivery handles incomplete and unrelated files without activation', async ({ app }) => {
   const source = path.join(app.root, '网盘下载');
   await mkdir(source);
   await writeFile(path.join(source, 'gpu-runtime (1).ooc'), 'partial');
@@ -36,12 +61,14 @@ test('manual delivery handles an absent share, incomplete and unrelated files wi
   await writeFile(path.join(source, 'index.json'), '{"url":"https://example.invalid"}');
   const panel = await settings(app);
   const flash = panel.locator('[data-component="flashsfm"]');
-  await expect(panel).toContainText('组件链接暂未提供');
-  await expect(flash.locator('.part-quark')).toBeDisabled();
+  await expect(panel).not.toContainText('组件链接暂未提供');
+  await expect(flash.locator('.part-quark')).toBeVisible();
+  expect(await flash.locator('.part-quark').isEnabled()).toBe(
+    await flash.getByRole('button', { name: '导入离线包' }).isEnabled());
   await expect(flash.locator('.part-packages')).toContainText('gpu-runtime.ooc');
   await expect(flash.locator('.part-packages')).toContainText('flashsfm.ooc');
   expect(await invoke(app, 'open_component_share', { id: 'flashsfm' }))
-    .toMatchObject({ error: { code: 'COMPONENT_SHARE_UNAVAILABLE' } });
+    .toMatchObject({ error: { code: 'COMPONENT_SHARE_UNAVAILABLE', message: '测试环境不打开外部网页' } });
   expect(await invoke(app, 'manage_component', { action: 'install', id: 'flashsfm' }))
     .toMatchObject({ error: { code: 'COMPONENT_OFFLINE_ONLY' } });
   await pick(app, source);

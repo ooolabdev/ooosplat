@@ -106,6 +106,17 @@
   color: var(--muted); background: transparent; font: inherit; line-height: 15px; cursor: pointer;
 }
 .project-executions > li > .step-retrain { min-height: 24px; white-space: nowrap; }
+/* Keep the hit target in the tab sequence and the duration in the same column.
+   Hovering expanded details must not reveal an unrelated execution action. */
+@media (hover: hover) and (pointer: fine) {
+  .project-executions > li > .step-retrain { opacity: 0; pointer-events: none; }
+  .project-executions > li:has(> .step-toggle:is(:hover, :focus-visible)) > .step-retrain,
+  .project-executions > li > .step-retrain:is(:focus-visible, :hover),
+  .project-executions > li:hover:not(:has(> .execution-details:hover)) > .step-retrain {
+    opacity: 1; pointer-events: auto;
+  }
+}
+.project-executions > li > .step-retrain:focus-visible { outline: 2px solid var(--line-dark); outline-offset: 2px; }
 .training-model, .training-model :is(.step-preview, .step-locate) { display: flex; align-items: center; }
 .training-model { gap: 2px 12px; flex-wrap: wrap; color: var(--muted); }
 .training-model :is(.step-preview, .step-locate) { min-height: 23px; color: inherit; }

@@ -12,7 +12,7 @@ const validated: DetectedGpu = {
   localDeviceId: "validated-id", reason: null, computeCapability: "8.6", driver: "616.92", vramMiB: 8192,
 };
 const newer: DetectedGpu = {
-  localDeviceId: "private-id", reason: "COMPONENT_COMPUTE_UNSUPPORTED", computeCapability: "8.9",
+  localDeviceId: "private-id", name: "RTX test", reason: "COMPONENT_COMPUTE_UNSUPPORTED", computeCapability: "8.9",
   driver: "617.00", vramMiB: 24 * 1024,
 };
 const small: DetectedGpu = {
@@ -47,15 +47,14 @@ describe("local component hardware diagnostics", () => {
   it("explains a higher unvalidated CUDA architecture despite ample VRAM without changing admission", () => {
     const item = component(newer);
     const root = hint(item);
-    expect(root.textContent).toContain("本版本验证 8.6，检测到 8.9");
-    expect(root.querySelector(".part-profile")?.textContent).toContain("CUDA 计算能力 8.6 · 驱动 616.92 · 显存 8 GiB");
-    expect(root.querySelector(".part-detected")?.textContent).toContain("CUDA 计算能力 8.9 · 驱动 617.00 · 显存 24 GiB");
+    expect(root.textContent).toContain("当前显卡 RTX test 不支持此组件");
+    expect(root.textContent).not.toMatch(/CUDA|8\.6|8\.9|617\.00|24 GiB/);
     expect(root.textContent).toContain("换用兼容显卡后重新检测，或改用内置方案（COLMAP）");
     expect(root.innerHTML).not.toMatch(/private-id|显存不足|显存低于|最低/);
     expect(componentPlan(item, { root: "", items: [item], freeBytes: 100 }).canInstall).toBe(false);
     const en = hint(item, "en").textContent;
-    expect(en).toContain("CUDA compute capability 8.6. Detected 8.9");
-    expect(en).toContain("24 GiB GPU memory");
+    expect(en).toContain("RTX test doesn’t support this component");
+    expect(en).not.toContain("CUDA");
     expect(en).toContain("built-in option (COLMAP)");
   });
 
@@ -66,12 +65,12 @@ describe("local component hardware diagnostics", () => {
     expect(rows).toHaveLength(3);
     expect(rows[0].textContent).toContain("GPU 可用");
     expect(rows[1].textContent).toContain("8,191 MiB");
-    expect(rows[2].textContent).toContain("本版本验证 8.6，检测到 8.9");
+    expect(rows[2].textContent).toContain("当前显卡 RTX test 不支持此组件");
     expect(hint(item).textContent).toContain("在「硬件」中选择兼容显卡");
     const selected = componentHardwareMessage(item, "zh-CN", { localDeviceId: newer.localDeviceId }, "parts.gpuUnavailable");
-    expect(selected).toContain("本版本验证 8.6，检测到 8.9");
+    expect(selected).toContain("当前显卡 RTX test 不支持此组件");
     expect(selected).not.toMatch(/8,191|private-id/);
-    expect(componentHardwareMessage(item, "en", small.localDeviceId)).toContain("8,191 MiB of GPU memory");
+    expect(componentHardwareMessage(item, "en", small.localDeviceId)).toContain("8,191 MiB");
     expect(componentHardwareMessage(item, "en", undefined, "parts.gpuRequired")).toBe(translate("en", "parts.gpuRequired"));
   });
 
@@ -94,14 +93,14 @@ describe("local component hardware diagnostics", () => {
     const unknown = hint(item);
     expect(unknown.textContent).toContain("无法读取显卡驱动版本");
     expect(unknown.textContent).toContain("改用内置方案（Brush）");
-    expect(unknown.querySelector(".part-detected")?.textContent).toContain("驱动 未知 · 显存 未知");
+    expect(unknown.querySelector(".part-detected")).toBeNull();
     expect(unknown.textContent).not.toMatch(/低于|0 B|0 MiB/);
     const outdated = component({ ...validated, reason: "COMPONENT_DRIVER_UNVALIDATED", driver: "616.91" });
-    expect(hint(outdated).textContent).toContain("显卡驱动版本低于本版验证的 616.92，检测到 616.91");
+    expect(hint(outdated).textContent).toContain("当前驱动为 616.91，请更新至 616.92");
     expect(hint(outdated, "en").textContent).toContain("Update the driver and check again");
-    expect(hint(component(small)).textContent).toContain("显存低于本版验证的 8 GiB，检测到 8,191 MiB");
+    expect(hint(component(small)).textContent).toContain("当前显存为 8,191 MiB，该组件至少需要 8 GiB");
     const other = component({ ...validated, reason: "COMPONENT_NVIDIA_REQUIRED", computeCapability: null });
     expect(hint(other).textContent).toContain("需要 NVIDIA 显卡");
-    expect(hint(other).textContent).toContain("CUDA 计算能力 不适用");
+    expect(hint(other).textContent).not.toContain("CUDA 计算能力");
   });
 });

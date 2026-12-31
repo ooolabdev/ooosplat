@@ -69,6 +69,8 @@ def instructions(catalog):
    首次安装扩展引擎请同时下载 gpu-runtime.ooc，三个引擎共用这一份运行库。
    相机重建用 flashsfm.ooc（FlashSfM）或 vggt-mu.ooc（VGGT-μ + COLMAP）。
    模型训练用 instantgs.ooc（InstantGS）。
+   扩展引擎需要受支持的 NVIDIA 显卡、至少 8 GiB 显存和 616.92 或更高版本驱动。请先在组件管理中查看兼容性。
+   若提示「可更新」，只需导入对应的新版引擎包，已安装的兼容运行库可复用。
 2. 打开「设置 → 组件管理 → 智能抠图 / 目标识别 / 相机重建 / 模型训练 → 批量导入」，选择上述文件夹。
    单个 AI 模型点「+ 添加 → 导入离线包」，单个扩展引擎点「导入离线包」，再选择同一文件夹。
 3. 按提示确认安装。若校验失败，请重新下载与本版匹配的原始文件。
@@ -80,6 +82,8 @@ OOOSplat {pack.APP_VERSION} · Windows x64 · Offline installation of optional c
    Include gpu-runtime.ooc on first engine install. All three engines share this runtime.
    For camera reconstruction, choose flashsfm.ooc (FlashSfM) or vggt-mu.ooc (VGGT-μ + COLMAP).
    For training, choose instantgs.ooc (InstantGS).
+   Engines need a supported NVIDIA GPU, at least 8 GiB of VRAM and driver 616.92 or later. Check compatibility in Components first.
+   When an update is offered, import only the new engine file. An installed compatible runtime is reused.
 2. Open Settings → Components → Segmentation / Object detection / Camera reconstruction / Training → Batch import and select that folder.
    For one AI model use Add → Import offline. For one engine use Import offline. Select the same folder.
 3. Confirm the installation. If verification fails, download the original files for this version again.

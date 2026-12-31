@@ -136,6 +136,9 @@
 .engine-summary-line span { font-variant-numeric: tabular-nums; }
 .engine-tip .engine-reset { color: var(--muted); }
 .engine-status { flex-wrap: wrap; }
+.engine-scope { margin: 0; padding: 10px 14px 4px; color: var(--muted); font-size: 11px; line-height: 1.55; }
+.engine-panel .engine-warning { color: var(--warning-text, #9a6500); }
+.engine-scope + .engine-status { border: 0; padding-block: 5px; }
 .generation-block { margin: 8px 0; font-size: 12px; overflow-wrap: anywhere; }
 .generation-block > span { flex: 1 1 160px; }
 .engine-panel > .engine-status { padding: 9px 14px; }

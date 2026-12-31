@@ -80,6 +80,11 @@ pub(super) fn annotate(command: &str, key: &str, p: &mut Value) {
                 p["appliesTo"] = json!("sourceMedia");
             }
         }
+        ("extract", "add-input") => {
+            p["maxItems"] = json!(4095);
+            p["items"]["minLength"] = json!(1);
+            p["items"]["format"] = json!("path");
+        }
         ("sfm" | "geometry" | "train", "project-id") => {
             p["defaultSource"] = json!("from-artifact");
             p["mustMatchUpstream"] = json!(true);
@@ -256,6 +261,12 @@ pub(super) fn apply(
         conflicts.insert(["from-artifact".into(), "new-project".into()]);
     }
     match command {
+        "extract" => {
+            doc["constraints"] = json!({
+                "withAdditionalInputs": crate::components::custom_materials(),
+                "sourceMap": "source-map.json"
+            });
+        }
         "generate" => {
             if input_admission::COLMAP_IMPORT_ENABLED {
                 alternatives(doc, &["input", "input-manifest", "colmap-model"]);
@@ -359,7 +370,8 @@ pub(super) fn apply(
                 }
             }
             doc["constraints"] = json!({
-                "minimumImages": 2, "perspectiveOnly": true, "alpha": false, "requiresUprightImages": true,
+                "minimumImages": 2, "perspectiveOnly": true, "alpha": false, "pngAlpha":"fullyOpaqueOnly",
+                "requiresUprightImages": true,
                 "maxDecodedRgbaBytes": crate::video::panorama::MAX_DECODE_BYTES,
                 "upstreamByStep": {
                     "sfm": ["photoDirectory","extract","process"], "features": ["photoDirectory","extract","process"],

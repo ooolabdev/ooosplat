@@ -72,11 +72,11 @@ export function GenerationPreflightDialog({ session, onFinish, onSelectVggt, onM
               {onManageVggt && <button type="button" className="manage-vggt" onClick={() => {
                 finish(null);
                 onManageVggt();
-              }}>{zh ? '获取组件' : 'Get component'}</button>}
+              }}>{zh ? '获取 VGGT-μ' : 'Get VGGT-μ'}</button>}
             </> : <>
               <strong>{zh ? '照片较少时，建议尝试 VGGT-μ' : 'For a small photo set, try VGGT-μ'}</strong>
-              <p>{zh ? '适用于同一文件夹内 2–32 张尺寸相同的普通 RGB 照片。'
-                : 'Use one folder with 2–32 same-size RGB photos.'}</p>
+              <p>{zh ? '适用于 2–32 张尺寸和相机参数一致的普通 RGB 照片。'
+                : 'Use 2–32 RGB photos with matching dimensions and camera settings.'}</p>
               <ol>
                 <li>{zh ? '在「生成质量」选择「自定义」。' : 'Under Generation quality, select Custom.'}</li>
                 <li>{zh ? '将「相机重建」改为 VGGT-μ，重建质量选「平衡」。'
@@ -87,7 +87,7 @@ export function GenerationPreflightDialog({ session, onFinish, onSelectVggt, onM
               {offer === 'ready' && onSelectVggt && <button type="button" className="use-vggt" onClick={() => {
                 finish(null);
                 onSelectVggt(question);
-              }}>{zh ? '切换到 VGGT-μ' : 'Switch to VGGT-μ'}</button>}
+              }}>{zh ? '切换至 VGGT-μ' : 'Switch to VGGT-μ'}</button>}
             </>}
           </div>}
           {question.kind === 'smallImages' && <details className="preflight-advice">

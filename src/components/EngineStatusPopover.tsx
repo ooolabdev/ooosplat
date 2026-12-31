@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
-import { CircleCheck, LoaderCircle, TriangleAlert } from "lucide-react";
-import { localizePipelineMessage, useI18n } from "../i18n";
+import { ChevronRight, CircleCheck, LoaderCircle, TriangleAlert } from "lucide-react";
+import { localizePipelineMessage, useI18n, type TranslationKey } from "../i18n";
 import { displayPath } from "../lib/displayPath";
 import type { EngineKind, EngineStatus, GeometryModelStatus } from "../types/pipeline";
 
@@ -9,6 +9,83 @@ const ENGINE_LABELS: Record<EngineKind, string> = {
 };
 const OPEN_DELAY_MS = 150;
 const CLOSE_DELAY_MS = 200;
+const PANEL_WIDTH = 320;
+
+type RowStatus = { label: TranslationKey; hint?: TranslationKey };
+const MODEL_STATUS: Record<GeometryModelStatus["state"], RowStatus> = {
+  ready: { label: "top.modelReady" },
+  deferred: { label: "geometry.runtime" },
+  checking: { label: "hardware.checking" },
+  notConfigured: { label: "top.modelNotConfigured" },
+  incomplete: { label: "history.unfinished", hint: "top.retryModel" },
+  invalid: { label: "top.modelFailed", hint: "top.restoreModel" },
+};
+
+// The probe remains authoritative. Narrow the advice only for known failure signals.
+function engineStatus(engine: EngineStatus): RowStatus {
+  if (engine.canStart) return { label: "common.ready" };
+  if (!engine.exists) return { label: "top.engineMissing", hint: "top.restoreEngine" };
+  if (engine.acceleration?.reasonCode === "probeTimeout" || engine.detail === "COLMAP detection timed out") {
+    return { label: "hardware.timeout", hint: "top.retryEngine" };
+  }
+  if (/0xc0000135|-1073741515|missing runtime dependency/i.test(engine.detail)) {
+    return { label: "top.engineDependency", hint: "top.restoreEngine" };
+  }
+  if (/版本\/commit 不匹配|缺少 OOOSplat 所需|OOOBrush CLI 参数检查失败|需要 OOOBrush/.test(engine.detail)) {
+    return { label: "top.engineMismatch", hint: "top.restoreEngine" };
+  }
+  return { label: "top.engineFailed", hint: "top.retryEngine" };
+}
+
+function DiagnosticRow({ data, status, sharedHintId }: {
+  data: EngineStatus | GeometryModelStatus;
+  status: RowStatus;
+  sharedHintId?: string;
+}) {
+  const { locale, t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  const id = useId();
+  const engine = "kind" in data ? data : null;
+  const name = engine ? ENGINE_LABELS[engine.kind] : "MoGe-2";
+  const { label, hint } = status;
+  const ready = "kind" in data ? data.canStart : data.state === "ready";
+  const hasDetails = !!(engine || data.path || data.detail);
+  const heading = <>
+    <strong>{name}</strong>
+    <span className={hint ? "engine-issue" : ready ? "engine-available" : undefined} aria-live="polite">{t(label)}</span>
+    {hasDetails && <ChevronRight size={13} aria-hidden="true" />}
+  </>;
+  return <section className="engine-diagnostics-item" aria-label={name}>
+    {hasDetails ? <button type="button" className="engine-item-heading"
+      aria-expanded={expanded} aria-controls={expanded ? id : undefined}
+      aria-describedby={hint ? sharedHintId ?? id + "-hint" : undefined}
+      onClick={() => setExpanded(value => !value)}>{heading}</button>
+      : <div className="engine-item-heading">{heading}</div>}
+    {hint && !sharedHintId && <p className="engine-item-hint" id={id + "-hint"}>{t(hint)}</p>}
+    {hasDetails && expanded && <div className="engine-item-diagnostics" id={id}>
+      {engine && <div className="engine-item-flags">
+        <span>{t("top.engineExists")}<b>{t(engine.exists ? "top.yes" : "top.no")}</b></span>
+        <span>{t("top.engineCanStart")}<b>{t(engine.canStart ? "top.yes" : "top.no")}</b></span>
+      </div>}
+      {data.path && <dl className="engine-item-path"><dt>{t("top.enginePath")}</dt><dd>{displayPath(data.path)}</dd></dl>}
+      {data.detail && <pre className="engine-item-detail">{localizePipelineMessage(locale, data.detail)}</pre>}
+    </div>}
+  </section>;
+}
+
+function Diagnostics({ engines, model }: { engines: EngineStatus[]; model?: GeometryModelStatus }) {
+  const { t } = useI18n();
+  const id = useId();
+  const rows = engines.map(engine => ({ engine, status: engineStatus(engine) }));
+  const hints = rows.flatMap(({ status }) => status.hint ? [status.hint] : []);
+  const shared = hints.length > 1 && hints.every(hint => hint === hints[0]) ? hints[0] : undefined;
+  return <>
+    {shared && <p className="engine-item-hint" id={id}>{t(shared)}</p>}
+    {rows.map(({ engine, status }) => <DiagnosticRow key={engine.kind} data={engine} status={status}
+      sharedHintId={shared ? id : undefined} />)}
+    {model && <DiagnosticRow data={model} status={MODEL_STATUS[model.state]} />}
+  </>;
+}
 
 /** All coordinates are viewport pixels; returned sizes are pre-transform CSS pixels. */
 export function enginePanelLayout(
@@ -17,7 +94,7 @@ export function enginePanelLayout(
   scale = 1,
 ): CSSProperties {
   const zoom = Number.isFinite(scale) && scale > 0 ? scale : 1;
-  const width = Math.min(480, Math.max(0, viewport.width - 24) / zoom);
+  const width = Math.min(PANEL_WIDTH, Math.max(0, viewport.width - 24) / zoom);
   const left = Math.max(12, Math.min(anchor.right - width * zoom, viewport.width - width * zoom - 12));
   return {
     width,
@@ -27,7 +104,7 @@ export function enginePanelLayout(
 }
 
 export function EngineStatusPopover({ engines, model, onManage }: { engines: EngineStatus[]; model?: GeometryModelStatus; onManage?: () => void }) {
-  const { locale, t } = useI18n();
+  const { t } = useI18n();
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
@@ -38,13 +115,11 @@ export function EngineStatusPopover({ engines, model, onManage }: { engines: Eng
   const [layout, setLayout] = useState<CSSProperties>({});
   const id = useId();
   const modelIssue = model?.state === "invalid" || model?.state === "incomplete";
-  const modelLabel = model?.state === "deferred" ? t("geometry.runtime")
-    : model?.state === "checking" ? t("geometry.checkingResources") : model?.state === "incomplete" ? t("geometry.incomplete")
-    : t(model?.state === "ready" ? "top.modelReady" : model?.state === "invalid" ? "top.modelInvalid" : "top.modelNotConfigured");
   const coreIssueCount = engines.filter(engine => !engine.canStart).length;
   const issueCount = coreIssueCount + (modelIssue ? 1 : 0);
   const checking = engines.length === 0;
-  const summary = checking ? t("top.checkingEngines") : issueCount ? t("top.engineIssues", { count: issueCount }) : t("top.enginesReady");
+  const summary = checking ? t("top.checkingEngines") : issueCount === 1 ? t("top.engineIssue")
+    : issueCount ? t("top.engineIssues", { count: issueCount }) : t("top.enginesReady");
 
   const clearTimers = useCallback(() => {
     if (openTimer.current !== null) clearTimeout(openTimer.current);
@@ -132,27 +207,7 @@ export function EngineStatusPopover({ engines, model, onManage }: { engines: Eng
     {onManage && <span id={`${id}-shortcut`} className="visually-hidden">{t("parts.title")}</span>}
     {open ? <div ref={panel} id={id} className="engine-diagnostics-panel" role="region" aria-labelledby={`${id}-trigger`} tabIndex={0} style={layout}>
       <p className="engine-status-label">{summary}</p>
-      {!checking && <>{engines.map(engine => <section key={engine.kind} className="engine-diagnostics-item" aria-label={ENGINE_LABELS[engine.kind]}>
-        <div className="engine-item-heading">
-          <strong>{ENGINE_LABELS[engine.kind]}</strong>
-          <div className="engine-item-flags">
-            <span>{t("top.engineExists")}<b className={engine.exists ? "" : "engine-issue"}>{t(engine.exists ? "top.yes" : "top.no")}</b></span>
-            <span>{t("top.engineCanStart")}<b className={engine.canStart ? "engine-available" : "engine-issue"}>{t(engine.canStart ? "top.yes" : "top.no")}</b></span>
-          </div>
-        </div>
-        <dl className="engine-item-path"><dt>{t("top.enginePath")}</dt><dd>{displayPath(engine.path)}</dd></dl>
-        {engine.detail ? <pre className={`engine-item-detail${engine.canStart ? "" : " engine-issue"}`}>{localizePipelineMessage(locale, engine.detail)}</pre> : null}
-      </section>)}
-      {model ? <section className="engine-diagnostics-item" aria-label="MoGe-2">
-        <div className="engine-item-heading">
-          <strong>MoGe-2</strong>
-          <div className="engine-item-flags">
-            <span>{t("top.modelStatus")}<b className={model.state === "ready" ? "engine-available" : modelIssue ? "engine-issue" : ""} aria-live="polite">{modelLabel}</b></span>
-          </div>
-        </div>
-        {model.path ? <dl className="engine-item-path"><dt>{t("top.enginePath")}</dt><dd>{displayPath(model.path)}</dd></dl> : null}
-        {model.detail ? <pre className={`engine-item-detail${model.state === "invalid" ? " engine-issue" : ""}`}>{localizePipelineMessage(locale, model.detail)}</pre> : null}
-      </section> : null}</>}
+      {!checking && <Diagnostics engines={engines} model={model} />}
     </div> : null}
   </div>;
 }

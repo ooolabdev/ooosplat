@@ -48,17 +48,17 @@ const ENTRIES: &[Entry] = &[
     entry!(
         "flashsfm",
         "FlashSfM",
-        "0.1.0-cba6ac9",
-        "重建快，先看整体结构。",
-        "Fast reconstruction for a first look at the structure.",
+        "0.1.0-cba6ac9.2",
+        "重建速度快，适合快速验证。",
+        "Fast reconstruction for quick checks.",
         "Apache-2.0"
     ),
     entry!(
         "vggt-mu",
         "VGGT-μ + COLMAP",
         "1.0.0-2d751cf",
-        "少图定位快，注重结构。",
-        "Fast poses from a few photos, focused on structure.",
+        "少图重建快，适合素材较少的场景。",
+        "Fast reconstruction for small photo sets.",
         "MIT + DINOv3"
     ),
     entry!(
@@ -72,9 +72,9 @@ const ENTRIES: &[Entry] = &[
     entry!(
         "instantgs",
         "InstantGS",
-        "0.1.0-ead9118",
-        "训练快，先看整体效果。",
-        "Fast training for a first look at the model.",
+        "0.1.0-ead9118.2",
+        "训练速度快，适合快速预览效果。",
+        "Fast training for quick previews.",
         "Apache-2.0"
     ),
     entry!(
@@ -149,6 +149,41 @@ pub(super) fn packages() -> Result<Vec<Package>> {
         env!("OUT_DIR"),
         "/optional-engines.json"
     )))
+}
+
+// This allowlist is strictly for installations made by the previous release.
+// Never install an old archive, use it as a runtime, or select a pin supplied
+// by the desktop profile. Verification still checks the full payload.
+fn original_pins() -> &'static [Package] {
+    static ORIGINAL: std::sync::OnceLock<Vec<Package>> = std::sync::OnceLock::new();
+    ORIGINAL.get_or_init(|| {
+        serde_json::from_slice(include_bytes!(
+            "../../../config/optional-engines-legacy.json"
+        ))
+        .expect("embedded previous engine builds")
+    })
+}
+
+fn active_pin<'a>(root: &Path, current: &'a Package) -> &'a Package {
+    if let Some(old) = original_pins().iter().find(|old| old.id == current.id) {
+        if super::store::state(root, current).version.as_deref() == Some(&old.version) {
+            return old;
+        }
+    }
+    current
+}
+
+pub(super) fn active_packages(root: &Path) -> Result<Vec<Package>> {
+    Ok(packages()?
+        .iter()
+        .map(|p| active_pin(root, p).clone())
+        .collect())
+}
+
+pub(super) fn original(p: &Package) -> bool {
+    original_pins()
+        .iter()
+        .any(|old| old.id == p.id && old.version == p.version)
 }
 
 // These archives are data only. Keep them out of the executable component
@@ -248,12 +283,19 @@ pub(super) fn list(
         .map(|entry| {
             let id = entry.id;
             let package = packages.iter().find(|p| p.id == id);
-            let state = package.filter(|_| OPTIONAL.contains(&id)).map(|p| super::state(root, p)).unwrap_or_default();
+            let active = package.filter(|_| OPTIONAL.contains(&id)).map(|p| active_pin(root, p));
+            let state = active.map(|p| super::state(root, p)).unwrap_or_default();
             let hint = local_hint(id);
             let compatibility = hardware.check(id, None);
             let installed = state.installed || hint == Some("unverified");
             let invalid = state.invalid || hint == Some("invalid");
             let mut item = metadata(id);
+            let mut update_required = false;
+            if state.installed && active.is_some_and(original) {
+                let supported = hardware.cuda(None, id, true);
+                item["installedCompatibleGpus"] = json!(supported.compatible_gpus);
+                update_required = compatibility.allowed() && !supported.allowed();
+            }
             if matches!(id, "sam" | "dino") {
                 if let Some(version) = model(id).and_then(|m| m["version"].as_str()) {
                     item["version"] = json!(version);
@@ -262,6 +304,7 @@ pub(super) fn list(
             let bytes = crate::mask_models::model_bytes(id).unwrap_or_default();
             let usable = installed
                 && !invalid
+                && !update_required
                 && compatibility.allowed()
                 && (!ENGINES.contains(&id) || shared);
             let version = state.version.as_deref().or_else(|| {
@@ -274,6 +317,7 @@ pub(super) fn list(
             let attrs = json!({
                 "available": package.is_some() || !OPTIONAL.contains(&id),
                 "installed": installed,
+                "updateRequired": update_required,
                 "usable": usable,
                 "online": false,
                 "installedVersion": version,
@@ -293,6 +337,10 @@ pub(super) fn list(
         })
         .collect();
     let mut result = json!({"root":root,"freeBytes":free,"items":items});
+    // Also used by the offline scan, which replaces the settings snapshot.
+    if let Some(download) = crate::updates::bundled_component_download() {
+        result["bundledDownload"] = json!(download);
+    }
     if packages.iter().any(|p| MODELS.contains(&p.id.as_str())) {
         if let Ok(path) = crate::mask_models::root() {
             result["modelStorage"] = json!({
@@ -303,6 +351,22 @@ pub(super) fn list(
         }
     }
     result
+}
+
+/// Shared by offline CLI discovery, the connected CLI and the MCP catalogue.
+pub(crate) fn custom_materials() -> Value {
+    json!({
+        "inputs":["jpg","jpeg","png","photoDirectory","mp4","mov"],
+        "maxSources":4096,"additionalInputs":{"cli":"--add-input","mcp":"additionalInputs"},
+        "matchingDimensions":true,"perspectiveOnly":true,"uprightPhotos":true,
+        "verifiedCameraFor":["multipleDirectories","multipleVideos","mixedSources"],
+        "cameraEvidence":["model","sharedFocalLength"],"pngAlpha":"fullyOpaqueOnly",
+        "masks":false,"panorama":false,"insv":false,"geometryAssistance":false,
+        "importedReconstruction":false,"unsupportedAlternative":"standardPreset",
+        "viewCount":"photosAndSampledFrames",
+        "reconstruction":{"colmap":{"minimum":2},"flashsfm":{"minimum":3,"rgb8":true},
+            "vggt-mu":{"minimum":2,"maximum":32,"rgb8":true,"colmapGpu":true}}
+    })
 }
 
 pub(crate) fn discovery() -> Value {
@@ -316,7 +380,8 @@ pub(crate) fn discovery() -> Value {
         })
         .collect();
     json!({"items":items,"reconstruction":["colmap","flashsfm","vggt-mu"],"training":["brush","instantgs"],
-        "discover":"component list","requiresApproval":true,"ordinaryRgbOnly":true,"automaticAdoption":false})
+        "discover":"component list","requiresApproval":true,"ordinaryRgbOnly":true,"automaticAdoption":false,
+        "customMaterials":custom_materials()})
 }
 
 #[cfg(test)]

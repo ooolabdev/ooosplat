@@ -16,10 +16,10 @@ export const engineNames = {
 
 export const engineDescriptions: Record<Engine, [string, string]> = {
   colmap: ['重建较慢，定位精度优先', 'Slower reconstruction, precise camera positions'],
-  flashsfm: ['重建快，先看整体结构', 'Fast reconstruction for a first look at the structure'],
-  'vggt-mu': ['少图定位快，注重结构', 'Fast poses from a few photos, focused on structure'],
+  flashsfm: ['重建速度快，适合快速验证', 'Fast reconstruction for quick checks'],
+  'vggt-mu': ['少图重建快，适合素材较少的场景', 'Fast reconstruction for small photo sets'],
   brush: ['训练较慢，纹理细节优先', 'Slower training, finer texture detail'],
-  instantgs: ['训练快，先看整体效果', 'Fast training for a first look at the model'],
+  instantgs: ['训练速度快，适合快速预览效果', 'Fast training for quick previews'],
 };
 
 export interface EngineSettings {

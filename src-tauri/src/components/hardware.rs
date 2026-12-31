@@ -212,7 +212,7 @@ impl Snapshot {
 
     pub(crate) fn check(&self, id: &str, gpu: Option<&str>) -> Compatibility {
         match id {
-            "gpu-runtime" | "flashsfm" | "instantgs" | "vggt-mu" => self.cuda(gpu, id == "vggt-mu"),
+            "gpu-runtime" | "flashsfm" | "instantgs" | "vggt-mu" => self.cuda(gpu, id, false),
             "ffmpeg" | "colmap" | "brush" => self.core(id, gpu),
             "sam" | "dino" | "moge" => {
                 let bytes = if id == "moge" {

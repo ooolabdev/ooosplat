@@ -29,9 +29,8 @@ import { useEngineRun } from "./useEngineRun";
 import { useComponentRequests } from "./useComponentRequests";
 import { componentHardwareMessage, useOptionalComponents } from "../lib/optionalComponents";
 import { EngineSettingsPanel, engineInputMessage, GenerationBlockNotice, type ManageEngines } from "../components/EngineSettingsPanel";
-import { EngineContinuation } from "../components/EngineContinuation";
 import { customEngines, defaultEngines, engineNames, type EngineSettings } from "./engineSettings";
-import { componentBlock, draftEngineRequest, engineInputIssue, engineOrigin, enginesReady, hardwareBlock, requiredCoreReady, startEngineProject, type EngineRequest, type GenerationRequest } from "./engineProject";
+import { componentBlock, draftEngineRequest, engineInputIssue, continuationInputIssue, enginesReady, hardwareBlock, requiredCoreReady, startEngineProject, type GenerationRequest } from "./engineProject";
 import { RetrainDialog, type Retraining } from "../components/RetrainDialog";
 import { ProjectState } from "../components/ProjectState";
 import { activeExecution, agentParticipated, executionRecords, latestProjectOperations, projectExecutions, projectTasks } from "./executionHistory";
@@ -86,6 +85,8 @@ import { loadUiPreferences, saveUiPreferences } from "./uiPreferences";
 import { isRenameShortcut, useProjectAliases } from "./projectAliases";
 import { DEFAULT_APPEARANCE, useAppearance, type Appearance } from "./appearance";
 import { GenerationPreflightDialog, type PreflightSession, type VggtAdvice } from '../components/GenerationPreflightDialog';
+import { useEngineMaterials } from './useEngineMaterials';
+import { materialFrameCount } from './engineMaterials';
 import { GenerationGpuSelector, GenerationHardwarePanel, GenerationHardwareSection, capabilityReady, defaultDevice, deviceSelection, selectedDevice } from '../components/GenerationHardwarePanel';
 import { useGenerationHardware } from './useGenerationHardware';
 import { answerIsValid, collectPreflightQuestions,confirmedInputs, imageMatchingStrategy, insufficientImageGeneration, preflightSnapshot, projectionIdentity, resolvedProjection, type PreflightAnswers, type PreflightQuestion } from './generationPreflight';
@@ -654,7 +655,8 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE, initialProjects }:
     if (!settings || !customEngines(settings)) return true;
     const { catalog, loading, active } = componentsRef.current;
     return controlRevision != null && !loading && !active
-      && requiredCoreReady(settings, useAppStore.getState().engines, draft.inputType === 'video')
+      && requiredCoreReady(settings, useAppStore.getState().engines, draft.inputType === 'video'
+        || (draft.inputs?.mode === 'materials' && draft.inputs.items.some(i => i.source.kind === 'video')))
       && enginesReady(settings, catalog, hardware.deviceFor(draft));
   };
   const draftReady = (draft: TaskDraft) => customEngines(draft.engineSettings)
@@ -713,6 +715,8 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE, initialProjects }:
       }),
     }));
   }, [mutateTaskWorkspace]);
+
+  useEngineMaterials(drafts, preflight?.questions, updateDraft);
 
   const cancelPendingMaskPicker = useCallback(() => {
     const pending = pendingMaskPicker.current;
@@ -881,12 +885,15 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE, initialProjects }:
 
   function vggtEligibility({ draft }: PreflightQuestion): VggtAdvice {
     const engineSettings: EngineSettings = { ...customRecipe(draft), sfm: 'vggt-mu' };
-    const issue = engineInputIssue({ ...draft, engineSettings });
+    const current = drafts.find(item => item.id === draft.id);
+    const issue = engineInputIssue({ ...draft, engineMaterialCheck: current?.engineMaterialCheck, engineSettings });
+    if (issue === 'checking') return { state: 'checking' };
     if (issue) return { state: 'input', reason: engineInputMessage(locale, issue) };
     if (components.loading || components.active) return { state: 'checking' };
     const item = components.catalog?.items.find(item => item.id === 'vggt-mu');
     const device = hardware.deviceFor(draft);
     if (!item) return { state: 'device', reason: t(components.error ?? 'parts.catalogError') };
+    if (!device) return { state: 'device', reason: t('parts.gpuRequired') };
     const hardwareIssue = hardwareBlock(item, device);
     if (hardwareIssue) return { state: 'device', reason: componentHardwareMessage(item, locale, device, hardwareIssue) };
     const blocked = componentBlock(item, device);
@@ -2192,7 +2199,10 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE, initialProjects }:
     const inputAnalyses=selectedDraft.inputAnalyses
       ? Object.fromEntries(Object.entries(selectedDraft.inputAnalyses).map(([materialId,analysis])=>[materialId,{...analysis,plan:null}]))
       : selectedDraft.inputAnalyses;
-    updateDraft(selectedDraft.id, { quality, engineSettings, generationPolicyVersion:selectedDraft.generationPolicyVersion, inputs:selectedDraft.inputs?.mode==='materials'?{mode:'materials',items:selectedDraft.inputs.items.map(item=>({...item,frameRemovalFps:null}))}:selectedDraft.inputs, inputAnalyses, inputPlanning:true, frameSamplingRatio: null,frameSamplingFps:null,inputPlanningMaterialId:null, plan: null, estimate: null, error: null });
+    updateDraft(selectedDraft.id, { quality, engineSettings, generationPolicyVersion:selectedDraft.generationPolicyVersion,
+      ...(!selectedCustom && { inputs:selectedDraft.inputs?.mode==='materials'?{mode:'materials' as const,items:selectedDraft.inputs.items.map(item=>({...item,frameRemovalFps:null}))}:selectedDraft.inputs,
+        frameSamplingRatio: null, frameSamplingFps:null }),
+      inputAnalyses, inputPlanning:true, inputPlanningMaterialId:null, plan: null, estimate: null, error: null });
     if (selectedDraft.kind === "generation" && selectedDraft.inputPath && !selectedDraft.inputChecking) await analyze(selectedDraft.id, selectedDraft.inputPath, quality, selectedDraft.plannerEnabled, true);
     if (selectedDraft.kind === "reshoot" && selectedDraft.sourceProjectId && selectedDraft.inputPath && !selectedDraft.inputChecking) await analyzeReshoot(selectedDraft.id, selectedDraft.sourceProjectId, selectedDraft.inputPath, selectedDraft.inputType);
   };
@@ -2345,13 +2355,6 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE, initialProjects }:
     if (succeeded && nextIndex >= 0 && autoRunNextRef.current) await continueAutoQueue(nextIndex);
   }
 
-  const continueEngineProject = (request: EngineRequest) => {
-    if (!request.projectId || !request.fromArtifact || !claimRunGate()) return;
-    setAutoQueueEnabled(false);
-    queueIssueDraftIdRef.current = null;
-    setQueueInputNotice(null);
-    void runEngineProject(request);
-  };
 
   const generate = async (draftId = selectedDraft?.id) => {
     const draft = taskWorkspaceRef.current.drafts.find((item) => item.id === draftId);
@@ -3076,7 +3079,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE, initialProjects }:
   const selectedResult = selectedSharedTask
     ? taskProjectSummary(selectedSharedTask, selectedId ? catalog.get(selectedId) : null) : selectedProject;
   const retrainingValid = retraining && selectedId === retraining.projectId && retraining.revision === controlRevision
-    && !runBusy && (selectedResult?.adoptedArtifactId ?? null) === retraining.source.expectedArtifactId;
+    && desktop.writable && !runBusy && (selectedResult?.adoptedArtifactId ?? null) === retraining.source.expectedArtifactId;
   useEffect(() => {
     if (retraining && !retrainingValid) setRetraining(undefined);
   }, [retraining, retrainingValid]);
@@ -3133,14 +3136,15 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE, initialProjects }:
       ? () => void showProject(selectedResult, 'model') : undefined,
     onCheckOutput: selectedResult && !savedDetail?.imported && !revealingProjectId
       ? () => void showProject(selectedResult, 'output') : undefined,
-    onRetrain: selectedId && selectedResult?.finalPly && !agentParticipated(selectedRecords, selectedSharedTask ?? undefined)
+    onRetrain: selectedId && selectedResult?.finalPly && !savedDetail?.sourceProjectId
       && savedDetail && !savedDetail.imported && controlRevision != null && desktop.writable
-      ? (source, item) => setRetraining({
+      ? (source, item, parameters) => setRetraining({
         source, projectId: selectedId, revision: controlRevision, name: detailTitle, input: savedDetail.sourcePath,
         quality: item.trainingQuality ?? selectedResult.quality ?? selectedSharedTask?.quality ?? 'balanced',
         registeredImages: item.registeredImages ?? (!source.origin ? savedDetail.registeredImages : null),
-        parameters: item.engineParameters,
-        trainingSteps: item.manualGeneration ? item.trainingSteps : undefined,
+        parameters: item.engineParameters ?? (parameters?.max_resolution
+          ? { requestedMaxResolution: parameters.max_resolution } : undefined),
+        trainingSteps: item.trainingSteps ?? parameters?.training_steps,
         trainer: (item.engine ?? item.summary) === 'instantgs' ? 'instantgs' : 'brush',
         gpu: item.resolvedHardware?.selection ?? savedDetail.resolvedHardware?.selection ?? savedDetail.gpuSelection,
       }) : undefined,
@@ -3150,14 +3154,22 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE, initialProjects }:
       ? () => void stopDesktopExecution() : undefined,
     canDecide: !runBusy && controlRevision != null, onRefresh: refreshHistory,
     hasModel: !!selectedResult?.finalPly,
-    renderContinuation: (result, item) => {
-      const origin = engineOrigin(result, item);
-      if (!origin || origin.projectId !== selectedId || savedDetail?.project.id !== selectedId || !savedDetail
-        || savedDetail.imported || savedDetail.sourceProjectId || ['import', 'reshoot'].includes(savedDetail.project.taskKind ?? '')) return null;
-      return <EngineContinuation key={origin.fromArtifact} origin={origin} detail={savedDetail} count={item.frameCount}
-        disabled={runBusy || controlRevision == null} hardware={hardware.hardware} engines={store.engines}
-        onRefresh={hardware.refresh} onManage={manageEngines} onStart={continueEngineProject} />;
-    },
+    onContinue: selectedId && savedDetail && savedDetail.project.id === selectedId && !savedDetail.imported
+      && controlRevision != null && desktop.writable && !continuationInputIssue(savedDetail)
+      ? (source, item, sfm, training) => {
+        if (source.origin?.projectId !== selectedId || source.origin.fromArtifact !== item.artifactId) return;
+        setRetraining({
+          source, projectId: selectedId, revision: controlRevision, input: savedDetail.sourcePath,
+          name: detailTitle, quality: training?.trainingQuality ?? 'balanced',
+          frameCount: item.frameCount, registeredImages: item.registeredImages,
+          photos: savedDetail.inputType === 'images' || (!savedDetail.inputType && !/\.(mp4|mov)$/i.test(savedDetail.sourcePath)),
+          parameters: training?.engineParameters, trainingSteps: training?.trainingSteps,
+          trainer: (training?.engine ?? training?.summary) === 'instantgs' ? 'instantgs' : 'brush',
+          previousSfm: sfm,
+          gpu: training?.resolvedHardware?.selection ?? sfm?.resolvedHardware?.selection
+            ?? item.resolvedHardware?.selection ?? savedDetail.resolvedHardware?.selection ?? savedDetail.gpuSelection,
+        });
+      } : undefined,
   };
   const closeDialog = desktop.closeRequested && <DesktopExitDialog control={desktop} active={active} />;
   const chrome = currentWindowChrome();
@@ -3266,6 +3278,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE, initialProjects }:
             {selectedCustom ? <>
               <EngineSettingsPanel settings={selectedEngines} quality={selectedDraft.quality} onChange={changeEngines}
                 issue={engineInputIssue(selectedDraft)} onResetMatching={acceptEngineMatching}
+                frameCount={materialFrameCount(selectedDraft)} onPreset={() => void chooseQuality('balanced')}
                 components={components} device={selectedGenerationDevice}
                 disabled={selectedDraft.running || !desktop.writable} onManage={manageEngines} />
               {selectedDraft.geometryAssistanceEnabled && assistanceSwitch}
@@ -3289,7 +3302,7 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE, initialProjects }:
 
         {!selectedDraft.running && !runBusy && !!selectedDraft.inputPath && !selectedDraft.inputChecking
           && !selectedDraft.needsValidation && engineCheckComplete && overviewReady && desktop.writable &&
-          (selectedCustom || !selectedGenerationDevice) && <GenerationBlockNotice
+          !selectedGenerationDevice && !engineInputIssue(selectedDraft) && <GenerationBlockNotice
             settings={selectedCustom ? selectedEngines : undefined} components={components} device={selectedGenerationDevice}
             issue={engineInputIssue(selectedDraft)} disabled={runGateBusy || queueChecking || !!preflight}
             onPreset={() => void chooseQuality(engineInputIssue(selectedDraft) === 'mask' ? 'balanced' : selectedDraft.quality)}
@@ -3487,10 +3500,12 @@ export function App({ initialAppearance = DEFAULT_APPEARANCE, initialProjects }:
           if (!claimRunGate()) return;
           setRetraining(undefined);
           setAutoQueueEnabled(false);
+          queueIssueDraftIdRef.current = null;
+          setQueueInputNotice(null);
           void runEngineProject(request);
         }} />}
     {settingsStart && <SettingsDialog {...settingsStart} agentRemovalLocked={!desktop.writable} engines={store.engines} model={hardware.model}
-      componentDownload={updates.result?.componentDownload}
+      componentDownload={updates.result ? updates.result.componentDownload ?? null : undefined}
       agentMode={desktop.syncFailed || !desktop.snapshot ? 'unknown' : !desktop.snapshot.agent ? 'manual'
         : desktop.snapshot.connected ? 'connected' : desktop.snapshot.offline ? 'offline' : 'waiting'}
       appearance={appearance} preferences={telemetryPreferences} telemetryBusy={telemetryBusy} showRuntimePanel={uiPreferences.showRuntimePanel} onTelemetryChange={(enabled) => void changeTelemetryConsent(enabled)} onRuntimePanelChange={changeRuntimePanelPreference} onClose={closeSettings} updatePanel={<UpdateSettingsRow result={updates.result} busy={updates.busy} failed={updates.failed} cooldownSeconds={updates.cooldownSeconds} onCheck={() => void checkUpdatesManually()} />} onHardwareSaved={hardware.adoptHardware} />}

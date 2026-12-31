@@ -102,17 +102,7 @@ pub(crate) async fn project_step_results(
             .await
             .unwrap_or_default()
     };
-    let list = state.operations.artifacts.list(Some(project_id)).await?;
-    let results = list["artifacts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|a| {
-            serde_json::json!({"id":a["id"],"operationId":a["operationId"],"stage":a["stage"],
-            "status":a["status"],"revision":a["revision"],"bytes":a["content"]["bytes"],
-            "files":a["content"]["files"],"output":a["sourceOutput"],"dependencies":a["dependencies"]})
-        })
-        .collect::<Vec<_>>();
+    let results = state.operations.artifacts.desktop_steps(project_id).await?;
     Ok(
         serde_json::json!({"projectId":project_id,"activeModel":metadata.adopted_artifact_id(),"results":results,
             "previewHistoryArtifactIds":history,"canRetrainOriginal":original.is_some(),"originalInstantgs":original}),

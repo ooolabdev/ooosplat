@@ -47,8 +47,8 @@ export interface ProjectHistoryProps {
   onPreview?: (historyArtifactId?: string) => void;
   onLocateModel?: () => void;
   onCheckOutput?: () => void;
-  onRetrain?: (source: TrainingSource, record: ExecutionRecord) => void;
-  renderContinuation?: (result: StepResult, item: ExecutionRecord) => ReactNode;
+  onRetrain?: (source: TrainingSource, record: ExecutionRecord, parameters?: TimelineStep['parameters']) => void;
+  onContinue?: (source: TrainingSource, record: ExecutionRecord, sfm?: ExecutionRecord | null, training?: ExecutionRecord | null) => void;
   onCancel?: () => void;
   onRefresh: () => void;
 }
@@ -191,7 +191,7 @@ export function StepTimeline({ steps, selected, onSelect, history, video, render
       {steps.map((step, index) => {
         const item = step.record;
         const { rail, preview, source } = training[index];
-        const again = source && history?.onRetrain && canDecide && hasModel && !busy;
+        const again = source && canDecide && !busy && (source.continuation ? history?.onContinue : hasModel && history?.onRetrain);
         const title = labels.title(step);
         if (!item || step.status === 'pending') return <li className="pending" key={step.key} data-stage={step.stage}>
           <span /><button type="button" disabled aria-label={`${title}, ${t('step.pending')}`}><b>{title}</b></button>
@@ -249,8 +249,15 @@ export function StepTimeline({ steps, selected, onSelect, history, video, render
             <span className={percent ? 'stage-percentage' : 'step-duration'} title={estimate} aria-label={estimate}>{metric}</span>
             <ChevronRight className="execution-arrow" size={13} aria-hidden="true" />
           </button>
-          {again && <button type="button" className="step-retrain"
-            onClick={() => history.onRetrain?.(source, item)}>{locale === 'zh-CN' ? '再次训练' : 'Train again'}</button>}
+          {again && <button type="button" className="step-retrain" aria-haspopup="dialog"
+            data-action={source.continuation ?? 'retrain'}
+            onClick={() => source.continuation
+              ? history?.onContinue?.(source, item, training[index].previousSfm, training[index].previousTraining)
+              : history?.onRetrain?.(source, item, step.parameters)}>
+            {source.continuation === 'extract' ? (locale === 'zh-CN' ? '继续重建' : 'Reconstruct')
+              : source.continuation === 'sfm' ? (locale === 'zh-CN' ? '继续训练' : 'Train')
+                : (locale === 'zh-CN' ? '再次训练' : 'Train again')}
+          </button>}
           {open && <div className="one-step execution-details" role="region" aria-label={title}>
             {renderStep?.(selected) ?? <StepFacts step={selected} />}
             <div className="step-head">
@@ -285,8 +292,6 @@ export function StepTimeline({ steps, selected, onSelect, history, video, render
                 </button>}
             </div>}
             {result && !item.manualGeneration && !(preview && item.source === 'gui') && actions(result, title)}
-            {result && !(item.manualGeneration && hasModel) && !(result.status === 'candidate' && versions?.results.some(other =>
-              other.stage === result.stage && other.status === 'adopted')) && history?.renderContinuation?.(result, item)}
             {item.output && !item.manualGeneration && <div className="execution-output" title={displayPath(item.output)}>
               <span>{t('history.result')}</span><span>{displayPath(item.output)}</span>
               {item.fileSize != null ? <span>{taskFormatBytes(item.fileSize, locale)}</span> : result && (

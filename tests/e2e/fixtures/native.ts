@@ -7,6 +7,7 @@ import path from 'node:path';
 import { stageBundledResources } from './bundled-resources';
 
 export interface Media {
+  focalMm?: number;
   name: string; kind: 'images' | 'video'; count?: number; width?: number; height?: number;
   portrait?: boolean; alpha?: boolean; transparent?: boolean; erp?: boolean; fps?: number;
   duration?: number; timestamps?: number[]; reportedFrameCount?: number; missingFrames?: number[]; jpeg?: boolean; mismatchedDimensions?: boolean;

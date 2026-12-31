@@ -28,6 +28,12 @@ struct Manifest {
     component_downloads: serde_json::Value,
 }
 
+impl Manifest {
+    fn component_entry(&self, platform: &str, catalog: &str) -> Option<&serde_json::Value> {
+        self.component_downloads.get(platform)?.get(catalog)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ComponentDownload {
@@ -36,14 +42,26 @@ pub(crate) struct ComponentDownload {
 }
 
 fn component_download(
-    manifest: &Manifest,
+    manifest: Option<&Manifest>,
     platform: &str,
     catalog_id: &str,
 ) -> Option<ComponentDownload> {
-    let raw = manifest
-        .component_downloads
-        .get(platform)?
-        .get(catalog_id)?;
+    let bundled;
+    // An explicit entry, even null or invalid, overrides the bundled link.
+    // A server that only publishes app updates cannot hide a matching bundle.
+    let raw = match manifest.and_then(|m| m.component_entry(platform, catalog_id)) {
+        Some(entry) => entry,
+        None => {
+            bundled = serde_json::from_slice::<serde_json::Value>(include_bytes!(
+                "../../config/component-downloads.json"
+            ))
+            .ok()?;
+            bundled
+                .get("componentDownloads")?
+                .get(platform)?
+                .get(catalog_id)?
+        }
+    };
     let share: ComponentDownload = serde_json::from_value(raw.clone()).ok()?;
     // Check the original spelling, not a URL normalized by the browser.
     let token = share.quark.strip_prefix("https://pan.quark.cn/s/")?;
@@ -53,8 +71,8 @@ fn component_download(
     if !valid(token, 128)
         || share.quark_code.as_deref().is_some_and(|s| !valid(s, 16))
         || manifest
-            .releases
-            .values()
+            .into_iter()
+            .flat_map(|m| m.releases.values())
             .filter_map(|release| release.downloads.quark.as_deref().and_then(safe_https_url))
             .any(|url| {
                 // The app link can carry a query, fragment or trailing slash.
@@ -65,6 +83,14 @@ fn component_download(
         return None;
     }
     Some(share)
+}
+
+pub(crate) fn bundled_component_download() -> Option<ComponentDownload> {
+    component_download(
+        None,
+        &platform_key(std::env::consts::OS, std::env::consts::ARCH),
+        &crate::components::catalog_id()?,
+    )
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -279,7 +305,7 @@ fn evaluate(
         checked_at: cache.checked_at,
         from_cache,
         component_download: crate::components::catalog_id()
-            .and_then(|id| component_download(&cache.manifest, platform, &id)),
+            .and_then(|id| component_download(Some(&cache.manifest), platform, &id)),
     })
 }
 
@@ -290,16 +316,36 @@ fn cache_is_fresh(cache: &CachedManifest, now: DateTime<Utc>) -> bool {
 }
 
 impl UpdateService {
+    async fn state_with_cache(&self) -> tokio::sync::MutexGuard<'_, CheckState> {
+        let mut state = self.state.lock().await;
+        if !state.cache_loaded {
+            state.cache_loaded = true;
+            if let Some(path) = &self.cache_path {
+                state.cache = read_cache(path).await;
+            }
+        }
+        state
+    }
+
     pub(crate) async fn cached_component_download(&self) -> Option<ComponentDownload> {
-        let state = self.state.lock().await;
-        let cache = state.cache.as_ref()?;
-        if !cache_is_fresh(cache, Utc::now()) {
+        // The user can open settings before the startup update request runs.
+        // Consult persisted withdrawals even in that case; do not start a fetch.
+        let state = self.state_with_cache().await;
+        let id = crate::components::catalog_id()?;
+        // Never bring back a withdrawn or replaced URL after its override expires.
+        if state.cache.as_ref().is_some_and(|cache| {
+            !cache_is_fresh(cache, Utc::now())
+                && cache
+                    .manifest
+                    .component_entry(&self.platform, &id)
+                    .is_some()
+        }) {
             return None;
         }
         component_download(
-            &cache.manifest,
+            state.cache.as_ref().map(|cache| &cache.manifest),
             &self.platform,
-            &crate::components::catalog_id()?,
+            &id,
         )
     }
 
@@ -316,18 +362,12 @@ impl UpdateService {
                 release: None,
                 checked_at: Utc::now(),
                 from_cache: false,
-                component_download: None,
+                component_download: bundled_component_download(),
             });
         }
         // Only this service is serialized. No pipeline, preview, or telemetry lock is held.
         // Callers waiting on an in-flight request reuse its result via the cooldown.
-        let mut state = self.state.lock().await;
-        if !state.cache_loaded {
-            state.cache_loaded = true;
-            if let Some(path) = &self.cache_path {
-                state.cache = read_cache(path).await;
-            }
-        }
+        let mut state = self.state_with_cache().await;
         if !force {
             if let Some(cache) = &state.cache {
                 if cache_is_fresh(cache, Utc::now()) {

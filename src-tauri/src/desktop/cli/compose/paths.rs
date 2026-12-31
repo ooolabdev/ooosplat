@@ -28,23 +28,45 @@ pub(super) fn same_source(input: &Path, other: &Path) -> Result<bool> {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Source {
+pub(in crate::desktop::cli) struct Source {
     pub(super) video: bool,
-    identity: String,
+    identities: Vec<String>,
 }
 
 impl Source {
     // Per-file grants and image-set membership can involve thousands of
     // filesystem calls. Keep them off the desktop's async executor.
+    #[cfg(test)]
     pub(super) async fn inspect(input: &Path, access: Option<&InvocationAccess>) -> Result<Self> {
-        let input = input.to_owned();
+        Self::inspect_all(input, &[], access).await
+    }
+
+    pub(in crate::desktop::cli) async fn inspect_all(
+        input: &Path,
+        additional: &[PathBuf],
+        access: Option<&InvocationAccess>,
+    ) -> Result<Self> {
+        if additional.len() >= 4096 {
+            return Err(invalid("单次最多提交 4096 份素材"));
+        }
+        let paths = std::iter::once(input.to_owned())
+            .chain(additional.iter().cloned())
+            .collect::<Vec<_>>();
         let access = access.cloned();
         crate::presets::spawn_pipeline_blocking(move || {
-            let video = authorize(&input, access.as_ref())?;
-            Ok(Self {
-                video,
-                identity: video::panorama::source_identity(&input)?,
-            })
+            let mut video = false;
+            let mut identities = Vec::with_capacity(paths.len());
+            for path in &paths {
+                video |= authorize(path, access.as_ref())?;
+                if paths.len() == 1 && !video && !path.is_dir() {
+                    return Err(ServiceError::new(
+                        "INSUFFICIENT_IMAGES",
+                        "请选择至少两张照片",
+                    ));
+                }
+                identities.push(video::panorama::source_identity(path)?);
+            }
+            Ok(Self { video, identities })
         })
         .await
         .map_err(|error| ServiceError::new("TASK_ERROR", error.to_string()))?
@@ -72,7 +94,11 @@ pub(super) fn authorize(input: &Path, access: Option<&InvocationAccess>) -> Resu
         };
     }
     if !input.is_dir() {
-        return Err(admission::unsupported());
+        return if input.is_file() && video::is_image_file(input) {
+            Ok(false)
+        } else {
+            Err(admission::unsupported())
+        };
     }
     // The artifact store fingerprints the entire source. Do not let an
     // unselected subdirectory or a mask become part of that capture.
@@ -95,7 +121,11 @@ pub(super) fn authorize(input: &Path, access: Option<&InvocationAccess>) -> Resu
 
 /// Existing projects stay anchored to their registered directory, even when
 /// the desktop preference for *new* projects changes between runs.
-pub(super) async fn registered(id: Uuid, input: &Path, expected: Option<Uuid>) -> Result<PathBuf> {
+pub(super) async fn registered(
+    id: Uuid,
+    input: &Path,
+    expected: Option<Option<Uuid>>,
+) -> Result<PathBuf> {
     let path = catalog::registered_project_path(id).await?;
     if path.file_name().is_none() {
         return Err(denied());
@@ -210,7 +240,7 @@ impl Project {
         Ok(())
     }
 
-    pub(super) async fn verify(&self, input: &Path, expected: Option<Uuid>) -> Result<()> {
+    pub(super) async fn verify(&self, input: &Path, expected: Option<Option<Uuid>>) -> Result<()> {
         if registered(self.id, input, expected).await? != self.root {
             return Err(projects::mismatch());
         }

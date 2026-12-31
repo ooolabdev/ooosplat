@@ -19,6 +19,8 @@ export interface DesktopOperation {
   publicationStartedAt?: string | null;
   trainingSteps?: number | null;
   trainingQuality?: import('../types/pipeline').Quality | null;
+  sfmQuality?: import('../types/pipeline').Quality | null;
+  matching?: import('../types/pipeline').ImageMatchingStrategy | null;
   registeredImages?: number | null;
   frameCount?: number | null;
   samplingFps?: number | null;
@@ -56,6 +58,7 @@ export interface DesktopSnapshot {
 }
 
 export interface StepResult {
+  reusable?: boolean;
   id: string; operationId: string; stage: string;
   dependencies?: string[];
   status: 'candidate' | 'adopted' | 'superseded' | 'rejected' | 'invalidated';

@@ -9,7 +9,7 @@ use crate::{
 pub(super) fn unsupported() -> ServiceError {
     ServiceError::new(
         "UNSUPPORTED_INPUT",
-        "可选引擎只接受单个普通视频或单目录透视照片，不支持全景、INSV、Alpha 或遮罩",
+        "自定义档只接受相机参数兼容的普通视频和照片，全景、INSV、透明背景或遮罩请使用预设档位",
     )
 }
 
@@ -39,18 +39,21 @@ impl EngineProject {
             .clone()
             .with_cancel(permit.token());
         store.check_destination(&probe)?;
-        let raw = if self.from_artifact.is_some() {
-            Path::new("")
+        if self.from_artifact.is_some() {
+            store
+                .check_step_paths(Path::new(""), &probe, self.project_id)
+                .await?;
         } else {
-            self.input.as_path()
-        };
-        if store
-            .check_step_paths(raw, &probe, self.project_id)
-            .await?
-            .is_some()
-        {
-            // A delivery or private snapshot cannot be reintroduced as new media.
-            return Err(projects::mismatch());
+            // The probe lives under the checked project root. Validate every
+            // input and the output boundary in one catalogue read.
+            store
+                .check_raw_sources(
+                    &self.input,
+                    &self.additional_inputs,
+                    &probe,
+                    self.project_id,
+                )
+                .await?;
         }
         caller.check(service, permit)?;
         let input = match self.from_artifact {
@@ -63,7 +66,7 @@ impl EngineProject {
         // A missing upstream engine must not hide a bad downstream recipe.
         // Keep grants, source and artifact checks ahead of parameter diagnostics.
         self.validate_stage_options(first)?;
-        if first == Stage::Extract && !engines.ffmpeg.is_file() {
+        if first == Stage::Extract && video && !engines.ffmpeg.is_file() {
             return Err(SplatError::EngineMissing(engines.ffmpeg.display().to_string()).into());
         }
         self.select_gpu(engines, first).await?;
@@ -128,7 +131,13 @@ impl EngineProject {
                     ));
                 }
                 caller.check(service, permit)?;
-                let metadata = step_projects::create(id, &self.name, &self.input).await?;
+                let metadata = step_projects::create_materials(
+                    id,
+                    &self.name,
+                    &self.input,
+                    &self.additional_inputs,
+                )
+                .await?;
                 service.control.catalog_changed();
                 (metadata.project_path, Some(settings.projects_root))
             }
@@ -174,7 +183,61 @@ impl EngineProject {
         video: bool,
         first: Stage,
     ) -> Result<()> {
-        if video {
+        if !self.additional_inputs.is_empty() || (!video && self.from_artifact.is_some()) {
+            let paths: Vec<_> = std::iter::once(self.input.clone())
+                .chain(self.additional_inputs.iter().cloned())
+                .collect();
+            let batch = steps::materials::Batch::inspect(
+                &paths,
+                engines,
+                permit.process(),
+                self.sampling_quality.unwrap_or(self.quality),
+                self.policy().policy()?,
+                &self.frame_removal_fps,
+            )
+            .await?;
+            if first == Stage::Extract {
+                let count = batch.count;
+                let minimum = if self.sfm == Sfm::Flash { 3 } else { 2 };
+                if count < minimum {
+                    return Err(ServiceError::new(
+                        "INSUFFICIENT_IMAGES",
+                        format!("该重建引擎至少需要 {minimum} 张画面"),
+                    ));
+                }
+                if self.sfm == Sfm::VggtMu && count > 32 {
+                    return Err(ServiceError::new(
+                        "UNSUPPORTED_INPUT",
+                        format!("当前共 {count} 张画面，VGGT-μ 最多支持 32 张，请改用 COLMAP"),
+                    ));
+                }
+                if self.sfm != Sfm::Colmap && !batch.rgb8 {
+                    return Err(ServiceError::new(
+                        "UNSUPPORTED_INPUT",
+                        "该组件仅支持 8 位 RGB 图像，请改用 COLMAP",
+                    ));
+                }
+                if self.trainer == Trainer::Instantgs && !batch.rgb {
+                    return Err(ServiceError::new(
+                        "UNSUPPORTED_INPUT",
+                        "InstantGS 只支持 RGB 图像，请改用 Brush",
+                    ));
+                }
+                if !video && count < 30 && !self.accept_small_image_warning {
+                    return Err(SplatError::SmallImageSet {
+                        images: count as u64,
+                        vggt_candidate: self.sfm != Sfm::VggtMu && batch.rgb8,
+                    }
+                    .into());
+                }
+                if !video && count > 100 && self.sfm == Sfm::Colmap && self.matching.is_none() {
+                    return Err(ServiceError::new(
+                        "CONFIRMATION_REQUIRED",
+                        "超过 100 张照片，请指定匹配方式",
+                    ));
+                }
+            }
+        } else if video {
             let (info, metadata) = ffprobe::probe_video_metadata(
                 &engines.ffprobe,
                 &self.input,
@@ -185,22 +248,6 @@ impl EngineProject {
             self.check_video(&info, &metadata, first)?;
         } else if self.frame_sampling_fps.is_some() {
             return Err(invalid("照片项目不接受视频抽帧帧率"));
-        } else if self.from_artifact.is_some() {
-            // A prepared snapshot may have lost the original alpha or
-            // projection metadata. Check the actual source on resume too.
-            let path = self.input.clone();
-            let scan = crate::presets::spawn_pipeline_blocking(move || {
-                video::image_projection::analyze(&path)
-            })
-            .await
-            .map_err(|error| ServiceError::new("TASK_ERROR", error.to_string()))??;
-            if scan.info.has_alpha
-                || scan.detection.requires_choice
-                || scan.detection.unsupported
-                || scan.images.iter().any(|image| image.complete_erp)
-            {
-                return Err(unsupported());
-            }
         }
         Ok(())
     }
@@ -211,33 +258,7 @@ impl EngineProject {
         metadata: &Value,
         first: Stage,
     ) -> Result<()> {
-        let detection = panorama::detect_metadata(
-            metadata,
-            info,
-            self.input
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("mp4")),
-        );
-        let spherical = metadata["streams"][0]["side_data_list"]
-            .as_array()
-            .is_some_and(|entries| {
-                entries.iter().any(|item| {
-                    item["side_data_type"]
-                        .as_str()
-                        .is_some_and(|tag| tag.contains("Spherical"))
-                })
-            });
-        if info.has_alpha
-            || info.pixel_format.is_empty()
-            || spherical
-            || detection.insv_model.is_some()
-            || detection.unsupported
-            || detection.confirmed_erp
-            || detection.requires_choice
-            || info.width == info.height.saturating_mul(2)
-        {
-            return Err(unsupported());
-        }
+        steps::materials::verify_video(&self.input, info, metadata)?;
         if first == Stage::Extract {
             let count = self
                 .policy()
@@ -282,13 +303,18 @@ pub(super) async fn check_training_colors(input: &Path, permit: &Permit) -> Resu
             if cancel.is_cancelled() {
                 return Err(SplatError::Cancelled.into());
             }
-            let mut reader = ImageReader::open(path)?.with_guessed_format()?;
+            let mut reader = ImageReader::open(&path)?.with_guessed_format()?;
             let mut limits = image::Limits::default();
             limits.max_alloc = Some(panorama::MAX_DECODE_BYTES);
             reader.limits(limits);
             let decoder = reader.into_decoder().map_err(|_| unsupported())?;
-            if !matches!(decoder.color_type(), ColorType::Rgb8 | ColorType::Rgb16)
-                || decoder.total_bytes() > panorama::MAX_DECODE_BYTES
+            if decoder.color_type().has_alpha() {
+                steps::materials::plain_photo(&path, &cancel)?;
+            }
+            if !matches!(
+                decoder.color_type(),
+                ColorType::Rgb8 | ColorType::Rgb16 | ColorType::Rgba8 | ColorType::Rgba16
+            ) || decoder.total_bytes() > panorama::MAX_DECODE_BYTES
             {
                 return Err(ServiceError::new(
                     "UNSUPPORTED_INPUT",

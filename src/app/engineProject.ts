@@ -6,6 +6,7 @@ import type { StepResult } from '../lib/desktopControl';
 import type { ExecutionRecord } from './executionHistory';
 import type { EngineStatus, GpuDeviceOption, ImageMatchingStrategy, ProjectTaskDetail, Quality, VideoInfo } from '../types/pipeline';
 import type { TaskDraft } from './taskWorkspace';
+import { batchInput, checkedMaterials, materialCheckNeeded, materialSources } from './engineMaterials';
 import { resolvedProjection, type PreflightAnswers } from './generationPreflight';
 import {
   argumentIssue, argumentValue, customEngines, engineArguments, engineNames, qualityEngine, requiredComponents, sfmEngines,
@@ -22,6 +23,9 @@ export interface EngineOrigin {
 export interface EngineRequest extends Pick<EngineSettings, 'sfm' | 'trainer'> {
   name: string;
   input: string;
+  additionalInputs?: string[];
+  frameRemovalFps?: Array<number | null>;
+  samplingQuality?: Quality;
   quality: Quality;
   sfmQuality?: Quality;
   sfmArgs?: string;
@@ -35,7 +39,7 @@ export interface EngineRequest extends Pick<EngineSettings, 'sfm' | 'trainer'> {
   frameSamplingFps?: number;
   projectId?: string;
   fromArtifact?: string;
-  expectedArtifactId?: string;
+  expectedArtifactId?: string | null;
 }
 
 export interface OriginalTrainingRequest {
@@ -55,6 +59,7 @@ export const absoluteInput = (path?: string | null): path is string =>
   !!path && /^(?:[a-z]:[\\/]|\\\\[^\\]+\\|\/)/i.test(path) && !path.includes('\0');
 
 export function engineOrigin(result: StepResult, record: Pick<ExecutionRecord, 'operationId' | 'projectId' | 'artifactId' | 'status' | 'summary' | 'engine'>): EngineOrigin | null {
+  if (result.reusable === false) return null;
   if (!record.projectId || !record.operationId || record.status !== 'completed'
     || result.operationId !== record.operationId || result.id !== record.artifactId || !result.id
     || !['candidate', 'adopted'].includes(result.status)) return null;
@@ -82,10 +87,11 @@ export function continuationInputIssue(detail: ProjectTaskDetail) {
   if (detail.geometryAssistanceEffective || detail.generationPolicy?.geometryAssistanceEnabled) return 'geometry';
   const saved = detail.inputs;
   if (saved?.importedReconstruction || saved?.request.mode === 'colmap') return 'colmap';
-  if (saved && (saved.request.items.length !== 1 || saved.sources.length > 1)) return 'multiple';
+  if (saved && saved.request.items.some(i => i.masks?.foreground || i.masks?.background)) return 'mask';
+  if (saved?.sources.some(s => s.projection === 'equirectangular' || panoramicVideo(s.video))) return 'panorama';
+  if (saved?.sources.some(s => s.video?.hasAlpha)) return 'alpha';
   const item = saved?.request.items[0];
   const source = saved?.sources[0];
-  if (item?.source.kind === 'images') return 'looseImages';
   if (!absoluteInput(detail.sourcePath)) return 'path';
   if (/\.insv$/i.test(detail.sourcePath)) return 'insv';
   if ([detail.inputProjection, detail.videoProjection, item?.projection, source?.projection].includes('equirectangular')
@@ -102,22 +108,40 @@ export function engineInputIssue(draft: TaskDraft) {
   if (draft.geometryAssistanceEnabled) return 'geometry';
   if (draft.inputs?.mode === 'colmap' || draft.colmapDiscovery) return 'colmap';
   const items = draft.inputs?.items;
-  if (items && items.length > 1) return 'multiple';
-  const item = items?.[0];
-  if (item?.source.kind === 'images') return 'looseImages';
-  const path = item?.source.path ?? draft.inputPath;
-  if (!path) return null;
-  if (!absoluteInput(path) || path !== draft.inputPath) return 'path';
-  const analysis = item ? draft.inputAnalyses?.[item.id] : undefined;
-  const detection = analysis?.projectionDetection ?? draft.projectionDetection;
-  if (/\.insv$/i.test(path) || detection?.insvModel) return 'insv';
-  if (detection?.confirmedErp || detection?.unsupported || detection?.requiresChoice || panoramicVideo(analysis?.video ?? draft.video)
-    || (item?.projection ?? resolvedProjection(draft)) === 'equirectangular') return 'panorama';
-  if (item?.masks?.background || item?.masks?.foreground || analysis?.masks?.background || analysis?.masks?.foreground) return 'mask';
-  if (analysis?.imageSequence?.hasAlpha || analysis?.video?.hasAlpha || draft.video?.hasAlpha || draft.imageSequence?.hasAlpha) return 'alpha';
-  if (settings.sfm !== 'colmap' && item?.source.kind === 'imageFolder' && item.imageMatchingStrategy === 'sequential') return 'matching';
-  return engineCountIssue(settings.sfm, analysis?.imageSequence?.imageCount ?? draft.imageSequence?.imageCount
-    ?? analysis?.plan?.estimatedFrames ?? draft.plan?.estimatedFrames);
+  const paths = materialSources(draft);
+  if (!paths.length) return null;
+  if (paths.some(path => !absoluteInput(path)) || paths[0] !== draft.inputPath) return 'path';
+  if (paths.some(path => /\.insv$/i.test(path))) return 'insv';
+  if (new Set(paths).size !== paths.length) return 'duplicate';
+  const dimensions = new Set<string>();
+  let count = 0;
+  for (const item of items ?? []) {
+    const analysis = draft.inputAnalyses?.[item.id];
+    const detection = analysis?.projectionDetection;
+    if (detection?.insvModel) return 'insv';
+    if (detection?.confirmedErp || detection?.unsupported || detection?.requiresChoice
+      || panoramicVideo(analysis?.video) || item.projection === 'equirectangular') return 'panorama';
+    if (item.masks?.foreground || item.masks?.background || analysis?.masks?.background || analysis?.masks?.foreground) return 'mask';
+    if (analysis?.video?.hasAlpha) return 'alpha';
+    if (settings.sfm !== 'colmap' && item.source.kind !== 'video' && item.imageMatchingStrategy === 'sequential') return 'matching';
+    for (const [width, height] of analysis?.dimensions ?? []) dimensions.add(width + 'x' + height);
+    count += analysis?.imageSequence?.imageCount ?? analysis?.plan?.estimatedFrames ?? 0;
+  }
+  if (dimensions.size > 1) return 'camera';
+  const detection = draft.projectionDetection;
+  if (detection?.insvModel) return 'insv';
+  if (detection?.confirmedErp || detection?.unsupported || detection?.requiresChoice || panoramicVideo(draft.video)
+    || resolvedProjection(draft) === 'equirectangular') return 'panorama';
+  if (draft.video?.hasAlpha) return 'alpha';
+  if (materialCheckNeeded(draft)) {
+    const checked = checkedMaterials(draft);
+    if (!checked) return 'checking';
+    if (checked.issue) return checked.issue;
+    if (checked.rgb8 === false && settings.sfm !== 'colmap') return 'rgb8';
+    if (checked.rgb === false && settings.trainer === 'instantgs') return 'rgbTraining';
+    return engineCountIssue(settings.sfm, checked.frameCount);
+  }
+  return engineCountIssue(settings.sfm, count || (draft.imageSequence?.imageCount ?? draft.plan?.estimatedFrames));
 }
 
 export function customRecipeIssue(settings: EngineSettings, trainingOnly = false) {
@@ -168,6 +192,10 @@ export function componentBlock(item: ComponentItem | undefined, device?: EngineD
   const block = hardwareBlock(item, device);
   if (block || !item) return block;
   if (item.invalid) return 'parts.needsRepair';
+  const gpu = typeof device === 'string' ? device : device?.localDeviceId;
+  if (item.updateRequired || (gpu && item.installedCompatibleGpus && !item.installedCompatibleGpus.includes(gpu))) {
+    return 'parts.updateRequired';
+  }
   if (!item.installed) return item.available ? 'parts.notAdded' : 'parts.unreleased';
   if (item.usable === false) return 'parts.needsDependencies';
   return null;
@@ -212,7 +240,21 @@ export function draftEngineRequest(draft: TaskDraft, name: string, gpu: string, 
   const request = buildEngineRequest(draft.engineSettings, draft.inputPath, name, draft.quality, gpu);
   request.projectsRoot = projectsRoot;
   const item = draft.inputs?.mode === 'materials' ? draft.inputs.items[0] : undefined;
-  if (draft.inputType === 'video') {
+  const batch = batchInput(draft);
+  if (batch.additionalInputs.length) {
+    request.additionalInputs = batch.additionalInputs;
+    // The draft's frame plan must not change when a downstream engine's
+    // independent quality preset is changed after inspecting the sources.
+    if (draft.inputs?.mode === 'materials' && draft.inputs.items.some(i => i.source.kind === 'video')) {
+      request.samplingQuality = batch.quality;
+    }
+    if (batch.frameRemovalFps.some(fps => fps != null)) request.frameRemovalFps = batch.frameRemovalFps;
+    if (request.sfm === 'colmap') {
+      const items = draft.inputs?.mode === 'materials' ? draft.inputs.items : [];
+      request.matching = items.every(item => item.source.kind === 'video' || item.imageMatchingStrategy === 'sequential') ? 'sequential' : 'exhaustive';
+    }
+    if (answers[draft.id + ':smallImages'] === 'accepted') request.acceptSmallImageWarning = true;
+  } else if (draft.inputType === 'video') {
     const analysis = item && draft.inputAnalyses?.[item.id];
     const fps = analysis?.video?.fps ?? draft.video?.fps;
     const target = item?.frameRemovalFps != null && fps != null ? fps - item.frameRemovalFps

@@ -37,7 +37,7 @@ pub(super) async fn publish_expected(
     service: &TaskService,
     permit: &Permit,
     project_id: Uuid,
-    expected: Option<Uuid>,
+    expected: Option<Option<Uuid>>,
     result: Value,
 ) -> Result<Value> {
     publish_with(

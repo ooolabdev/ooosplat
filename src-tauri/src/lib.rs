@@ -219,6 +219,7 @@ pub fn run_app() {
             components::manage_component,
             components::pause_component,
             desktop::cli::compose::start_engine_project,
+            desktop::cli::compose::inspect_engine_materials,
             desktop::cli::retrain::start_project_retraining,
             mask_models::install_mask_model,
             mask_models::pause_mask_model,

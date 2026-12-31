@@ -34,6 +34,8 @@ impl EngineProject {
                 "projectId",
                 "fromArtifact",
                 "expectedArtifactId",
+                "frameRemovalFps",
+                "samplingQuality",
             ]
             .iter()
             .any(|key| value.get(*key).is_some())
@@ -49,8 +51,26 @@ impl EngineProject {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
+        if self.sampling_quality.is_some()
+            && (self.additional_inputs.is_empty() || self.from_artifact.is_some())
+        {
+            return Err(invalid("仅新建多素材项目可指定独立抽帧档位"));
+        }
+        if !self.frame_removal_fps.is_empty()
+            && (self.additional_inputs.is_empty()
+                || self.frame_removal_fps.len() != self.additional_inputs.len() + 1
+                || self.frame_sampling_fps.is_some())
+        {
+            return Err(invalid("抽帧设置必须与素材逐一对应"));
+        }
         crate::project::steps::validate_name(&self.name).map_err(|e| invalid(e.to_string()))?;
         if !self.input.is_absolute()
+            || self
+                .additional_inputs
+                .iter()
+                .any(|path| !path.is_absolute())
+            || self.additional_inputs.len() >= 4096
+            || (!self.additional_inputs.is_empty() && self.from_artifact.is_some())
             || self
                 .projects_root
                 .as_ref()
@@ -135,9 +155,47 @@ impl EngineProject {
         Ok(())
     }
 
+    // The upstream snapshot determines the source set, not the latest project
+    // operation. Never accept replacement sources with a continuation request.
+    pub(super) async fn restore_sources(&mut self, service: &TaskService) -> Result<()> {
+        let Some(mut id) = self.from_artifact else {
+            return Ok(());
+        };
+        for _ in 0..8 {
+            let result = service.operations.artifacts.lookup(id).await?;
+            let owner = result.project.as_ref().ok_or_else(projects::mismatch)?;
+            if Some(owner.project_id) != self.project_id
+                || !paths::same_source(&self.input, &owner.input_path)?
+            {
+                return Err(projects::mismatch());
+            }
+            if result.stage == "extract" && result.inputs.len() > 1 {
+                if !paths::same_source(&self.input, &result.inputs[0].path)? {
+                    return Err(projects::mismatch());
+                }
+                self.additional_inputs = result
+                    .inputs
+                    .into_iter()
+                    .skip(1)
+                    .map(|source| source.path)
+                    .collect();
+                break;
+            }
+            let [upstream] = result.dependencies.as_slice() else {
+                break;
+            };
+            id = *upstream;
+        }
+        Ok(())
+    }
+
     pub(super) async fn first_stage(&self, service: &TaskService, video: bool) -> Result<Stage> {
         let Some(id) = self.from_artifact else {
-            return Ok(if video { Stage::Extract } else { Stage::Sfm });
+            return Ok(if video || !self.additional_inputs.is_empty() {
+                Stage::Extract
+            } else {
+                Stage::Sfm
+            });
         };
         let artifact = service.operations.artifacts.lookup(id).await?;
         let owner = artifact.project.as_ref().ok_or_else(projects::mismatch)?;
@@ -219,8 +277,10 @@ impl EngineProject {
             Stage::Extract => Commands::Extract {
                 project,
                 input,
+                additional_inputs: self.additional_inputs.clone(),
+                frame_removal_fps: self.frame_removal_fps.clone(),
                 output,
-                quality: self.quality,
+                quality: self.sampling_quality.unwrap_or(self.quality),
                 policy: self.policy(),
             },
             Stage::Sfm => {

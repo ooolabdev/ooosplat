@@ -14,6 +14,8 @@ mod tests;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ProjectRequest {
     input: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    additional_inputs: Vec<String>,
     name: String,
     sfm: String,
     trainer: String,
@@ -52,7 +54,10 @@ pub(super) async fn list(tools: &McpTools, args: Value) -> Result<Value> {
 fn desktop_confirmation(mut error: ServiceError) -> ServiceError {
     if matches!(
         error.code.as_str(),
-        "COMPONENT_MISSING" | "COMPONENT_INVALID" | "COMPONENT_UNAVAILABLE"
+        "COMPONENT_MISSING"
+            | "COMPONENT_INVALID"
+            | "COMPONENT_UNAVAILABLE"
+            | "COMPONENT_UPDATE_REQUIRED"
     ) {
         error
             .message
@@ -72,6 +77,11 @@ fn validate_request(tools: &McpTools, args: Value) -> Result<Value> {
     let request: ProjectRequest = parse(args)?;
     let input = Path::new(&request.input);
     if !input.is_absolute()
+        || request.additional_inputs.len() >= 4096
+        || request
+            .additional_inputs
+            .iter()
+            .any(|v| !Path::new(v).is_absolute())
         || crate::project::steps::validate_name(&request.name).is_err()
         || !matches!(request.sfm.as_str(), "colmap" | "flashsfm" | "vggt-mu")
         || !matches!(request.trainer.as_str(), "brush" | "instantgs")
@@ -89,10 +99,16 @@ fn validate_request(tools: &McpTools, args: Value) -> Result<Value> {
             "分步组合至少需要一个可选引擎。默认组合请用普通生成流程。",
         ));
     }
-    let path = generation::authorize_new_input(tools, input)?;
-    if !path.is_dir() && (!crate::video::is_video_file(&path) || crate::video::insv::is_insv(&path))
-    {
-        return Err(crate::pipeline::input_admission::unsupported_input().into());
+    for source in std::iter::once(input).chain(request.additional_inputs.iter().map(Path::new)) {
+        let path = generation::authorize_new_input(tools, source)?;
+        if !path.is_dir()
+            && (crate::video::insv::is_insv(&path)
+                || !crate::video::is_video_file(&path)
+                    && (request.additional_inputs.is_empty()
+                        || !crate::video::is_image_file(&path)))
+        {
+            return Err(crate::pipeline::input_admission::unsupported_input().into());
+        }
     }
     // Keep the original path for the composer's own redirect checks. Engine
     // option strings go through its shared parameter allowlist, never a shell.
@@ -247,6 +263,11 @@ fn authorized_status(
     // A saved receipt or a previously authorized listener grants no access.
     // Only read recorded metadata. Never reopen a model or run a new probe.
     authorize_input(&metadata.source_path, &tools.settings.input_roots)?;
+    if let Some(steps) = &metadata.steps {
+        for source in &steps.additional_inputs {
+            authorize_input(source, &tools.settings.input_roots)?;
+        }
+    }
     let snapshot = tools.tasks.control.snapshot(views);
     Ok(public_status(
         project,

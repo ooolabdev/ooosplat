@@ -145,6 +145,8 @@ Agent 在项目 A 上操作时，正在查看的项目 B 不会被切走。要�
 
 已有项目可用 `--project-id UUID`。新项目可以先用 `project create --name NAME` 建立并保存返回的 `projectId`，也可以在 `extract`、`mask`、`sfm` 或 `sfm features` 从原始素材起步时直接指定 `--new-project NAME`。两种项目参数互斥。项目名去掉首尾空白后应有 1–128 个字符，不得包含控制字符。
 
+多张散图或多份素材用 `extract <首个输入> <新输出目录> --add-input <下一份素材> --new-project <项目名>`，每增加一份重复一次 `--add-input`。多目录、多段视频或混合输入须确认尺寸、相机和焦距兼容；不接受透明内容、遮罩或全景。先用 `--dry-run` 检查合并后的画面数。成功后 `source-map.json` 保存每张图对应的输入序号及原文件名或视频帧号；用 `sfm --from-artifact` 继续。
+
 `sfm match`、`sfm map`、`geometry` 和 `train` 需要已登记的上游产物。`sfm` 各阶段、`geometry` 和 `train` 都可选择以下一种方式传入上游。
 
 - 传输入路径时必须显式指定项目。已登记的输出（包括其中的单张图）只能配合所属项目的 `--project-id` 使用。为保持旧结果可校验，新输出目录不能放进已有交付目录。

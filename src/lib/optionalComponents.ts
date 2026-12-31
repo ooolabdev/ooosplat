@@ -7,6 +7,7 @@ import { displayPath } from "./displayPath";
 import { formatFileSize } from "./fileSize";
 import { isMaskPackage, offlineSelection, sharedRuntime } from "./offlinePackages";
 import { refreshMaskModels, type ModelId } from "./maskModels";
+import type { ComponentDownload } from "../types/updates";
 
 export type OptionalComponentId = "flashsfm" | "vggt-mu" | "instantgs" | "gpu-runtime";
 export type OfflineId = OptionalComponentId | ModelId;
@@ -14,6 +15,7 @@ export type ImportOrigin = "sfm" | "train" | "shared" | ModelId;
 export type ComponentAction = "install" | "import" | "remove" | "cleanup" | "move";
 export interface DetectedGpu {
   localDeviceId: string;
+  name?: string;
   computeCapability: string | null;
   driver: string | null;
   vramMiB: number | null;
@@ -27,6 +29,7 @@ export interface ComponentCompatibility {
   physicalRamBytes?: number | null;
   requirements: {
     computeCapability?: string;
+    computeCapabilities?: string[];
     validatedProfile?: { driver?: string; vramMiB?: number };
     [name: string]: unknown;
   };
@@ -38,6 +41,8 @@ export interface ComponentItem {
   license?: string;
   version: string;
   installedVersion: string | null;
+  installedCompatibleGpus?: string[];
+  updateRequired?: boolean;
   installed: boolean;
   usable: boolean;
   invalid: boolean;
@@ -54,6 +59,7 @@ export interface ComponentItem {
 export interface ComponentCatalog {
   root: string;
   freeBytes: number | null;
+  bundledDownload?: ComponentDownload;
   modelStorage?: { root: string; freeBytes: number | null; sharedVolume: boolean };
   items: ComponentItem[];
 }
@@ -65,6 +71,7 @@ export interface ComponentProgress {
 }
 
 const messages: Record<string, TranslationKey> = {
+  COMPONENT_UPDATE_REQUIRED: "parts.updateRequired",
   COMPONENT_UNSUPPORTED_PLATFORM: "parts.platform",
   COMPONENT_UNKNOWN: "parts.unknown",
   COMPONENT_RAM_UNKNOWN: "parts.ramUnknown",
@@ -130,19 +137,19 @@ export function componentHardwareMessage(item: ComponentItem | undefined, locale
   const requirements = compatibility?.requirements;
   const validated = requirements?.validatedProfile;
   const zh = locale === "zh-CN";
-  if (card.reason === "COMPONENT_COMPUTE_UNSUPPORTED" && card.computeCapability && requirements?.computeCapability) {
-    return zh ? `CUDA 计算能力不匹配。本版本验证 ${requirements.computeCapability}，检测到 ${card.computeCapability}。`
-      : `This build was validated for CUDA compute capability ${requirements.computeCapability}. Detected ${card.computeCapability}.`;
+  if (card.reason === "COMPONENT_COMPUTE_UNSUPPORTED") {
+    return zh ? `当前显卡${card.name ? " " + card.name + " " : ""}不支持此组件。`
+      : `${card.name ?? "This GPU"} doesn’t support this component.`;
   }
   if (card.reason === "COMPONENT_DRIVER_UNVALIDATED" && card.driver && validated?.driver) {
-    return zh ? `显卡驱动版本低于本版验证的 ${validated.driver}，检测到 ${card.driver}。`
-      : `Detected GPU driver ${card.driver}, below the validated version ${validated.driver}.`;
+    return zh ? `当前驱动为 ${card.driver}，请更新至 ${validated.driver} 或更高版本。`
+      : `Current driver: ${card.driver}. Update to ${validated.driver} or later.`;
   }
   if (card.reason === "COMPONENT_VRAM_UNVALIDATED" && card.vramMiB && validated?.vramMiB) {
     const actual = componentVram(card.vramMiB, locale);
     const expected = componentVram(validated.vramMiB, locale);
-    return zh ? `显存低于本版验证的 ${expected}，检测到 ${actual}。`
-      : `Detected ${actual} of GPU memory, below the validated ${expected}.`;
+    return zh ? `当前显存为 ${actual}，该组件至少需要 ${expected}。`
+      : `GPU memory: ${actual}. This component needs at least ${expected}.`;
   }
   return translate(locale, componentMessage(card.reason, fallbackKey));
 }
@@ -170,7 +177,8 @@ const remainingDownload = (part: ComponentItem) => Math.max(0, part.downloadByte
 
 export function componentPlan(item: ComponentItem, catalog: ComponentCatalog) {
   const dependencies = catalog.items.filter(other => item.dependencies.includes(other.id));
-  const packages = [...dependencies, item].filter(part => !part.installed || part.invalid);
+  const packages = [...dependencies, item].filter(part => !part.installed || part.invalid
+    || (part === item && !!item.installedVersion && item.installedVersion !== item.version));
   const blocked = [item, ...dependencies].find(part => !hardwareAllows(part));
   const published = item.available && item.dependencies.every(id => dependencies.some(dep => dep.id === id))
     && packages.every(part => part.available);

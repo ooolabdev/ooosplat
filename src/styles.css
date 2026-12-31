@@ -148,23 +148,45 @@ button:disabled { cursor: not-allowed; opacity: .48; }
 .engine-summary .spin { color: var(--faint); }
 .engine-summary .engine-warning { color: var(--amber); }
 .engine-diagnostics { position: relative; flex: none; }
-.engine-diagnostics-panel { position: absolute; right: 0; top: calc(100% + 8px); z-index: 25; width: 480px; max-height: 520px; overflow: auto; overscroll-behavior: contain; padding: 0 18px; color: var(--ink); background: var(--paper); border: 1px solid var(--line-dark); border-radius: 8px; box-shadow: 0 8px 28px rgba(19,26,39,.12); scrollbar-width: thin; scrollbar-color: var(--scrollbar-thumb) transparent; user-select: text; }
-.engine-diagnostics-panel:focus-visible { outline: 2px solid var(--focus-ring, rgba(30,92,255,.45)); outline-offset: 2px; }
-.engine-diagnostics-item { padding: 15px 0; }
-.engine-diagnostics-item + .engine-diagnostics-item { border-top: 1px solid var(--line); }
-.engine-item-heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 12px; }
-.engine-item-heading > strong { font-size: 13px; font-weight: 650; }
-.engine-item-flags { display: flex; flex-wrap: wrap; gap: 6px 12px; color: var(--faint); font-size: 10px; }
-.engine-item-flags > span { display: inline-flex; align-items: baseline; gap: 5px; white-space: nowrap; }
-.engine-item-flags b { color: var(--muted); font-size: 11px; font-weight: 600; }
-.engine-item-flags .engine-available { color: var(--green); }
-.engine-item-flags .engine-issue, .engine-item-detail.engine-issue { color: var(--amber); }
-.engine-item-path { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 9px; margin: 10px 0 0; font-size: 11px; line-height: 1.65; }
-.engine-item-path dt { color: var(--faint); }
-.engine-item-path dd { min-width: 0; margin: 0; color: var(--muted); overflow-wrap: anywhere; font-family: "Cascadia Mono", "Microsoft YaHei UI", monospace; }
-.engine-item-detail { margin: 7px 0 0; color: var(--muted); font: 11px/1.65 "Cascadia Mono", "Microsoft YaHei UI", monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
-.engine-status-label { margin: 14px 0 0; color: var(--muted); font-size: 12px; }
-.engine-status-label:only-child { margin-bottom: 14px; }
+.engine-diagnostics-panel {
+  position: absolute; right: 0; top: calc(100% + 8px); z-index: 25;
+  overflow: auto; overscroll-behavior: contain; padding: 0 6px 6px; user-select: text;
+  color: var(--ink); background: var(--paper); border: 1px solid var(--line-dark);
+  border-radius: 8px; box-shadow: 0 8px 28px rgba(19,26,39,.12);
+  scrollbar-width: thin; scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+.engine-diagnostics-panel:focus-visible { outline: 2px solid var(--focus-ring, var(--blue)); outline-offset: 2px; }
+.engine-status-label {
+  margin: 0 8px 3px; padding: 9px 0 8px; border-bottom: 1px solid var(--line);
+  font-size: 12px; line-height: 16px; font-weight: 650;
+}
+.engine-status-label:only-child { margin-bottom: 0; padding-bottom: 3px; border: 0; font-weight: 400; }
+.engine-item-heading {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) 13px; align-items: center; gap: 8px;
+  width: 100%; min-height: 31px; padding: 5px 8px; background: transparent; border: 0;
+  border-radius: 4px; color: inherit; font-size: 12px; line-height: 17px; text-align: left;
+}
+.engine-item-heading strong { font-weight: 600; }
+.engine-item-heading span { text-align: right; color: var(--text-secondary, #5b6679); }
+.engine-item-heading svg { color: var(--muted); }
+button.engine-item-heading { cursor: pointer; }
+button.engine-item-heading:hover, .engine-item-heading[aria-expanded="true"] { background: var(--surface); }
+.engine-item-heading:focus-visible { outline-offset: -2px; }
+.engine-item-heading[aria-expanded="true"] svg { transform: rotate(90deg); }
+.engine-item-heading .engine-available { color: var(--success-text, #207149); }
+.engine-item-heading .engine-issue { color: var(--warning-text, #895509); font-weight: 600; }
+.engine-item-hint {
+  margin: 0; padding: 0 8px 7px; font-size: 12px; line-height: 1.5; color: var(--text-secondary, #5b6679);
+}
+.engine-status-label + .engine-item-hint { padding-block: 5px 3px; }
+.engine-item-diagnostics {
+  display: grid; gap: 5px; padding: 7px 8px 9px; color: var(--text-secondary, #5b6679);
+  overflow-wrap: anywhere; font-size: 11px; line-height: 1.55;
+}
+.engine-item-flags { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.engine-item-flags b { margin-left: 5px; color: var(--ink); font-weight: 600; }
+.engine-item-path { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 7px; margin: 0; }
+.engine-item-path dd, .engine-item-detail { margin: 0; min-width: 0; font: 11px/1.55 "Cascadia Mono", "Microsoft YaHei UI", monospace; white-space: pre-wrap; }
 .topbar-actions { gap: 4px; flex: none; }
 .settings-action { position: relative; width: 32px; height: 32px; padding: 0; display: grid; place-items: center; flex: none; color: var(--text-secondary, #5b6679); background: transparent; border: 1px solid transparent; cursor: pointer; }
 .settings-action:hover { color: var(--blue); }

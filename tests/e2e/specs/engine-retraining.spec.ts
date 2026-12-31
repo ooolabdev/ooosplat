@@ -53,8 +53,10 @@ async function expectTextAction(row: Locator, button: Locator, text: string) {
 
 async function openRetraining(app: NativeApp, row: Locator, current: Tier) {
   const launch = row.locator(':scope > .step-toggle + button.step-retrain');
+  await stepButton(row).hover();
+  await expect(launch).toHaveCSS('opacity', '1');
   await expectTextAction(row, launch, '再次训练');
-  await expect(stepTimeline(app).locator('.step-retrain')).toHaveCount(1);
+  await expect(stepTimeline(app).locator('.step-retrain[data-action="retrain"]')).toHaveCount(1);
   const gap = await launch.evaluate(button => {
     const title = button.previousElementSibling!.querySelector('.execution-title')!.getBoundingClientRect();
     const action = button.getBoundingClientRect();
@@ -263,7 +265,7 @@ async function customProject(app: NativeApp) {
   expect(await cameras(path.join(training.output!, 'dataset'))).toEqual(sparse);
   await expect(stepTimeline(app).locator('.branch-rail')).toHaveCount(0);
   const reconstruction = operationRow(app, sfm.operationId);
-  await expect(reconstruction.locator('.step-retrain')).toHaveCount(0);
+  await expect(reconstruction.locator('.step-retrain')).toHaveText('继续训练');
   await expectStepParameter(await expandStep(reconstruction), '引擎', 'COLMAP');
   return { training, sfm, first, calls, sparse };
 }

@@ -24,6 +24,22 @@ const original: ProjectVersions = {
 };
 
 describe('training history', () => {
+  it('keeps separate green branches anchored on the specific extract or reconstruction', () => {
+    const from = (id: string) => ({ fromArtifact: id + '-result' });
+    const chain = [step('extract', 'x'), step('sfm','a', from('x')), step('training','b', from('a')),
+      step('sfm', 'c', from('x')), step('training','d', from('c')), step('training','e',from('c'))];
+    const versions: ProjectVersions = { ...original, activeModel: 'e-result', results: [
+      artifact('x','extract'), artifact('a','sfm'), artifact('c','sfm'), artifact('b'), artifact('d'), artifact('e'),
+    ] };
+    const nodes = trainingHistory(chain, versions);
+    expect(nodes.map(n => n.rail)).toEqual(['start','through','through','arm','through','end']);
+    expect(nodes[0].previousSfm?.operationId).toBe('c');
+    expect(nodes[1].previousTraining?.operationId).toBe('b');
+    expect(nodes[3].previousTraining?.operationId).toBe('e');
+    const independent = trainingHistory([...chain.slice(1,3),step('training','f',from('a')), ...chain.slice(3)], versions);
+    expect(independent.map(n => n.rail)).toEqual(['start','through','end','start','through','end']);
+  });
+
   it('links a publish-only continuation to its earlier training across two stops', () => {
     function run(runId: string, stage: string, status: ExecutionRecord['status'], taskId = 'same') {
       return { ...step(stage, undefined, { status }).record!, key: taskId + runId, runId, taskId,
@@ -98,7 +114,7 @@ describe('training history', () => {
     const adopted = trainingHistory(rows, { ...versions, activeModel: 'retry-result',
       results: [artifact('retry')], previewHistoryArtifactIds: ['original'] });
     expect(adopted.map(n => n.preview)).toEqual([undefined, 'original', undefined, 'current']);
-    expect(adopted[3].source).toBeUndefined();
+    expect(adopted[3].source?.expectedArtifactId).toBe('retry-result');
   });
 
   it('follows the reconstruction dependency instead of guessing the most recent camera result', () => {
@@ -112,11 +128,14 @@ describe('training history', () => {
     });
     expect(nodes.map(n => n.rail)).toEqual(['start', 'through', 'through', 'arm', 'end']);
     expect(nodes.map(n => n.preview)).toEqual([undefined, undefined, 'one-result', 'two-result', 'current']);
-    expect(nodes.filter(n => n.source)).toHaveLength(1);
+    expect(nodes.filter(n => n.source && !n.source.continuation)).toHaveLength(1);
+    expect(nodes[0].source?.continuation).toBe('sfm');
+    expect(nodes[0].previousTraining?.artifactId).toBe('three-result');
+    expect(nodes[1].previousTraining).toBeUndefined();
     expect(nodes[4].source?.origin).toEqual({ projectId: 'room', fromArtifact: 'chosen-result', reconstructedBy: 'colmap' });
   });
 
-  it('will not borrow the original preview or retry source across receipts, projects or Agent ownership', () => {
+  it('isolates receipts and projects but allows a human to reuse an Agent result after handover', () => {
     const rows = [step('trainingSplats'), step('training', 'redo')];
     const versions = { ...original, activeModel: 'redo-result', results: [artifact('redo')], previewHistoryArtifactIds: ['original'] };
     expect(trainingHistory(rows, versions)).toMatchObject([{ preview: 'original' },
@@ -124,6 +143,6 @@ describe('training history', () => {
     expect(trainingHistory(rows, { ...versions, projectId: 'other' })).toEqual([{}, {}]);
     expect(trainingHistory(rows, { ...versions, results: [] })[1]).toEqual({});
     expect(trainingHistory([step('trainingSplats', undefined, { agentCreated: true })], original))
-      .toEqual([{ preview: 'current' }]);
+      .toMatchObject([{ preview: 'current', source: { expectedArtifactId: null } }]);
   });
 });

@@ -141,6 +141,10 @@ impl Record {
             "engine":result.get("engine"),
             "resolvedHardware":hardware,
             "engineParameters":parameters,
+            "sfmQuality":result["actualParameters"]["quality"].as_str()
+                .filter(|q| self.kind=="sfm" && matches!(*q, "fast" | "balanced" | "high")),
+            "matching":result["actualParameters"]["matching"].as_str()
+                .filter(|m| self.kind=="sfm" && matches!(*m,"sequential"|"exhaustive")),
             "trainingQuality":result["actualParameters"]["quality"].as_str()
                 .filter(|q| self.kind == "training" && matches!(*q, "fast" | "balanced" | "high")),
             "registeredImages":result["registeredImages"].as_u64(),

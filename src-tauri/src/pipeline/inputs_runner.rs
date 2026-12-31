@@ -1556,7 +1556,9 @@ impl PipelineRunner {
                 .await?;
             }
             match action {
-                GenerationAction::PrepareInputs => {
+                // Input preparation has its own large set of per-material
+                // futures. Drop its poll frame before entering Bridge or BA.
+                GenerationAction::PrepareInputs => Box::pin(async {
                     connection_validated = false;
                     rebuilt_work = true;
                     self.authorize_external_inputs(&checkpoint.request)?;
@@ -2518,7 +2520,8 @@ impl PipelineRunner {
                         )
                         .await?;
                     }
-                }
+                    Ok::<(), SplatError>(())
+                }).await?,
                 GenerationAction::ExtractFeatures => {
                     // A lens' blind sector is always ignored, even when the
                     // user has not supplied a foreground mask.

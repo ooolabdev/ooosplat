@@ -31,7 +31,11 @@ pub(crate) fn adapter_progress(line: &str) -> Option<(u64, u64)> {
 }
 
 pub(crate) fn fingerprint(id: &str) -> Result<Value> {
-    let packages = catalog::packages()?;
+    fingerprint_at(id, &root()?)
+}
+
+pub(super) fn fingerprint_at(id: &str, path: &Path) -> Result<Value> {
+    let packages = catalog::active_packages(path)?;
     let identity = |key| -> Result<Value> {
         let p = catalog::find(&packages, key)?;
         // A reused installation may come from a differently packaged archive.
@@ -44,11 +48,26 @@ pub(crate) fn fingerprint(id: &str) -> Result<Value> {
     Ok(json!({"engine":identity(id)?,"runtime":identity(catalog::RUNTIME)?}))
 }
 
-async fn admit(engines: &EnginePaths, id: &str, gpu: Option<&str>) -> Result<(u32, Option<Value>)> {
+async fn admit(
+    engines: &EnginePaths,
+    package: &super::store::Package,
+    gpu: Option<&str>,
+) -> Result<(u32, Option<Value>, bool)> {
+    let id = &package.id;
     let snapshot = hardware::inspect(engines, true).await;
     snapshot.check(catalog::RUNTIME, gpu).require()?;
     let ordinal = snapshot.check(id, gpu).require_cuda_ordinal()?;
-    Ok((ordinal, snapshot.selected_hardware(gpu)))
+    if catalog::original(package) && !snapshot.cuda(gpu, id, true).allowed() {
+        return Err(ServiceError::new(
+            "COMPONENT_UPDATE_REQUIRED",
+            format!("当前 {id} 版本不支持所选显卡，请更新组件或改用内置引擎"),
+        ));
+    }
+    Ok((
+        ordinal,
+        snapshot.selected_hardware(gpu),
+        id == "vggt-mu" && snapshot.turing(ordinal),
+    ))
 }
 
 pub(crate) async fn preflight_engine(
@@ -59,9 +78,9 @@ pub(crate) async fn preflight_engine(
 ) -> Result<Value> {
     let params = parameters::parse(id, raw)?;
     let _lease = ACCESS.try_read().map_err(|_| super::busy())?;
-    admit(engines, id, gpu).await?;
-    let packages = catalog::packages()?;
     let path = root()?;
+    let packages = catalog::active_packages(&path)?;
+    admit(engines, catalog::find(&packages, id)?, gpu).await?;
     for name in [id, catalog::RUNTIME] {
         let p = catalog::find(&packages, name)?;
         let state = super::state(&path, p);
@@ -115,10 +134,10 @@ pub(crate) async fn run_engine(
 ) -> Result<Value> {
     let params = parameters::parse(id, raw)?;
     let _lease = ACCESS.try_read().map_err(|_| super::busy())?;
-    let (ordinal, hardware) = admit(engines, id, gpu).await?;
     let cancel = process.child_token();
-    let packages = catalog::packages()?;
     let root = root()?;
+    let packages = catalog::active_packages(&root)?;
+    let (ordinal, hardware, fp16) = admit(engines, catalog::find(&packages, id)?, gpu).await?;
     let runtime =
         super::verified(&root, catalog::find(&packages, catalog::RUNTIME)?, &cancel).await?;
     let component = super::verified(&root, catalog::find(&packages, id)?, &cancel).await?;
@@ -129,18 +148,26 @@ pub(crate) async fn run_engine(
     let request = scratch.path().join("request.json");
     let body = json!({"version":1,"engine":id,"parameters":params,"input":input,"output":output});
     tokio::fs::write(&request, body.to_string()).await?;
+    let mut args = ["-I", "-S", "-B", "-u", "-X", "utf8"]
+        .map(OsString::from)
+        .to_vec();
+    if fp16 {
+        // Only static host code may be evaluated. Paths are ordinary argv entries.
+        args.extend(
+            [
+                "-c",
+                include_str!("../../../scripts/optional-engines/vggt_fp16.py"),
+            ]
+            .map(OsString::from),
+        );
+    }
+    args.extend([
+        component.join("adapter/run.py").into_os_string(),
+        request.into_os_string(),
+    ]);
     let spec = ProcessSpec {
         executable: runtime.join("runtime/python.exe"),
-        args: vec![
-            "-I".into(),
-            "-S".into(),
-            "-B".into(),
-            "-u".into(),
-            "-X".into(),
-            "utf8".into(),
-            component.join("adapter/run.py").into_os_string(),
-            request.into_os_string(),
-        ],
+        args,
         working_directory: Some(scratch.path().to_owned()),
         log_path: Some(log.to_owned()),
         observer,
@@ -173,6 +200,9 @@ pub(crate) async fn run_engine(
     }
     response["device"] = json!({"id":gpu,"backend":"cuda","ordinal":ordinal,"hardware":hardware});
     response["componentIdentity"] = fingerprint(id)?;
+    if fp16 {
+        response["device"]["precision"] = json!("fp16");
+    }
     Ok(response)
 }
 

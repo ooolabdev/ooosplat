@@ -118,7 +118,8 @@ For a user-requested optional engine run, use the same control revision and, in 
 
 | Field | Meaning |
 | --- | --- |
-| `input`, `name` | An absolute path within the current authorized roots and a display name for a new project. Supply one flat folder of ordinary perspective RGB photos or one ordinary MP4/MOV. Panoramas, INSV, alpha, masks, loose image lists and imported reconstructions are unsupported. |
+| `input`, `name` | First absolute source path and display name. Accepts upright ordinary JPG/JPEG/PNG frames, flat photo folders or ordinary MP4/MOV. Only fully opaque PNG alpha is accepted. For panoramas, INSV, transparency, masks, geometry assistance or imported reconstructions, use the standard workflow. |
+| `additionalInputs` | Optional ordered array of up to 4095 additional absolute paths. Every input must stay in scope. Multiple folders, clips and mixed inputs must match in dimensions and have verifiable matching camera and focal data. Counts include sampled frames (COLMAP ≥2, FlashSfM ≥3, VGGT-μ 2–32). |
 | `sfm`, `trainer` | Choose `colmap`, `flashsfm` or `vggt-mu` for reconstruction and `brush` or `instantgs` for training. At least one engine must be optional. Use ordinary generation for COLMAP with Brush. |
 | `quality` | Required. Choose `fast`, `balanced` or `high`. |
 | `sfmArgs`, `trainerArgs` | Optional strings for the selected third-party engines. Use the flags and limits from the catalogue. Omit for bundled engines. No executables, paths, environment settings or arbitrary flags. |

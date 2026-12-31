@@ -532,6 +532,27 @@ pub(super) async fn preflight(
             output,
             policy,
             quality,
+            additional_inputs,
+            ..
+        } if !additional_inputs.is_empty() => {
+            output_available(&output)?;
+            let paths: Vec<_> = std::iter::once(input).chain(additional_inputs).collect();
+            steps::materials::Batch::inspect(
+                &paths,
+                engines,
+                &ProcessManager::new(),
+                quality,
+                policy.policy()?,
+                &[],
+            )
+            .await?
+            .summary()
+        }
+        Commands::Extract {
+            input,
+            output,
+            policy,
+            quality,
             ..
         } => {
             output_available(&output)?;
@@ -962,6 +983,17 @@ async fn execute_bound(
     } else {
         vec![input.clone()]
     };
+    if let Commands::Extract {
+        additional_inputs,
+        frame_removal_fps,
+        ..
+    } = &cli.command
+    {
+        inputs.extend_from_slice(additional_inputs);
+        if !frame_removal_fps.is_empty() {
+            parameters["frameRemovalFps"] = json!(frame_removal_fps);
+        }
+    }
     if let Commands::Mask {
         recipe: Some(path), ..
     } = &cli.command
@@ -1044,6 +1076,27 @@ async fn execute_bound(
                 process.clone(),
             )
             .await?
+        }
+        Commands::Extract {
+            input,
+            output,
+            quality,
+            policy,
+            additional_inputs,
+            frame_removal_fps,
+            ..
+        } if !additional_inputs.is_empty() => {
+            let paths: Vec<_> = std::iter::once(input).chain(additional_inputs).collect();
+            let batch = steps::materials::Batch::inspect(
+                &paths,
+                &engines,
+                process,
+                quality,
+                policy.policy()?,
+                &frame_removal_fps,
+            )
+            .await?;
+            Box::pin(batch.stage(&engines, process, output)).await?
         }
         Commands::Extract {
             input,

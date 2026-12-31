@@ -75,6 +75,10 @@ def main():
         require(callable(getattr(lib._L, symbol)), f"Missing FlashSfM export: {symbol}")
     require(all(map(callable, (VGGTMu.from_pretrained, retain_cuda_context, decode_image))), "Missing entry point")
     require(torch.version.cuda == "12.8" and not torch.cuda.is_initialized(), "Unexpected Torch CUDA state")
+    # Inspect the wheel, not the build machine. Ada uses the sm_86 image.
+    runtime_arches = torch._C._cuda_getArchFlags().split()
+    require({"sm_75", "sm_80", "sm_86", "sm_90", "sm_100", "sm_120"} <= set(runtime_arches),
+            "Torch wheel lacks a required architecture")
     for dll in ("python312.dll", "libjpeg.dll", "deflate.dll"):
         require(loaded_path(dll) == runtime / dll, f"External DLL: {dll}")
     require(loaded_path("flashsfm.dll") == root / "fs/flashsfm/flashsfm.dll", "External FlashSfM library")
@@ -91,7 +95,7 @@ def main():
     weights = lock["downloads"]["weights"][0]
     require(all(report["vggtmu.pt"][k] == weights[k] for k in ("size", "sha256")), "VGGT-Mu weights mismatch")
     print(json.dumps({"python": sys.version.split()[0], "distributions": packages, "artifacts": report,
-                      "cudaInitialized": torch.cuda.is_initialized()}, indent=2))
+                      "cudaInitialized": torch.cuda.is_initialized(), "runtimeArchitectures":runtime_arches}, indent=2))
 
 
 if __name__ == "__main__":

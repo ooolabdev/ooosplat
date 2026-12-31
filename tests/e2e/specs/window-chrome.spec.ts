@@ -6,6 +6,38 @@ import { test, expect, type NativeApp, type Snapshot } from '../fixtures/native'
 const nativeState = (app: NativeApp, command: 'is_decorated' | 'is_resizable' | 'is_maximized' | 'is_minimized') =>
   app.page.evaluate(command => (window as any).__TAURI_INTERNALS__.invoke(`plugin:window|${command}`, { label: 'main' }), command);
 
+test('engine status stays compact and row diagnostics are independent of the component shortcut', async ({ app }) => {
+  const trigger = app.page.locator('.topbar .engine-summary');
+  const panel = app.page.locator('.engine-diagnostics-panel');
+  const components = app.page.locator('#settings-panel-components');
+  await trigger.hover();
+  await expect(panel).toBeVisible();
+  await expect(panel.locator('.engine-diagnostics-item')).toHaveCount(5);
+  await expect(panel.locator('.engine-item-diagnostics')).toHaveCount(0);
+  expect(await panel.evaluate(el => el instanceof HTMLElement && el.scrollHeight <= el.clientHeight && el.offsetHeight <= 215)).toBe(true);
+  const colmap = panel.locator('section[aria-label="COLMAP"]');
+  const row = colmap.getByRole('button');
+  await row.click();
+  await expect(row).toHaveAttribute('aria-expanded', 'true');
+  await expect(colmap.locator('.engine-item-path dd')).toContainText(/colmap/i);
+  await expect(colmap.locator('.engine-item-detail')).toBeVisible();
+  await expect(panel.locator('.engine-item-diagnostics')).toHaveCount(1);
+  await expect(components).toHaveCount(0);
+  await row.press('Space');
+  await expect(row).toHaveAttribute('aria-expanded', 'false');
+  await row.press('Enter');
+  await expect(row).toHaveAttribute('aria-expanded', 'true');
+  await row.press('Escape');
+  await expect(trigger).toBeFocused();
+  await expect(panel).toHaveCount(0);
+  await trigger.hover();
+  await expect(panel).toBeVisible();
+  await expect(panel.locator('.engine-item-diagnostics')).toHaveCount(0);
+  await trigger.click();
+  await expect(panel).toHaveCount(0);
+  await expect(components).toBeVisible();
+});
+
 test('one titlebar retains native window actions, scaled layout and preview controls', async ({ app }, info) => {
   const header = app.page.locator('.topbar');
   const controls = header.locator('.window-controls');

@@ -14,7 +14,7 @@ mod runner;
 mod store;
 
 pub(crate) use actions::{command, Action};
-pub(crate) use catalog::{catalog_id, discovery};
+pub(crate) use catalog::{catalog_id, custom_materials, discovery};
 pub(crate) use maintenance::import_mask_archive;
 pub(crate) use runner::{
     adapter_progress, display_parameters, fingerprint, preflight_engine, run_engine,
@@ -138,6 +138,8 @@ pub(crate) async fn public_catalog(engines: &EnginePaths) -> Result<Value> {
     obj.remove("root");
     obj.remove("freeBytes");
     obj.remove("modelStorage");
+    obj.remove("bundledDownload");
+    obj.insert("customMaterials".into(), custom_materials());
     // Individual adapters and driver versions are for the local settings UI.
     for item in obj
         .get_mut("items")

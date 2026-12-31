@@ -6,6 +6,7 @@ export interface TrainingSource {
   origin?: EngineOrigin;
   instantgs: boolean;
   expectedArtifactId: string | null;
+  continuation?: 'extract' | 'sfm';
 }
 
 type Rail = 'start' | 'through' | 'arm' | 'end';
@@ -13,6 +14,8 @@ export interface TrainingNode {
   rail?: Rail;
   preview?: string;
   source?: TrainingSource;
+  previousSfm?: TimelineStep['record'];
+  previousTraining?: TimelineStep['record'];
 }
 
 /** Bind buttons to the published model, not the latest attempt. An interrupted
@@ -42,30 +45,58 @@ export function trainingHistory(steps: TimelineStep[], versions?: ProjectVersion
   // Do not invent a training attempt or attach the result to unrelated work.
   if (original < 0 && steps[committed]?.stage === 'exporting') original = committed;
   const results = new Map(versions?.results.map(item => [item.id, item]));
-  let first = steps.length;
-  let last = -1;
+  const activeStages = new Set(versions?.results.filter(r => r.status === 'adopted').map(r => r.stage));
+  // Walk recorded dependencies, not row order: a later unrelated branch is
+  // never the recipe for a continuation from this particular snapshot.
+  const children = new Map<string, NonNullable<TimelineStep['record']>>();
+  for (const {record} of steps) {
+    if (record?.status !== 'completed' || !record.artifactId || record.projectId !== versions?.projectId) continue;
+    const artifact = results.get(record.artifactId);
+    if (!artifact || artifact.operationId !== record.operationId || !['candidate', 'adopted', 'superseded'].includes(artifact.status)) continue;
+    const parent = record.fromArtifact ?? artifact.dependencies?.[0];
+    if (parent && ['sfm','map','training','train'].includes(artifact.stage)) children.set(parent,record);
+  }
+  const upstreamRows = new Map<string, number>();
+  const branches: [number, number][] = [];
+  const seen = new Set<number>();
   let reconstruction = -1;
   for (const [index, step] of steps.entries()) {
     const item = step.record;
     if (!item?.operationId && step.stage === 'reconstructing') reconstruction = index;
-    if (!item || (step.stage !== 'training' && index !== original)) continue;
+    if (!item) continue;
     const artifact = item.artifactId && results.get(item.artifactId);
-    const id = index === original ? 'original' : item.artifactId;
     const parent = item.fromArtifact ?? (artifact && artifact.dependencies?.[0]);
-    const upstream = parent ? steps.findIndex(s => s.record?.artifactId === parent && ['sfm', 'map'].includes(s.stage))
-      : reconstruction;
-    if ((item.manualGeneration || item.retraining) && upstream >= 0 && upstream < index
-      && item.projectId === steps[upstream].record?.projectId
-      && steps.slice(upstream + 1, index).some(s => ['trainingSplats', 'training'].includes(s.stage))) {
-      first = Math.min(first, upstream);
-      last = index;
-      nodes[index].rail = 'arm';
+    const upstream = parent ? upstreamRows.get(parent) ?? -1 : reconstruction;
+    const sfm = step.stage === 'sfm' || step.stage === 'map';
+    if (step.stage === 'training' || index === original || sfm) {
+      const base = steps[upstream];
+      if (base && base.record?.projectId === item.projectId &&
+        (sfm ? base.stage === 'extract' : ['sfm', 'map', 'reconstructing'].includes(base.stage))) {
+        if ((item.manualGeneration || item.retraining) && seen.has(upstream)) branches.push([upstream, index]);
+        seen.add(upstream);
+      }
     }
+    if ((sfm || step.stage === 'extract') && item.artifactId && item.projectId === versions?.projectId)
+      upstreamRows.set(item.artifactId, index);
+    if (versions && artifact && item.projectId === versions.projectId && (step.stage === artifact.stage
+        || (step.stage === 'sfm' && artifact.stage === 'map'))
+        && artifact.reusable !== false && !(artifact.status === 'candidate' && activeStages.has(artifact.stage))) {
+      const origin = engineOrigin(artifact, item);
+      if (origin) {
+        nodes[index].source = { origin, instantgs: true, expectedArtifactId: active ?? null,
+          continuation: origin.reconstructedBy ? 'sfm' : 'extract' };
+        const sfm = origin.reconstructedBy ? item : children.get(artifact.id);
+        nodes[index].previousSfm = sfm;
+        nodes[index].previousTraining = sfm?.artifactId ? children.get(sfm.artifactId) : undefined;
+      }
+    }
+    if (step.stage !== 'training' && index !== original) continue;
+    const id = index === original ? 'original' : item.artifactId;
     if (!versions || !id || step.status !== 'completed' || item.projectId !== versions.projectId
       || (index !== original && (!artifact || artifact.operationId !== item.operationId))) continue;
     const current = active ? active === id : index === original;
     if (current || models.has(id)) nodes[index].preview = current ? 'current' : id;
-    if (!current || item.agentCreated || step.stage === 'exporting') continue;
+    if (!current || step.stage === 'exporting') continue;
     const upstreamRecord = steps[upstream]?.record;
     if (parent && upstreamRecord) {
       const upstreamResult = results.get(parent);
@@ -75,10 +106,22 @@ export function trainingHistory(steps: TimelineStep[], versions?: ProjectVersion
       nodes[index].source = { instantgs: !!versions.originalInstantgs, expectedArtifactId: active ?? null };
     }
   }
-  if (last > first) {
-    nodes[first].rail = 'start';
-    nodes[last].rail = 'end';
-    for (let i = first + 1; i < last; i++) nodes[i].rail ??= 'through';
+  // Each fork starts on the actual upstream row. Merge overlapping spans
+  // into a single green rail without linking unrelated adjacent branches.
+  const changes = new Int32Array(nodes.length);
+  const arms = new Set<number>();
+  for (const [start, end] of branches) {
+    changes[start]++;
+    changes[end]--;
+    arms.add(start);
+    arms.add(end);
+  }
+  let open = 0;
+  for (const [i, change] of changes.entries()) {
+    const incoming = open;
+    open += change;
+    if (!incoming && !open) continue;
+    nodes[i].rail = !incoming ? 'start' : !open ? 'end' : arms.has(i) ? 'arm' : 'through';
   }
   return nodes;
 }

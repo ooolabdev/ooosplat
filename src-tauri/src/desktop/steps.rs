@@ -9,6 +9,7 @@
 //!   artifact or a reconstruction and publishes a validated final.ply.
 
 mod dataset;
+pub(crate) mod materials;
 mod sfm;
 mod training;
 mod workspace;

@@ -41,6 +41,13 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual((pack.CUDA_LICENSE, pack.CUDA_BYTES), ("licenses/CUDA-LICENSE.txt", 63021))
         self.assertEqual(pack.CUDA_SHA256, "e2c71babfd18a8e69542dd7e9ca018f9caa438094001a58e6bc4d8c999bf0d07")
 
+    def test_bundled_share_matches_the_six_archives_in_this_checkout(self):
+        catalog = distribute.catalog_id(distribute.builtin_index())
+        path = distribute.BUILTIN_INDEX.with_name("component-downloads.json")
+        config = ooc.read_json(path)
+        entry = config["componentDownloads"][pack.PLATFORM][catalog]
+        self.assertEqual(config, distribute.manifest_fragment(catalog, entry["quark"], entry["quarkCode"]))
+
     def test_catalog_and_fragment(self):
         index = {name: {"sha256": letter * 64} for name, letter in
                  (("vggt-mu", "D"), ("flashsfm", "a"), ("instantgs", "C"), ("gpu-runtime", "b"))}

@@ -123,6 +123,29 @@ describe("manual engine delivery", () => {
     expect(api.invoke).toHaveBeenCalledTimes(1);
     expect(dialog()).toBeNull();
   });
+  it("uses the bundled share without a network check and respects a replacement or withdrawal", async () => {
+    catalog.bundledDownload = { quark: "https://pan.quark.cn/s/local", quarkCode: null };
+    await show("sfm");
+    expect(host.textContent).not.toContain("组件链接暂未提供");
+    expect(button("前往夸克网盘下载").disabled).toBe(false);
+    expect(api.invoke.mock.calls.map(([name]) => name)).toEqual(["component_catalog"]);
+    await show("sfm", { componentDownload: share });
+    expect(host.textContent).toContain(share.quarkCode);
+    await show("sfm", { componentDownload: null });
+    expect(host.textContent).not.toContain(share.quarkCode);
+    expect(button("前往夸克网盘下载").disabled).toBe(true);
+    expect(button("导入离线包").disabled).toBe(false);
+  });
+  it("offers the bundled link for a missing model, without passing URLs to the opener", async () => {
+    catalog.bundledDownload = { quark: "https://pan.quark.cn/s/models", quarkCode: null };
+    catalog.modelStorage = { root: "C:/Models", sharedVolume: false, freeBytes: 11 * MiB };
+    await show("sam");
+    api.invoke.mockResolvedValueOnce(undefined);
+    await click(button("前往夸克网盘下载"));
+    expect(api.invoke).toHaveBeenLastCalledWith("open_component_share", { id: "sam" });
+    expect(api.manageModel).not.toHaveBeenCalled();
+    expect(api.copy).not.toHaveBeenCalled();
+  });
   it("copies only the code and passes only an engine ID to the native opener", async () => {
     await show("sfm", { componentDownload: share });
     expect(api.copy).not.toHaveBeenCalled();
@@ -371,7 +394,8 @@ describe("component categories", () => {
     };
     await show("train");
     const engine = entry("instantgs");
-    expect(engine.textContent).toContain("本版本验证 8.6，检测到 8.9");
+    expect(engine.textContent).toContain("当前显卡不支持此组件");
+    expect(engine.textContent).not.toMatch(/8\.9|8\.6|CUDA 计算能力/);
     expect(engine.textContent).toContain("改用内置方案（Brush）");
     expect(button("导入离线包", engine).disabled).toBe(true);
     expect(await manageComponent("instantgs", "import")).toBe(false);
@@ -382,6 +406,18 @@ describe("component categories", () => {
     expect(engine.textContent).not.toMatch(/8\.9|24 GiB|需下载/);
     expect(button("导入离线包", engine).disabled).toBe(false);
     expect(actions()).toEqual([]);
+  });
+
+  it("offers an offline update for a valid older build and never charges for the installed runtime", async () => {
+    Object.assign(item("gpu-runtime"), loaded, { online: false });
+    Object.assign(item("instantgs"), loaded, { online: false, installedVersion: "1.0", updateRequired: true, usable: false });
+    await show("train");
+    const engine = entry("instantgs");
+    expect(engine.textContent).toContain("可更新");
+    expect(engine.textContent).toContain("当前版本不支持所选显卡");
+    expect(engine.textContent).not.toMatch(/修复|同时安装 GPU Runtime/);
+    expect(button("更新", engine).disabled).toBe(false);
+    expect(button("卸载", engine).disabled).toBe(false);
   });
 
   it("drops stale install permission on failed rechecks, retaining model removal and explicit retry", async () => {
@@ -409,10 +445,10 @@ describe("component categories", () => {
       requirements: { computeCapability: "8.6", validatedProfile: { driver: "616.92", vramMiB: 8192 } },
     });
     await show("train");
-    expect(entry("instantgs").textContent).toContain("已安装，暂不可用");
+    expect(entry("instantgs").textContent).toContain("当前设备不支持");
     expect(entry("instantgs").textContent).not.toContain("缺少依赖");
     expect(entry("instantgs").textContent).toContain("显卡驱动版本");
-    expect(entry("instantgs").textContent).toContain("驱动 616.92 · 显存 8 GiB");
+    expect(entry("instantgs").textContent).not.toContain("需要修复");
     expect(button("卸载", entry("instantgs")).disabled).toBe(false);
   });
 });
@@ -470,7 +506,7 @@ describe("desktop component management", () => {
     const files = "所需离线包 · gpu-runtime.ooc 2 MiB + flashsfm.ooc 2 MiB";
     expect(flash.textContent).toContain(files);
     expect(flash.textContent).not.toMatch(/本次下载|需下载/);
-    expect(flash.querySelector(".part-state")?.textContent).toBe("仅支持离线导入");
+    expect(flash.querySelector(".part-state")?.textContent).toBe("未安装");
     expect(flash.querySelector("progress")).toBeNull();
     expect(flash.querySelector(".part-primary")).toBe(button("导入离线包", flash));
     expect(flash.textContent).toContain("下载文件合计 4 MiB");
@@ -538,7 +574,7 @@ describe("desktop component management", () => {
   it("requires the offline folder and approval for imports, and never downloads an offline-only dependency", async () => {
     item("gpu-runtime").online = false;
     await show("train");
-    expect(entry("instantgs").textContent).toContain("仅支持离线导入");
+    expect(entry("instantgs").textContent).toContain("未安装");
     expect(await manageComponent("instantgs", "install")).toBe(false);
     api.open.mockResolvedValueOnce(null);
     await click(button("导入离线包", entry("instantgs")));

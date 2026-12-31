@@ -3,12 +3,23 @@ use crate::engines::gpu_selection::GpuDeviceOption;
 use serde::Serialize;
 use serde_json::json;
 
-// tests/engine-validation/README.md, run 01. These are packaging/admission
-// choices for the first sm_86 build. Neither peak allocator counters nor
-// COLMAP's separate CUDA support table establish Torch hardware minima.
+// Product thresholds, not the upstream engines' physical minima. Only admit
+// architectures covered by the shipped runtime and the selected native build.
 const VALIDATED_DRIVER: (u32, u32) = (616, 92);
 const VALIDATED_VRAM_MIB: u64 = 8 * 1024;
-const COMPUTE: &str = "8.6";
+const COMMON: &[&str] = &["7.5", "8.0", "8.6", "8.9", "9.0", "10.0", "12.0"];
+// The first sm_86 cubins also run on Ada (same major, higher minor).
+const ORIGINAL: &[&str] = &["8.6", "8.9"];
+
+pub(super) fn architectures(id: &str, original: bool) -> &'static [&'static str] {
+    match id {
+        "flashsfm" | "instantgs" if original => ORIGINAL,
+        // Warp reductions in the training kernels require Ampere or later.
+        "instantgs" => &COMMON[1..],
+        "gpu-runtime" | "vggt-mu" | "flashsfm" => COMMON,
+        _ => &[],
+    }
+}
 
 // Desktop diagnostics only. Join by the opaque local ID, never an ordinal,
 // adapter name, PCI address or UUID. Never echo an unparsed probe response.
@@ -16,6 +27,8 @@ const COMPUTE: &str = "8.6";
 #[serde(rename_all = "camelCase")]
 pub(super) struct DetectedGpu {
     local_device_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     compute_capability: Option<String>,
     driver: Option<String>,
     #[serde(rename = "vramMiB")]
@@ -55,6 +68,17 @@ impl DetectedGpu {
         // Collect the other readings even when an earlier check failed.
         Self {
             local_device_id: device.local_device_id.clone(),
+            name: device
+                .name
+                .strip_prefix("NVIDIA ")
+                .filter(|name| {
+                    !name.is_empty()
+                        && name.len() <= 96
+                        && name
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b" .()_-+".contains(&c))
+                })
+                .map(|name| name.trim_start_matches("GeForce ").to_owned()),
             // Two decimal u32 fields plus the dot. Bound leading zeroes too.
             compute_capability: compute_capability(device)
                 .filter(|s| device.vendor == "NVIDIA" && s.len() <= 21)
@@ -66,13 +90,17 @@ impl DetectedGpu {
     }
 }
 
-fn ordinal(device: &GpuDeviceOption, devices: &[GpuDeviceOption]) -> Result<u32, Denied> {
+fn ordinal(
+    device: &GpuDeviceOption,
+    devices: &[GpuDeviceOption],
+    allowed: &[&str],
+) -> Result<u32, Denied> {
     if device.vendor != "NVIDIA" {
         return Err(unsupported("COMPONENT_NVIDIA_REQUIRED"));
     }
     let capability =
         compute_capability(device).ok_or_else(|| unknown("COMPONENT_COMPUTE_UNKNOWN"))?;
-    if capability != COMPUTE {
+    if !allowed.contains(&capability) {
         return Err(unsupported("COMPONENT_COMPUTE_UNSUPPORTED"));
     }
     let driver = driver_version(device).ok_or_else(|| unknown("COMPONENT_DRIVER_UNKNOWN"))?;
@@ -111,11 +139,29 @@ fn ordinal(device: &GpuDeviceOption, devices: &[GpuDeviceOption]) -> Result<u32,
 }
 
 impl Snapshot {
-    pub(super) fn cuda(&self, gpu: Option<&str>, require_colmap: bool) -> Compatibility {
+    pub(in crate::components) fn turing(&self, ordinal: u32) -> bool {
+        self.inventory
+            .iter()
+            .flat_map(|inventory| &inventory.devices)
+            .any(|device| {
+                device.colmap_gpu_index == Some(ordinal)
+                    && compute_capability(device) == Some("7.5")
+            })
+    }
+
+    pub(in crate::components) fn cuda(
+        &self,
+        gpu: Option<&str>,
+        id: &str,
+        original: bool,
+    ) -> Compatibility {
+        let require_colmap = id == "vggt-mu";
+        let capabilities = architectures(id, original);
         let (major, minor) = VALIDATED_DRIVER;
         let mut report = self.report(json!({
             "platforms": [WINDOWS], "cpuSupported": false, "vendor": "NVIDIA",
-            "computeCapability": COMPUTE, "cudaArch": "sm_86",
+            "computeCapabilities": capabilities,
+            "cudaArchitectures": capabilities.iter().map(|c| format!("sm_{}", c.replace('.', ""))).collect::<Vec<_>>(),
             "requiresColmapGpu":require_colmap,
             "validatedProfile": {
                 "driver": format!("{major}.{minor:02}"), "vramMiB": VALIDATED_VRAM_MIB,
@@ -137,7 +183,7 @@ impl Snapshot {
         let mut selected = None;
         let mut failure = unsupported("COMPONENT_NVIDIA_REQUIRED");
         for d in &inventory.devices {
-            let result = ordinal(d, &inventory.devices).and_then(|index| {
+            let result = ordinal(d, &inventory.devices, capabilities).and_then(|index| {
                 if require_colmap && !d.colmap_compatible {
                     Err(unsupported("COMPONENT_COLMAP_GPU_REQUIRED"))
                 } else {

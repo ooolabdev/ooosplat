@@ -3,7 +3,8 @@ use serde_json::{json, Value};
 pub(super) fn component_project() -> Value {
     let options = json!({"type":"string","maxLength":2048,"description":"Only documented parameters for this optional engine from list_engine_components. Omit for bundled engines. No commands, executables or file destinations."});
     json!({
-        "input":{"type":"string","minLength":1,"description":"Absolute path to a flat photo folder or one MP4/MOV in an authorized root."},
+        "input":{"type":"string","minLength":1,"description":"First authorized absolute path: loose photo, flat photo folder, MP4 or MOV."},
+        "additionalInputs":{"type":"array","maxItems":4095,"items":{"type":"string","minLength":1},"description":"More ordered sources. Same size and camera only. No transparency, masks or panoramas. Mixed groups require matching camera metadata."},
         "name":{"type":"string","minLength":1,"maxLength":128,"pattern":r"\S","description":"Display name for a new desktop project."},
         "sfm":{"type":"string","enum":["colmap","flashsfm","vggt-mu"]},
         "trainer":{"type":"string","enum":["brush","instantgs"]},
@@ -40,13 +41,15 @@ pub(super) fn extend_components(name: &str, schema: &mut Value) {
 fn component_catalog() -> Value {
     let flag = json!({"type":"boolean"});
     json!({"type":"object","required":["items"],"properties":{
+        "customMaterials":{"type":"object"},
         "items":{"type":"array","items":{
             "type":"object","required":["id","name","description","installed","available","online","usable","compatibility","parameters"],
             "properties":{
                 "id":{"type":"string"},"name":{"type":"string"},"version":{"type":"string"},"license":{"type":"string"},
                 "dependencies":{"type":"array","items":{"type":"string"}},
                 "description":{"type":"object","properties":{"zh":{"type":"string"},"en":{"type":"string"}}},
-                "installed":flag,"available":flag,"online":flag,"usable":flag,
+                "installed":flag,"available":flag,"online":flag,"usable":flag,"updateRequired":flag,
+                "installedCompatibleGpus":{"type":"array","items":{"type":"string"}},
                 "compatibility":{"type":"object","required":["state","reason","compatibleGpus","requirements"],"properties":{
                     "state":{"type":"string"},"reason":{"type":["string","null"]},
                     "compatibleGpus":{"type":"array","items":{"type":"string"}},"requirements":{"type":"object"}

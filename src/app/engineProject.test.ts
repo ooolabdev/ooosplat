@@ -10,6 +10,7 @@ import { draftIsRunnable, firstQueueInputIssue, queuedDraftIds } from './taskQue
 import { preflightSnapshot } from './generationPreflight';
 import { argumentIssue, argumentValue, defaultEngineArgs, defaultEngines, setArgument, type EngineSettings } from './engineSettings';
 import { engineRunState } from './useEngineRun';
+import { materialKey } from './engineMaterials';
 import {
   absoluteInput, buildEngineRequest, componentBlock, continuationInputIssue, draftEngineRequest, engineInputIssue, engineOrigin,
   enginesReady, requiredCoreReady, startEngineProject,
@@ -23,18 +24,24 @@ const source: MaterialInput = {
   id: 'photos', source: { kind: 'imageFolder', path: 'D:/photos' }, identity: 'v1',
   projection: 'perspective', imageMatchingStrategy: 'exhaustive',
 };
-const draft = (item = source, count = 40): TaskDraft => ({
-  ...createGenerationDraft(1), id: 'draft', engineSettings: settings,
-  inputs: { mode: 'materials', items: [item] }, quality: 'high',
-  inputPath: item.source.kind === 'images' ? item.source.paths[0] : item.source.path,
-  inputType: item.source.kind === 'video' ? 'video' : 'images',
-  inputAnalyses: { photos: {
-    id: 'photos', identity: 'v1', plan: null, video: null,
-    imageSequence: { imageCount: count, width: 100, height: 100, hasAlpha: false, requiresLargeSequenceConfirmation: false },
-    projectionDetection: { confirmedErp: false, supportedErp: false, requiresChoice: false, reason: '', previewJpeg: [] },
-  } },
-  plan: { estimatedFrames: count, samplingFps: 8, retentionRatio: 1 },
-});
+const draft = (item = source, count = 40): TaskDraft => {
+  const data: TaskDraft = {
+    ...createGenerationDraft(1), id: 'draft', engineSettings: settings,
+    inputs: { mode: 'materials', items: [item] }, quality: 'high',
+    inputPath: item.source.kind === 'images' ? item.source.paths[0] : item.source.path,
+    inputType: item.source.kind === 'video' ? 'video' : 'images',
+    inputAnalyses: { photos: {
+      id: 'photos', identity: 'v1', plan: null, video: null,
+      imageSequence: { imageCount: count, width: 100, height: 100, hasAlpha: false, requiresLargeSequenceConfirmation: false },
+      projectionDetection: { confirmedErp: false, supportedErp: false, requiresChoice: false, reason: '', previewJpeg: [] },
+    } },
+    plan: { estimatedFrames: count, samplingFps: 8, retentionRatio: 1 },
+  };
+  if (item.source.kind === 'imageFolder') {
+    data.engineMaterialCheck = { key: materialKey(data), frameCount: count, rgb8: true, rgb: true };
+  }
+  return data;
+};
 const catalogItem = {
   id: 'flashsfm', name: 'FlashSfM', installed: true, usable: true, available: true, online: false,
   compatibility: { state: 'supported', compatibleGpus: ['card-1'], reason: null, requirements: {} },
@@ -120,7 +127,11 @@ describe('custom project input and request', () => {
     }
     const alpha = draft();
     alpha.inputAnalyses!.photos.imageSequence!.hasAlpha = true;
+    expect(engineInputIssue(alpha)).toBe('checking');
+    alpha.engineMaterialCheck = { key: materialKey(alpha), issue: 'alpha' };
     expect(engineInputIssue(alpha)).toBe('alpha');
+    alpha.engineMaterialCheck = { key: materialKey(alpha), frameCount: 5, rgb8: true };
+    expect(engineInputIssue(alpha)).toBeNull();
     const ambiguous = draft();
     ambiguous.inputAnalyses!.photos.projectionDetection.requiresChoice = true;
     expect(engineInputIssue(ambiguous)).toBe('panorama');
@@ -148,6 +159,32 @@ describe('custom project input and request', () => {
     expect(both.quality).toBe('balanced');
     expect(both.sfmArgs).toBe(defaultEngineArgs.flashsfm);
     expect(both.trainerArgs).toBe(defaultEngineArgs.instantgs);
+  });
+
+  it('keeps mixed frame plans independent of training quality and invalidates stale measurements', () => {
+    const left: MaterialInput = { ...source, source: { kind: 'video', path: 'D:/left.mov' }, frameRemovalFps: 2 };
+    const right: MaterialInput = { ...source, id: 'right', source: { kind: 'video', path: 'D:/right.mp4' }, frameRemovalFps: 7 };
+    const clips = draft(left);
+    clips.inputs = { mode: 'materials', items: [left, right] };
+    clips.engineSettings = { ...settings, quality: { brush: 'fast' } };
+    clips.engineMaterialCheck = { key: materialKey(clips), frameCount: 30, rgb8: true };
+    expect(draftEngineRequest(clips, 'pair', 'gpu', 'D:/root', {})).toMatchObject({
+      input: 'D:/left.mov', additionalInputs: ['D:/right.mp4'], frameRemovalFps: [2, 7],
+      samplingQuality: 'high', quality: 'fast',
+    });
+    clips.inputs = { mode: 'materials', items: [left, { ...right, frameRemovalFps: 8 }] };
+    expect(engineInputIssue(clips)).toBe('checking');
+    expect(() => draftEngineRequest(clips, 'pair', 'gpu', 'D:/root', {})).toThrow();
+  });
+
+  it('distinguishes grayscale from 16-bit RGB when choosing a trainer', () => {
+    const photos = draft();
+    photos.inputs = { mode: 'materials', items: [source, { ...source, id: 'other', source: { kind: 'imageFolder', path: 'D:/other' } }] };
+    photos.engineSettings = { ...settings, trainer: 'instantgs', sfm: 'colmap' };
+    photos.engineMaterialCheck = { key: materialKey(photos), frameCount: 30, rgb8: false, rgb: false };
+    expect(engineInputIssue(photos)).toBe('rgbTraining');
+    photos.engineMaterialCheck.rgb = true;
+    expect(engineInputIssue(photos)).toBeNull();
   });
 
   it('submits the retained video rate and no image-only options', () => {
@@ -189,7 +226,8 @@ describe('custom project input and request', () => {
     expect(continuationInputIssue({ ...detail, sourceProjectId: 'reshoot' })).toBe('reshoot');
     const inputs = { request: { mode: 'materials' as const, items: [source] }, sources: [], importedReconstruction: false, unused: [] };
     expect(continuationInputIssue({ ...detail, inputs })).toBeNull();
-    expect(continuationInputIssue({ ...detail, inputs: { ...inputs, request: { mode: 'materials', items: [source, source] } } })).toBe('multiple');
+    const second = { ...source, id:'more', source: { kind:'imageFolder' as const, path:'D:/photos2' } };
+    expect(continuationInputIssue({ ...detail, inputs: { ...inputs, request: { mode: 'materials', items: [source, second] } } })).toBeNull();
     const masked: MaterialInput = { ...source, masks: { foreground: { kind: 'sourceAlpha' }, background: null } };
     expect(continuationInputIssue({ ...detail, inputs: { ...inputs, request: { mode: 'materials', items: [masked] } } })).toBe('mask');
   });
