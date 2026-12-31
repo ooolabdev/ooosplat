@@ -99,7 +99,7 @@ fn reconstruction(root: &Path, panorama: bool) {
 
 #[test]
 fn stage_names_arguments_and_artifact_sentinel_round_trip() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::project::test_workspace();
     for stage in ["sfm", "features", "match", "map"] {
         let mut argv = vec!["test", "sfm"];
         if stage != "sfm" {
@@ -173,7 +173,7 @@ fn closed_cli_and_wire_contract_reject_engine_arguments_and_invalid_iterations()
 
 #[tokio::test]
 async fn sfm_preflight_enforces_existing_photo_admission_without_writes() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::project::test_workspace();
     let engines = engines(temp.path());
     let mut args = sfm_args(temp.path(), None);
     photos(&args.input, &["one.png"]);
@@ -207,7 +207,7 @@ async fn sfm_preflight_enforces_existing_photo_admission_without_writes() {
 
 #[tokio::test]
 async fn immutable_feature_and_match_artifacts_have_distinct_prerequisites() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::project::test_workspace();
     let engines = engines(temp.path());
     let mut args = sfm_args(temp.path(), Some(SfmStep::Match));
     photos(&args.input.join("images"), &["a.png", "b.png"]);
@@ -251,7 +251,7 @@ async fn immutable_feature_and_match_artifacts_have_distinct_prerequisites() {
 
 #[tokio::test]
 async fn reject_invalid_camera_calibration_before_matching() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::project::test_workspace();
     let engines = engines(temp.path());
     let args = sfm_args(temp.path(), Some(SfmStep::Match));
     let db = features(&args.input);
@@ -271,7 +271,7 @@ async fn reject_invalid_camera_calibration_before_matching() {
 #[tokio::test]
 async fn standalone_engine_seals_persist_and_committed_wal_before_reuse() {
     for mode in ["PERSIST", "WAL"] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::project::test_workspace();
         let engines = engines(temp.path());
         let args = sfm_args(temp.path(), Some(SfmStep::Map));
         photos(&args.input.join("images"), &["a.png", "b.png"]);
@@ -319,7 +319,7 @@ async fn standalone_engine_seals_persist_and_committed_wal_before_reuse() {
 
 #[tokio::test]
 async fn reject_incomplete_database_and_active_sqlite_family_without_repair() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::project::test_workspace();
     let engines = engines(temp.path());
     let args = sfm_args(temp.path(), Some(SfmStep::Match));
     let db = features(&args.input);
@@ -342,7 +342,7 @@ async fn reject_incomplete_database_and_active_sqlite_family_without_repair() {
 
 #[test]
 fn staging_copies_only_registered_views_and_never_aliases_the_originals() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::project::test_workspace();
     let input = temp.path().join("source");
     reconstruction(&input, false);
     photos(&input.join("images"), &["extra.png"]);
@@ -365,7 +365,7 @@ fn staging_copies_only_registered_views_and_never_aliases_the_originals() {
 
 #[tokio::test]
 async fn train_and_geometry_never_infer_missing_reconstruction_or_ignore_broken_maps() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::project::test_workspace();
     let engines = engines(temp.path());
     let input = temp.path().join("input");
     let output = temp.path().join("untouched");
@@ -423,7 +423,7 @@ async fn train_and_geometry_never_infer_missing_reconstruction_or_ignore_broken_
 
 #[tokio::test]
 async fn prepared_geometry_is_content_and_resolution_bound_without_running_moge() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::project::test_workspace();
     let engines = engines(temp.path());
     let input = temp.path().join("geometry");
     let dataset = input.join("dataset");
@@ -504,7 +504,7 @@ async fn prepared_geometry_is_content_and_resolution_bound_without_running_moge(
 
 #[test]
 fn unsupported_cameras_or_masks_are_never_silently_stripped() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::project::test_workspace();
     let cancel = CancellationToken::new();
     let panorama = temp.path().join("panorama");
     reconstruction(&panorama, true);
@@ -523,14 +523,23 @@ fn unsupported_cameras_or_masks_are_never_silently_stripped() {
 
 #[test]
 fn reject_reused_nested_or_unallocated_outputs_and_preserve_files_on_cancellation() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::project::test_workspace();
     let source = temp.path().join("source");
     let target = temp.path().join("target");
     photos(&source, &["a.png", "b.png"]);
     assert!(workspace::check_paths(&source, &target, true).is_ok());
     assert!(workspace::check_paths(&source, &target, false).is_err());
     assert!(workspace::check_paths(&source, &source.join("not-created"), true).is_err());
-    assert!(workspace::check_paths(&source, &source.join("../elsewhere"), true).is_err());
+    // Path::join normalizes ".." on verbatim Windows paths. Keep the input
+    // exactly as supplied so the preflight itself has to reject the traversal.
+    let sep = std::path::MAIN_SEPARATOR;
+    let mut traversal = source.as_os_str().to_owned();
+    traversal.push(format!("{sep}..{sep}elsewhere"));
+    let traversal = Path::new(&traversal);
+    assert!(traversal
+        .components()
+        .any(|c| c == std::path::Component::ParentDir));
+    assert!(workspace::check_paths(&source, traversal, true).is_err());
     assert!(workspace::check_paths(&source, &target.join("not-created"), true).is_err());
     fs::create_dir(&target).unwrap();
     assert_eq!(
@@ -561,7 +570,7 @@ fn reject_reused_nested_or_unallocated_outputs_and_preserve_files_on_cancellatio
 #[cfg(unix)]
 #[test]
 fn redirected_input_members_cannot_leave_the_authorized_directory() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::project::test_workspace();
     let source = temp.path().join("source");
     fs::create_dir(&source).unwrap();
     std::os::unix::fs::symlink(temp.path(), source.join("images")).unwrap();

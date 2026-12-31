@@ -142,7 +142,7 @@ fn only_flat_ordinary_rgb_reconstructions_are_accepted() {
 
 #[tokio::test]
 async fn simple_radial_requires_undistortion_but_simple_pinhole_does_not() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::project::test_workspace();
     let a = args(temp.path());
     let token = CancellationToken::new();
     let mut model = reconstruction(&a.input);

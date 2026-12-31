@@ -3468,7 +3468,7 @@ fn checkpoint_writer_starts_and_persists_from_a_plain_setup_thread() {
 }
 
 async fn fixture() -> (tempfile::TempDir, TaskService, TaskRecord) {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::project::test_workspace();
     let input = root.path().join("input.mp4");
     std::fs::write(&input, b"test input").unwrap();
     let service = TaskService::at(root.path().join("registry"));

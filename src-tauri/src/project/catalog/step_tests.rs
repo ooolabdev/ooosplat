@@ -52,7 +52,7 @@ async fn standalone(base: &Path) -> (PathBuf, ProjectMetadata) {
 
 #[tokio::test]
 async fn standalone_is_registered_without_inventing_inputs_checkpoints_or_results() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::project::test_workspace();
     let (index, project) = standalone(dir.path()).await;
     let root = &project.project_path;
     assert!(project.is_steps_project());
@@ -104,7 +104,7 @@ async fn names_are_display_only_and_create_never_rebinds_an_id_or_reuses_a_direc
     for invalid in ["", "  ", "bad\nname", "\0", &"长".repeat(129)] {
         assert!(validate_name(invalid).is_err());
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::project::test_workspace();
     let index = dir.path().join("index.json");
     let root = dir.path().join("projects");
     let source = dir.path().join("input.mov");
@@ -154,7 +154,7 @@ async fn names_are_display_only_and_create_never_rebinds_an_id_or_reuses_a_direc
 
 #[tokio::test]
 async fn registered_listing_neither_discovers_nor_prunes_or_rewrites() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::project::test_workspace();
     let absent = dir.path().join("missing/index.json");
     assert!(list_registered_projects_from(&absent)
         .await
@@ -197,7 +197,7 @@ async fn registered_listing_neither_discovers_nor_prunes_or_rewrites() {
 
 #[tokio::test]
 async fn selection_survives_reopen_and_reselection_and_only_the_current_copy_can_be_exported() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::project::test_workspace();
     let (index, project) = standalone(dir.path()).await;
     let (a, sha_a) = training_ply(&dir.path().join("a"), 1.);
     let (b, sha_b) = training_ply(&dir.path().join("b"), 2.);
@@ -265,7 +265,7 @@ async fn selection_survives_reopen_and_reselection_and_only_the_current_copy_can
 
 #[tokio::test]
 async fn preview_history_follows_publications_once_and_verifies_only_the_requested_copy() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::project::test_workspace();
     let (index, project) = standalone(dir.path()).await;
     let root = &project.project_path;
     let token = CancellationToken::new();
@@ -349,7 +349,7 @@ async fn preview_history_follows_publications_once_and_verifies_only_the_request
 
 #[tokio::test]
 async fn preview_history_stops_at_foreign_corrupt_cyclic_or_redirected_snapshots() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::project::test_workspace();
     let (index, project) = standalone(dir.path()).await;
     let root = &project.project_path;
     let token = CancellationToken::new();
@@ -423,7 +423,7 @@ async fn preview_history_stops_at_foreign_corrupt_cyclic_or_redirected_snapshots
 
 #[tokio::test]
 async fn preview_history_original_requires_the_committed_output_and_rejects_substitution() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::project::test_workspace();
     let index = dir.path().join("index.json");
     let root = dir.path().join("generation");
     let (candidate, _) = training_ply(&root.join("work/brush"), 7.);
@@ -502,7 +502,7 @@ async fn preview_history_original_requires_the_committed_output_and_rejects_subs
 
 #[tokio::test]
 async fn adopting_over_a_generation_keeps_dates_recipe_publication_and_recoverable_old_edits() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::project::test_workspace();
     let index = dir.path().join("index.json");
     let root = dir.path().join("generation");
     let (original, old_hash) = training_ply(&root, 11.);
@@ -661,7 +661,7 @@ async fn adopting_over_a_generation_keeps_dates_recipe_publication_and_recoverab
 #[tokio::test]
 async fn cancellation_invalid_payload_and_late_metadata_changes_do_not_replace_the_last_selection()
 {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::project::test_workspace();
     let (index, project) = standalone(dir.path()).await;
     let id = project.id;
     let root = &project.project_path;
@@ -735,7 +735,7 @@ async fn cancellation_invalid_payload_and_late_metadata_changes_do_not_replace_t
 
 #[tokio::test]
 async fn redirected_project_or_snapshot_is_not_adoptable() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::project::test_workspace();
     let (index, project) = standalone(dir.path()).await;
     let (source, digest) = training_ply(&dir.path().join("source"), 1.);
     let redirected = dir.path().join("redirected");
@@ -798,7 +798,7 @@ async fn redirected_project_or_snapshot_is_not_adoptable() {
 
 #[tokio::test]
 async fn an_older_generation_keeps_its_inferred_date_and_position_after_adoption() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::project::test_workspace();
     let index = dir.path().join("index.json");
     let root = dir.path().join("older");
     let (published, _) = training_ply(&root.join("output"), 1.);
@@ -892,7 +892,7 @@ async fn an_older_generation_keeps_its_inferred_date_and_position_after_adoption
 
 #[tokio::test]
 async fn adopting_never_rewrites_external_imports_or_a_running_generation() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::project::test_workspace();
     let index = dir.path().join("index.json");
     let root = dir.path().join("external-project");
     fs::create_dir(&root).unwrap();

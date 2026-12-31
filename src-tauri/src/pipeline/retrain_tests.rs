@@ -27,7 +27,7 @@ struct Fixture {
 
 impl Fixture {
     async fn new(input_type: ProjectInputType) -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::project::test_workspace();
         let paths = ProjectPaths::existing(Uuid::new_v4(), temp.path().join("project"));
         let root = paths.brush.join("dataset");
         let authority = paths.colmap.join("authoritative");
@@ -521,7 +521,7 @@ async fn redirected_registered_views_cannot_inherit_project_ownership() {
 
 #[test]
 fn desktop_accepts_opaque_grayscale_only_for_brush_and_rejects_opaque_alpha() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::project::test_workspace();
     let source = direct_input::tests::fixture(temp.path(), false);
     fs::create_dir(temp.path().join("sparse")).unwrap();
     fs::rename(source.model, temp.path().join(MODEL)).unwrap();

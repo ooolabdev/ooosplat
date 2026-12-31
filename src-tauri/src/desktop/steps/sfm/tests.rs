@@ -103,7 +103,7 @@ async fn both_entry_points_reject_invalid_requests_before_any_work() {
 
 #[tokio::test]
 async fn only_vggt_mu_preflight_requires_a_colmap_executable() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::project::test_workspace();
     let engines = missing_engines(dir.path());
     let mut a = args(dir.path(), Some("flashsfm"));
     fs::create_dir(&a.input).unwrap();
