@@ -685,21 +685,38 @@ impl Kernel for Cpu {
         cancel: &CancellationToken,
     ) -> Result<()> {
         let cos = c::free_cosines();
+        let view = &v[t.id];
+        let source_cal = cal[t.id];
+        let view_t = c::transpose(view.rotation);
+        let gw = t.grid.raw.width() as usize;
+        let raw = t.grid.raw.as_raw();
+        let mut neighbors = Vec::with_capacity(t.mask.count_ones() as usize);
+        let mut mask = t.mask;
+        while mask != 0 {
+            let j = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let id = ids[j];
+            if let Some(nb) = c::FreeNeighbor::new(view, source_cal, &v[id], &grids[j], cal[id]) {
+                neighbors.push(nb);
+            }
+        }
+        let (mut px, mut py) = (0usize, 0usize);
         for (k, s) in t.state.iter_mut().enumerate() {
+            let (cx, cy) = (px, py);
+            px += 1;
+            if px == gw {
+                px = 0;
+                py += 1;
+            }
             if k % 4096 == 0 {
                 c::cancelled(cancel)?
             }
-            if *s == 255 || !t.grid.valid[k] {
+            if *s == 255 || !t.grid.valid[k] || neighbors.is_empty() {
                 continue;
             }
-            let mut mask = t.mask;
-            while mask != 0 {
-                let j = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let id = ids[j];
-                match c::free_pair(
-                    &v[t.id], t.grid, cal[t.id], &v[id], &grids[j], cal[id], k, cos,
-                ) {
+            let mut src = c::FreeSource::new(view, view_t, raw[k], source_cal, cx, cy);
+            for nb in &neighbors {
+                match c::eval_free_pair(view, &mut src, nb, cos) {
                     c::FreeVote::Unknown => {}
                     c::FreeVote::Support => *s = (*s + 1).min(2),
                     c::FreeVote::Conflict => {
