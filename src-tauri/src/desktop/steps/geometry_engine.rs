@@ -92,6 +92,7 @@ pub(crate) async fn prepare(
     geometry::cancelled(&cancel)?;
     let route = admission.map_err(|issue| unavailable(issue.detail()))?;
     let logs = root.join("logs");
+    let probe = supervision::RunProbe::default();
     let (checkpoint, failure) = Box::pin(supervision::resolve(
         Some(recipe),
         engines,
@@ -99,6 +100,7 @@ pub(crate) async fn prepare(
         process,
         &logs,
         Some(&route),
+        &probe,
     ))
     .await?;
     if let Some(failure) = failure {
@@ -124,6 +126,7 @@ pub(crate) async fn prepare(
         None,
         true,
         &compute,
+        &probe,
     ))
     .await?;
     checkpoint.prepared = Some(match result {

@@ -174,6 +174,7 @@ impl PipelineRunner {
                         .capability_route
                         .as_ref()
                         .or(self.geometry_admission.as_ref()),
+                    &self.geometry_probe,
                 )
                 .await?;
                 if let Some(alpha) = alpha {
@@ -400,6 +401,7 @@ impl PipelineRunner {
             Some(&self.events),
             strict_raster,
             &compute,
+            &self.geometry_probe,
         ))
         .await?
         {
@@ -926,6 +928,7 @@ mod real_smoke {
             geometry::GeometryConfig::default,
             |(_, checkpoint, _, _)| checkpoint.effective,
         );
+        let probe = supervision::RunProbe::default();
         let (checkpoint, failure) = supervision::resolve(
             Some(geometry_config),
             &engines,
@@ -933,6 +936,7 @@ mod real_smoke {
             &process,
             &logs,
             None,
+            &probe,
         )
         .await
         .unwrap();
@@ -1003,6 +1007,7 @@ mod real_smoke {
                 None,
                 true,
                 &crate::pipeline::geometry_compute::Context::default(),
+                &probe,
             )
             .await
             .unwrap()

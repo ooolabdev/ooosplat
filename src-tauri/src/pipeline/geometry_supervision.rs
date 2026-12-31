@@ -1196,6 +1196,30 @@ pub(super) fn rgb_checkpoint(
     })
 }
 
+/// A successful probe for a legacy recipe is not a general capability check.
+/// Reuse it only within this run, never from a serialized adapter ordinal.
+#[derive(Default)]
+pub(super) struct RunProbe(OnceLock<(String, inference::PhysicalAdapter, u32)>);
+
+impl RunProbe {
+    pub(super) fn remember(
+        &self,
+        sha: &str,
+        target: Option<inference::PhysicalAdapter>,
+        result: &ProbeResult,
+    ) {
+        if let (Some(target), ProbeResult::Qualified(index)) = (target, result) {
+            let _ = self.0.set((sha.to_owned(), target, *index));
+        }
+    }
+
+    fn matches(&self, sha: &str, target: &inference::PhysicalAdapter, index: u32) -> bool {
+        self.0.get().is_some_and(|(hash, device, slot)| {
+            hash == sha && device == target && *slot == index && index < PROBE_ADAPTER_LIMIT
+        })
+    }
+}
+
 pub(super) async fn resolve(
     requested: Option<GeometryConfig>,
     engines: &crate::engines::EnginePaths,
@@ -1203,6 +1227,7 @@ pub(super) async fn resolve(
     process: &ProcessManager,
     logs: &Path,
     admission: Option<&capability::Route>,
+    run_probe: &RunProbe,
 ) -> Result<(Option<Box<GeometryCheckpoint>>, Option<MogeFailure>)> {
     let brush = engines.brush.as_path();
     if requested.is_none() {
@@ -1322,20 +1347,24 @@ pub(super) async fn resolve(
                     h.selection_confidence
                         != crate::engines::gpu_selection::SelectionConfidence::Ordered
                 }) {
-                    match qualify_bundled_adapter(
+                    let physical =
+                        crate::engines::gpu_selection::selected_device(engines, hardware)
+                            .await
+                            .and_then(|d| d.physical);
+                    let probe = qualify_bundled_adapter(
                         &manifest,
                         &resources,
                         &hardware.device_name,
-                        crate::engines::gpu_selection::selected_device(engines, hardware)
-                            .await
-                            .and_then(|d| d.physical)
-                            .as_ref(),
+                        physical.as_ref(),
                         None,
                         process,
                         logs,
                     )
-                    .await?
-                    {
+                    .await?;
+                    if let Some(hash) = result.resource_sha256.as_deref() {
+                        run_probe.remember(hash, physical, &probe);
+                    }
+                    match probe {
                         ProbeResult::Qualified(index) => {
                             result.device = inference::Device::WebGpu { index };
                             result.expected_adapter = Some(hardware.device_name.clone());
@@ -2021,6 +2050,7 @@ pub(super) async fn prepare(
     events: Option<&EventSink>,
     strict_raster: bool,
     compute: &super::geometry_compute::Context,
+    run_probe: &RunProbe,
 ) -> Result<Preparation> {
     let cancel = process.child_token();
     geometry::cancelled(&cancel)?;
@@ -2281,7 +2311,9 @@ pub(super) async fn prepare(
                             .map(|(gpu, _)| gpu)
                     }
                     .ok_or_else(|| geometry::invalid("Missing physical WebGPU binding"))?;
-                    let actual = if let Some(slot) =
+                    let actual = if run_probe.matches(&request.resource_sha256, target, index) {
+                        index
+                    } else if let Some(slot) =
                         capability::qualified_index(selected, &request.resource_sha256)
                     {
                         slot
@@ -2722,6 +2754,31 @@ fn test_engine_paths(root: PathBuf) -> crate::engines::EnginePaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_legacy_probe_only_qualifies_the_same_adapter_resource_and_run() {
+        let probe = RunProbe::default();
+        let gpu = inference::PhysicalAdapter {
+            name: "Test GPU".into(),
+            luid: 10,
+            pci_bus_id: "0000:01:00.0".into(),
+            ..Default::default()
+        };
+        let save = |result| probe.remember("pack", Some(gpu.clone()), &result);
+        save(ProbeResult::Cpu("unconfirmed".into()));
+        assert!(!probe.matches("pack", &gpu, 0));
+        save(ProbeResult::Qualified(2));
+        assert!(probe.matches("pack", &gpu, 2));
+        assert!(!probe.matches("pack", &gpu, 0));
+        assert!(!probe.matches("new", &gpu, 2));
+        assert!(!RunProbe::default().matches("pack", &gpu, 2));
+        let mut other = gpu.clone();
+        other.luid += 1;
+        assert!(!probe.matches("pack", &other, 2));
+        other.luid = gpu.luid;
+        other.pci_bus_id = "0000:02:00.0".into();
+        assert!(!probe.matches("pack", &other, 2));
+    }
 
     #[test]
     fn linux_gpu_needs_the_embedded_release_and_installed_proof_but_cpu_does_not() {

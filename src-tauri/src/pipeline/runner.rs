@@ -782,6 +782,7 @@ pub struct PipelineRunner {
     current_acceleration: Arc<std::sync::Mutex<Option<crate::engines::ColmapAccelerationStatus>>>,
     gpu_selection: Option<crate::engines::gpu_selection::GpuSelection>,
     geometry_admission: Option<super::geometry_supervision::capability::Route>,
+    geometry_probe: super::geometry_supervision::RunProbe,
     resolved_hardware:
         Arc<std::sync::Mutex<Option<crate::engines::gpu_selection::ResolvedHardwarePlan>>>,
     automatic_retry_this_run: AtomicBool,
@@ -918,6 +919,7 @@ impl PipelineRunner {
             current_acceleration: Arc::new(std::sync::Mutex::new(None)),
             gpu_selection: None,
             geometry_admission: None,
+            geometry_probe: Default::default(),
             resolved_hardware: Arc::new(std::sync::Mutex::new(None)),
             automatic_retry_this_run: AtomicBool::new(false),
             elapsed_offset_ms: AtomicU64::new(0),

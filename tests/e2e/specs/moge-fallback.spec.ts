@@ -362,15 +362,20 @@ for (const probeOutcome of ['success', 'crash'] as const) {
       const original = JSON.parse(saved);
       const fragment = 'old-partial.tmp';
       await writeFile(path.join(root,'work/geometry-inference',fragment), 'old inference');
-      await app.start(); await app.continueTask(); await app.waitHit('upgrade-archived');
+      await app.start(); const migrating = await app.continueTask(); await app.waitHit('upgrade-archived');
       const pending = await json(file), checkpoint = pending.brushTraining.geometry;
       expect(checkpoint).toMatchObject({ resourceSha256: oldHash, brushSha256: oldBrush,
         bundleUpgrade: { from: oldHash, to: currentHash, isolation: { complete: false } } });
       const archive = path.join(root,'work/geometry-archive',checkpoint.bundleUpgrade.isolation.archiveId);
       expect(await readFile(path.join(archive,'geometry-inference',fragment),'utf8')).toBe('old inference');
-      expect(operations(await app.snapshot(),'predict')).toHaveLength(1);
-      expect(operations(await app.snapshot(),'train')).toHaveLength(0);
-      await app.crash(); await app.start(); await app.continueTask();
+      const archived = await app.snapshot();
+      expect(operations(archived,'predict')).toHaveLength(1);
+      expect(operations(archived,'train')).toHaveLength(0);
+      const originalProbe = operations(archived,'probe');
+      expect(originalProbe).toHaveLength(1);
+      expect(originalProbe[0]).toMatchObject({engine:'inference', scope:migrating, outcome:probeOutcome});
+      await app.crash(); await app.start(); const resumed = await app.continueTask();
+      expect(resumed.runId).not.toBe(migrating.runId);
       const done = await app.waitTerminal(), state = app.project(done).state, g = state.brushTraining.geometry;
       expect(g).toMatchObject({ resourceSha256: currentHash, brushSha256: newBrush,
         bundleUpgrade: { from: oldHash, to: currentHash, isolation: { complete: true, archiveId: checkpoint.bundleUpgrade.isolation.archiveId } } });
@@ -378,7 +383,18 @@ for (const probeOutcome of ['success', 'crash'] as const) {
       expect(state.resolvedHardware).toEqual(original.resolvedHardware);
       expect(state.brushTraining.oomRetryUsed).toBe(original.brushTraining.oomRetryUsed);
       expect(operations(done,'mapper')).toHaveLength(1);
-      expect(operations(done,'probe')).toHaveLength(1);
+      // A failed upgrade decision stays final. A success still needs a live
+      // binding in the new process: a persisted Dawn ordinal is not proof.
+      expect(g.bundleUpgrade.qualification).toEqual(checkpoint.bundleUpgrade.qualification);
+      const probes = operations(done,'probe');
+      expect(probes[0]).toEqual(originalProbe[0]);
+      if (probeOutcome === 'success') {
+        expect(probes).toHaveLength(2);
+        expect(probes[1]).toMatchObject({engine:'inference', scope:resumed, outcome:'success'});
+        expect(probes[1].sequence).toBeLessThan(operations(done,'predict').at(-1)!.sequence);
+      } else {
+        expect(probes).toHaveLength(1);
+      }
       expect(await readFile(path.join(archive,'geometry-inference',fragment),'utf8')).toBe('old inference');
       if (probeOutcome === 'crash') {
         verifyRgb(app, done);

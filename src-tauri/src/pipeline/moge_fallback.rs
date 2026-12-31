@@ -1783,24 +1783,24 @@ impl PipelineRunner {
             } else {
                 let qualification = if let Some((name, index)) = &gpu {
                     // Try the old ordinal first, then only the same physical GPU.
-                    Some(
-                        geo::qualify_bundled_adapter(
-                            &current,
-                            &target.resources,
-                            name,
-                            crate::engines::gpu_selection::selected_device(
-                                &self.engines,
-                                &self.resolved_hardware().ok_or_else(wrong)?,
-                            )
-                            .await
-                            .and_then(|d| d.physical)
-                            .as_ref(),
-                            Some(*index),
-                            &self.process_manager,
-                            &paths.logs,
-                        )
-                        .await?,
+                    let physical = crate::engines::gpu_selection::selected_device(
+                        &self.engines,
+                        &self.resolved_hardware().ok_or_else(wrong)?,
                     )
+                    .await
+                    .and_then(|d| d.physical);
+                    let decision = geo::qualify_bundled_adapter(
+                        &current,
+                        &target.resources,
+                        name,
+                        physical.as_ref(),
+                        Some(*index),
+                        &self.process_manager,
+                        &paths.logs,
+                    )
+                    .await?;
+                    self.geometry_probe.remember(&to, physical, &decision);
+                    Some(decision)
                 } else {
                     None
                 };
