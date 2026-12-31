@@ -1,6 +1,7 @@
 use super::*;
 
 mod history;
+mod metrics;
 
 #[tokio::test]
 async fn cancellation_only_invalidates_gui_requests_from_the_current_submission_epoch() {
@@ -294,13 +295,24 @@ async fn colmap_import_disable_does_not_block_saved_preproject_continuation_or_i
             Err(crate::error::SplatError::Cancelled)
         })
     }));
+    let (telemetry, recorded) = TelemetryService::recording(root.path().join("telemetry.json"));
+    telemetry.enable_for_test().await;
     service
-        .continue_identified(task.task_id, run, default_engine_paths(None), None)
+        .continue_identified(
+            task.task_id,
+            run,
+            default_engine_paths(None),
+            Some(telemetry),
+        )
         .await
         .unwrap();
     let stopped = service.wait(task.task_id).await.unwrap();
     assert_eq!(stopped.status, TaskStatus::Cancelled);
     assert_eq!(stopped.runs[1].kind, "continue");
+    let events = crate::telemetry::drain_recording(recorded).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event"], "generation_started");
+    assert_eq!(events[0]["properties"]["inputType"], "images");
 }
 
 fn saved_loop_config(task: &TaskRecord, limit: u32) -> PipelineOptimizationConfig {
@@ -2710,7 +2722,7 @@ async fn brush_executions_survive_runtime_clear_and_are_isolated_per_attempt_and
             task.task_id,
             run,
             runner,
-            Err(crate::error::SplatError::Cancelled),
+            &Err(crate::error::SplatError::Cancelled),
         )
         .await;
     let cancelled = service.get(task.task_id).await.unwrap();
@@ -4826,7 +4838,8 @@ async fn task_start_reports_runner_metrics_for_generation_resume_and_reshoot() {
                     registered_images: output.registered_images,
                     registered_ratio: output.registered_ratio,
                     points_3d: output.points_3d,
-                    duration_ms: 100,
+                    // Deliberately not the elapsed time of this attempt.
+                    duration_ms: 7_200_000,
                     completed_at: Utc::now(),
                     warning: None,
                     logs_directory: task.projects_root.join("logs"),
@@ -4937,6 +4950,12 @@ async fn task_start_reports_runner_metrics_for_generation_resume_and_reshoot() {
             assert!(p["finalResult"].is_null());
         } else {
             assert_eq!(p["outcome"], "completed");
+            let completed = events
+                .iter()
+                .rfind(|e| e["event"] == "generation_completed")
+                .unwrap();
+            assert_eq!(completed["properties"]["durationMs"], p["totalDurationMs"]);
+            assert!(p["totalDurationMs"].as_u64().unwrap() < 7_200_000);
             assert_eq!(p["finalResult"]["splatCount"], selected * 10);
             assert_eq!(p["finalResult"]["plySizeBytes"], selected * 1000);
         }
@@ -5569,7 +5588,7 @@ async fn cancelling_flushes_activity_beyond_the_five_hundred_event_memory_window
             task.task_id,
             run,
             runner,
-            Err(crate::error::SplatError::Cancelled),
+            &Err(crate::error::SplatError::Cancelled),
         )
         .await;
     let saved = service.get(task.task_id).await.unwrap();

@@ -368,12 +368,17 @@ impl TaskService {
         run: Uuid,
         decision: Decision,
         engines: EnginePaths,
+        telemetry: Option<TelemetryService>,
     ) -> Result<Value> {
         let service = self.clone();
         // The desktop, not the response stream, owns an accepted mutation.
-        tokio::spawn(async move { service.decide_inner(id, run, decision, engines).await })
-            .await
-            .map_err(|_| ServiceError::new("REVIEW_FAILED", "The review could not be completed"))?
+        tokio::spawn(async move {
+            service
+                .decide_inner(id, run, decision, engines, telemetry)
+                .await
+        })
+        .await
+        .map_err(|_| ServiceError::new("REVIEW_FAILED", "The review could not be completed"))?
     }
 
     async fn decide_inner(
@@ -382,6 +387,7 @@ impl TaskService {
         run: Uuid,
         decision: Decision,
         engines: EnginePaths,
+        telemetry: Option<TelemetryService>,
     ) -> Result<Value> {
         let (source, session, control) = self.review_auth()?;
         let permit = self.control.acquire(source, "review", &self.authority)?;
@@ -518,7 +524,7 @@ impl TaskService {
             record,
         });
         let receipt = caller
-            .start_selected(id, Some(run), None, engines, None)
+            .start_selected(id, Some(run), None, engines, telemetry)
             .await?;
         self.review_tickets
             .lock()

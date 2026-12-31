@@ -4,7 +4,7 @@ mod service;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Mutex, OnceLock,
     },
     time::Instant,
 };
@@ -35,6 +35,8 @@ struct StageTiming {
 
 #[cfg(test)]
 mod wire_tests;
+#[cfg(test)]
+pub(crate) use wire_tests::drain as drain_recording;
 
 #[cfg(test)]
 mod failure_stage_tests {
@@ -211,7 +213,8 @@ pub struct PipelineTelemetrySession {
     input_type: Option<TelemetryInputType>,
     started: Instant,
     timing: Mutex<StageTiming>,
-    entered_execution: AtomicBool,
+    entered_execution: OnceLock<Instant>,
+    execution_end: OnceLock<Instant>,
     finished: AtomicBool,
     planner_run: Option<PlannerTelemetryRun>,
 }
@@ -240,7 +243,8 @@ impl PipelineTelemetrySession {
                 active: None,
                 last_stage: None,
             }),
-            entered_execution: AtomicBool::new(false),
+            entered_execution: OnceLock::new(),
+            execution_end: OnceLock::new(),
             finished: AtomicBool::new(false),
             planner_run: None,
         }
@@ -263,7 +267,8 @@ impl PipelineTelemetrySession {
                 active: None,
                 last_stage: None,
             }),
-            entered_execution: AtomicBool::new(false),
+            entered_execution: OnceLock::new(),
+            execution_end: OnceLock::new(),
             finished: AtomicBool::new(false),
             planner_run: Some(PlannerTelemetryRun {
                 run_id: uuid::Uuid::new_v4(),
@@ -277,7 +282,13 @@ impl PipelineTelemetrySession {
     }
 
     pub fn generation_started(&self) {
-        if self.entered_execution.swap(true, Ordering::AcqRel) {
+        self.enter_execution(false);
+    }
+
+    /// A checkpoint continuation does real work but belongs to an already
+    /// counted generation attempt. Admission failures after entry still count.
+    pub(crate) fn enter_execution(&self, after_wait: bool) {
+        if self.entered_execution.set(Instant::now()).is_err() || after_wait {
             return;
         }
         let Some(input_type) = self.input_type else {
@@ -287,6 +298,12 @@ impl PipelineTelemetrySession {
             quality_preset: self.quality,
             input_type,
         });
+    }
+
+    /// Stop measuring at worker exit, before diagnostics and durable wait
+    /// recovery decide whether this run really ended the generation.
+    pub(crate) fn end_execution(&self) {
+        self.execution_end.get_or_init(Instant::now);
     }
 
     /// Capture only the terminal, run-matched observation. A run with no
@@ -371,8 +388,8 @@ impl PipelineTelemetrySession {
         }
         // An unsupported new selection never started a generation attempt.
         // Do not turn its UI/MCP admission rejection into a failed-task event.
-        if matches!(error, SplatError::Cancelled)
-            || (!self.entered_execution.load(Ordering::Acquire)
+        if matches!(error, SplatError::Cancelled | SplatError::StageStopped(_))
+            || (self.entered_execution.get().is_none()
                 && matches!(
                     error,
                     SplatError::InputAdmission(_) | SplatError::GeometryUnavailable { .. }
@@ -389,7 +406,16 @@ impl PipelineTelemetrySession {
     }
 
     pub fn elapsed_ms(&self) -> u64 {
-        self.started.elapsed().as_millis() as u64
+        self.measured_ms(*self.entered_execution.get().unwrap_or(&self.started))
+    }
+
+    fn measured_ms(&self, since: Instant) -> u64 {
+        self.execution_end
+            .get()
+            .copied()
+            .unwrap_or_else(Instant::now)
+            .saturating_duration_since(since)
+            .as_millis() as u64
     }
 
     fn current_stage(&self) -> Option<TelemetryStage> {
@@ -403,7 +429,7 @@ impl PipelineTelemetrySession {
         let Some((stage, started)) = active else {
             return;
         };
-        let duration_ms = started.elapsed().as_millis() as u64;
+        let duration_ms = self.measured_ms(started);
         if let Some(run) = &self.planner_run {
             run.tracker.record_stage_duration(stage, duration_ms);
         }
@@ -467,8 +493,11 @@ pub(crate) fn material_input_type(
     inputs: &crate::pipeline::inputs::GenerationInputs,
 ) -> Option<TelemetryInputType> {
     use crate::pipeline::inputs::{GenerationInputs, InputSource};
-    let GenerationInputs::Materials { items } = inputs else {
-        return None;
+    let items = match inputs {
+        // An imported reconstruction supplies registered photographs. The
+        // existing image bucket requires neither a video nor a frame plan.
+        GenerationInputs::Colmap { .. } => return Some(TelemetryInputType::Images),
+        GenerationInputs::Materials { items } => items,
     };
     if items.is_empty() {
         return None;

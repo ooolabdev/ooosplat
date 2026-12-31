@@ -92,7 +92,13 @@ impl McpTools {
         } else {
             let decision: ReviewDecision = parse(args)?;
             self.tasks
-                .review_decide(task_id, run_id, decision, self.engines.clone())
+                .review_decide(
+                    task_id,
+                    run_id,
+                    decision,
+                    self.engines.clone(),
+                    self.telemetry.clone(),
+                )
                 .await?
         };
         // A listener replacement or handover during inspection invalidates

@@ -90,6 +90,7 @@ pub(super) async fn command(
     auth: &Authority,
     action: ReviewAction,
     engines: crate::engines::EnginePaths,
+    telemetry: TelemetryService,
 ) -> ServiceResult<Value> {
     let caller = service.as_actor("cli", auth.clone());
     match action {
@@ -134,7 +135,9 @@ pub(super) async fn command(
                 patch,
                 overrides: tweaks.resolve()?,
             };
-            caller.review_decide(id, run_id, decision, engines).await
+            caller
+                .review_decide(id, run_id, decision, engines, Some(telemetry))
+                .await
         }
     }
 }

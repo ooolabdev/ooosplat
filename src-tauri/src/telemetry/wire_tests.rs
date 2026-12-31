@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 // Every spawned delivery owns a clone of this recorder. Once the session and
 // all senders are gone, even a missing, duplicate or late event is observable.
-pub(super) async fn drain(recorded: Arc<Mutex<Vec<Value>>>) -> Vec<Value> {
+pub(crate) async fn drain(recorded: Arc<Mutex<Vec<Value>>>) -> Vec<Value> {
     tokio::time::timeout(Duration::from_secs(5), async {
         while Arc::strong_count(&recorded) != 1 {
             tokio::time::sleep(Duration::from_millis(1)).await;

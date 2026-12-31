@@ -324,12 +324,13 @@ pub(super) async fn generate(
     engines: EnginePaths,
     cli: Cli,
     cwd: &Path,
+    telemetry: TelemetryService,
 ) -> ServiceResult<crate::tasks::StartReceipt> {
     if let Commands::Task(TaskAction::Resume { id, run_id, tweaks }) = cli.command {
         return service
             .clone()
             .with_steps(cli.stop_after, tweaks.resolve()?)?
-            .start_selected(id, Some(run_id), None, engines, None)
+            .start_selected(id, Some(run_id), None, engines, Some(telemetry))
             .await;
     }
     let Commands::Generate {
@@ -366,7 +367,7 @@ pub(super) async fn generate(
             engines.clone(),
         )
         .await?;
-    service.start(task.task_id, engines, None).await
+    service.start(task.task_id, engines, Some(telemetry)).await
 }
 
 pub(super) async fn inspect(command: Commands, engines: EnginePaths, cwd: &Path) -> Result<Value> {

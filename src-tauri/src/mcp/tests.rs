@@ -642,6 +642,8 @@ async fn active_start_replay_is_idempotent_for_the_same_gpu_and_rejects_a_differ
             Err(crate::error::SplatError::Cancelled)
         })
     }));
+    let (telemetry, recorded) = TelemetryService::recording(root.path().join("telemetry.json"));
+    telemetry.enable_for_test().await;
     let tools = McpTools {
         app: None,
         tasks: tasks.clone(),
@@ -650,7 +652,7 @@ async fn active_start_replay_is_idempotent_for_the_same_gpu_and_rejects_a_differ
             input_roots: vec![root.path().canonicalize().unwrap()],
             ..Default::default()
         },
-        telemetry: None,
+        telemetry: Some(telemetry),
     };
     let gpu = crate::engines::gpu_selection::inventory(&tools.engines, false)
         .await
@@ -671,6 +673,10 @@ async fn active_start_replay_is_idempotent_for_the_same_gpu_and_rejects_a_differ
     let stopped = tasks.wait(task.task_id).await.unwrap();
     assert_eq!(stopped.gpu_selection, Some(gpu));
     assert_eq!(stopped.runs.len(), 1);
+    drop(tools);
+    let events = crate::telemetry::drain_recording(recorded).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event"], "generation_started");
 }
 
 #[tokio::test]

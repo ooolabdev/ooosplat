@@ -14,6 +14,7 @@ use crate::{
     pipeline::runner::PipelineRunner,
     presets::Quality,
     process::ProcessManager,
+    telemetry::TelemetryService,
     video::{analyze_image_sequence, create_image_plan, prepare_image_sequence},
 };
 use clap::{Parser, Subcommand};
@@ -866,7 +867,8 @@ pub(super) async fn dispatch(
                 return Err(SplatError::Cancelled.into());
             }
             if generation {
-                let result = work::generate(&task, engines, cli, &cwd).await?;
+                let telemetry = app.state::<TelemetryService>().inner().clone();
+                let result = work::generate(&task, engines, cli, &cwd, telemetry).await?;
                 let task_record = task.get(result.task_id).await?;
                 return task.operations.bind_task(id, &task_record).await;
             }
@@ -905,7 +907,10 @@ async fn query(
             crate::components::command(app, &service, auth, &engines, action).await
         }
         Commands::Project(action) => projects::query(&service, auth, action).await,
-        Commands::Review(action) => review::command(&service, auth, action, engines).await,
+        Commands::Review(action) => {
+            let telemetry = app.state::<TelemetryService>().inner().clone();
+            review::command(&service, auth, action, engines, telemetry).await
+        }
         Commands::Task(action) => match action {
             TaskAction::List => {
                 let mut tasks = serde_json::to_value(service.desktop_views().await?)?;
@@ -965,6 +970,9 @@ fn task_view(task: crate::tasks::TaskRecord) -> ServiceResult<Value> {
         "review":task.review.as_deref().map(|r|r.summary()),"actions":actions}),
     ))
 }
+
+#[cfg(test)]
+mod metrics_tests;
 
 #[cfg(test)]
 mod input_admission_tests {

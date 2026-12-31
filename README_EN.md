@@ -257,7 +257,7 @@ What is sent:
 | App version, OS, CPU architecture | For example `0.9.3` / `windows` / `x86_64` |
 | Event name | `daily_active`, `generation_started`, `generation_completed`, `generation_failed`, `pipeline_stage_completed`, `planner_evaluation`. `daily_active` is sent at most once a day, and once more on the day the app version changes |
 | Quality preset and input type | Enumerated values such as `balanced` / `video`; image inputs report `images`, and combined image and video inputs report `mixed` |
-| Stage and total durations | Milliseconds |
+| Stage and total durations | Milliseconds. Standard generation uses the same rules in the desktop app, CLI and MCP. Continuing after a checkpoint or review does not count as a new start. Waiting time is excluded, retries after failure are timed separately, and cancellation is not a failure |
 | Frame count and video duration in basic generation events | Bucketed values; Planner evaluation also includes actual media and reconstruction counts |
 | Auto Optimize effectiveness metrics | Anonymous media dimensions and counts, plan, registered images and 3D points, bridge recovery, Brush configuration, Splat count, PLY size, and stage timings. Generation, resume, and reshoot all record them, preserving existing field semantics rather than substituting retry consent for planner status. Dimensions and frame plans that cannot be represented accurately are left empty |
 | Depth and normal assistance | Saved setting, actual training assistance mode, confirmed CPU/WebGPU backend, elapsed time, cache reuse, and enumerated fallback reason for MoGe-2 inference and pre-training free-space computation. Unconfirmed values are left empty |

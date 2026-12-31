@@ -188,6 +188,9 @@ async fn review_rejects_manual_cross_transport_stale_and_retired_sessions_before
 async fn review_rechecks_the_run_and_current_roots_before_entering_the_shared_service() {
     let root = tempfile::tempdir().unwrap();
     let mut tools = tools(root.path());
+    let (telemetry, recorded) = TelemetryService::recording(root.path().join("telemetry.json"));
+    telemetry.enable_for_test().await;
+    tools.telemetry = Some(telemetry);
     let service = TaskService::at(root.path().join("registry"));
     let input = root.path().join("private-clip.mp4");
     std::fs::write(&input, b"fixture").unwrap();
@@ -268,6 +271,8 @@ async fn review_rechecks_the_run_and_current_roots_before_entering_the_shared_se
         service.get(task.task_id).await.unwrap().revision,
         stopped.revision
     );
+    drop(tools);
+    assert!(crate::telemetry::drain_recording(recorded).await.is_empty());
 }
 
 #[tokio::test]

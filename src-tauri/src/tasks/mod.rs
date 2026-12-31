@@ -266,6 +266,26 @@ pub struct TaskRecord {
     pub recent_events: Vec<PipelineEvent>,
 }
 impl TaskRecord {
+    /// Only the contiguous checkpoint segments belong to this attempt.
+    /// The project clock also includes past failed or cancelled attempts;
+    /// subtracting wall-clock start from finish would include review idle time.
+    fn waiting_execution_ms(&self) -> u64 {
+        if self.status != TaskStatus::Waiting
+            || self.runs.last().map(|run| run.run_id) != self.run_id
+        {
+            return 0;
+        }
+        let mut total = 0u64;
+        for run in self.runs.iter().rev() {
+            let Some(end) = run.ended_at else { break };
+            total = total.saturating_add((end - run.started_at).num_milliseconds().max(0) as u64);
+            if run.continued_from_status != Some(TaskStatus::Waiting) {
+                break;
+            }
+        }
+        total.min(self.elapsed_ms)
+    }
+
     /// A saved path may have been deleted, reused or explicitly switched to
     /// an independent model since this generation was recorded. Only its
     /// original pipeline may still be repaired from a publication transaction.
@@ -3259,7 +3279,7 @@ impl TaskService {
                 runner: runner.clone(),
             };
             if let Some(s) = &session {
-                s.generation_started();
+                s.enter_execution(task.status == TaskStatus::Waiting);
             }
             let execute_runner = runner.clone();
             let execution = task.clone();
@@ -3318,32 +3338,35 @@ impl TaskService {
                     "任务执行异常：{e}"
                 )))
             });
-            if let Some(s) = session {
+            if let Some(s) = &session {
+                s.end_execution();
+                let registry = service.records();
+                if let Some(run) = registry
+                    .tasks
+                    .get(&id)
+                    .filter(|task| task.run_id == Some(run_id))
+                    .and_then(|task| task.runs.last())
+                    .filter(|run| run.run_id == run_id)
                 {
-                    let registry = service.records();
-                    if let Some(run) = registry
-                        .tasks
-                        .get(&id)
-                        .filter(|task| task.run_id == Some(run_id))
-                        .and_then(|task| task.runs.last())
-                        .filter(|run| run.run_id == run_id)
-                    {
-                        s.observe_run_geometry(run.run_observations.as_deref());
-                    }
+                    s.observe_run_geometry(run.run_observations.as_deref());
                 }
-                match &result {
-                    Ok(r) => s.generation_completed(
-                        r.duration_ms,
+            }
+            // A durable review checkpoint can restore Waiting even when the
+            // worker returned an error. Only the resolved status is terminal.
+            let status = service.finish(id, run_id, runner, &result).await;
+            if let Some(s) = session {
+                match (status, &result) {
+                    (Some(TaskStatus::Completed), Ok(r)) => s.generation_completed(
+                        task.waiting_execution_ms().saturating_add(s.elapsed_ms()),
                         r.input_images,
                         report_source_duration
                             .then_some(r.source_duration_seconds)
                             .flatten(),
                     ),
-                    Err(crate::error::SplatError::StageStopped(_)) => {}
-                    Err(e) => s.generation_failed(e),
+                    (Some(TaskStatus::Failed), Err(e)) => s.generation_failed(e),
+                    _ => {}
                 }
             }
-            service.finish(id, run_id, runner, result).await;
             drop(permit);
         });
         let mut receipt = StartReceipt::existing(&starting);
@@ -3673,8 +3696,8 @@ impl TaskService {
         id: Uuid,
         run: Uuid,
         runner: Arc<PipelineRunner>,
-        result: crate::error::Result<PipelineResult>,
-    ) {
+        result: &crate::error::Result<PipelineResult>,
+    ) -> Option<TaskStatus> {
         let journal = self
             .activity_journals
             .lock()
@@ -3690,13 +3713,10 @@ impl TaskService {
         let resolved_hardware = runner.resolved_hardware();
         let (executions, current_execution, observations) = {
             let mut registry = self.records();
-            let Some(task) = registry
+            let task = registry
                 .tasks
                 .get_mut(&id)
-                .filter(|t| t.run_id == Some(run))
-            else {
-                return;
-            };
+                .filter(|t| t.run_id == Some(run))?;
             // Cancellation and launch failures do not necessarily emit ProcessExited.
             // Freeze the local evidence before preparing a diagnostic or terminal record.
             task.runs
@@ -3719,7 +3739,7 @@ impl TaskService {
             .get(&id)
             .map(|t| (t.input_path.clone(), t.project_deleted))
             .unwrap_or_default();
-        let error = match &result {
+        let error = match result {
             Ok(_) | Err(crate::error::SplatError::StageStopped(_)) => None,
             Err(e) => {
                 if let Some(project) = context.project_path.as_ref().filter(|_| !project_deleted) {
@@ -3775,13 +3795,11 @@ impl TaskService {
         };
         let task = {
             let mut registry = self.records();
-            let Some(t) = registry.tasks.get_mut(&id) else {
-                return;
-            };
-            if t.run_id != Some(run) {
-                return;
-            }
-            t.status = match &result {
+            let t = registry
+                .tasks
+                .get_mut(&id)
+                .filter(|t| t.run_id == Some(run))?;
+            t.status = match result {
                 Ok(_) => TaskStatus::Completed,
                 Err(crate::error::SplatError::StageStopped(_)) => TaskStatus::Waiting,
                 Err(crate::error::SplatError::Cancelled) => TaskStatus::Cancelled,
@@ -3800,7 +3818,7 @@ impl TaskService {
                 t.stage = Some(stage);
                 t.substage = Some(step.to_owned());
                 t.stop_after = None;
-            } else if let Err(crate::error::SplatError::StageStopped(step)) = &result {
+            } else if let Err(crate::error::SplatError::StageStopped(step)) = result {
                 if let Some(review) = &mut t.review {
                     review.wait(
                         review_wait
@@ -3940,6 +3958,7 @@ impl TaskService {
         }
         drop(lock);
         self.notify(task.task_id);
+        Some(task.status)
     }
     pub async fn cancel(&self, id: Uuid, run: Uuid) -> Result<TaskRecord> {
         let service = self.clone();
@@ -4393,7 +4412,7 @@ impl Drop for ExecutionCleanup {
                         task,
                         run,
                         runner,
-                        Err(crate::error::SplatError::Process(
+                        &Err(crate::error::SplatError::Process(
                             "执行监督器异常结束".into(),
                         )),
                     )
