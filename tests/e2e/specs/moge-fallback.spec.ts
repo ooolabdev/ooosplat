@@ -373,7 +373,12 @@ for (const probeOutcome of ['success', 'crash'] as const) {
       expect(operations(archived,'train')).toHaveLength(0);
       const originalProbe = operations(archived,'probe');
       expect(originalProbe).toHaveLength(1);
-      expect(originalProbe[0]).toMatchObject({engine:'inference', scope:migrating, outcome:probeOutcome});
+      // The harness records a simulated crash as a failed process with the
+      // signed Windows exit code for STATUS_ACCESS_VIOLATION (0xC0000005).
+      const expectedExit = probeOutcome === 'crash'
+        ? { outcome: 'failed', exitCode: -1073741819 }
+        : { outcome: 'success', exitCode: 0 };
+      expect(originalProbe[0]).toMatchObject({ engine: 'inference', scope: migrating, ...expectedExit });
       await app.crash(); await app.start(); const resumed = await app.continueTask();
       expect(resumed.runId).not.toBe(migrating.runId);
       const done = await app.waitTerminal(), state = app.project(done).state, g = state.brushTraining.geometry;
